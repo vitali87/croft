@@ -685,6 +685,7 @@ impl App {
                 ConfigFileSeed::Triggers => crate::triggers::TEMPLATE.to_string(),
                 ConfigFileSeed::Agents => crate::agents::TEMPLATE.to_string(),
                 ConfigFileSeed::Matchers => crate::problem_matchers::TEMPLATE.to_string(),
+                ConfigFileSeed::UserMenu => crate::user_menu::TEMPLATE.to_string(),
             };
             // croft's own write, not a change from outside to reload (#2874).
             if let Err(e) = crate::config_sync::write_own(&path, contents) {
@@ -721,6 +722,9 @@ impl App {
             }
             ConfigFileSeed::Matchers => {
                 String::from("Editing matchers.json — save to apply immediately")
+            }
+            ConfigFileSeed::UserMenu => {
+                String::from("Editing menu.json — save; the menu reads it each time it opens")
             }
         };
     }
@@ -1722,6 +1726,7 @@ pub(super) enum ConfigFileSeed {
     Triggers,
     Matchers,
     Agents,
+    UserMenu,
 }
 
 /// Starter contents for a fresh settings overlay layer.

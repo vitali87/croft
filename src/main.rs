@@ -156,6 +156,7 @@ mod triggers;
 mod undo_rebase;
 mod update_check;
 mod update_watch;
+mod user_menu;
 #[cfg(test)]
 mod view_boundary;
 mod view_ipc;
