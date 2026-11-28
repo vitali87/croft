@@ -235,46 +235,64 @@ pub fn key_line(text: &str, key: &str) -> Option<usize> {
     })
 }
 
-/// `text` (a layer file's JSON object, or empty) with `key` set to `value`,
-/// pretty-printed; every other key keeps its value and its place (croft's
-/// serde_json preserves order), and a new key goes last. A `null` value
-/// takes the key out instead, so the setting falls back to its default
-/// (#1555). An error when the text is not a JSON object.
+/// `text` (a layer file's JSONC object, or empty) with `key` set to
+/// `value`; every other key keeps its value and its place, and a new key
+/// goes last. A `null` value takes the key out instead, so the setting
+/// falls back to its default (#1555). Read as JSONC like the layer loader,
+/// and edited in place, so the file's comments and layout survive
+/// ([`written`], #2904). An error when the text is not a JSON object.
 pub fn set_key(text: &str, key: &str, value: Value) -> Result<String, String> {
     let mut map = if text.trim().is_empty() {
         serde_json::Map::new()
     } else {
-        match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(m)) => m,
-            Ok(_) => return Err(String::from("the settings file is not a JSON object")),
-            Err(e) => return Err(format!("the settings file does not parse: {e}")),
-        }
+        parse_layer(text)?
     };
     if value.is_null() {
         map.remove(key);
     } else {
         map.insert(key.to_string(), value);
     }
-    serde_json::to_string_pretty(&Value::Object(map))
+    written(text, map)
+}
+
+/// A layer file's text as its JSON object, read as JSONC like the layer
+/// loader: comments and trailing commas are allowed, as in VS Code's
+/// `settings.json` and in the file Open Settings (JSON) creates.
+fn parse_layer(text: &str) -> Result<serde_json::Map<String, Value>, String> {
+    match serde_json::from_str::<Value>(&crate::jsonc::strip_jsonc(text)) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(_) => Err(String::from("the settings file is not a JSON object")),
+        Err(e) => Err(format!("the settings file does not parse: {e}")),
+    }
+}
+
+/// What a layer file `text` becomes holding `map`: the file edited in place,
+/// so its comments, layout and key order stay as the user wrote them, as
+/// when croft saves a setting from anywhere else (#1129, #2904). Plain,
+/// pretty-printed JSON only for a file there was none of, or one the
+/// in-place edit cannot place.
+fn written(text: &str, map: serde_json::Map<String, Value>) -> Result<String, String> {
+    let new = Value::Object(map);
+    if !text.trim().is_empty()
+        && let Some(edited) = crate::jsonc_edit::update(text, &new)
+    {
+        return Ok(edited);
+    }
+    serde_json::to_string_pretty(&new)
         .map(|s| s + "\n")
         .map_err(|e| e.to_string())
 }
 
-/// `text` (a layer file's JSON object) without `key` (#1655), pretty-printed
-/// like [`set_key`]; `Ok(None)` when the file does not set it, so nothing
-/// is written. Reads JSONC like the layer loader, and also drops `key`
-/// from the active `platform` scope block (`"linux"` / `"macos"` /
-/// `"android"`), which the loader merges over the flat keys. An error when
-/// the text is not a JSON object.
+/// `text` (a layer file's JSONC object) without `key` (#1655), written
+/// like [`set_key`], in place; `Ok(None)` when the file does not set it,
+/// so nothing is written. Also drops `key` from the active `platform`
+/// scope block (`"linux"` / `"macos"` / `"android"`), which the loader
+/// merges over the flat keys. An error when the text is not a JSON object.
 pub fn remove_key(text: &str, key: &str, platform: &str) -> Result<Option<String>, String> {
     if text.trim().is_empty() {
         return Ok(None);
     }
-    let mut map = match serde_json::from_str::<Value>(&crate::jsonc::strip_jsonc(text)) {
-        Ok(Value::Object(m)) => m,
-        Ok(_) => return Err(String::from("the settings file is not a JSON object")),
-        Err(e) => return Err(format!("the settings file does not parse: {e}")),
-    };
+    let mut map = parse_layer(text)?;
     let mut removed = map.remove(key).is_some();
     if let Some(Value::Object(block)) = map.get_mut(platform) {
         removed |= block.remove(key).is_some();
@@ -282,9 +300,7 @@ pub fn remove_key(text: &str, key: &str, platform: &str) -> Result<Option<String
     if !removed {
         return Ok(None);
     }
-    serde_json::to_string_pretty(&Value::Object(map))
-        .map(|s| Some(s + "\n"))
-        .map_err(|e| e.to_string())
+    written(text, map).map(Some)
 }
 
 #[cfg(test)]
@@ -501,11 +517,41 @@ mod tests {
         assert!(set_key("{ broken", "k", json!(1)).is_err());
     }
 
+    /// #2904: a layer file is JSONC, like VS Code's `settings.json` and the
+    /// file Open Settings (JSON) creates. A change is written in place, so
+    /// its comments, trailing comma and layout survive; the strict parse
+    /// refused the file and a pretty-print would have dropped them.
+    #[test]
+    fn set_key_edits_a_commented_file_in_place() {
+        let text =
+            "{\n  // mine\n  \"theme\": \"dark\", // the colours\n  \"auto_save\": false,\n}\n";
+        let out = set_key(text, "auto_save", json!(true)).unwrap();
+        assert!(
+            out.contains("// mine") && out.contains("// the colours"),
+            "{out}"
+        );
+        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&out)).unwrap();
+        assert_eq!(v, json!({"theme": "dark", "auto_save": true}));
+
+        let added = set_key(text, "format_on_save", json!(true)).unwrap();
+        assert!(added.contains("// mine"), "{added}");
+        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&added)).unwrap();
+        assert_eq!(v["format_on_save"], json!(true));
+        assert_eq!(v["theme"], json!("dark"));
+
+        let cleared = remove_key(text, "theme", "linux").unwrap().unwrap();
+        assert!(cleared.contains("// mine"), "{cleared}");
+        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&cleared)).unwrap();
+        assert_eq!(v, json!({"auto_save": false}));
+    }
+
     #[test]
     fn remove_key_reads_jsonc_and_clears_the_active_platform_block() {
         let jsonc = "{\n  // mine\n  \"theme\": \"dark\",\n  \"auto_save\": true,\n}";
         let out = remove_key(jsonc, "auto_save", "linux").unwrap().unwrap();
-        let v: Value = serde_json::from_str(&out).unwrap();
+        // Edited in place, the comment stays (#2904).
+        assert!(out.contains("// mine"), "{out}");
+        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&out)).unwrap();
         assert_eq!(v, json!({"theme": "dark"}));
 
         let scoped = r#"{"theme":"dark","linux":{"theme":"nord"},"macos":{"theme":"x"}}"#;

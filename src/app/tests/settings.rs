@@ -1631,6 +1631,42 @@ fn a_settings_editor_write_is_not_reloaded_again_by_the_watch() {
     assert_eq!(app.status, saved);
 }
 
+/// #2904: a layer file that holds comments, like the one Open Settings
+/// (JSON) creates from its template, takes a change from the Settings
+/// editor, which keeps the comments. The editor parsed it as strict JSON
+/// and refused every change with "the settings file does not parse".
+#[test]
+fn the_settings_editor_writes_a_commented_layer_file_and_keeps_its_comments() {
+    use crate::widgets::editor::WhitespaceMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = crate::config_layers::workspace_config_path(tmp.path());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, crate::app::settings::SETTINGS_TEMPLATE).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.open_settings_editor();
+    app.settings_editor.as_mut().unwrap().target = crate::config_layers::LayerKind::Workspace;
+
+    app.write_setting("render_whitespace", serde_json::json!("all"));
+    assert!(
+        app.status.starts_with("render_whitespace saved to"),
+        "{}",
+        app.status
+    );
+    assert_eq!(app.whitespace_mode, WhitespaceMode::All);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("// Your croft settings"), "{text}");
+
+    app.reset_setting("render_whitespace");
+    assert!(
+        app.status.starts_with("render_whitespace reset in"),
+        "{}",
+        app.status
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("// Your croft settings"), "{text}");
+    assert!(!text.contains("render_whitespace"), "{text}");
+}
+
 /// #2874: Reset Setting writes its layer and applies it itself, like a write
 /// from the Settings editor, so the watch leaves it alone and the reset's own
 /// message stays.
