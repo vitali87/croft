@@ -51,6 +51,8 @@ pub fn choices(key: &str) -> Option<Vec<String>> {
             return Some(std::iter::once(String::new()).chain(langs).collect());
         }
         "problems_project_scope" => &["auto", "on", "off"],
+        // Optional (#2908): unset, the depth the terminal says it draws.
+        "color_depth" => &["", "truecolor", "256", "16"],
         "build_column_unit" => &["display", "byte", "char"],
         "diff_ignore_whitespace" => &["off", "leading", "all"],
         "render_whitespace" => &["selection", "all", "none"],
@@ -79,6 +81,7 @@ pub fn choices(key: &str) -> Option<Vec<String>> {
 /// these take an empty entry as unset.
 const OPTIONAL_TEXT: &[&str] = &[
     "codeql_cli_path",
+    "default_formatter",
     "lane_agent",
     "review_ai_prefix",
     "screen_reader_command",
@@ -86,7 +89,10 @@ const OPTIONAL_TEXT: &[&str] = &[
 const OPTIONAL_NUMBER: &[&str] = &["terminal_rewind_mb"];
 
 fn is_optional(key: &str) -> bool {
-    OPTIONAL_TEXT.contains(&key) || OPTIONAL_NUMBER.contains(&key) || key == "locale"
+    OPTIONAL_TEXT.contains(&key)
+        || OPTIONAL_NUMBER.contains(&key)
+        || key == "locale"
+        || key == "color_depth"
 }
 
 /// How an unset (`null`) setting is edited: its declared kind, or, for a
@@ -376,6 +382,47 @@ mod tests {
             get("code_scanning"),
             Kind::Choice(vec!["off".into(), "on".into(), "prompt".into()])
         );
+    }
+
+    /// #2908: the two optional settings added after #1555 get their kinds
+    /// too. They were edited as raw JSON, so a formatter id needed its
+    /// quotes and `color_depth` offered no list of its values.
+    #[test]
+    fn default_formatter_and_color_depth_unset_get_their_real_kind() {
+        let all = rows(&crate::prefs::Prefs::default(), &BTreeMap::new());
+        let get = |k: &str| all.iter().find(|r| r.key == k).unwrap().kind.clone();
+        assert_eq!(get("default_formatter"), Kind::Text);
+        let Kind::Choice(depths) = get("color_depth") else {
+            panic!("color_depth is a choice: {:?}", get("color_depth"));
+        };
+        assert_eq!(depths[0], "", "the first choice is the terminal's own");
+        for depth in &depths[1..] {
+            assert!(
+                crate::color_depth::ColorDepth::from_setting(depth).is_some(),
+                "{depth} is a depth croft reads"
+            );
+        }
+        // Stepping past the last depth goes back to unset, not to "".
+        let last = Row {
+            key: "color_depth".into(),
+            value: json!("16"),
+            kind: get("color_depth"),
+            layer: LayerKind::Default,
+            modified: true,
+        };
+        assert_eq!(next_value(&last), Some(Value::Null));
+    }
+
+    /// #2908: every setting that is unset by default has a declared kind, so
+    /// the next optional setting added cannot fall back to the JSON file
+    /// unnoticed, as these two did.
+    #[test]
+    fn every_unset_setting_has_a_declared_kind() {
+        for row in rows(&crate::prefs::Prefs::default(), &BTreeMap::new()) {
+            if row.value.is_null() {
+                assert_ne!(row.kind, Kind::Json, "{} has no declared kind", row.key);
+            }
+        }
     }
 
     /// #1555 negative: objects and lists are still edited in the JSON file.
