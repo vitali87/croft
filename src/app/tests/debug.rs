@@ -1589,7 +1589,10 @@ fn a_workspace_switch_forgets_the_picked_launch_configuration() {
     assert_eq!(app.run_debug.selected_config, None, "before any refresh");
     app.refresh_run_debug();
     assert_eq!(app.run_debug.selected_config, None);
-    assert_eq!(app.run_debug.config_count, 1, "the new workspace's own entry");
+    assert_eq!(
+        app.run_debug.config_count, 1,
+        "the new workspace's own entry"
+    );
 }
 
 /// #2902, the compound F5 starts: picked from the old workspace's
