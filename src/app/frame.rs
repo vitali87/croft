@@ -1539,6 +1539,9 @@ impl App {
                         t.last_area = Rect::default();
                         t.redacted_on_screen = 0;
                     }
+                    // Drawn from the channel as it is now (#2861): the tab may
+                    // have been shown since the tick last brought it up to date.
+                    self.output.sync();
                     self.output.draw(&panel_cx, content, frame.buffer_mut());
                     self.paint_panel_view_top(frame, content);
                 }
