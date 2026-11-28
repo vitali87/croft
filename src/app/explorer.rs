@@ -2305,6 +2305,12 @@ impl App {
         // A launch waiting for its debugger was asked for in the old
         // workspace: a Debug Test there would run in this one (#2803).
         self.forget_parked_setup_launches();
+        // The configuration F5 starts was picked from the old workspace's
+        // launch.json: Run and Debug shows the new one's own entries, and
+        // F5 debugs the active file until one of them is picked (#2902).
+        self.selected_debug_config = None;
+        self.selected_debug_compound = None;
+        self.run_debug.selected_config = None;
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }
