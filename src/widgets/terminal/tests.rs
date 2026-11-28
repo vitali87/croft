@@ -5831,3 +5831,28 @@ fn the_masked_transcript_tail_matches_masking_the_whole_scrollback() {
         }
     }
 }
+
+/// #2905: a new pane's scrollback is the merged user setting, here set in
+/// `config.local.json`, the machine-local layer the docs recommend for
+/// per-machine exceptions. The pane read `config.json` alone and kept the
+/// built-in 5,000 lines while Settings (UI) showed the local value.
+#[test]
+fn a_new_pane_takes_its_scrollback_from_the_local_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config.path().join("config.local.json"),
+        r#"{ "terminal_scrollback": 8000 }"#,
+    )
+    .unwrap();
+    let term =
+        crate::config_layers::with_user_layers(config.path(), || PtyTerminal::new(tmp.path()))
+            .unwrap();
+    let transcript: Vec<String> = (0..7000).map(|i| format!("line {i}")).collect();
+    term.replay_transcript(&transcript);
+    let history = term.term.lock().grid().history_size();
+    assert!(
+        history > 5000,
+        "the pane kept {history} lines, not the local layer's 8000"
+    );
+}

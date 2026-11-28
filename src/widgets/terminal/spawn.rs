@@ -182,12 +182,14 @@ impl PtyTerminal {
         });
 
         let term_size = TermSize::new(cols as usize, rows as usize);
+        // Read per spawn, from every user layer (#2905), so a settings edit
+        // applies to the next pane without a relaunch, wherever it was made.
+        let user_prefs = crate::config_layers::user_prefs();
         let cfg = Config {
-            // The user's `terminal_scrollback` (config.json) when set,
-            // else the built-in default. Read per spawn so a settings edit
-            // applies to the next pane without a relaunch.
+            // The user's `terminal_scrollback` when set, else the built-in
+            // default.
             scrolling_history: crate::prefs::terminal_scrollback_lines(
-                crate::prefs::Prefs::load_or_default().terminal_scrollback,
+                user_prefs.terminal_scrollback,
                 SCROLLBACK_LINES,
             ),
             ..Config::default()
@@ -267,7 +269,7 @@ impl PtyTerminal {
         // it re-splits the budget over the panes already open; registering
         // then trims them to the smaller share before this pane records.
         let rewind_budget = crate::rewind::budget();
-        let rewind_mb = crate::prefs::Prefs::load_or_default().terminal_rewind_mb;
+        let rewind_mb = user_prefs.terminal_rewind_mb;
         // Off by default until it can be replayed (#1342), but the recorder's
         // own tests drive it through real panes, and every spawn sets the one
         // shared total: test panes all record under the same explicit figure
@@ -861,5 +863,5 @@ impl PtyTerminal {
 /// pane can still read its foreground process group.
 pub(super) fn persistent_panes_enabled() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
-        && crate::prefs::Prefs::load_or_default().terminal_persistent_panes
+        && crate::config_layers::user_prefs().terminal_persistent_panes
 }

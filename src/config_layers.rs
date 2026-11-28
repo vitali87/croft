@@ -225,6 +225,42 @@ fn user_layers_dir() -> PathBuf {
     }
 }
 
+/// The settings of the user layers alone, merged as for the whole config:
+/// `config.json` with its `extends` chain and platform block, the synced
+/// layer and `config.local.json` (#2905). For user-only settings read where
+/// the App is not, such as a new terminal pane's, which read `config.json`
+/// alone and so ignored the other layers.
+pub fn user_prefs() -> Prefs {
+    #[cfg(test)]
+    if let Some(dir) = TEST_USER_LAYERS.with(|d| d.borrow().clone()) {
+        return load_merged_from(&dir, None, current_platform()).prefs;
+    }
+    load_merged_with(
+        &user_layers_dir(),
+        &user_local_dir(),
+        None,
+        current_platform(),
+    )
+    .prefs
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_USER_LAYERS: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test builds: run `f` with [`user_prefs`] reading the user layers from
+/// `dir` on this thread, so a test can set a user-only setting without
+/// touching the per-process test dir nothing creates (#624).
+#[cfg(test)]
+pub fn with_user_layers<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    TEST_USER_LAYERS.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
+    let out = f();
+    TEST_USER_LAYERS.with(|d| *d.borrow_mut() = None);
+    out
+}
+
 /// The platform key active on this build, matching the scope-block names.
 pub fn current_platform() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -839,6 +875,38 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    /// #2905: the user-only settings read outside the App take every user
+    /// layer into account: `config.json`'s platform block, a file it
+    /// `extends`, and `config.local.json`, which wins over both.
+    #[test]
+    fn user_prefs_merge_every_user_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("base.json"),
+            r#"{ "terminal_persistent_panes": true }"#,
+        );
+        write(
+            &dir.path().join("config.json"),
+            &format!(
+                r#"{{ "extends": "base.json", "{}": {{ "terminal_rewind_mb": 64 }},
+                     "terminal_scrollback": 1000 }}"#,
+                current_platform()
+            ),
+        );
+        write(
+            &dir.path().join("config.local.json"),
+            r#"{ "terminal_scrollback": 9000 }"#,
+        );
+        let prefs = with_user_layers(dir.path(), user_prefs);
+        assert!(prefs.terminal_persistent_panes, "from the extends base");
+        assert_eq!(
+            prefs.terminal_rewind_mb,
+            Some(64),
+            "from the platform block"
+        );
+        assert_eq!(prefs.terminal_scrollback, 9000, "the local layer wins");
     }
 
     /// A tempdir with a user config dir and a workspace root inside it.
