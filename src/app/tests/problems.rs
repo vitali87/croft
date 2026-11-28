@@ -1907,6 +1907,36 @@ fn a_drag_begun_on_the_output_scrollbar_leaves_problems_alone_after_a_tab_switch
     app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bar.x, foot));
 }
 
+/// #2903: a whole-project check still running at a workspace switch is
+/// let go. Its rows describe the old project: kept, they landed in the new
+/// workspace's PROBLEMS when the check finished, and until then a check of
+/// the new workspace was refused as already running.
+#[cfg(unix)]
+#[test]
+fn a_workspace_switch_lets_go_of_the_old_projects_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir_all(a.join("src")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("src/x.ts"), "let x: number = 's';\n").unwrap();
+    let mut app = App::new(a.clone()).unwrap();
+    // The check has finished on its thread but not landed yet.
+    app.queue_project_check_result_for_test(
+        &a,
+        "src/x.ts(1,5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+        "",
+        false,
+    );
+
+    app.change_workspace_root(b);
+    assert!(app.project_check.is_none(), "the old project's check");
+    app.drain_project_check();
+    app.rebuild_problems();
+    assert_eq!(app.problems.total_count(), 0, "{}", app.status);
+    assert!(app.status.starts_with("Workspace root:"), "{}", app.status);
+}
+
+
 /// #2896: after a workspace switch PROBLEMS and its badge list nothing from
 /// the old workspace, as after Restart Language Servers, instead of keeping its
 /// build and language-server problems until a server of the new root reports.

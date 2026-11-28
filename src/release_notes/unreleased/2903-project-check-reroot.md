@@ -1,0 +1,1 @@
+fix: A whole-project check still running when you switch workspaces no longer lists the old project's problems in the new workspace's PROBLEMS, and Check Project can start in the new workspace at once (#2903).
