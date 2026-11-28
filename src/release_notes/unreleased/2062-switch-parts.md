@@ -1,0 +1,1 @@
+refactor: A workspace switch hands PROBLEMS' build side, Source Control, Run and Debug, Search and the Quick Open index one call each, written beside each feature's own code (#2062). Nothing changes in use.

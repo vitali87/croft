@@ -752,6 +752,24 @@ impl App {
         };
     }
 
+    /// A workspace switch's part for PROBLEMS' build side. Build
+    /// diagnostics describe the old workspace's files: a re-root that kept
+    /// them showed the previous project's errors forever. A whole-project
+    /// check still running was asked of the old workspace: it is let go,
+    /// so its rows never land in the new one and a check of the new one
+    /// can start at once (#2903). Both stores PROBLEMS is built from are
+    /// empty then (the language servers' rebind emptied theirs), so the
+    /// list and its badge follow at once, as after Restart Language
+    /// Servers, instead of keeping the old workspace's rows until a new
+    /// server reports (#2896).
+    pub(super) fn forget_build_problems(&mut self) {
+        self.build_diagnostics.clear();
+        self.build_diag_files_by_pane.clear();
+        self.project_check = None;
+        self.rebuild_problems();
+        self.refresh_problems_badge();
+    }
+
     pub(super) fn clear_build_diagnostics(&mut self) {
         let n: usize = self.build_diagnostics.values().map(Vec::len).sum();
         self.build_diagnostics.clear();

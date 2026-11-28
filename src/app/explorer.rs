@@ -2220,19 +2220,7 @@ impl App {
         {
             self.close_list_picker();
         }
-        // Build diagnostics describe the OLD workspace's files; a re-root
-        // that kept them showed the previous project's errors forever.
-        self.build_diagnostics.clear();
-        self.build_diag_files_by_pane.clear();
-        // A whole-project check still running was asked of the old
-        // workspace: let it go, so its rows never land here and a check of
-        // this one can start at once (#2903).
-        self.project_check = None;
-        // Both stores PROBLEMS is built from are empty now: the list and its
-        // badge follow at once, as after Restart Language Servers, instead of
-        // keeping the old workspace's rows until a new server reports (#2896).
-        self.rebuild_problems();
-        self.refresh_problems_badge();
+        self.forget_build_problems();
         // Refresh the window/icon title: it was emitted once at startup from
         // the launch dir and never updated, so after a re-root it kept showing
         // the parent (e.g. "Documents") instead of the repo. OSC 0 is
@@ -2257,32 +2245,7 @@ impl App {
         // A re-root collapses the workspace to one folder: the secondary
         // watchers go with their roots (#147).
         self.fs_watch_extra.clear();
-        // A re-root collapses the git side too (#149): the secondary
-        // workers drop with their roots, the active repo IS the new
-        // primary, and the per-repo HEAD markers restart.
-        self.git_extra.clear();
-        self.active_scm_root = new_root.clone();
-        self.git_head_oids.clear();
-        self.git.bypass_debounce();
-        // Rebind the worker's root before any query, otherwise the next
-        // Status / Changes request runs against the stale root captured
-        // at App::new and the Source Control panel keeps reporting the
-        // OLD repo's state (or "no repo") even after a Make Root that
-        // landed inside a real git tree.
-        self.git.set_root(new_root.clone());
-        // Until the new root's status lands, the card the old one may have
-        // left does not take the keys (#871).
-        self.source_control.status_known = false;
-        // The line under the commit box told the old repository's last
-        // commit, push or pull (#2901).
-        self.source_control.commit_feedback = None;
-        self.source_control.commit_feedback_is_error = false;
-        self.refresh_git_status_debounced();
-        // Drop the old repo's graph before the refresh (inside
-        // refresh_source_control) refetches for the new root; a reply still
-        // in flight for the old root is dropped by the drain's root tag.
-        self.commit_graph.clear();
-        self.refresh_source_control();
+        self.rebind_source_control(&new_root);
         // Rebind the test runner too, else `cargo test -- --list` keeps running
         // in the launch dir captured at spawn (e.g. ~/Documents, no Cargo.toml)
         // and the Testing view stays empty after a Make Root into a child repo.
@@ -2290,39 +2253,12 @@ impl App {
         // in front, re-discover right away; otherwise the now-empty panel
         // discovers on its next open.
         self.reset_testing_to(new_root.clone());
-        // A launch waiting for its debugger was asked for in the old
-        // workspace: a Debug Test there would run in this one (#2803).
-        self.forget_parked_setup_launches();
-        // The configuration F5 starts was picked from the old workspace's
-        // launch.json: Run and Debug shows the new one's own entries, and
-        // F5 debugs the active file until one of them is picked (#2902).
-        self.selected_debug_config = None;
-        self.selected_debug_compound = None;
-        self.run_debug.selected_config = None;
+        self.forget_workspace_launches();
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }
-        // Rebind the search worker and the panel's display root to the new
-        // Explorer root so the next search targets this directory and its
-        // subdirectories, not the root captured when the worker was spawned.
-        // Drop the old root's hits so nothing stale lingers in the panel.
-        let _ = self
-            .search_query_tx
-            .send(SearchRequest::SetRoot(new_root.clone()));
-        self.search_roots_changed();
-        self.search.root = new_root.clone();
-        self.search.roots = vec![new_root.clone()];
-        self.search.hits.clear();
-        self.search.selected = 0;
-        self.search.scroll = 0;
-        // Drop any in-flight build for the OLD root so its result is
-        // discarded when it tries to send. Then kick a fresh walk
-        // against the new root. file_finder_index keeps the old entries
-        // for now so a Cmd+P press during the rebuild window shows
-        // stale-but-immediate results instead of a UI freeze.
-        self.file_finder_index_job = None;
-        self.file_finder_index_dirty = false;
-        self.kick_file_finder_index_rebuild();
+        self.rebind_search(&new_root);
+        self.restart_file_index();
         // Rebind the resident navigator: the activation record, relay
         // socket, and single-host lock are all keyed by workspace root, so
         // without this a `croft pair` run in the NEW root writes a record

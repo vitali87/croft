@@ -150,6 +150,33 @@ impl App {
         }
     }
 
+    /// A workspace switch's part for Search: the worker and the panel's
+    /// display root move to `root`, so the next search covers it and its
+    /// subfolders, not the root the worker was started with. The old root's
+    /// hits go, so nothing stale lingers in the panel.
+    pub(super) fn rebind_search(&mut self, root: &Path) {
+        let _ = self
+            .search_query_tx
+            .send(SearchRequest::SetRoot(root.to_path_buf()));
+        self.search_roots_changed();
+        self.search.root = root.to_path_buf();
+        self.search.roots = vec![root.to_path_buf()];
+        self.search.hits.clear();
+        self.search.selected = 0;
+        self.search.scroll = 0;
+    }
+
+    /// A workspace switch's part for Quick Open's file index: a walk still
+    /// in flight for the old root is let go, so its result is discarded
+    /// when it tries to send, and a fresh walk of the new root starts. The
+    /// index keeps the old entries until then, so a Cmd+P press during the
+    /// rebuild shows stale but immediate results instead of freezing.
+    pub(super) fn restart_file_index(&mut self) {
+        self.file_finder_index_job = None;
+        self.file_finder_index_dirty = false;
+        self.kick_file_finder_index_rebuild();
+    }
+
     /// The workspace's folders changed under the panel: anything a run
     /// still sends is for the old folders and is dropped, even from a run
     /// already counted as stopped, whose events may still be on the way

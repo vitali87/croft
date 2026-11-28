@@ -1471,6 +1471,33 @@ impl App {
         }
     }
 
+    /// A workspace switch's part for Source Control: the git side
+    /// collapses to the new primary root (#149). The secondary workers go
+    /// with their roots, the active repository is `root`, and the
+    /// per-repository HEAD markers start over. The worker is rebound before
+    /// any query, or the next status request ran against the root captured
+    /// at start and the panel kept reporting the old repository's state, or
+    /// "no repo", after a Make Root into a real git tree. Until the new
+    /// root's status lands, the card the old one may have left does not
+    /// take the keys (#871), and the line under the commit box, which told
+    /// the old repository's last commit, push or pull, is empty (#2901). The
+    /// old repository's graph goes before the refresh refetches it for
+    /// `root`; a reply still in flight for the old root is dropped by the
+    /// drain's root tag.
+    pub(super) fn rebind_source_control(&mut self, root: &Path) {
+        self.git_extra.clear();
+        self.active_scm_root = root.to_path_buf();
+        self.git_head_oids.clear();
+        self.git.bypass_debounce();
+        self.git.set_root(root.to_path_buf());
+        self.source_control.status_known = false;
+        self.source_control.commit_feedback = None;
+        self.source_control.commit_feedback_is_error = false;
+        self.refresh_git_status_debounced();
+        self.commit_graph.clear();
+        self.refresh_source_control();
+    }
+
     pub(super) fn refresh_source_control(&mut self) {
         // Non-blocking: post a StatusAndChanges request and let the worker
         // reply via `git_response_rx`. The panel paints immediately from
