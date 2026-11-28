@@ -108,9 +108,6 @@ impl App {
         }
     }
 
-    /// Drop every launch still waiting for a debugger: a newer launch
-    /// supersedes them, as it does one parked behind its task (#567). The
-    /// jobs go on; what they prepare is there for the next launch.
     /// A workspace switch's part for Run and Debug. A launch waiting for
     /// its debugger was asked for in the old workspace: a Debug Test there
     /// would run in this one (#2803). The configuration or compound F5
@@ -124,6 +121,9 @@ impl App {
         self.run_debug.selected_config = None;
     }
 
+    /// Drop every launch still waiting for a debugger: a newer launch
+    /// supersedes them, as it does one parked behind its task (#567). The
+    /// jobs go on; what they prepare is there for the next launch.
     pub(in crate::app) fn forget_parked_setup_launches(&mut self) {
         for setup in &mut self.debug.setups {
             setup.waiting.clear();
