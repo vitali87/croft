@@ -1936,7 +1936,6 @@ fn a_workspace_switch_lets_go_of_the_old_projects_check() {
     assert!(app.status.starts_with("Workspace root:"), "{}", app.status);
 }
 
-
 /// #2896: after a workspace switch PROBLEMS and its badge list nothing from
 /// the old workspace, as after Restart Language Servers, instead of keeping its
 /// build and language-server problems until a server of the new root reports.
