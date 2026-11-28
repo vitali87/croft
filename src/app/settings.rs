@@ -361,11 +361,13 @@ impl App {
     }
 
     /// The merged settings as the Settings editor sees them: the user layers
-    /// from [`Self::user_settings_dir`], the workspace layers from the
-    /// primary root.
+    /// from [`Self::user_settings_dir`], the machine-local one from the
+    /// config folder whatever the profile (#2906), the workspace layers from
+    /// the primary root.
     pub(super) fn merged_settings_here(&self) -> crate::config_layers::MergedConfig {
-        crate::config_layers::load_merged_from(
+        crate::config_layers::load_merged_with(
             &self.user_settings_dir(),
+            &self.config_dir,
             Some(self.roots.primary()),
             crate::config_layers::current_platform(),
         )

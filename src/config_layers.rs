@@ -179,17 +179,35 @@ pub fn workspace_local_config_path(root: &Path) -> PathBuf {
     root.join(".croft").join("config.local.json")
 }
 
-/// Path of the machine-local user layer. Test builds read the user layers
-/// from [`user_layers_dir`] instead, so this path is not in their chain.
+/// Path of the machine-local user layer: this machine's exceptions, in the
+/// config folder whatever the profile (#2906). Test builds read the user
+/// layers from [`user_layers_dir`] instead, so this path is not in their
+/// chain.
 pub fn user_local_config_path() -> PathBuf {
     crate::paths::config_dir().join("config.local.json")
+}
+
+/// Where [`load_merged`] reads the machine-local layer: the config folder,
+/// not the active profile's, which holds `config.json` alone (#2906). Test
+/// builds read it beside their other user layers.
+fn user_local_dir() -> PathBuf {
+    if cfg!(test) {
+        user_layers_dir()
+    } else {
+        crate::paths::config_dir()
+    }
 }
 
 /// Load the full merged view for a workspace (or just the user layers when
 /// `workspace_root` is `None`), reading the user layers from
 /// [`user_layers_dir`].
 pub fn load_merged(workspace_root: Option<&Path>) -> MergedConfig {
-    load_merged_from(&user_layers_dir(), workspace_root, current_platform())
+    load_merged_with(
+        &user_layers_dir(),
+        &user_local_dir(),
+        workspace_root,
+        current_platform(),
+    )
 }
 
 /// Where [`load_merged`] reads the user layers (`config.json` and
@@ -220,16 +238,31 @@ pub fn current_platform() -> &'static str {
 
 const PLATFORM_KEYS: &[&str] = &["macos", "linux", "android"];
 
-/// Testable core: explicit user config dir and platform.
+/// Testable core: explicit user config dir and platform, with the
+/// machine-local layer in the same dir, as when no profile is active.
+#[cfg(test)]
 pub fn load_merged_from(
     user_dir: &Path,
+    workspace_root: Option<&Path>,
+    platform: &str,
+) -> MergedConfig {
+    load_merged_with(user_dir, user_dir, workspace_root, platform)
+}
+
+/// [`load_merged_from`] with the machine-local layer read from `local_dir`:
+/// with a profile active, `user_dir` is the profile's folder and
+/// `local_dir` the config folder, where the hub opens the local layer and
+/// the docs put it (#2906).
+pub fn load_merged_with(
+    user_dir: &Path,
+    local_dir: &Path,
     workspace_root: Option<&Path>,
     platform: &str,
 ) -> MergedConfig {
     let mut layers: Vec<(LayerKind, PathBuf)> = vec![
         (LayerKind::User, user_dir.join("config.json")),
         (LayerKind::Synced, user_dir.join(SYNCED_CONFIG_NAME)),
-        (LayerKind::UserLocal, user_dir.join("config.local.json")),
+        (LayerKind::UserLocal, local_dir.join("config.local.json")),
     ];
     if let Some(root) = workspace_root {
         layers.push((

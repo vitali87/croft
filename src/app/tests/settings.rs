@@ -1667,6 +1667,39 @@ fn the_settings_editor_writes_a_commented_layer_file_and_keeps_its_comments() {
     assert!(!text.contains("render_whitespace"), "{text}");
 }
 
+/// #2906: with a profile active, the machine-local layer is still the
+/// config folder's `config.local.json`, the file the hub opens and the docs
+/// name. The merge read the profile's own folder instead, so a value set
+/// through the hub's local layer was never in force.
+#[test]
+fn a_profile_keeps_the_config_folders_local_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = config.path().to_path_buf();
+    app.settings_profile = Some(String::from("work"));
+    std::fs::create_dir_all(config.path().join("profiles").join("work")).unwrap();
+    std::fs::write(
+        config.path().join("config.local.json"),
+        r#"{ "format_on_save": true }"#,
+    )
+    .unwrap();
+
+    let merged = app.merged_settings_here();
+    assert!(merged.prefs.format_on_save, "the local layer is in force");
+    assert_eq!(
+        crate::config_layers::layer_of(&merged.provenance, "format_on_save"),
+        crate::config_layers::LayerKind::UserLocal
+    );
+    assert!(
+        merged
+            .chain
+            .contains(&config.path().join("config.local.json")),
+        "the watch follows it: {:?}",
+        merged.chain
+    );
+}
+
 /// #2874: Reset Setting writes its layer and applies it itself, like a write
 /// from the Settings editor, so the watch leaves it alone and the reset's own
 /// message stays.

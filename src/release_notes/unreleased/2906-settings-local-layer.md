@@ -1,0 +1,1 @@
+fix: With a profile active, ~/.config/croft/config.local.json is the machine-local settings layer again, as the docs say: the settings hub opens it and its values apply. They were read from the profile's folder instead, so the hub's local layer changed nothing (#2906).
