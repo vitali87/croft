@@ -2288,6 +2288,11 @@ impl App {
         self.active_test_root = new_root.clone();
         self.test_worker.set_root(new_root.clone());
         self.testing.reset();
+        // As in the folder follow's rebind: the old root's run will never
+        // report its end (#856), and the last run's names belong to the old
+        // project, so Rerun Last Run must not repeat them here (#2900).
+        self.test_run_status = None;
+        self.last_test_run = None;
         // Drop any in-flight `cargo test --no-run`: the drain would refuse
         // its root-mismatched binary anyway, but the occupied slot kept
         // refusing NEW debug builds until the stale compile finished.
