@@ -523,7 +523,7 @@ pub struct Prefs {
     /// The colour depth croft draws for (#1433): "truecolor", "256" or
     /// "16". Unset, it is read from the terminal's environment; set it for
     /// a terminal that draws 24-bit colour without saying so (often over
-    /// SSH, where `COLORTERM` is not passed on). Read at startup.
+    /// SSH, where `COLORTERM` is not passed on). Applies when changed (#2907).
     #[serde(default)]
     pub color_depth: Option<String>,
     /// Scrollback lines kept per terminal pane (VS Code's

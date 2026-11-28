@@ -2637,3 +2637,83 @@ fn vscode_line_numbers_setting_applies() {
         assert_eq!(app.line_numbers, want, "{value}");
     }
 }
+
+/// #2907: the settings `App::new` reads apply when a reload changes them,
+/// as saving a settings file is documented to; they waited for the next
+/// start while Settings (UI) said they were saved.
+#[test]
+fn a_reload_applies_the_settings_read_at_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut p = app.applied_settings.clone();
+    p.problems_scope = String::from("open_files");
+    p.problems_project_scope = String::from("off");
+    p.diff_ignore_whitespace = String::from("all");
+    p.sidebar_auto_hide = !app.sidebar_auto_hide;
+    p.color_depth = Some(String::from("16"));
+    p.screen_reader = !app.screen_reader;
+    p.screen_reader_command = Some(String::from("say"));
+    p.disable_proactive_navigator = app.pair.proactive_navigator_enabled;
+    p.disable_secret_redaction = app.secret_redaction;
+    let auto_hide = p.sidebar_auto_hide;
+    let reader = p.screen_reader;
+    let proactive = !p.disable_proactive_navigator;
+    let redaction = !p.disable_secret_redaction;
+
+    app.apply_merged_settings(&p);
+    assert_eq!(
+        app.problems.scope,
+        crate::widgets::problems::ProblemScope::from_config("open_files")
+    );
+    assert_eq!(app.problems_project_scope, "off");
+    assert_eq!(
+        app.diff_ws_default,
+        crate::widgets::diff::DiffWhitespace::from_config("all")
+    );
+    assert_eq!(
+        app.editor.diff_ws_default, app.diff_ws_default,
+        "open editors too"
+    );
+    assert_eq!(app.sidebar_auto_hide, auto_hide);
+    assert_eq!(app.color_depth, crate::color_depth::ColorDepth::Ansi16);
+    assert_eq!(app.screen_reader, reader);
+    assert_eq!(app.screen_reader_command.as_deref(), Some("say"));
+    assert_eq!(app.pair.proactive_navigator_enabled, proactive);
+    assert_eq!(app.secret_redaction, redaction);
+}
+
+/// #2907 negative: a reload applies those settings only when they changed,
+/// so a session toggle (here the PROBLEMS scope, which the panel does not
+/// save) stays as the user left it when another setting is saved.
+#[test]
+fn a_reload_leaves_a_session_toggle_alone_when_its_setting_did_not_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let before = app.problems.scope;
+    app.problems.scope = before.next();
+    let mut p = app.applied_settings.clone();
+    p.format_on_save = !p.format_on_save;
+    app.apply_merged_settings(&p);
+    assert_eq!(app.problems.scope, before.next());
+}
+
+/// #2907: saving a setting read only at start says so, rather than
+/// "saved" with nothing changing.
+#[test]
+fn saving_a_setting_read_at_start_says_it_applies_at_the_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The user layer this writes is the test's own.
+    app.config_dir = cfg.path().to_path_buf();
+    app.open_settings_editor();
+    app.write_setting("locale", serde_json::json!("de"));
+    assert!(
+        app.status
+            .ends_with("it applies the next time croft starts"),
+        "{}",
+        app.status
+    );
+    app.write_setting("format_on_save", serde_json::json!(true));
+    assert!(!app.status.contains("next time"), "{}", app.status);
+}

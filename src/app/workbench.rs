@@ -1836,7 +1836,27 @@ impl App {
     /// Customize Layout row) funnel here so they cannot drift in what they
     /// set, what they report, or whether the choice survives a restart.
     pub(super) fn toggle_sidebar_auto_hide(&mut self) {
-        self.sidebar_auto_hide = !self.sidebar_auto_hide;
+        self.set_sidebar_auto_hide(!self.sidebar_auto_hide);
+        self.status = format!(
+            "Auto-hide side bar {}",
+            if self.sidebar_auto_hide { "on" } else { "off" }
+        );
+        // A read-only config must not break the in-session toggle; a failed
+        // write is only said. Skipped under test, mirroring the write-skip
+        // in `apply_theme` — `save_*` resolves the developer's real
+        // ~/.config/croft/config.json, and a test has no business rewriting
+        // it (nor leaving the next test to read what it wrote).
+        if !cfg!(test) {
+            self.report_unsaved_setting(crate::prefs::save_sidebar_auto_hide(
+                self.sidebar_auto_hide,
+            ));
+        }
+    }
+
+    /// Turn the auto-hide side bar on or off: the toggle, and a settings
+    /// reload that changed it (#2907).
+    pub(super) fn set_sidebar_auto_hide(&mut self, on: bool) {
+        self.sidebar_auto_hide = on;
         // Turning it ON with the sidebar open takes effect at the next focus
         // move rather than retroactively yanking it away here — which means
         // dropping any collapse already pending. A dwell armed before the
@@ -1854,20 +1874,6 @@ impl App {
         // boundary to say so.
         self.sidebar_dwell.disarm();
         self.sidebar_pinned_open = false;
-        self.status = format!(
-            "Auto-hide side bar {}",
-            if self.sidebar_auto_hide { "on" } else { "off" }
-        );
-        // A read-only config must not break the in-session toggle; a failed
-        // write is only said. Skipped under test, mirroring the write-skip
-        // in `apply_theme` — `save_*` resolves the developer's real
-        // ~/.config/croft/config.json, and a test has no business rewriting
-        // it (nor leaving the next test to read what it wrote).
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_sidebar_auto_hide(
-                self.sidebar_auto_hide,
-            ));
-        }
     }
 
     /// Arm the grace delay before collapsing. Called on focus moves INTO the

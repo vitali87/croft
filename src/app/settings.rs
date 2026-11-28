@@ -424,7 +424,14 @@ impl App {
         if let Some(ed) = self.settings_editor.as_mut() {
             ed.rows = crate::settings_editor::rows(&merged.prefs, &merged.provenance);
         }
-        self.status = format!("{key} saved to {}", path.display());
+        self.status = if next_start_setting(key) {
+            format!(
+                "{key} saved to {}; it applies the next time croft starts",
+                path.display()
+            )
+        } else {
+            format!("{key} saved to {}", path.display())
+        };
     }
 
     /// The layer file the Settings editor writes `key` to: the user's
@@ -1451,7 +1458,79 @@ impl App {
         self.save_before_debug = !p.disable_save_before_debug;
         self.explorer_views = ExplorerViewVisibility::from_prefs(p.explorer_views);
         self.set_host_accents(&p.host_accents);
+        let old = std::mem::replace(&mut self.applied_settings, p.clone());
+        self.apply_changed_startup_settings(&old, p);
     }
+
+    /// The settings `App::new` reads that a reload applied only at the next
+    /// start (#2907), applied now when their value changed since the last
+    /// apply. Only on a change: a session toggle (the PROBLEMS scope, the
+    /// auto-hide side bar) stays as the user left it when another setting
+    /// is saved. `locale` and `disabled_extensions` are read once, at start
+    /// (`next_start_setting`).
+    fn apply_changed_startup_settings(
+        &mut self,
+        old: &crate::prefs::Prefs,
+        p: &crate::prefs::Prefs,
+    ) {
+        if old.problems_scope != p.problems_scope {
+            self.problems.scope =
+                crate::widgets::problems::ProblemScope::from_config(&p.problems_scope);
+            self.rebuild_problems();
+            self.refresh_problems_badge();
+        }
+        if old.problems_project_scope != p.problems_project_scope {
+            self.problems_project_scope = if p.problems_project_scope.is_empty() {
+                String::from("auto")
+            } else {
+                p.problems_project_scope.clone()
+            };
+        }
+        if old.diff_ignore_whitespace != p.diff_ignore_whitespace {
+            // The default a diff opens with; one already open keeps its own.
+            self.diff_ws_default =
+                crate::widgets::diff::DiffWhitespace::from_config(&p.diff_ignore_whitespace);
+            let default = self.diff_ws_default;
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+            {
+                ed.diff_ws_default = default;
+            }
+        }
+        if old.sidebar_auto_hide != p.sidebar_auto_hide {
+            self.set_sidebar_auto_hide(p.sidebar_auto_hide);
+        }
+        if old.color_depth != p.color_depth {
+            self.color_depth = p
+                .color_depth
+                .as_deref()
+                .and_then(crate::color_depth::ColorDepth::from_setting)
+                .unwrap_or_else(|| {
+                    crate::color_depth::ColorDepth::detect(|name| std::env::var(name).ok())
+                });
+        }
+        if old.screen_reader != p.screen_reader {
+            self.set_screen_reader(p.screen_reader);
+        }
+        if old.screen_reader_command != p.screen_reader_command {
+            self.screen_reader_command = p.screen_reader_command.clone();
+        }
+        if old.disable_proactive_navigator != p.disable_proactive_navigator {
+            self.pair.proactive_navigator_enabled = !p.disable_proactive_navigator;
+        }
+        if old.disable_secret_redaction != p.disable_secret_redaction {
+            self.set_secret_redaction(!p.disable_secret_redaction);
+        }
+    }
+}
+
+/// Whether `key` is read only when croft starts (#2907): saving it says so,
+/// rather than "saved" with nothing changing. The language's strings are
+/// loaded once, and the extensions are taken from the list read at start.
+pub(super) fn next_start_setting(key: &str) -> bool {
+    matches!(key, "locale" | "disabled_extensions" | "layout")
 }
 
 /// Load the snippets file, writing what could not be read to OUTPUT ·

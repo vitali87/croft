@@ -1580,6 +1580,11 @@ pub struct App {
     /// Which layer set each top-level settings key, for the hub's
     /// provenance suffix ("· workspace").
     settings_provenance: std::collections::BTreeMap<String, crate::config_layers::LayerKind>,
+    /// The merged settings last applied, at start or by a reload: what a
+    /// reload compares against, so a setting read once at start applies
+    /// when its value changes and leaves a session toggle alone otherwise
+    /// (#2907).
+    applied_settings: crate::prefs::Prefs,
     /// Extension ids the user has disabled in the Extensions panel. Loaded once
     /// from prefs at startup and persisted on every toggle, mirroring how
     /// `explorer_views` is held in memory rather than re-read each access. The
@@ -3847,6 +3852,7 @@ impl App {
             explorer_views,
             settings_chain: merged_settings.chain,
             settings_provenance: merged_settings.provenance,
+            applied_settings: loaded_prefs.clone(),
             timeline_fetch: None,
             codeql_jobs: codeql::CodeqlJobs::new(loaded_prefs.codeql_cli_path.clone()),
             history_done_rx,
