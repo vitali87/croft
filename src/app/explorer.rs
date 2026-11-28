@@ -2269,6 +2269,10 @@ impl App {
         // Until the new root's status lands, the card the old one may have
         // left does not take the keys (#871).
         self.source_control.status_known = false;
+        // The line under the commit box told the old repository's last
+        // commit, push or pull (#2901).
+        self.source_control.commit_feedback = None;
+        self.source_control.commit_feedback_is_error = false;
         self.refresh_git_status_debounced();
         // Drop the old repo's graph before the refresh (inside
         // refresh_source_control) refetches for the new root; a reply still

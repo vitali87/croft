@@ -1713,8 +1713,10 @@ pub struct App {
     /// so the card stays while the pointer moves along the annotation.
     blame_hover: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
     /// The network git operation in flight (push, pull, fetch, clone...),
-    /// named for the status line, and where its finisher arrives.
-    git_net_job: Option<(String, std::sync::mpsc::Receiver<GitNetDone>)>,
+    /// named for the status line, the workspace root it started in, and
+    /// where its finisher arrives. One that lands after a workspace switch
+    /// leaves the line under the commit box alone (#2901).
+    git_net_job: Option<(String, PathBuf, std::sync::mpsc::Receiver<GitNetDone>)>,
     /// A read-only git view being computed off the UI thread (a TIMELINE
     /// commit diff, a COMMITS patch): a large repo's `git show` or rename
     /// walk froze the editor when run inline. A newer click replaces it.

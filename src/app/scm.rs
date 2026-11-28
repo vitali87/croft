@@ -2339,7 +2339,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(job());
         });
-        self.git_net_job = Some((what.to_string(), rx));
+        self.git_net_job = Some((what.to_string(), self.tree.root.clone(), rx));
         self.status = format!("Git: {what}\u{2026}");
     }
 
@@ -2379,7 +2379,7 @@ impl App {
     /// branch). A clone writes into another directory and blocks nothing here.
     pub(super) fn repo_git_busy(&mut self) -> bool {
         match &self.git_net_job {
-            Some((running, _)) if running != "clone" => {
+            Some((running, _, _)) if running != "clone" => {
                 self.status = format!("Git: {running} is still running");
                 true
             }
@@ -2389,7 +2389,7 @@ impl App {
 
     /// Whether a network git operation is still running, saying so.
     pub(super) fn git_net_busy(&mut self) -> bool {
-        let Some((running, _)) = &self.git_net_job else {
+        let Some((running, _, _)) = &self.git_net_job else {
             return false;
         };
         self.status = format!("Git: {running} is still running");
@@ -2435,13 +2435,30 @@ impl App {
 
     /// Apply a finished network git operation. True when one landed.
     pub(super) fn drain_git_net(&mut self) -> bool {
-        let Some((what, rx)) = &self.git_net_job else {
+        let Some((what, _, rx)) = &self.git_net_job else {
             return false;
         };
         match rx.try_recv() {
             Ok(done) => {
-                self.git_net_job = None;
+                let Some((_, started_in, _)) = self.git_net_job.take() else {
+                    return false;
+                };
+                // Started in a workspace the user has since left: it still
+                // reports in the status bar and the Git output log, but the
+                // line under the commit box goes on describing the
+                // repository the panel shows (#2901).
+                let left = self.tree.root != started_in;
+                let feedback = (
+                    self.source_control.commit_feedback.clone(),
+                    self.source_control.commit_feedback_is_error,
+                );
                 done(self);
+                if left {
+                    (
+                        self.source_control.commit_feedback,
+                        self.source_control.commit_feedback_is_error,
+                    ) = feedback;
+                }
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
