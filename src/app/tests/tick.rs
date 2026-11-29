@@ -297,9 +297,9 @@ fn an_idle_background_pass_asks_for_no_redraw() {
 
 /// A pass that restores who typed each line of an open file asks for a
 /// redraw (#2925 review). A save's record is read a pass after its worker
-/// says it is done, and that pass is often otherwise quiet: one that put
-/// the marks in the editor without saying so left them off screen until
-/// something else drew.
+/// says it is done; when the file shows in a split beside the one being
+/// worked in, nothing else on that pass draws, and a restore that did not
+/// say so left the split's marks off screen until something else drew.
 #[test]
 fn a_pass_that_restores_who_typed_each_line_asks_for_a_redraw() {
     use crate::provenance::Seat;
@@ -307,10 +307,16 @@ fn a_pass_that_restores_who_typed_each_line_asks_for_a_redraw() {
     let tmp = tempfile::tempdir().unwrap();
     let hist = tempfile::tempdir().unwrap();
     let f = tmp.path().join("note.txt");
+    let other = tmp.path().join("other.txt");
     std::fs::write(&f, "one\n").unwrap();
+    std::fs::write(&other, "two\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.history_root = hist.path().to_path_buf();
     app.editor.open(&f).unwrap();
+    // note.txt in a split, and the group being worked in on another file.
+    app.split_editor();
+    app.editor.open_pinned(&other).unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(other.as_path()));
     let_startup_land(&mut app);
     // A save's worker records the snapshot and who typed it, then says so.
     let mut seats = crate::provenance::Provenance::new();
@@ -324,14 +330,21 @@ fn a_pass_that_restores_who_typed_each_line_asks_for_a_redraw() {
     )
     .unwrap();
     app.history_done_tx.send(f.clone()).unwrap();
+    let split_has_marks = |app: &App| {
+        app.editor_layout.inactive_groups().any(|g| {
+            g.editors
+                .iter()
+                .any(|ed| ed.path.as_deref() == Some(f.as_path()) && ed.provenance == seats)
+        })
+    };
     let restoring_pass = (1..=3).find_map(|_| {
         let changed = tick_background(&mut app).changed;
-        (app.editor.provenance == seats).then_some(changed)
+        split_has_marks(&app).then_some(changed)
     });
     assert_eq!(
         restoring_pass,
         Some(true),
-        "the pass that restored who typed each line asks for a redraw"
+        "the pass that restored the split's marks asks for a redraw"
     );
 }
 
