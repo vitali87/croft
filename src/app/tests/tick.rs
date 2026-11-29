@@ -356,9 +356,9 @@ fn a_pass_that_restores_who_typed_each_line_asks_for_a_redraw() {
 /// here with the reason.
 mod budget {
     /// An idle pass with no file open.
-    pub(super) const IDLE_PASS: u64 = 8;
+    pub(super) const IDLE_PASS: u64 = 3;
     /// An idle pass with a 2,000-line file open.
-    pub(super) const IDLE_PASS_WITH_FILE: u64 = 18;
+    pub(super) const IDLE_PASS_WITH_FILE: u64 = 12;
     /// A redraw of the welcome page, with two release notes.
     pub(super) const FRAME_WELCOME: u64 = 530;
     /// A redraw with a 2,000-line file open.

@@ -208,11 +208,10 @@ impl App {
         // focused file (#149): on a switch, seed the panel from that
         // worker's cached status and re-request its change list — the
         // non-active workers' lists are discarded at their drains below.
-        let follow = self.active_workspace_root();
-        if follow != self.scm_follow_root {
+        if self.active_workspace_root_path() != self.scm_follow_root {
             // The user moved focus across folders: the panel resumes
             // following, releasing any overview pin (#161).
-            self.scm_follow_root = follow.clone();
+            self.scm_follow_root = self.active_workspace_root();
             self.scm_pin = None;
         }
         // A pin naming a folder that has since left the workspace would
@@ -225,8 +224,9 @@ impl App {
         {
             self.scm_pin = None;
         }
-        let active = self.scm_pin.clone().unwrap_or_else(|| follow.clone());
-        if active != self.active_scm_root {
+        let active = self.scm_pin.as_ref().unwrap_or(&self.scm_follow_root);
+        if *active != self.active_scm_root {
+            let active = active.clone();
             self.seed_active_scm(active);
         }
         // Ship any refresh the debounce window coalesced once the gap clears,
@@ -235,9 +235,7 @@ impl App {
         // Worked out off this thread (#1973): the answer lands a tick or more
         // later, and a rebind then owes the Testing view a redraw.
         let mut test_rebound = false;
-        if let Some(test_root) = self.poll_followed_test_root(follow)
-            && test_root != self.active_test_root
-        {
+        if let Some(test_root) = self.poll_test_root_rebind() {
             self.rebind_test_root(test_root);
             test_rebound = true;
         }
@@ -247,18 +245,20 @@ impl App {
         // stamp-gated like any filesystem tick.
         let mut heads_moved: Vec<PathBuf> = Vec::new();
         let mut status_arrived = false;
-        let primary_root = self.roots.primary().to_path_buf();
-        let mut worker_roots: Vec<PathBuf> = vec![primary_root];
-        worker_roots.extend(self.git_extra.iter().map(|(r, _)| r.clone()));
-        for ws_root in worker_roots {
-            let is_active = ws_root == self.active_scm_root;
+        // The primary root's worker, then each added folder's, in order;
+        // a root is copied only for a worker with news.
+        for i in 0..=self.git_extra.len() {
             // Split the borrows: the panel is only handed to the active
             // repo's worker.
             let panel = &mut self.source_control;
-            let w = match self.git_extra.iter_mut().find(|(r, _)| *r == ws_root) {
-                Some((_, w)) => w,
-                None => &mut self.git,
+            let (ws_root, w) = match i.checked_sub(1) {
+                None => (self.roots.primary(), &mut self.git),
+                Some(extra) => {
+                    let (root, w) = &mut self.git_extra[extra];
+                    (root.as_path(), w)
+                }
             };
+            let is_active = ws_root == self.active_scm_root;
             w.flush_pending();
             let this_changed = w.drain_into(is_active.then_some(panel));
             // A completed refresh whose status came back identical is still
@@ -281,6 +281,7 @@ impl App {
                 continue;
             }
             changed = true;
+            let ws_root = ws_root.to_path_buf();
             let status = w.status().clone();
             if is_active && status.in_repo && self.default_branch_label.is_none() {
                 self.ask_default_branch();

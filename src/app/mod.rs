@@ -1999,7 +1999,7 @@ pub struct App {
     /// The last `followed_test_root` answer and the workspace folder and
     /// focused file it was for (#1520).
     test_root_follow: Option<((PathBuf, Option<PathBuf>), PathBuf)>,
-    /// The folder and focused file a `poll_followed_test_root` thread is
+    /// The folder and focused file a `poll_test_root_rebind` thread is
     /// resolving the Testing folder for, and where its answer arrives. With
     /// the CodeQL runner added, the answer walks the workspace four folders
     /// deep, seconds in a home folder (#1973), so it never runs on the UI
@@ -4641,12 +4641,17 @@ impl App {
     /// the root owning the focused editor's file, else the primary
     /// (#149 git, #151 testing/tasks/run).
     fn active_workspace_root(&self) -> PathBuf {
+        self.active_workspace_root_path().to_path_buf()
+    }
+
+    /// [`Self::active_workspace_root`], borrowed: what the per-tick checks
+    /// compare against, so a pass where focus stayed put copies nothing.
+    fn active_workspace_root_path(&self) -> &Path {
         self.editor
             .path
             .as_deref()
             .and_then(|p| self.roots.owning_root(p))
             .unwrap_or_else(|| self.roots.primary())
-            .to_path_buf()
     }
 
     /// Every workspace folder as `(name, root)`, for a compound member's
