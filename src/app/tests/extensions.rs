@@ -104,14 +104,9 @@ fn a_reload_follows_the_extension_consents_in_the_settings_file() {
     );
 }
 
-/// #2920: a consent allowed in croft and then taken out of `config.json`
-/// asks again once the settings reload, with no restart. The settings watch
-/// may skip croft's own write of the consent, so the reload compares with a
-/// snapshot that has to hold it.
-#[test]
-fn a_consent_taken_out_of_the_settings_file_asks_again_after_the_reload() {
-    use crate::widgets::input_prompt::InputPurpose;
-    const EXT: &str = r#"
+/// An extension whose command asks for its first-run consent, for the
+/// consent tests below.
+const CONSENT_EXT: &str = r#"
 id = "tconsent"
 name = "tconsent"
 api_version = 1
@@ -126,16 +121,26 @@ tool = "go"
 arg = "q"
 prompt = "Query"
 "#;
-    let (_scratch, croft) = scratch_config(&[("tconsent", EXT)]);
+
+/// Whether the open prompt asks for an extension's first-run consent.
+fn asks_for_consent(app: &App) -> bool {
+    matches!(
+        app.input_prompt.as_ref().map(|p| &p.purpose),
+        Some(crate::widgets::input_prompt::InputPurpose::McpConsent { .. })
+    )
+}
+
+/// #2920: a consent allowed in croft and then taken out of `config.json`
+/// asks again once the settings reload, with no restart. The settings watch
+/// may skip croft's own write of the consent, so the reload compares with a
+/// snapshot that has to hold it.
+#[test]
+fn a_consent_taken_out_of_the_settings_file_asks_again_after_the_reload() {
+    let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.config_dir = croft.clone();
-    let asked = |app: &App| {
-        matches!(
-            app.input_prompt.as_ref().map(|p| &p.purpose),
-            Some(InputPurpose::McpConsent { .. })
-        )
-    };
+    let asked = asks_for_consent;
     app.run_extension_command("tconsent.go");
     assert!(asked(&app), "fixture: a new extension is asked first");
     app.submit_input_prompt();
@@ -152,6 +157,42 @@ prompt = "Query"
     assert!(
         asked(&app),
         "the command asks for consent again, not for its argument: {:?}",
+        app.input_prompt.as_ref().map(|p| p.title.clone())
+    );
+}
+
+/// #2920 review: a consent allowed in croft survives the next reload when
+/// `config.local.json` lists consents of its own. croft records a consent
+/// in `config.json`, and the local list replaced that list in the merged
+/// settings, so the reload took back the consent just given.
+#[test]
+fn a_consent_allowed_in_croft_survives_a_reload_beside_a_local_list() {
+    let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
+    std::fs::write(
+        croft.join("config.local.json"),
+        r#"{ "mcp_consented": ["another"] }"#,
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    app.run_extension_command("tconsent.go");
+    assert!(
+        asks_for_consent(&app),
+        "fixture: a new extension is asked first"
+    );
+    app.submit_input_prompt();
+    app.close_input_prompt();
+    let merged = crate::config_layers::load_merged_from(
+        &croft,
+        None,
+        crate::config_layers::current_platform(),
+    );
+    app.apply_merged_settings(&merged.prefs);
+    app.run_extension_command("tconsent.go");
+    assert!(
+        !asks_for_consent(&app),
+        "the consent just given still holds after the reload: {:?}",
         app.input_prompt.as_ref().map(|p| p.title.clone())
     );
 }
@@ -192,6 +233,53 @@ fn uninstalling_an_extension_forgets_its_consent() {
     assert!(
         !saved.contains("csvlens"),
         "and so is the one on disk: {saved:?}"
+    );
+}
+
+/// #2920 review: uninstalling forgets the consent in `config.local.json`
+/// too, whose list adds to `config.json`'s: a consent left there came back
+/// on the next reload, and the extension added back again skipped its
+/// first-run prompt. The local file's other settings and comments stay.
+#[test]
+fn uninstalling_an_extension_forgets_its_consent_in_the_local_file_too() {
+    let (_scratch, croft) = scratch_config(&[]);
+    std::fs::create_dir_all(&croft).unwrap();
+    std::fs::write(
+        croft.join("config.local.json"),
+        "{\n  // this box only\n  \"theme\": \"nord\",\n  \"mcp_consented\": [\"csvlens\", \"other\"]\n}\n",
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    crate::prefs::save_mcp_consent_in(&croft, "csvlens").unwrap();
+    app.consented_extensions.insert("csvlens".into());
+    app.disabled_extensions.insert("csvlens".into());
+    crate::prefs::save_disabled_extensions_in(&croft, &app.disabled_extensions).unwrap();
+    app.perform_extension_uninstall("csvlens");
+    assert!(
+        app.status.starts_with("Uninstalled"),
+        "fixture: the catalog entry uninstalls cleanly: {:?}",
+        app.status
+    );
+    let local = std::fs::read_to_string(croft.join("config.local.json")).unwrap();
+    assert!(
+        !local.contains("\"csvlens\""),
+        "the local consent is gone: {local}"
+    );
+    assert!(
+        local.contains("\"other\"") && local.contains("// this box only") && local.contains("nord"),
+        "and the rest of the file stays: {local}"
+    );
+    let merged = crate::config_layers::load_merged_from(
+        &croft,
+        None,
+        crate::config_layers::current_platform(),
+    );
+    assert!(
+        !merged.prefs.mcp_consented.contains("csvlens"),
+        "no layer consents to it any more: {:?}",
+        merged.prefs.mcp_consented
     );
 }
 
