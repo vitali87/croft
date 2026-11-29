@@ -358,7 +358,7 @@ mod budget {
     /// An idle pass with no file open.
     pub(super) const IDLE_PASS: u64 = 8;
     /// An idle pass with a 2,000-line file open.
-    pub(super) const IDLE_PASS_WITH_FILE: u64 = 27;
+    pub(super) const IDLE_PASS_WITH_FILE: u64 = 18;
     /// A redraw of the welcome page, with two release notes.
     pub(super) const FRAME_WELCOME: u64 = 530;
     /// A redraw with a 2,000-line file open.

@@ -4689,11 +4689,16 @@ impl App {
     /// one. `App::editor` is the hoisted active leaf and `inactive_groups`
     /// walks the rest, so together they cover each leaf exactly once.
     fn open_buffer_paths(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.buffer_paths().map(Path::to_path_buf).collect()
+    }
+
+    /// [`Self::open_buffer_paths`] in tab order, borrowed, a file once per
+    /// tab holding it.
+    fn buffer_paths(&self) -> impl Iterator<Item = &Path> + '_ {
         self.editor_layout
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
-            .filter_map(|e| e.path.clone())
-            .collect()
+            .filter_map(|e| e.path.as_deref())
     }
 
     fn cycle_focus(&mut self) {

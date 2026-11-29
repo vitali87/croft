@@ -124,19 +124,19 @@ impl App {
             && self.editor.sheet.is_none()
             && self.editor.image.is_none()
             && self.lsp.manager.is_some();
-        let Some(path) = self.editor.path.clone().filter(|_| eligible) else {
+        if !eligible || self.editor.path.is_none() {
             self.occ_observed = None;
             self.occurrences_request = None;
             return self.editor.clear_occurrences();
-        };
-        let cur = CaretSpot {
-            path,
-            row: self.editor.cursor_row,
-            col: self.editor.cursor_col,
-            seq: self.editor.edit_seq,
-        };
-        if self.occ_observed.as_ref() != Some(&cur) {
-            self.occ_observed = Some(cur);
+        }
+        // A caret that has not moved is the usual pass: compared in place,
+        // so it copies nothing (#2062).
+        let unmoved = self
+            .occ_observed
+            .as_ref()
+            .is_some_and(|spot| spot.is_caret_of(&self.editor));
+        if !unmoved {
+            self.occ_observed = CaretSpot::of(&self.editor);
             self.occ_observed_at = std::time::Instant::now();
             // The old symbol's tints are stale the moment the caret leaves it
             // (an edit already cleared them via mark_buffer_changed), and an
@@ -147,10 +147,13 @@ impl App {
         let already_requested = self
             .occurrences_request
             .as_ref()
-            .is_some_and(|request| request.at == cur);
+            .is_some_and(|request| request.at.is_caret_of(&self.editor));
         if already_requested || self.occ_observed_at.elapsed() < OCCURRENCES_IDLE {
             return false;
         }
+        let Some(cur) = self.occ_observed.clone() else {
+            return false;
+        };
         let (uline, uchar) = self.editor.pos_to_utf16(cur.row, cur.col);
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return false;

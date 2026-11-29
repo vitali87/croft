@@ -4174,6 +4174,50 @@ fn the_language_servers_get_the_files_final_newline() {
     );
 }
 
+/// #2062: a sync with nothing moved since the last is skipped without
+/// copying anything, and each thing the sync works from, once moved, runs
+/// it again: an edit, a forgotten or stray `last_seen` entry, a tab opened.
+#[test]
+fn a_sync_runs_again_only_once_something_it_works_from_has_moved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "shop.py", SHOP_PY);
+    let file = app.editor.path.clone().unwrap();
+    assert!(app.lsp_sync_has_work(), "nothing has been sent yet");
+    app.sync_lsp();
+    assert!(!app.lsp_sync_has_work(), "everything was just sent");
+
+    insert_at_line_end(&mut app, 1, "  # all");
+    assert!(app.lsp_sync_has_work(), "an edit is news");
+    app.sync_lsp();
+    assert!(!app.lsp_sync_has_work());
+
+    // Whatever drops a file's entry (a server restart, a check ending) has
+    // it sent again.
+    app.lsp.last_seen.remove(&file);
+    assert!(app.lsp_sync_has_work(), "a dropped entry is news");
+    app.sync_lsp();
+    assert!(app.lsp.last_seen.contains_key(&file));
+    assert!(!app.lsp_sync_has_work());
+
+    // An entry for a file no tab holds is closed on the servers.
+    let gone = tmp.path().join("gone.py");
+    app.lsp.last_seen.insert(gone.clone(), 1);
+    assert!(app.lsp_sync_has_work(), "a stray entry is news");
+    app.sync_lsp();
+    assert!(!app.lsp.last_seen.contains_key(&gone));
+    assert!(!app.lsp_sync_has_work());
+
+    // A tab of a file no server reads changes no document, but it does
+    // change which files are open for PROBLEMS.
+    let notes = tmp.path().join("notes.txt");
+    std::fs::write(&notes, "milk\n").unwrap();
+    app.editor.open_pinned(&notes).unwrap();
+    assert!(app.lsp_sync_has_work(), "a tab opened is news");
+    app.sync_lsp();
+    assert!(app.problems_open_set.contains(&notes));
+    assert!(!app.lsp_sync_has_work());
+}
+
 /// #911: a formatter that rewrites the whole file replaces up to the start
 /// of the empty row after its final newline. The edit lands, and the save
 /// writes one newline, not a blank last line and a second one.
@@ -4369,6 +4413,9 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     let file = a.path().join("a.rs");
     // What the old servers were sent and reported.
     app.lsp.last_seen.insert(file.clone(), 3);
+    app.sync_lsp();
+    assert!(app.lsp.synced.is_some());
+    app.lsp.last_seen.insert(file.clone(), 3);
     app.lsp.semantic_generation_seen.insert(file.clone(), 2);
     app.lsp.diagnostics.insert(file.clone(), Default::default());
     app.lsp
@@ -4381,6 +4428,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     let crate::app::language_servers::LspState {
         manager,
         last_seen,
+        synced,
         semantic_generation_seen,
         diagnostics,
         progress,
@@ -4394,6 +4442,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
         "a manager runs at the new root"
     );
     assert!(last_seen.is_empty());
+    assert!(synced.is_none(), "the new servers have been sent nothing");
     assert!(semantic_generation_seen.is_empty());
     assert!(diagnostics.is_empty());
     assert!(progress.is_empty());

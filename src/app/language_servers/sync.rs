@@ -24,6 +24,9 @@ impl App {
             self.lsp.last_seen.clear();
             self.lsp.progress.clear();
         }
+        if !self.lsp_sync_has_work() {
+            return;
+        }
         let mut current: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         // `(is_open, path, text, seq, viewport)`. The viewport `(start, end)`
         // lines are captured only for opens, so the first paint can fire a fast
@@ -37,49 +40,20 @@ impl App {
         // before the server finishes its ~1.8s cold analysis. See
         // `crate::lsp::semantic_cache`.
         let mut cache_hits: Vec<(PathBuf, std::sync::Arc<Vec<String>>, Vec<u32>)> = Vec::new();
-        // A file and its symbol tabs (#369) share one group, each tab with
-        // its own `edit_seq`. One tab speaks for the path: the active tab
-        // when it holds that file (replies are applied where the seq
-        // matches), else the first. Judging each against the one
-        // `lsp_last_seen` entry made them take turns resending the whole
-        // text on every tick. Every split group's tabs count, the active
-        // group's first: a file held only in another group stays open with
-        // its unsaved text, so a rename computed for it fits the buffer it
-        // lands in, not the disk (#915).
-        let tabs = self
-            .editor_layout
-            .all_groups(&self.editor)
-            .flat_map(|group| {
-                let active = group.active_index();
-                let active_path = group.path.as_ref().filter(|_| !group.has_non_text_view());
-                group
-                    .iter_tabs()
-                    .enumerate()
-                    .filter(move |&(i, tab)| i == active || tab.path.as_ref() != active_path)
-                    .map(|(_, tab)| tab)
-            });
-        for tab in tabs {
-            if tab.has_non_text_view() {
-                continue;
-            }
+        let mut docs = Vec::new();
+        for tab in self.lsp_doc_tabs() {
             let Some(path) = tab.path.as_ref() else {
                 continue;
             };
-            // `files_associations` count (#1574): a `.tpl` associated with
-            // HTML goes to the HTML server though its extension has none.
-            if crate::lsp::manager::path_to_language(path).is_none() {
-                continue;
-            }
-            if !current.insert(path.clone()) {
-                continue;
-            }
+            let first = current.insert(path.clone());
             // The server holds a proposal's text for this file while it is
             // checked (#347); the buffer goes back when the check ends.
-            if self
+            let held = self
                 .approval_check
                 .as_ref()
-                .is_some_and(|c| &c.path == path)
-            {
+                .is_some_and(|c| &c.path == path);
+            docs.push((path.clone(), tab.edit_seq, first && !held));
+            if !first || held {
                 continue;
             }
             let seq = tab.edit_seq;
@@ -211,6 +185,90 @@ impl App {
                 }
             }
         }
+        self.lsp.synced = Some(crate::app::language_servers::LspSynced {
+            docs,
+            held: self.approval_check.as_ref().map(|c| {
+                let seen = self.lsp.last_seen.get(&c.path).copied();
+                (c.path.clone(), seen)
+            }),
+            seen: self.lsp.last_seen.len(),
+            buffers: self.buffer_paths().map(Path::to_path_buf).collect(),
+        });
+    }
+
+    /// The tabs whose text the language servers are sent, each file once
+    /// by the first that holds it: text tabs with a file a server serves.
+    /// `files_associations` count (#1574): a `.tpl` associated with HTML
+    /// goes to the HTML server though its extension has none.
+    ///
+    /// A file and its symbol tabs (#369) share one group, each tab with its
+    /// own `edit_seq`. One tab speaks for the path: the active tab when it
+    /// holds that file (replies are applied where the seq matches), else the
+    /// first. Judging each against the one `lsp_last_seen` entry made them
+    /// take turns resending the whole text on every tick. Every split
+    /// group's tabs count, the active group's first: a file held only in
+    /// another group stays open with its unsaved text, so a rename computed
+    /// for it fits the buffer it lands in, not the disk (#915).
+    fn lsp_doc_tabs(&self) -> impl Iterator<Item = &crate::widgets::editor::Editor> + '_ {
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| {
+                let active = group.active_index();
+                let active_path = group.path.as_ref().filter(|_| !group.has_non_text_view());
+                group
+                    .iter_tabs()
+                    .enumerate()
+                    .filter(move |&(i, tab)| i == active || tab.path.as_ref() != active_path)
+                    .map(|(_, tab)| tab)
+            })
+            .filter(|tab| {
+                !tab.has_non_text_view()
+                    && tab
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| crate::lsp::manager::path_to_language(p).is_some())
+            })
+    }
+
+    /// Whether [`Self::sync_lsp`] has anything to do (#2062): whether any of
+    /// what the last full sync worked from has moved since — a tab's file or
+    /// edit seq, the file a proposal check holds back, an entry of
+    /// `last_seen` (a server restart clears it, a check ending drops one),
+    /// or which files are open for PROBLEMS. Each is compared in place, once
+    /// per tab, so the usual pass, with nothing moved, allocates nothing;
+    /// anything else runs the full sync, which works it all out as before.
+    pub(in crate::app) fn lsp_sync_has_work(&self) -> bool {
+        let Some(synced) = self.lsp.synced.as_ref() else {
+            return true;
+        };
+        let held = self.approval_check.as_ref().map(|c| c.path.as_path());
+        let held_same = match (&synced.held, held) {
+            (None, None) => true,
+            (Some((was, seen)), Some(now)) => {
+                was == now && self.lsp.last_seen.get(now).copied() == *seen
+            }
+            _ => false,
+        };
+        let docs_same = self
+            .lsp_doc_tabs()
+            .map(|tab| (tab.path.as_deref(), tab.edit_seq))
+            .eq(synced
+                .docs
+                .iter()
+                .map(|(path, seq, _)| (Some(path.as_path()), *seq)));
+        // The entries it left were exactly the spoken-for files at their
+        // seqs, and the held-back file's: the same count, each still there
+        // with its value, is the same map.
+        let seen_same = self.lsp.last_seen.len() == synced.seen
+            && synced
+                .docs
+                .iter()
+                .filter(|(_, _, spoke)| *spoke)
+                .all(|(path, seq, _)| self.lsp.last_seen.get(path) == Some(seq));
+        let buffers_same = self
+            .buffer_paths()
+            .eq(synced.buffers.iter().map(PathBuf::as_path));
+        !(held_same && docs_same && seen_same && buffers_same)
     }
 
     /// Re-pull whole-project diagnostics when a server asked us to via
