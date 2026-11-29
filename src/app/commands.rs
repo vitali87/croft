@@ -2063,10 +2063,13 @@ impl App {
                         // set where the hint is RECEIVED, which is the only
                         // point that knows one was warranted.
                         let hinted = self.project_check_hinted;
-                        let job = crate::jobs::Job::spawn(
+                        // Stoppable: one let go of (a workspace switch, #2903)
+                        // kills its checker instead of compiling the old
+                        // project to the end beside the new one's.
+                        let job = crate::jobs::Job::spawn_stoppable(
                             "check-project",
                             crate::jobs::Start::Now,
-                            move || {
+                            move |unwanted| {
                                 // The cap's one-time hint (#256 criterion 5).
                                 // Computed HERE, on the thread already spawned
                                 // for the compile, because it is a whole-
@@ -2084,24 +2087,29 @@ impl App {
                                 {
                                     let _ = hint_tx.send(());
                                 }
-                                // .output(), never .status(): the checker must not
-                                // inherit croft's TTY, or its diagnostics spray
-                                // over the UI. One run per referenced project,
-                                // merged: both streams concatenated, and the
-                                // last failing status kept, so one failing
-                                // project fails the sweep.
+                                // Both streams kept, never inherited: the checker
+                                // must not reach croft's TTY, or its diagnostics
+                                // spray over the UI. One run per referenced
+                                // project, merged: both streams concatenated,
+                                // and the last failing status kept, so one
+                                // failing project fails the sweep.
                                 let mut done: Option<std::io::Result<std::process::Output>> = None;
                                 // tsc (or npx) is a Node program: under the
                                 // node croft found off its PATH (#2809).
                                 let node = crate::node::dir();
                                 for (program, args) in runs {
-                                    let out = crate::node::put(
-                                        std::process::Command::new(&program)
-                                            .args(&args)
-                                            .current_dir(&root_for_thread),
-                                        node.as_deref(),
-                                    )
-                                    .output();
+                                    let mut cmd = std::process::Command::new(&program);
+                                    cmd.args(&args).current_dir(&root_for_thread);
+                                    crate::node::put(&mut cmd, node.as_deref());
+                                    let Some(out) = Self::run_project_checker(&mut cmd, unwanted)
+                                    else {
+                                        // Let go of: nobody reads the result.
+                                        done = Some(Err(std::io::Error::new(
+                                            std::io::ErrorKind::Interrupted,
+                                            "the whole-project check was stopped",
+                                        )));
+                                        break;
+                                    };
                                     done = Some(match (done, out) {
                                         (Some(Ok(mut acc)), Ok(o)) => {
                                             acc.stdout.extend(o.stdout);

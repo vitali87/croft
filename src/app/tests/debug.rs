@@ -1611,6 +1611,28 @@ fn a_workspace_switch_forgets_the_picked_compound() {
     assert_eq!(app.run_debug.selected_config, None);
 }
 
+/// #2902 review: a workspace switch made while Run and Debug is shown (a
+/// Zoxide jump, Open Workspace from File) shows the new workspace's entry
+/// count at once. Only opening the view counted them, so the row kept the
+/// old workspace's count, or stayed hidden over one with entries.
+#[test]
+fn a_workspace_switch_with_run_and_debug_shown_counts_the_new_entries() {
+    let (_tmp, a, b) = two_workspaces_with_launch_configs();
+    let mut app = App::new(a).unwrap();
+    app.set_sidebar_view(SidebarView::RunDebug);
+    assert_eq!(
+        app.run_debug.config_count, 2,
+        "a configuration and a compound"
+    );
+
+    app.change_workspace_root(b);
+    assert_eq!(
+        app.run_debug.config_count, 1,
+        "the new workspace's own entry"
+    );
+    assert_eq!(app.run_debug.selected_config, None);
+}
+
 /// "N of M started" must count sessions, not call sites.
 ///
 /// `launch_resolved_into_set` returns `()` on every validation, spawn and

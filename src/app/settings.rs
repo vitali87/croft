@@ -1334,6 +1334,8 @@ impl App {
     /// individual toggles do, minus their persistence (the values already
     /// live in config files) and minus their status chatter.
     pub(super) fn apply_merged_settings(&mut self, p: &crate::prefs::Prefs) {
+        // The next terminal pane opens with these (#2905).
+        crate::widgets::terminal::publish_pane_settings(p);
         self.notifier = crate::notifications::Notifier::new(&p.notifications);
         let theme = p.theme();
         if theme != self.theme {
