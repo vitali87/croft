@@ -306,8 +306,8 @@ mod budget {
     pub(super) const IDLE_PASS: u64 = 17;
     /// An idle pass with a 2,000-line file open.
     pub(super) const IDLE_PASS_WITH_FILE: u64 = 65;
-    /// A redraw of the welcome page.
-    pub(super) const FRAME_WELCOME: u64 = 1925;
+    /// A redraw of the welcome page, with two release notes.
+    pub(super) const FRAME_WELCOME: u64 = 530;
     /// A redraw with a 2,000-line file open.
     pub(super) const FRAME_WITH_FILE: u64 = 597;
 }
@@ -355,7 +355,28 @@ fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
         .collect();
     std::fs::write(&file, text).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The welcome page shows the release notes built into the binary, which
+    // every change adds to; fixed ones keep its count to the page's own.
+    app.welcome.set_test_notes(vec![
+        crate::release_notes::ReleaseNote {
+            kind: crate::release_notes::NoteKind::Feature,
+            summary: "Allocation budgets hold **every frame** to a count",
+        },
+        crate::release_notes::ReleaseNote {
+            kind: crate::release_notes::NoteKind::Fix,
+            summary: "An idle pass makes `no` allocations",
+        },
+    ]);
     let_startup_land(&mut app);
+    // The panel's pane runs the machine's own shell, whose name, prompt and
+    // timing differ from machine to machine: a pane that runs a silent
+    // program in its place keeps the count the same everywhere.
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[String::from("-c"), String::from("sleep 600")],
+        tmp.path(),
+    )
+    .unwrap();
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
     let mut over = Vec::new();
 
