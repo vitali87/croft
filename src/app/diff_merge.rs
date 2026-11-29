@@ -1536,19 +1536,23 @@ impl App {
         if ed.dirty || ed.provenance.attributed() > 0 || ed.has_non_text_view() {
             return;
         }
+        // Looked at once per buffer generation, whatever is found: a file
+        // with no history, or a snapshot with no record of who typed it, was
+        // looked up on disk on every pass of the loop, 125 times a second
+        // for every such tab (#2925). A save records its snapshot and then
+        // its sidecar from a worker thread; when it finishes, the drain of
+        // `history_done_rx` clears this marker on every tab of the file, so
+        // the new record is still picked up.
+        ed.provenance_synced_seq = Some(seq);
         let Some(newest) = crate::history::entries_in(root, &path).into_iter().next() else {
             return;
         };
         // The sidecar first: most files have a snapshot and no record, and
         // the reads below are only worth paying on the UI thread when there
-        // is a map to apply. Nothing above this point burns the marker: a
-        // save records its snapshot and then its sidecar from a worker
-        // thread, so a tick landing in that window must be free to look
-        // again rather than deciding this buffer has no map.
+        // is a map to apply.
         let Some(mut seats) = crate::history::seats_for(root, &path, newest.millis) else {
             return;
         };
-        ed.provenance_synced_seq = Some(seq);
         // Then sizes: this runs on the render thread, and two whole-file
         // reads of a large file on the frame a tab is switched to would be a
         // visible stall for what is usually a mismatch.

@@ -726,11 +726,21 @@ impl App {
         }
         // A history snapshot finished writing: refetch the TIMELINE so the
         // new version shows (resetting the marker before the write landed
-        // would list the store without it).
+        // would list the store without it), and have every tab of that file
+        // look at its history again, which now holds the snapshot and who
+        // typed each line of it (#2925).
         while let Ok(path) = self.history_done_rx.try_recv() {
             if self.editor.path.as_deref() == Some(path.as_path()) {
                 self.timeline_fetched = None;
                 changed = true;
+            }
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+                .filter(|ed| ed.path.as_deref() == Some(path.as_path()))
+            {
+                ed.provenance_synced_seq = None;
             }
         }
         // The workspace is too large for the sweep to start on its own.
