@@ -2311,6 +2311,12 @@ impl App {
         self.selected_debug_config = None;
         self.selected_debug_compound = None;
         self.run_debug.selected_config = None;
+        // Opening Run and Debug counts its entries; a switch made while it
+        // is shown counts the new workspace's now, or the row keeps the old
+        // count until the view is opened again.
+        if self.sidebar_view == SidebarView::RunDebug {
+            self.refresh_run_debug();
+        }
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }
