@@ -1783,6 +1783,8 @@ What serde cannot say about a setting, one row per key of `Prefs`: its `Scope` (
 
 **A setting cannot be added without a row.** A test compares the rows with `Prefs`'s serialized keys, so a new field fails until it says who may set it, when it applies and what it takes. Making a setting `Workspace` is a deliberate review decision, made on its row.
 
+**Start and reload apply settings in one step.** `App::new` builds the App with the defaults and then runs the step every reload runs, `apply_merged_settings`, so a setting read at start and missed on reload is missed at start too, where it shows. Only the `NextStart` rows are read from the loaded settings directly, and four settings hold their loaded value while the App is built (`settings_to_build_with` says which and why). A test reads `App::new` and fails when it reads any other setting itself.
+
 ### snippets.rs
 
 User snippets loaded from `~/.config/croft/snippets.json` in VS Code format: prefix as a string or array, body as a string or array, and an optional language scope. Entries load one by one, so a malformed one is skipped and reported instead of emptying the set. It reloads on save.

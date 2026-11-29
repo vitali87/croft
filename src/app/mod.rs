@@ -3650,6 +3650,12 @@ impl App {
             crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
         }
         let loaded_prefs = merged_settings.prefs.clone();
+        // Built with the defaults, then given the loaded settings by the one
+        // apply step a reload also runs, at the end of this function: a
+        // setting read here and missed on reload would show at once
+        // (#2062 settings card step 2). `settings_to_build_with` names the
+        // few that hold their loaded value while the App is built, and why.
+        let built = settings_to_build_with(&loaded_prefs);
         // Before the first pane opens below: it takes its settings from here,
         // reading no settings file of its own (#2905).
         crate::widgets::terminal::publish_pane_settings(&loaded_prefs);
@@ -3669,7 +3675,7 @@ impl App {
         // hundreds of apps on parallel threads, and an unguarded write to
         // the process-wide default from each would race the tests that
         // read it; those call `seed_log_highlight_default` explicitly.
-        seed_log_highlight_default_at_startup(!loaded_prefs.disable_log_highlight);
+        seed_log_highlight_default_at_startup(!built.disable_log_highlight);
         // Same treatment for keybindings: a row croft refused (an unknown
         // command id, a gesture that can never fire, a reserved bare click)
         // used to vanish silently, which reads as croft being broken rather
@@ -3704,7 +3710,7 @@ impl App {
         }
         let watch_set = std::sync::Arc::new(matchers.watch_set());
         crate::startup_trace::mark("settings, keymap and matchers loaded");
-        let explorer_views = ExplorerViewVisibility::from_prefs(loaded_prefs.explorer_views);
+        let explorer_views = ExplorerViewVisibility::from_prefs(built.explorer_views);
         let disabled_extensions = loaded_prefs.disabled_extensions.clone();
         // Under test only the bundled set: an extension the developer added
         // must never steer app tests; a test adds what it needs.
@@ -3826,21 +3832,21 @@ impl App {
                 "snippets loaded",
                 load_all_snippets([root.as_path()]),
             ),
-            format_on_save: loaded_prefs.format_on_save,
-            default_formatter: loaded_prefs.default_formatter.clone(),
-            language_formatters: loaded_prefs.language_formatters.clone(),
+            format_on_save: built.format_on_save,
+            default_formatter: built.default_formatter.clone(),
+            language_formatters: built.language_formatters.clone(),
             foreign_formatters_noted: std::collections::BTreeSet::new(),
-            language_prefs: loaded_prefs.languages.clone(),
-            copy_on_select: loaded_prefs.copy_on_select,
+            language_prefs: built.languages.clone(),
+            copy_on_select: built.copy_on_select,
             files_exclude: Vec::new(),
             files_associations: std::collections::BTreeMap::new(),
             files_associations_roots: Vec::new(),
             files_encoding: None,
-            log_highlight: !loaded_prefs.disable_log_highlight,
-            secret_redaction: !loaded_prefs.disable_secret_redaction,
+            log_highlight: !built.disable_log_highlight,
+            secret_redaction: !built.disable_secret_redaction,
             redaction_reveal_until: None,
-            auto_save: loaded_prefs.auto_save,
-            auto_save_on_focus_change: loaded_prefs.auto_save_on_focus_change,
+            auto_save: built.auto_save,
+            auto_save_on_focus_change: built.auto_save_on_focus_change,
             last_focus_signature: None,
             save_after_format: None,
             prettier_job: None,
@@ -3856,9 +3862,9 @@ impl App {
             explorer_views,
             settings_chain: merged_settings.chain,
             settings_provenance: merged_settings.provenance,
-            applied_settings: loaded_prefs.clone(),
+            applied_settings: built.clone(),
             timeline_fetch: None,
-            codeql_jobs: codeql::CodeqlJobs::new(loaded_prefs.codeql_cli_path.clone()),
+            codeql_jobs: codeql::CodeqlJobs::new(built.codeql_cli_path.clone()),
             history_done_rx,
             history_done_tx,
             project_check: None,
@@ -3866,13 +3872,13 @@ impl App {
             project_hint_rx,
             project_hint_tx,
             project_check_hinted: false,
-            problems_project_scope: if loaded_prefs.problems_project_scope.is_empty() {
+            problems_project_scope: if built.problems_project_scope.is_empty() {
                 String::from("auto")
             } else {
-                loaded_prefs.problems_project_scope.clone()
+                built.problems_project_scope.clone()
             },
             build_column_unit: crate::build_matchers::ColumnUnit::from_pref(
-                &loaded_prefs.build_column_unit,
+                &built.build_column_unit,
             ),
             last_problem_jump: None,
             test_jump_rx,
@@ -3888,27 +3894,25 @@ impl App {
             git_file_lookup: None,
             git_file_queue: std::collections::VecDeque::new(),
             vim_mode_pref: false,
-            inline_blame_enabled: !loaded_prefs.disable_inline_blame,
+            inline_blame_enabled: !built.disable_inline_blame,
             provenance_overlay: false,
-            indent_guides_enabled: !loaded_prefs.disable_indent_guides,
-            home_walks_rows: loaded_prefs.home_walks_wrapped_rows,
-            bracket_colors_enabled: !loaded_prefs.disable_bracket_colors,
+            indent_guides_enabled: !built.disable_indent_guides,
+            home_walks_rows: built.home_walks_wrapped_rows,
+            bracket_colors_enabled: !built.disable_bracket_colors,
             whitespace_mode: crate::widgets::editor::WhitespaceMode::from_pref(
-                &loaded_prefs.render_whitespace,
+                &built.render_whitespace,
             ),
-            rulers: crate::widgets::editor::normalize_rulers(&loaded_prefs.rulers),
-            line_numbers: crate::widgets::editor::LineNumbers::from_pref(
-                &loaded_prefs.line_numbers,
-            ),
+            rulers: crate::widgets::editor::normalize_rulers(&built.rulers),
+            line_numbers: crate::widgets::editor::LineNumbers::from_pref(&built.line_numbers),
             diff_ws_default: crate::widgets::diff::DiffWhitespace::from_config(
-                &loaded_prefs.diff_ignore_whitespace,
+                &built.diff_ignore_whitespace,
             ),
-            inline_values_enabled: !loaded_prefs.disable_inline_values,
-            save_before_debug: !loaded_prefs.disable_save_before_debug,
-            auto_close_pairs: !loaded_prefs.disable_auto_close_pairs,
-            paste_reindent: !loaded_prefs.disable_paste_reindent,
-            save_cleanup: crate::widgets::editor::SaveCleanup::from_prefs(&loaded_prefs),
-            inlay_hints_enabled: !loaded_prefs.disable_inlay_hints,
+            inline_values_enabled: !built.disable_inline_values,
+            save_before_debug: !built.disable_save_before_debug,
+            auto_close_pairs: !built.disable_auto_close_pairs,
+            paste_reindent: !built.disable_paste_reindent,
+            save_cleanup: crate::widgets::editor::SaveCleanup::from_prefs(&built),
+            inlay_hints_enabled: !built.disable_inlay_hints,
             // Keep the suite off the user's real ~/.config/croft/history: a
             // per-process temp root in test builds, the real dir otherwise.
             history_root: if cfg!(test) {
@@ -3941,7 +3945,7 @@ impl App {
             theme: if cfg!(test) {
                 crate::theme::Theme::default()
             } else {
-                loaded_prefs.theme()
+                built.theme()
             },
             focus: Pane::Tree,
             show_tree: true,
@@ -3959,7 +3963,7 @@ impl App {
             centered_layout_width: layout_prefs.centered_layout_width,
             zen_esc_at: None,
             zen_hint_until: None,
-            sidebar_auto_hide: loaded_prefs.sidebar_auto_hide,
+            sidebar_auto_hide: built.sidebar_auto_hide,
             sidebar_auto_hide_suspended: false,
             sidebar_pinned_open: false,
             sidebar_dwell: SidebarDwell::default(),
@@ -4036,10 +4040,10 @@ impl App {
             pending_remote_launch_path: None,
             ssh_offer: None,
             ssh_offer_seen: std::collections::BTreeMap::new(),
-            remote_offer_disabled: loaded_prefs.disable_remote_offer,
-            remote_offer_excluded: loaded_prefs.remote_offer_excluded_hosts.clone(),
-            fleet_groups: loaded_prefs.fleet_groups.clone(),
-            code_scanning: loaded_prefs.code_scanning,
+            remote_offer_disabled: built.disable_remote_offer,
+            remote_offer_excluded: built.remote_offer_excluded_hosts.clone(),
+            fleet_groups: built.fleet_groups.clone(),
+            code_scanning: built.code_scanning,
             code_scan_seen: None,
             code_scan_list: None,
             code_scan_fetch: None,
@@ -4050,8 +4054,8 @@ impl App {
                     std::time::SystemTime::now(),
                 ),
             ),
-            lane_agent: loaded_prefs.lane_agent.clone(),
-            color_depth: loaded_prefs
+            lane_agent: built.lane_agent.clone(),
+            color_depth: built
                 .color_depth
                 .as_deref()
                 .and_then(crate::color_depth::ColorDepth::from_setting)
@@ -4120,7 +4124,7 @@ impl App {
             // From the merged settings read above, as a reload takes them
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
-            consented_extensions: loaded_prefs.mcp_consented.clone(),
+            consented_extensions: built.mcp_consented.clone(),
             config_dir: crate::paths::config_dir(),
             settings_profile: if cfg!(test) {
                 None
@@ -4174,8 +4178,8 @@ impl App {
             md_scroll_synced: None,
             code_lens_enabled: true,
             function_breakpoints: Vec::new(),
-            screen_reader: loaded_prefs.screen_reader,
-            screen_reader_command: loaded_prefs.screen_reader_command.clone(),
+            screen_reader: built.screen_reader,
+            screen_reader_command: built.screen_reader_command.clone(),
             announcer: crate::a11y::Announcer::default(),
             announce_pos: None,
             a11y_event: None,
@@ -4291,7 +4295,7 @@ impl App {
             terminal_copy_mode: None,
             triggers: crate::startup_trace::after(
                 "triggers loaded",
-                load_trigger_set(!loaded_prefs.disable_secret_redaction),
+                load_trigger_set(!built.disable_secret_redaction),
             ),
             agents: crate::startup_trace::after(
                 "agents loaded",
@@ -4305,13 +4309,13 @@ impl App {
             broadcast_input: false,
             pending_broadcast_enable: false,
             pending_terminal_paste: None,
-            multiline_paste_warning: loaded_prefs.terminal_multiline_paste_warning,
+            multiline_paste_warning: built.terminal_multiline_paste_warning,
             pending_run_block: None,
             pending_captures: Vec::new(),
             block_outputs: std::collections::HashMap::new(),
             show_terminal_timestamps: false,
-            notifier: crate::notifications::Notifier::new(&loaded_prefs.notifications),
-            host_accents: compile_host_accents(&loaded_prefs.host_accents),
+            notifier: crate::notifications::Notifier::new(&built.notifications),
+            host_accents: compile_host_accents(&built.host_accents),
             closed_terminals: Vec::new(),
             ending_terminals: Vec::new(),
             closed_tabs: Vec::new(),
@@ -4353,7 +4357,7 @@ impl App {
             session_presence_mtime: None,
             last_session_presence_poll: std::time::Instant::now(),
             collab: agents_collab::CollabState::new(),
-            pair: agents_collab::PairState::new(&root, !loaded_prefs.disable_proactive_navigator),
+            pair: agents_collab::PairState::new(&root, !built.disable_proactive_navigator),
             #[cfg(test)]
             kernel_start_override: None,
             git_output_log: Vec::new(),
@@ -4367,9 +4371,9 @@ impl App {
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,
-            quick_suggestions: !loaded_prefs.disable_quick_suggestions,
+            quick_suggestions: !built.disable_quick_suggestions,
             word_suggestions: crate::word_suggest::WordSuggestions::from_pref(
-                &loaded_prefs.word_based_suggestions,
+                &built.word_based_suggestions,
             ),
             signature_help_popup: None,
             signature_help_request_id: None,
@@ -4381,14 +4385,14 @@ impl App {
             format_request_id: None,
             format_request_seq: None,
             format_request_selection: false,
-            format_on_type: loaded_prefs.format_on_type,
+            format_on_type: built.format_on_type,
             on_type_request: None,
             code_action_request_id: None,
             code_action_pending_resolve: false,
             code_action_baseline: Vec::new(),
             pending_code_actions: Vec::new(),
             review: review::ReviewState::new(
-                loaded_prefs
+                built
                     .review_ai_prefix
                     .clone()
                     .unwrap_or_else(|| String::from(crate::review_threads::DEFAULT_AI_PREFIX)),
@@ -4466,17 +4470,11 @@ impl App {
             nav: NavHistory::default(),
         };
         crate::startup_trace::mark("editor state built");
-        // Initialise the per-pane focus/gradient flags to match the starting
-        // pane (Tree) and persisted theme. Without this, the explorer boots
-        // focused-but-not-gradient: the Black-theme gradient border only
-        // arms on the first focus change because nothing ran the sync at
-        // construction time.
-        // #1286: start in Vim mode when it was saved as the default.
-        app.follow_vim_mode_pref(loaded_prefs.vim_mode);
-        // #256: the PROBLEMS scope comes from prefs; set it after
-        // construction so the panel keeps one plain `new()`.
-        app.problems.scope =
-            crate::widgets::problems::ProblemScope::from_config(&loaded_prefs.problems_scope);
+        // The loaded settings, through the one step every reload runs
+        // (#2062 settings card step 2): Vim mode when it was saved as the
+        // default (#1286), the PROBLEMS scope (#256), the project's excludes,
+        // file associations and encoding, and every other live setting.
+        app.apply_merged_settings(&loaded_prefs);
         // #578: the Testing view runs CodeQL tests with the same `codeql`
         // as the side bar, from the first tree click on. Tests keep plain
         // `codeql` rather than whatever the machine has installed.
@@ -4489,6 +4487,11 @@ impl App {
         // And finds runners among the extensions the app has added: CodeQL's
         // comes with the CodeQL extension (#1842).
         app.test_worker.set_extensions_dir(app.extensions_dir());
+        // Initialise the per-pane focus/gradient flags to match the starting
+        // pane (Tree) and persisted theme. Without this, the explorer boots
+        // focused-but-not-gradient: the Black-theme gradient border only
+        // arms on the first focus change because nothing ran the sync at
+        // construction time.
         app.sync_focus_flags();
         // Seed the highlighter with the persisted theme's code palette so a
         // file opened before the first theme switch already highlights in the
@@ -4496,11 +4499,6 @@ impl App {
         crate::highlight::set_syntax_palette(app.theme.syntax());
         // The agent review queue as this workspace last left it (#345).
         let root = app.workspace_root().to_path_buf();
-        app.apply_project_excludes(&loaded_prefs);
-        app.tree
-            .set_compact_folders(!loaded_prefs.disable_compact_folders);
-        app.apply_file_associations(&loaded_prefs);
-        app.apply_files_encoding(&loaded_prefs);
         app.watch_project_snippets();
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
