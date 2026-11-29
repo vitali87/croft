@@ -1,1 +1,1 @@
-fix: After a workspace switch, Run and Debug no longer keeps the launch configuration or compound picked in the workspace you left; it shows the new workspace's own entries, and F5 debugs the active file until one is picked (#2902).
+fix: After a workspace switch, Run and Debug no longer keeps the launch configuration or compound picked in the workspace you left; it shows the new workspace's own entries and their count straight away, even when the switch is made with Run and Debug open, and F5 debugs the active file until one is picked (#2902).
