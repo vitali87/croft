@@ -295,6 +295,108 @@ fn an_idle_background_pass_asks_for_no_redraw() {
     }
 }
 
+/// The allocations croft may make, at most, in an idle background pass and
+/// in one frame (#2062): the counts of today's code, which can only go down.
+/// A change that makes croft allocate less fails
+/// `the_idle_loop_and_a_frame_keep_to_their_allocation_budgets` until its
+/// number here is lowered to match; raising one is a review decision, made
+/// here with the reason.
+mod budget {
+    /// An idle pass with no file open.
+    pub(super) const IDLE_PASS: u64 = 17;
+    /// An idle pass with a 2,000-line file open.
+    pub(super) const IDLE_PASS_WITH_FILE: u64 = 65;
+    /// A redraw of the welcome page.
+    pub(super) const FRAME_WELCOME: u64 = 1925;
+    /// A redraw with a 2,000-line file open.
+    pub(super) const FRAME_WITH_FILE: u64 = 597;
+}
+
+/// Hold a measured count to its budget: over it fails, and so does a count
+/// well under it, which asks for the lower budget, so a budget only goes
+/// down. "Well under" leaves room for the odd allocation one run makes and
+/// another does not (2%, at least 2).
+fn within_budget(what: &str, made: u64, budget: u64) -> Option<String> {
+    let slack = (budget / 50).max(2);
+    if made > budget {
+        Some(format!(
+            "{what} made {made} allocations, over its budget of {budget}: find the new allocation, \
+             or raise the budget in `budget` with the reason"
+        ))
+    } else if made + slack < budget {
+        Some(format!(
+            "{what} made {made} allocations, under its budget of {budget}: lower the budget in `budget` to {made}"
+        ))
+    } else {
+        None
+    }
+}
+
+/// The fewest allocations any of `runs` calls of `f` made: an idle pass now
+/// and then collects a timer's or a background job's result, which is not
+/// what the budget holds.
+fn fewest_allocations(runs: usize, mut f: impl FnMut()) -> u64 {
+    (0..runs)
+        .map(|_| crate::alloc_count::allocations_in(&mut f).1)
+        .min()
+        .unwrap_or(0)
+}
+
+/// An idle croft allocates on every pass of its loop, 125 a second, and on
+/// every frame; nothing measured it, so any change could add to it unseen
+/// (#2062). Each count is held to its budget in `budget`.
+#[test]
+fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("budget.rs");
+    let text: String = (0..2000)
+        .map(|i| format!("fn f{i}(x: u32) -> u32 {{ x + {i} }} // line {i}\n"))
+        .collect();
+    std::fs::write(&file, text).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let_startup_land(&mut app);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
+    let mut over = Vec::new();
+
+    let pass = fewest_allocations(30, || {
+        tick_background(&mut app);
+    });
+    over.extend(within_budget("an idle pass", pass, budget::IDLE_PASS));
+    term.draw(|f| app.render(f)).unwrap();
+    let frame = fewest_allocations(5, || {
+        term.draw(|f| app.render(f)).unwrap();
+    });
+    over.extend(within_budget(
+        "a frame of the welcome page",
+        frame,
+        budget::FRAME_WELCOME,
+    ));
+
+    app.editor.open_pinned(&file).unwrap();
+    for _ in 0..10 {
+        tick_background(&mut app);
+        term.draw(|f| app.render(f)).unwrap();
+    }
+    let pass = fewest_allocations(30, || {
+        tick_background(&mut app);
+    });
+    over.extend(within_budget(
+        "an idle pass with a file open",
+        pass,
+        budget::IDLE_PASS_WITH_FILE,
+    ));
+    let frame = fewest_allocations(5, || {
+        term.draw(|f| app.render(f)).unwrap();
+    });
+    over.extend(within_budget(
+        "a frame with a file open",
+        frame,
+        budget::FRAME_WITH_FILE,
+    ));
+    assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
 /// OUTPUT follows its channel while it is on screen (#2861): a line written
 /// there asks the next pass for a redraw, and that frame shows it. The view
 /// used to refresh only when focus moved, so a log being written stood still

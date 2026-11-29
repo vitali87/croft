@@ -3,6 +3,8 @@ mod agent_approval;
 mod agent_hook;
 mod agent_lane;
 mod agents;
+#[cfg(test)]
+mod alloc_count;
 mod ansi_text;
 mod app;
 mod archive;
