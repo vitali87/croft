@@ -382,6 +382,17 @@ fn fewest_allocations(runs: usize, mut f: impl FnMut()) -> u64 {
         .unwrap_or(0)
 }
 
+/// The most allocations any of `runs` calls of `f` made. Frames are held by
+/// their worst: each one redraws the same screen, so a frame that allocates
+/// where another did not (every other frame, or a cache refilled now and
+/// then) is what the budget is there to catch.
+fn most_allocations(runs: usize, mut f: impl FnMut()) -> u64 {
+    (0..runs)
+        .map(|_| crate::alloc_count::allocations_in(&mut f).1)
+        .max()
+        .unwrap_or(0)
+}
+
 /// An idle croft allocates on every pass of its loop, 125 a second, and on
 /// every frame; nothing measured it, so any change could add to it unseen
 /// (#2062). Each count is held to its budget in `budget`.
@@ -424,9 +435,11 @@ fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
         tick_background(&mut app);
     });
     over.extend(within_budget("an idle pass", pass, budget::IDLE_PASS));
-    term.draw(|f| app.render(f)).unwrap();
-    let frame = fewest_allocations(5, || {
-        term.draw(|f| app.render(f)).unwrap();
+    // Frames are drawn the way the main loop draws them: the screen, then
+    // the fit to the terminal's colours.
+    term.draw(|f| app.render_for_terminal(f)).unwrap();
+    let frame = most_allocations(5, || {
+        term.draw(|f| app.render_for_terminal(f)).unwrap();
     });
     over.extend(within_budget(
         "a frame of the welcome page",
@@ -437,7 +450,7 @@ fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
     app.editor.open_pinned(&file).unwrap();
     for _ in 0..10 {
         tick_background(&mut app);
-        term.draw(|f| app.render(f)).unwrap();
+        term.draw(|f| app.render_for_terminal(f)).unwrap();
     }
     let pass = fewest_allocations(30, || {
         tick_background(&mut app);
@@ -447,8 +460,8 @@ fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
         pass,
         budget::IDLE_PASS_WITH_FILE,
     ));
-    let frame = fewest_allocations(5, || {
-        term.draw(|f| app.render(f)).unwrap();
+    let frame = most_allocations(5, || {
+        term.draw(|f| app.render_for_terminal(f)).unwrap();
     });
     over.extend(within_budget(
         "a frame with a file open",
