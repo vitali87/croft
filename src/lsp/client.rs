@@ -2570,4 +2570,142 @@ mod tests {
         }
         run_initialize_shutdown(ServerConfig::ruff());
     }
+
+    /// Verify that `Cargo.toml`'s `async-lsp` dependency disables default
+    /// features and enables no server-side helper (`stdio` or `client-monitor`).
+    ///
+    /// `croft` is an LSP client, not a server. Enabling `client-monitor` pulls
+    /// in `waitpid-any` (which fails on Android/Termux), and enabling `stdio`
+    /// compiles `vendor/async-lsp/src/stdio.rs` (which pulls in `tokio/net` +
+    /// `socket2` and triggers deprecated `AsyncFd::with_interest` warnings on
+    /// `tokio >= 1.53.3`, #2298).
+    fn check_async_lsp_manifest(manifest_toml: &str) -> std::result::Result<(), String> {
+        let doc: toml::Table = manifest_toml
+            .parse()
+            .map_err(|e| format!("invalid Cargo.toml: {e}"))?;
+        let dep = doc
+            .get("dependencies")
+            .and_then(toml::Value::as_table)
+            .and_then(|deps| deps.get("async-lsp"))
+            .ok_or_else(|| "Cargo.toml missing [dependencies].async-lsp".to_string())?;
+        let table = dep
+            .as_table()
+            .ok_or_else(|| "async-lsp must be a table with default-features = false".to_string())?;
+        if table.get("default-features").and_then(toml::Value::as_bool) != Some(false) {
+            return Err(
+                "async-lsp must set default-features = false so stdio and client-monitor stay off"
+                    .to_string(),
+            );
+        }
+        let features = table
+            .get("features")
+            .and_then(toml::Value::as_array)
+            .ok_or_else(|| "async-lsp must declare an explicit features list".to_string())?;
+        for feat in features {
+            let name = feat
+                .as_str()
+                .ok_or_else(|| format!("non-string async-lsp feature: {feat:?}"))?;
+            if matches!(name, "stdio" | "client-monitor") {
+                return Err(format!(
+                    "async-lsp must not enable unused server-side feature `{name}`"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that `Cargo.lock`'s resolved `async-lsp` package does not pull
+    /// in `rustix` or `waitpid-any`, which only `stdio` / `client-monitor`
+    /// activate.
+    fn check_async_lsp_lockfile(lock_toml: &str) -> std::result::Result<(), String> {
+        let doc: toml::Table = lock_toml
+            .parse()
+            .map_err(|e| format!("invalid Cargo.lock: {e}"))?;
+        let packages = doc
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .ok_or_else(|| "Cargo.lock missing [[package]] array".to_string())?;
+        let pkg = packages
+            .iter()
+            .find(|p| p.get("name").and_then(toml::Value::as_str) == Some("async-lsp"))
+            .ok_or_else(|| "Cargo.lock missing async-lsp package".to_string())?;
+        let deps = pkg
+            .get("dependencies")
+            .and_then(toml::Value::as_array)
+            .ok_or_else(|| "async-lsp entry in Cargo.lock missing dependencies".to_string())?;
+        for dep in deps {
+            let entry = dep
+                .as_str()
+                .ok_or_else(|| format!("non-string dependency entry: {dep:?}"))?;
+            let crate_name = entry.split_whitespace().next().unwrap_or("");
+            if matches!(crate_name, "rustix" | "waitpid-any") {
+                return Err(format!(
+                    "async-lsp in Cargo.lock unexpectedly depends on `{crate_name}` \
+                     (activated only by server-side stdio/client-monitor features)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn async_lsp_dependency_omits_server_side_features() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
+        check_async_lsp_manifest(&manifest).expect("Cargo.toml async-lsp features");
+        check_async_lsp_lockfile(&lock).expect("Cargo.lock async-lsp dependencies");
+    }
+
+    #[test]
+    fn async_lsp_feature_guard_rejects_server_side_features_and_defaults() {
+        // Negative cases: enabling `stdio` (#2298), enabling `client-monitor`,
+        // omitting `default-features = false`, or using a bare version string
+        // must all be rejected.
+        let with_stdio = r#"
+[dependencies]
+async-lsp = { version = "0.2", default-features = false, features = ["omni-trait", "stdio", "tracing", "tokio"] }
+"#;
+        let err = check_async_lsp_manifest(with_stdio).expect_err("stdio must be rejected");
+        assert!(err.contains("stdio"), "unexpected error: {err}");
+
+        let with_client_monitor = r#"
+[dependencies]
+async-lsp = { version = "0.2", default-features = false, features = ["client-monitor", "omni-trait"] }
+"#;
+        let err = check_async_lsp_manifest(with_client_monitor)
+            .expect_err("client-monitor must be rejected");
+        assert!(err.contains("client-monitor"), "unexpected error: {err}");
+
+        let with_defaults = r#"
+[dependencies]
+async-lsp = { version = "0.2", features = ["omni-trait", "tracing"] }
+"#;
+        let err = check_async_lsp_manifest(with_defaults)
+            .expect_err("missing default-features = false must be rejected");
+        assert!(err.contains("default-features"), "unexpected error: {err}");
+
+        let bare_version = r#"
+[dependencies]
+async-lsp = "0.2"
+"#;
+        check_async_lsp_manifest(bare_version).expect_err("bare string dep must be rejected");
+
+        let lock_with_rustix = r#"
+[[package]]
+name = "async-lsp"
+version = "0.2.4"
+dependencies = ["futures", "rustix"]
+"#;
+        let err = check_async_lsp_lockfile(lock_with_rustix)
+            .expect_err("lockfile with async-lsp -> rustix must be rejected");
+        assert!(err.contains("rustix"), "unexpected error: {err}");
+
+        // Control: client-only features pass both guards.
+        let client_only = r#"
+[dependencies]
+async-lsp = { version = "0.2", default-features = false, features = ["omni-trait", "tracing", "tokio"] }
+"#;
+        check_async_lsp_manifest(client_only).expect("client-only features must pass");
+    }
 }

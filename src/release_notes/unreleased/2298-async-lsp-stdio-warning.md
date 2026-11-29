@@ -1,0 +1,1 @@
+refactor: Dropped async-lsp's unused server-side `stdio` feature so building against `tokio >= 1.53.3` no longer compiles `vendor/async-lsp/src/stdio.rs` or emits `AsyncFd::with_interest` deprecation warnings (#2298). Nothing changes in use.
