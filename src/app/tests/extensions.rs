@@ -344,6 +344,48 @@ fn uninstalling_an_extension_forgets_its_consent_in_platform_blocks_and_extended
     assert!(local.contains("// this box only"), "{local}");
 }
 
+/// #2920 review: a settings file may `extends` something that is no file at
+/// all, such as a named pipe. The settings loader refuses to read it, and
+/// the uninstall's forget step must too, or it waits on the pipe for good;
+/// the consent in the file that names it is still forgotten.
+#[cfg(unix)]
+#[test]
+fn forgetting_a_consent_skips_an_extends_the_settings_loader_refuses() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (_scratch, croft) = scratch_config(&[]);
+    std::fs::create_dir_all(&croft).unwrap();
+    let pipe = croft.join("pipe.json");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::mkfifo(name.as_ptr(), 0o600) },
+        0,
+        "fixture: a named pipe"
+    );
+    std::fs::write(
+        croft.join("config.json"),
+        "{ \"extends\": \"pipe.json\", \"mcp_consented\": [\"csvlens\"] }\n",
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = croft.clone();
+    std::thread::spawn(move || {
+        let forgot = crate::prefs::forget_mcp_consent_in(&dir, "csvlens");
+        let _ = tx.send(forgot.map_err(|e| e.to_string()));
+    });
+    let forgot = rx.recv_timeout(std::time::Duration::from_secs(10));
+    if forgot.is_err() {
+        // Free the read stuck on the pipe: a writer that opens and closes it
+        // hands that read its end.
+        let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+    }
+    assert!(
+        matches!(forgot, Ok(Ok(()))),
+        "the forget step finishes without reading the pipe: {forgot:?}"
+    );
+    let config = std::fs::read_to_string(croft.join("config.json")).unwrap();
+    assert!(!config.contains("csvlens"), "{config}");
+}
+
 /// Adding is asking for it: an add from AVAILABLE turns the extension on even
 /// when its id was left disabled (CodeQL, disabled back when it was built in,
 /// #1842). A config file that cannot take that shows in the status instead of

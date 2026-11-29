@@ -323,7 +323,7 @@ const LAYER_FILE_MAX: u64 = 1024 * 1024;
 /// Read a layer file's text, refusing non-regular files (a FIFO would block
 /// startup, a device file would read forever) and oversized ones, both with
 /// a warning. A missing file stays silent — absent layers are normal.
-fn read_layer_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+pub(crate) fn read_layer_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(e)
