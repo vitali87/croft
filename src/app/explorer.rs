@@ -2225,8 +2225,9 @@ impl App {
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
         // A whole-project check still running was asked of the old
-        // workspace: let it go, so its rows never land here and a check of
-        // this one can start at once (#2903).
+        // workspace: let it go, which stops its checker, so its rows never
+        // land here and a check of this one can start at once without the
+        // old compile running beside it (#2903).
         self.project_check = None;
         // Both stores PROBLEMS is built from are empty now: the list and its
         // badge follow at once, as after Restart Language Servers, instead of
