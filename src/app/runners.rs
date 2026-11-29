@@ -379,8 +379,8 @@ impl App {
                 self.status = format!("Coverage: {pct:.0}% of lines");
             }
         }
-        let path = self.editor.path.clone();
-        if fresh || path != self.coverage_lens_path {
+        if fresh || self.editor.path != self.coverage_lens_path {
+            let path = self.editor.path.clone();
             self.coverage_lens_path = path.clone();
             let stale = path
                 .as_ref()
@@ -1889,12 +1889,11 @@ impl App {
     /// Fold what each kernel said into its notebook. A notebook that is not
     /// the active tab keeps its events until it is.
     pub(super) fn poll_notebook_kernels(&mut self) -> bool {
-        let active = self.editor.path.clone();
         let mut changed = self.poll_kernel_listing();
         let mut choice = None;
         let mut failed = None;
         for (path, run) in self.notebook_kernels.iter_mut() {
-            if !run.collect() || active.as_ref() != Some(path) {
+            if !run.collect() || self.editor.path.as_ref() != Some(path) {
                 continue;
             }
             let text = self.editor.lines.join("\n");

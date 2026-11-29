@@ -355,10 +355,12 @@ fn a_pass_that_restores_who_typed_each_line_asks_for_a_redraw() {
 /// number here is lowered to match; raising one is a review decision, made
 /// here with the reason.
 mod budget {
-    /// An idle pass with no file open.
-    pub(super) const IDLE_PASS: u64 = 3;
-    /// An idle pass with a 2,000-line file open.
-    pub(super) const IDLE_PASS_WITH_FILE: u64 = 12;
+    /// An idle pass with no file open: nothing. Each step finds it has no
+    /// work by comparing in place, so any allocation here is new work done
+    /// for nothing on every pass.
+    pub(super) const IDLE_PASS: u64 = 0;
+    /// An idle pass with a 2,000-line file open: nothing, likewise.
+    pub(super) const IDLE_PASS_WITH_FILE: u64 = 0;
     /// A redraw of the welcome page, with two release notes.
     pub(super) const FRAME_WELCOME: u64 = 530;
     /// A redraw with a 2,000-line file open.

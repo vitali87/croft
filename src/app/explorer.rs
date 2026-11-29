@@ -850,8 +850,9 @@ impl App {
         // detection: a root with no recognised manifest detects nothing, so it
         // is hidden and dropped from the ⋯ menu (the rule every reference editor
         // follows). The fetch only fires when the section is actually shown. ---
-        let root = self.tree.root.clone();
-        if self.deps_fetched.as_ref() != Some(&root) {
+        // Compared in place: the root is copied only when it moved (#2062).
+        if self.deps_fetched.as_ref() != Some(&self.tree.root) {
+            let root = self.tree.root.clone();
             self.deps_fetched = Some(root.clone());
             self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
             self.dependencies

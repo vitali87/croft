@@ -435,7 +435,7 @@ impl App {
     /// moved anything.
     pub fn sync_markdown_scroll(&mut self) -> bool {
         let active = &*self.editor;
-        let Some(path) = active.path.clone() else {
+        let Some(path) = active.path.as_deref() else {
             self.md_scroll_synced = None;
             return false;
         };
@@ -447,10 +447,15 @@ impl App {
             },
             None => (false, active.scroll),
         };
-        let key = (path.clone(), leads_preview, line);
-        if self.md_scroll_synced.as_ref() == Some(&key) {
+        // Compared in place: a pass where neither pane moved copies nothing.
+        if self
+            .md_scroll_synced
+            .as_ref()
+            .is_some_and(|(p, l, n)| p == path && *l == leads_preview && *n == line)
+        {
             return false;
         }
+        let path = path.to_path_buf();
         let mut moved = false;
         for group in self.editor_layout.inactive_groups_mut() {
             let idx = group.active_index();
@@ -472,7 +477,7 @@ impl App {
                 _ => {}
             }
         }
-        self.md_scroll_synced = Some(key);
+        self.md_scroll_synced = Some((path, leads_preview, line));
         moved
     }
 
@@ -485,6 +490,21 @@ impl App {
     /// again. The preview's buffer is never touched, so it stays clean.
     /// Returns true when a preview was rebuilt.
     pub fn sync_markdown_side_previews(&mut self) -> bool {
+        // Most passes have no such preview in front of any pane: nothing to
+        // pair, and no list of the front tabs to build.
+        let side_preview = |ed: &crate::widgets::editor::Editor| {
+            ed.markdown_preview
+                .as_ref()
+                .is_some_and(|md| !md.notebook && md.doc_path.is_none())
+        };
+        if !self.editor_layout.all_groups(&self.editor).any(|group| {
+            group
+                .editors
+                .get(group.active_index())
+                .is_some_and(side_preview)
+        }) {
+            return false;
+        }
         let mut tabs: Vec<&mut crate::widgets::editor::Editor> = self
             .editor_layout
             .all_groups_mut(&mut self.editor)
@@ -648,7 +668,13 @@ impl App {
         // What the tab in front says once its work lands: a page that would
         // not render, or a file the PDF viewer turned away to the hex viewer.
         // Its open said "Opened …" long before (#2829 review).
-        let said = self.editor.status.clone();
+        // Only the tab's own PDF work writes its status, so a tab with none
+        // running keeps what it said and it is not copied.
+        let said = self
+            .editor
+            .pdf_jobs
+            .busy()
+            .then(|| self.editor.status.clone());
         // Whether a rebuild on disk finished rendering, said or not.
         let mut rebuilt = false;
         for (g, group) in self
@@ -669,7 +695,7 @@ impl App {
                 }
             }
         }
-        if self.editor.status != said {
+        if said.is_some_and(|said| self.editor.status != said) {
             self.status = self.editor.status.clone();
             changed = true;
         }

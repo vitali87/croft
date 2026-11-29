@@ -236,8 +236,11 @@ impl EditorTabs {
     pub fn take_landed_reloads(&mut self) -> ExternalReloadReport {
         let mut report = ExternalReloadReport::default();
         for ed in &mut self.editors {
-            let (Some(outcome), Some(path)) = (ed.pdf_jobs.reload_outcome.take(), ed.path.clone())
-            else {
+            // The path is copied only for a tab with an outcome to report.
+            let Some(outcome) = ed.pdf_jobs.reload_outcome.take() else {
+                continue;
+            };
+            let Some(path) = ed.path.clone() else {
                 continue;
             };
             match outcome {
