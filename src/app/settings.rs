@@ -1300,6 +1300,25 @@ impl App {
         };
     }
 
+    /// A toggle's save (#923): said on the status line when it failed, and,
+    /// when it went through, noted in `applied_settings`. The settings watch
+    /// skips croft's own write, so without the note a reload compared with
+    /// the value from before the toggle, and an edit back to it changed
+    /// nothing: screen reader mode turned on from the palette stayed on when
+    /// Settings (UI) turned it off (#2907 review). Under test the save
+    /// itself is skipped, as it would write the developer's own settings, and
+    /// counted as made.
+    pub(super) fn note_saved_setting(
+        &mut self,
+        saved: anyhow::Result<()>,
+        note: impl FnOnce(&mut crate::prefs::Prefs),
+    ) {
+        if saved.is_ok() {
+            note(&mut self.applied_settings);
+        }
+        self.report_unsaved_setting(saved);
+    }
+
     /// Say on the status line that a setting change was not saved (#923),
     /// most often because `config.json` does not parse and croft will not
     /// write defaults over it. The change still holds for this session; a
@@ -1315,6 +1334,8 @@ impl App {
     /// individual toggles do, minus their persistence (the values already
     /// live in config files) and minus their status chatter.
     pub(super) fn apply_merged_settings(&mut self, p: &crate::prefs::Prefs) {
+        // The next terminal pane opens with these (#2905).
+        crate::widgets::terminal::publish_pane_settings(p);
         self.notifier = crate::notifications::Notifier::new(&p.notifications);
         let theme = p.theme();
         if theme != self.theme {
@@ -1338,6 +1359,12 @@ impl App {
         // here (#364); turning it off also takes down an offer on screen.
         self.remote_offer_disabled = p.disable_remote_offer;
         self.lane_agent = p.lane_agent.clone();
+        // The marker review exports put on AI-written comments: read once at
+        // start, it kept the old marker until a relaunch (#2907 review).
+        self.review.ai_prefix = p
+            .review_ai_prefix
+            .clone()
+            .unwrap_or_else(|| String::from(crate::review_threads::DEFAULT_AI_PREFIX));
         if p.codeql_cli_path != self.codeql_jobs.cli_setting {
             self.codeql_jobs.cli_setting = p.codeql_cli_path.clone();
             self.resolve_codeql_cli();

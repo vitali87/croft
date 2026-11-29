@@ -1846,11 +1846,13 @@ impl App {
         // in `apply_theme` — `save_*` resolves the developer's real
         // ~/.config/croft/config.json, and a test has no business rewriting
         // it (nor leaving the next test to read what it wrote).
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_sidebar_auto_hide(
-                self.sidebar_auto_hide,
-            ));
-        }
+        let on = self.sidebar_auto_hide;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_sidebar_auto_hide(on)
+        };
+        self.note_saved_setting(saved, |s| s.sidebar_auto_hide = on);
     }
 
     /// Turn the auto-hide side bar on or off: the toggle, and a settings

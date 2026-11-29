@@ -3274,9 +3274,13 @@ impl App {
         } else {
             "Screen reader mode: off"
         });
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_screen_reader(self.screen_reader));
-        }
+        let on = self.screen_reader;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_screen_reader(on)
+        };
+        self.note_saved_setting(saved, |s| s.screen_reader = on);
     }
 
     /// Turn screen reader mode on or off: the toggle, and a settings reload

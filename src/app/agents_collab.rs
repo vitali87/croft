@@ -1481,11 +1481,13 @@ impl App {
         } else {
             String::from("Navigator proactive comments: off")
         };
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_proactive_navigator(
-                self.pair.proactive_navigator_enabled,
-            ));
-        }
+        let on = self.pair.proactive_navigator_enabled;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_proactive_navigator(on)
+        };
+        self.note_saved_setting(saved, |s| s.disable_proactive_navigator = !on);
     }
 
     /// Palette toggle: flip the workspace's pair record and let the next
