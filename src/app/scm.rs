@@ -401,6 +401,12 @@ impl App {
     /// removed repo's panel on screen, since the switch-detect saw no
     /// difference).
     pub(super) fn seed_active_scm(&mut self, active: PathBuf) {
+        // The line under the commit box describes the repository shown, as
+        // a workspace switch keeps it (#2901).
+        if active != self.active_scm_root {
+            self.source_control.commit_feedback = None;
+            self.source_control.commit_feedback_is_error = false;
+        }
         self.active_scm_root = active.clone();
         self.default_branch_label = None;
         // A lane diff belongs to the root it was asked for. Carried into
@@ -2339,7 +2345,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(job());
         });
-        self.git_net_job = Some((what.to_string(), self.tree.root.clone(), rx));
+        self.git_net_job = Some((what.to_string(), self.active_scm_root.clone(), rx));
         self.status = format!("Git: {what}\u{2026}");
     }
 
@@ -2443,11 +2449,12 @@ impl App {
                 let Some((_, started_in, _)) = self.git_net_job.take() else {
                     return false;
                 };
-                // Started in a workspace the user has since left: it still
-                // reports in the status bar and the Git output log, but the
-                // line under the commit box goes on describing the
-                // repository the panel shows (#2901).
-                let left = self.tree.root != started_in;
+                // Started for a repository Source Control no longer shows
+                // (the workspace was switched, or another folder's
+                // repository is shown): it still reports in the status bar
+                // and the Git output log, but the line under the commit box
+                // goes on describing the repository the panel shows (#2901).
+                let left = self.active_scm_root != started_in;
                 let feedback = (
                     self.source_control.commit_feedback.clone(),
                     self.source_control.commit_feedback_is_error,
