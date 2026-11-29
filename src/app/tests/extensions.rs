@@ -283,6 +283,67 @@ fn uninstalling_an_extension_forgets_its_consent_in_the_local_file_too() {
     );
 }
 
+/// #2920 review: a consent is forgotten wherever the user's settings grant
+/// it, not only in the top-level lists: a platform block of `config.json`
+/// or `config.local.json` (merged over the flat keys on that platform) and
+/// a file either of them `extends` each kept the extension consented, so
+/// it came back on the next reload and skipped the prompt when added back.
+#[test]
+fn uninstalling_an_extension_forgets_its_consent_in_platform_blocks_and_extended_files() {
+    let (_scratch, croft) = scratch_config(&[]);
+    std::fs::create_dir_all(&croft).unwrap();
+    let platform = crate::config_layers::current_platform();
+    std::fs::write(
+        croft.join("team.json"),
+        "{ \"mcp_consented\": [\"csvlens\", \"team-tool\"] }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        croft.join("config.json"),
+        format!(
+            "{{\n  \"extends\": \"team.json\",\n  \"{platform}\": {{ \"mcp_consented\": [\"csvlens\"] }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        croft.join("config.local.json"),
+        format!(
+            "{{\n  // this box only\n  \"{platform}\": {{ \"mcp_consented\": [\"csvlens\", \"other\"] }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    let consented = || {
+        crate::config_layers::load_merged_from(&croft, None, platform)
+            .prefs
+            .mcp_consented
+    };
+    assert!(
+        consented().contains("csvlens"),
+        "fixture: the user layers consent to it"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    app.consented_extensions.insert("csvlens".into());
+    app.perform_extension_uninstall("csvlens");
+    assert!(
+        app.status.starts_with("Uninstalled"),
+        "the uninstall and its settings writes succeed: {:?}",
+        app.status
+    );
+    let after = consented();
+    assert!(
+        !after.contains("csvlens"),
+        "no user settings file consents to it any more: {after:?}"
+    );
+    assert!(
+        after.contains("team-tool") && after.contains("other"),
+        "the other consents stay: {after:?}"
+    );
+    let local = std::fs::read_to_string(croft.join("config.local.json")).unwrap();
+    assert!(local.contains("// this box only"), "{local}");
+}
+
 /// Adding is asking for it: an add from AVAILABLE turns the extension on even
 /// when its id was left disabled (CodeQL, disabled back when it was built in,
 /// #1842). A config file that cannot take that shows in the status instead of
