@@ -5836,6 +5836,36 @@ fn the_masked_transcript_tail_matches_masking_the_whole_scrollback() {
 /// `config.local.json`, the machine-local layer the docs recommend for
 /// per-machine exceptions. The pane read `config.json` alone and kept the
 /// built-in 5,000 lines while Settings (UI) showed the local value.
+/// #2905 review: a pane opened once the App has merged the settings takes
+/// them from the App, reading no settings file of its own: the first pane
+/// opens before the first frame, and reading the user layers again there
+/// added to the work the App had already done.
+#[test]
+fn a_new_pane_takes_the_settings_the_app_published() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config.path().join("config.json"),
+        r#"{ "terminal_scrollback": 200 }"#,
+    )
+    .unwrap();
+    let published = crate::prefs::Prefs {
+        terminal_scrollback: 8000,
+        ..Default::default()
+    };
+    crate::widgets::terminal::publish_pane_settings(&published);
+    let term =
+        crate::config_layers::with_user_layers(config.path(), || PtyTerminal::new(tmp.path()))
+            .unwrap();
+    let transcript: Vec<String> = (0..7000).map(|i| format!("line {i}")).collect();
+    term.replay_transcript(&transcript);
+    let history = term.term.lock().grid().history_size();
+    assert!(
+        history > 5000,
+        "the pane kept {history} lines, not the published 8000"
+    );
+}
+
 #[test]
 fn a_new_pane_takes_its_scrollback_from_the_local_layer() {
     let tmp = tempfile::tempdir().unwrap();

@@ -3644,6 +3644,9 @@ impl App {
             crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
         }
         let loaded_prefs = merged_settings.prefs.clone();
+        // Before the first pane opens below: it takes its settings from here,
+        // reading no settings file of its own (#2905).
+        crate::widgets::terminal::publish_pane_settings(&loaded_prefs);
         let data_dir =
             (!cfg!(test)).then(|| user_data_dir(&croft_cache_dir(), &crate::paths::state_dir()));
         let notes_path = data_dir
