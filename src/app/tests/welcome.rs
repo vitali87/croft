@@ -416,10 +416,31 @@ fn a_welcome_logo_baked_for_an_old_layout_never_goes_up() {
     narrow.draw(|f| app.render_welcome(f, f.area())).unwrap();
     let new = *app.overlays.welcome.layout().expect("laid out");
     assert_ne!(old, new, "the two sizes must lay the logo out apart");
+    // Croft bakes one picture at a time, so two bakes run here in a row: the
+    // one for the old layout lands, is found stale and gives way to a bake
+    // for the new layout, and that one goes up. Each gets one bake's time
+    // (#2927). `landed` keeps a picture that went up early (a stale one, if
+    // the drop ever broke) for the assertion below instead of a time-out.
+    let mut landed = false;
     crate::test_budget::await_spawned(
         std::time::Duration::from_millis(500),
-        "the welcome logo bake to land",
-        || app.poll_welcome_bake(),
+        "the old layout's bake to land and give way to one for the new layout",
+        || {
+            landed |= app.poll_welcome_bake();
+            landed
+                || app
+                    .welcome_bake
+                    .as_ref()
+                    .is_some_and(|(key, _)| key.layout == new)
+        },
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "the new layout's bake to land",
+        || {
+            landed |= app.poll_welcome_bake();
+            landed
+        },
     );
     let osc = app.overlays.welcome.image().expect("the logo is up");
     assert!(
