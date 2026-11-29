@@ -2683,8 +2683,9 @@ fn a_reload_applies_the_settings_read_at_start() {
 }
 
 /// #2907 negative: a reload applies those settings only when they changed,
-/// so a session toggle (here the PROBLEMS scope, which the panel does not
-/// save) stays as the user left it when another setting is saved.
+/// so a session toggle whose save did not go through (here the PROBLEMS
+/// scope, with `config.json` not parsing) stays as the user left it when
+/// another setting is saved.
 #[test]
 fn a_reload_leaves_a_session_toggle_alone_when_its_setting_did_not_change() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2695,6 +2696,61 @@ fn a_reload_leaves_a_session_toggle_alone_when_its_setting_did_not_change() {
     p.format_on_save = !p.format_on_save;
     app.apply_merged_settings(&p);
     assert_eq!(app.problems.scope, before.next());
+}
+
+/// #2907 review: a reload applies `review_ai_prefix`, which App::new read
+/// once: review exports kept the old marker until a relaunch.
+#[test]
+fn a_reload_applies_the_review_ai_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut p = app.applied_settings.clone();
+    p.review_ai_prefix = Some(String::from("[bot] "));
+    app.apply_merged_settings(&p);
+    assert_eq!(app.review.ai_prefix, "[bot] ");
+    p.review_ai_prefix = None;
+    app.apply_merged_settings(&p);
+    assert_eq!(
+        app.review.ai_prefix,
+        crate::review_threads::DEFAULT_AI_PREFIX
+    );
+}
+
+/// #2907 review: a toggle saved from the palette is what a later reload
+/// compares with. Screen reader mode turned on from the palette, then off
+/// in the settings file, stayed on: the settings watch skips croft's own
+/// write, so the reload compared the file's `false` with the `false` read
+/// before the toggle and changed nothing.
+#[test]
+fn a_reload_after_a_palette_toggle_applies_the_value_changed_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let file = app.applied_settings.clone();
+    assert!(!app.screen_reader);
+    app.toggle_screen_reader();
+    app.toggle_sidebar_auto_hide();
+    app.toggle_secret_redaction();
+    app.toggle_proactive_navigator();
+    app.run_command(crate::widgets::command_palette::Command::ProblemsToggleScope);
+    assert!(app.screen_reader);
+
+    // The file changed back to what it said before the toggles.
+    app.apply_merged_settings(&file);
+    assert!(!app.screen_reader, "screen reader mode");
+    assert_eq!(app.sidebar_auto_hide, file.sidebar_auto_hide, "auto-hide");
+    assert_eq!(
+        app.secret_redaction, !file.disable_secret_redaction,
+        "secret redaction"
+    );
+    assert_eq!(
+        app.pair.proactive_navigator_enabled, !file.disable_proactive_navigator,
+        "proactive navigator"
+    );
+    assert_eq!(
+        app.problems.scope,
+        crate::widgets::problems::ProblemScope::from_config(&file.problems_scope),
+        "PROBLEMS scope"
+    );
 }
 
 /// #2907: saving a setting read only at start says so, rather than

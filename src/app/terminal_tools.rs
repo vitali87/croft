@@ -18,11 +18,13 @@ impl App {
         } else {
             "Secret redaction: off"
         });
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_disable_secret_redaction(
-                !self.secret_redaction,
-            ));
-        }
+        let off = !self.secret_redaction;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_disable_secret_redaction(off)
+        };
+        self.note_saved_setting(saved, |s| s.disable_secret_redaction = off);
     }
 
     /// Turn secret redaction on or off: the toggle, and a settings reload
