@@ -1222,42 +1222,51 @@ pub fn save_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
 }
 
 /// Forget a recorded first-run consent under an explicit config dir; see
-/// [`save_mcp_consent_in`] for why the dir is a parameter. Every user file
-/// that lists it forgets it (#2920 review): `config.json`, where croft
-/// records consents, and `config.local.json` beside it, whose list adds to
-/// that one, so an uninstalled extension asks again when it is added back.
+/// [`save_mcp_consent_in`] for why the dir is a parameter. Every user
+/// settings file that grants it forgets it (#2920 review): `config.json`,
+/// where croft records consents, `config.local.json` beside it, whose list
+/// adds to that one, any file either `extends`, and the platform blocks in
+/// each, so an uninstalled extension asks again when it is added back.
+/// Each file is edited in place, so its other keys and comments stay; the
+/// first file that cannot be written is the error, after the rest are
+/// done.
 pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
-    let path = prefs_file_in(config_dir);
-    let mut prefs = Prefs::load_for_update(&path)?;
-    if prefs.mcp_consented.remove(ext_id) {
-        prefs.save(&path)?;
+    let prefs_path = prefs_file_in(config_dir);
+    let user_dir = prefs_path.parent().unwrap_or(config_dir);
+    let merged = crate::config_layers::load_merged_with(
+        user_dir,
+        config_dir,
+        None,
+        crate::config_layers::current_platform(),
+    );
+    let mut files: Vec<&PathBuf> = Vec::new();
+    for path in &merged.chain {
+        if !files.contains(&path) {
+            files.push(path);
+        }
     }
-    forget_local_mcp_consent(&config_dir.join("config.local.json"), ext_id)
+    let mut first_error = None;
+    for path in files {
+        if let Err(e) = forget_mcp_consent_at(path, ext_id) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
-/// Take `ext_id` out of the `mcp_consented` list of the machine-local layer
-/// at `path`, editing the file in place so its other keys, comments and
-/// layout stay; nothing is written when the file does not list it.
-fn forget_local_mcp_consent(path: &Path, ext_id: &str) -> Result<()> {
+/// Take `ext_id` out of the `mcp_consented` lists of the settings file at
+/// `path` (the top level and each platform block), editing the file in
+/// place; nothing is written when it does not list it or does not exist.
+fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Ok(());
     };
-    let parsed: serde_json::Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&text))
-        .with_context(|| format!("parsing {}", path.display()))?;
-    let Some(serde_json::Value::Array(listed)) = parsed.get("mcp_consented") else {
+    let Some(edited) = crate::settings_editor::remove_from_list(&text, "mcp_consented", ext_id)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("editing {}", path.display()))?
+    else {
         return Ok(());
     };
-    if !listed.iter().any(|id| id.as_str() == Some(ext_id)) {
-        return Ok(());
-    }
-    let kept: Vec<serde_json::Value> = listed
-        .iter()
-        .filter(|id| id.as_str() != Some(ext_id))
-        .cloned()
-        .collect();
-    let edited = crate::settings_editor::set_key(&text, "mcp_consented", kept.into())
-        .map_err(anyhow::Error::msg)
-        .with_context(|| format!("editing {}", path.display()))?;
     let tmp = path.with_extension(format!(
         "json.{}.{:?}.tmp",
         std::process::id(),
