@@ -282,6 +282,38 @@ pub fn remove_key(text: &str, key: &str, platform: &str) -> Result<Option<String
     written(text, map).map(Some)
 }
 
+/// `text` (a layer file's JSONC object) with `item` taken out of the list
+/// at `key`, at the top level and in every platform scope block, each of
+/// which the loader merges over the flat keys on its platform; edited in
+/// place like [`set_key`]. `Ok(None)` when no list there holds `item`, so
+/// nothing is written. An error when the text is not a JSON object.
+pub fn remove_from_list(text: &str, key: &str, item: &str) -> Result<Option<String>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut map = parse_layer(text)?;
+    let mut removed = drop_list_item(&mut map, key, item);
+    for platform in crate::config_layers::PLATFORM_KEYS {
+        if let Some(Value::Object(block)) = map.get_mut(*platform) {
+            removed |= drop_list_item(block, key, item);
+        }
+    }
+    if !removed {
+        return Ok(None);
+    }
+    written(text, map).map(Some)
+}
+
+/// Take `item` out of the list at `key` in `map`; whether it was there.
+fn drop_list_item(map: &mut serde_json::Map<String, Value>, key: &str, item: &str) -> bool {
+    let Some(Value::Array(list)) = map.get_mut(key) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|v| v.as_str() != Some(item));
+    list.len() != before
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +349,28 @@ mod tests {
         );
         assert!(matches!(get("theme").kind, Kind::Choice(ref c) if c.len() > 1));
         assert_eq!(get("explorer_views").kind, Kind::Json);
+    }
+
+    /// #2920 review: an item comes out of the list wherever a layer file
+    /// sets it, the top level and each platform block, and the file keeps
+    /// its comments and other keys; a file that does not list it is left
+    /// alone.
+    #[test]
+    fn an_item_comes_out_of_a_list_at_the_top_and_in_every_platform_block() {
+        let text = "{\n  // mine\n  \"theme\": \"nord\",\n  \"mcp_consented\": [\"a\", \"b\"],\n  \"linux\": { \"mcp_consented\": [\"a\"] },\n  \"macos\": { \"mcp_consented\": [\"c\", \"a\"] }\n}\n";
+        let edited = remove_from_list(text, "mcp_consented", "a")
+            .unwrap()
+            .expect("the file lists it");
+        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&edited)).unwrap();
+        assert_eq!(v["mcp_consented"], json!(["b"]));
+        assert_eq!(v["linux"]["mcp_consented"], json!([]));
+        assert_eq!(v["macos"]["mcp_consented"], json!(["c"]));
+        assert!(
+            edited.contains("// mine") && edited.contains("nord"),
+            "{edited}"
+        );
+        assert_eq!(remove_from_list(&edited, "mcp_consented", "a"), Ok(None));
+        assert_eq!(remove_from_list("", "mcp_consented", "a"), Ok(None));
     }
 
     #[test]

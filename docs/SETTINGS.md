@@ -60,7 +60,9 @@ root. Re-rooting re-merges against the new primary.
   as extend. The two exclusion lists are the exception (see
   [Project exclusions](#project-exclusions)), and so is `mcp_consented`: an
   extension allowed in `config.json` or in `config.local.json` is allowed,
-  and croft records a new consent in `config.json`.
+  and croft records a new consent in `config.json`. Uninstalling an
+  extension takes its consent out of every one of your settings files that
+  lists it, platform blocks and `extends` files included.
 - **Comments are fine.** All layer files tolerate `//` and `/* */` comments
   and trailing commas (JSONC), like `.vscode/tasks.json`.
 - **A mistyped value only loses itself.** `"terminal_scrollback": "lots"`
