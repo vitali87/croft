@@ -1515,11 +1515,11 @@ impl App {
     /// redraw, and the pass that restores one after a save is often a quiet
     /// one (#2925 review).
     pub(super) fn sync_provenance(&mut self) -> bool {
-        let root = self.history_root.clone();
+        let root = &self.history_root;
         let groups = self.editor_layout.all_groups_mut(&mut self.editor);
         let mut restored = false;
         for ed in groups.flat_map(|g| g.editors.iter_mut()) {
-            restored |= Self::sync_provenance_for(&root, ed);
+            restored |= Self::sync_provenance_for(root, ed);
         }
         restored
     }
@@ -1530,11 +1530,8 @@ impl App {
         root: &Path,
         ed: &mut crate::widgets::editor::Editor,
     ) -> bool {
-        let Some(path) = ed.path.clone() else {
-            return false;
-        };
         let seq = ed.edit_seq;
-        if ed.provenance_synced_seq == Some(seq) {
+        if ed.provenance_synced_seq == Some(seq) || ed.path.is_none() {
             return false;
         }
         // Not eligible yet is not the same as considered: a dirty buffer, one
@@ -1554,6 +1551,11 @@ impl App {
         // `history_done_rx` clears this marker on every tab of the file, so
         // the new record is still picked up.
         ed.provenance_synced_seq = Some(seq);
+        // Copied only now, past every check a pass makes for a tab it has
+        // nothing to do for, so an idle pass allocates nothing here (#2062).
+        let Some(path) = ed.path.clone() else {
+            return false;
+        };
         let Some(newest) = crate::history::entries_in(root, &path).into_iter().next() else {
             return false;
         };

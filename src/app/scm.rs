@@ -530,6 +530,17 @@ impl App {
     /// ponytail: synchronous fetch on the tick. Move to the git worker thread
     /// if opening a file in a huge repo ever visibly hitches.
     pub(super) fn sync_git_gutters(&mut self) {
+        // Nothing to fetch on most passes: every tab's baseline is already
+        // for its file. Looked at before anything is built, so an idle pass
+        // allocates nothing here (#2062).
+        let stale = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .any(|ed| ed.path.is_some() && ed.git_baseline_for.as_deref() != ed.path.as_deref());
+        if !stale {
+            return;
+        }
         // `HEAD:<rel>` pathspecs resolve against the toplevel (#139), and
         // each file resolves against the repo of ITS owning workspace
         // root (#149). Precompute (workspace root → repo toplevel) so the
@@ -564,12 +575,12 @@ impl App {
         > = std::collections::HashMap::new();
         let groups = self.editor_layout.all_groups_mut(&mut self.editor);
         for ed in groups.flat_map(|g| g.editors.iter_mut()) {
+            if ed.path.is_none() || ed.git_baseline_for.as_deref() == ed.path.as_deref() {
+                continue;
+            }
             let Some(path) = ed.path.clone() else {
                 continue;
             };
-            if ed.git_baseline_for.as_deref() == Some(path.as_path()) {
-                continue;
-            }
             // Untracked files / non-repo dirs yield Err here, so the gutter
             // simply shows nothing; the baseline-for marker still updates so we
             // don't re-shell every tick.
@@ -598,23 +609,24 @@ impl App {
     pub(super) fn sync_blame(&mut self) {
         self.editor.blame_enabled = self.inline_blame_enabled;
         self.editor.provenance_overlay = self.provenance_overlay;
-        self.editor.auto_close_pairs = self.auto_close_pairs_for(editor_scope_id(&self.editor));
+        let scope = editor_scope_id(&self.editor);
+        self.editor.auto_close_pairs = self.auto_close_pairs_for(scope);
         self.editor.overwrite = self.overwrite_mode;
-        self.editor.whitespace_mode = whitespace_mode_in(
-            &self.language_prefs,
-            self.whitespace_mode,
-            editor_scope_id(&self.editor),
-        );
+        self.editor.whitespace_mode =
+            whitespace_mode_in(&self.language_prefs, self.whitespace_mode, scope);
         if !self.inline_blame_enabled {
             return;
         }
-        let Some(path) = self.editor.path.clone() else {
+        if self.editor.path.is_none() {
             self.blame_fetched = None;
             return;
-        };
-        if self.blame_fetched.as_deref() == Some(path.as_path()) {
+        }
+        if self.blame_fetched.as_deref() == self.editor.path.as_deref() {
             return;
         }
+        let Some(path) = self.editor.path.clone() else {
+            return;
+        };
         self.blame_fetched = Some(path.clone());
         // Pair `-C` and the pathspec with the OWNING workspace root
         // (#149): a secondary root's file blames within its own repo;

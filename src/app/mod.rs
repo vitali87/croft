@@ -5113,15 +5113,16 @@ fn editor_scope_id(ed: &crate::widgets::editor::Editor) -> &'static str {
 /// their `"[…]"` blocks apply. A buffer switched to another language keeps
 /// that language's id.
 fn settings_scope_id(base: &'static str, path: Option<&Path>) -> &'static str {
-    let ext = path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match (base, ext.as_deref()) {
-        ("javascript", Some("jsx")) => "javascriptreact",
-        ("json", Some("jsonc")) => "jsonc",
-        ("css", Some("scss")) => "scss",
-        ("css", Some("sass")) => "sass",
+    let ext_is = |want: &str| {
+        path.and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(want))
+    };
+    match base {
+        "javascript" if ext_is("jsx") => "javascriptreact",
+        "json" if ext_is("jsonc") => "jsonc",
+        "css" if ext_is("scss") => "scss",
+        "css" if ext_is("sass") => "sass",
         _ => base,
     }
 }
