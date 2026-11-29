@@ -295,6 +295,46 @@ fn an_idle_background_pass_asks_for_no_redraw() {
     }
 }
 
+/// A pass that restores who typed each line of an open file asks for a
+/// redraw (#2925 review). A save's record is read a pass after its worker
+/// says it is done, and that pass is often otherwise quiet: one that put
+/// the marks in the editor without saying so left them off screen until
+/// something else drew.
+#[test]
+fn a_pass_that_restores_who_typed_each_line_asks_for_a_redraw() {
+    use crate::provenance::Seat;
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("note.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.open(&f).unwrap();
+    let_startup_land(&mut app);
+    // A save's worker records the snapshot and who typed it, then says so.
+    let mut seats = crate::provenance::Provenance::new();
+    seats.record(0..1, Seat::Navigator);
+    crate::history::record_with_seats_in(
+        hist.path(),
+        &f,
+        &std::fs::read(&f).unwrap(),
+        1_000,
+        &seats,
+    )
+    .unwrap();
+    app.history_done_tx.send(f.clone()).unwrap();
+    let restoring_pass = (1..=3).find_map(|_| {
+        let changed = tick_background(&mut app).changed;
+        (app.editor.provenance == seats).then_some(changed)
+    });
+    assert_eq!(
+        restoring_pass,
+        Some(true),
+        "the pass that restored who typed each line asks for a redraw"
+    );
+}
+
 /// The allocations croft may make, at most, in an idle background pass and
 /// in one frame (#2062): the counts of today's code, which can only go down.
 /// A change that makes croft allocate less fails

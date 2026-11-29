@@ -1510,22 +1510,32 @@ impl App {
     /// not only the focused one: the lens paints in every pane
     /// (`sync_focus_flags` carries the flag there), so a map restored onto
     /// the focused tab alone would leave a split showing blanks beside it.
-    pub(super) fn sync_provenance(&mut self) {
+    ///
+    /// `true` when a map came back: the marks are on screen only after a
+    /// redraw, and the pass that restores one after a save is often a quiet
+    /// one (#2925 review).
+    pub(super) fn sync_provenance(&mut self) -> bool {
         let root = self.history_root.clone();
         let groups = self.editor_layout.all_groups_mut(&mut self.editor);
+        let mut restored = false;
         for ed in groups.flat_map(|g| g.editors.iter_mut()) {
-            Self::sync_provenance_for(&root, ed);
+            restored |= Self::sync_provenance_for(&root, ed);
         }
+        restored
     }
 
-    /// The per-buffer body of [`Self::sync_provenance`].
-    pub(super) fn sync_provenance_for(root: &Path, ed: &mut crate::widgets::editor::Editor) {
+    /// The per-buffer body of [`Self::sync_provenance`]: `true` when it
+    /// restored this buffer's map.
+    pub(super) fn sync_provenance_for(
+        root: &Path,
+        ed: &mut crate::widgets::editor::Editor,
+    ) -> bool {
         let Some(path) = ed.path.clone() else {
-            return;
+            return false;
         };
         let seq = ed.edit_seq;
         if ed.provenance_synced_seq == Some(seq) {
-            return;
+            return false;
         }
         // Not eligible yet is not the same as considered: a dirty buffer, one
         // that already knows its seats, or a viewer tab (the file shown
@@ -1534,7 +1544,7 @@ impl App {
         // leaves the marker unset, so a later tick, after a save or a swap
         // back to text, reconsiders instead of staying burnt for the session.
         if ed.dirty || ed.provenance.attributed() > 0 || ed.has_non_text_view() {
-            return;
+            return false;
         }
         // Looked at once per buffer generation, whatever is found: a file
         // with no history, or a snapshot with no record of who typed it, was
@@ -1545,13 +1555,13 @@ impl App {
         // the new record is still picked up.
         ed.provenance_synced_seq = Some(seq);
         let Some(newest) = crate::history::entries_in(root, &path).into_iter().next() else {
-            return;
+            return false;
         };
         // The sidecar first: most files have a snapshot and no record, and
         // the reads below are only worth paying on the UI thread when there
         // is a map to apply.
         let Some(mut seats) = crate::history::seats_for(root, &path, newest.millis) else {
-            return;
+            return false;
         };
         // Then sizes: this runs on the render thread, and two whole-file
         // reads of a large file on the frame a tab is switched to would be a
@@ -1559,17 +1569,17 @@ impl App {
         let (Ok(disk_meta), Ok(snap_meta)) =
             (std::fs::metadata(&path), std::fs::metadata(&newest.file))
         else {
-            return;
+            return false;
         };
         if disk_meta.len() != snap_meta.len() {
-            return;
+            return false;
         }
         let (Ok(on_disk), Ok(snapshot)) = (std::fs::read(&path), std::fs::read(&newest.file))
         else {
-            return;
+            return false;
         };
         if on_disk != snapshot {
-            return;
+            return false;
         }
         // And this buffer holds that very text. A clean buffer can still be
         // stale: when one tab of a split saves, the other keeps the pre-save
@@ -1578,10 +1588,11 @@ impl App {
         // both writes land inside one filesystem timestamp tick, so the
         // comparison is against the buffer's own bytes.
         if !ed.holds_exactly(&snapshot) {
-            return;
+            return false;
         }
         seats.truncate(ed.lines.len());
         ed.provenance = seats;
+        true
     }
 
     /// Record a local-history snapshot of a file that just hit the disk, and
