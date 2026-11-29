@@ -57,7 +57,9 @@ root. Re-rooting re-merges against the new primary.
 - **Arrays and scalars replace.** A later `host_accents` list replaces the
   whole earlier list; lists never concatenate, so a layer can narrow as well
   as extend. The two exclusion lists are the exception (see
-  [Project exclusions](#project-exclusions)).
+  [Project exclusions](#project-exclusions)), and so is `mcp_consented`: an
+  extension allowed in `config.json` or in `config.local.json` is allowed,
+  and croft records a new consent in `config.json`.
 - **Comments are fine.** All layer files tolerate `//` and `/* */` comments
   and trailing commas (JSONC), like `.vscode/tasks.json`.
 - **A mistyped value only loses itself.** `"terminal_scrollback": "lots"`
