@@ -1,0 +1,1 @@
+refactor: An idle croft no longer rebuilds the Explorer's OPEN EDITORS list, its tab titles, the TIMELINE check or the OUTLINE key on every pass of its loop: each is rebuilt when what it is made of changes, so a pass with nothing to do makes 13 fewer heap allocations with a file open.

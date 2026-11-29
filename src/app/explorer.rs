@@ -629,31 +629,38 @@ impl App {
     pub(super) fn sync_explorer_panels(&mut self) -> bool {
         let mut changed = false;
 
-        // --- OPEN EDITORS: a pure projection of the focused group's tabs. ---
+        // --- OPEN EDITORS: a pure projection of the focused group's tabs,
+        // rebuilt only when what the rows are made of changed (#2062). ---
         let active = self.editor.active_index();
-        // Same disambiguated titles as the tab strip (#167), so the two
-        // views never name one file two ways.
-        let labels = self.editor.tab_display_labels();
-        let items: Vec<OpenEditorItem> = self
-            .editor
-            .iter_tabs()
-            .enumerate()
-            .filter_map(|(i, ed)| {
-                ed.path.as_ref().map(|p| OpenEditorItem {
-                    path: p.clone(),
-                    name: labels
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_else(|| p.display().to_string()),
-                    dirty: ed.dirty,
-                    active: i == active,
+        if !self.open_editors.built_from(active, &self.editor.editors) {
+            // Same disambiguated titles as the tab strip (#167), so the two
+            // views never name one file two ways.
+            let labels = self.editor.tab_display_labels();
+            let items: Vec<OpenEditorItem> = self
+                .editor
+                .iter_tabs()
+                .enumerate()
+                .filter_map(|(i, ed)| {
+                    ed.path.as_ref().map(|p| OpenEditorItem {
+                        path: p.clone(),
+                        name: labels
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| p.display().to_string()),
+                        dirty: ed.dirty,
+                        active: i == active,
+                    })
                 })
-            })
-            .collect();
-        changed |= self.open_editors.set_items(items);
+                .collect();
+            changed |= self
+                .open_editors
+                .set_items_from(items, active, &self.editor.editors);
+        }
 
         // --- TIMELINE: git history of the active file, fetched off-thread. ---
-        if self.explorer_views.is_visible(ExplorerView::Timeline) {
+        if self.explorer_views.is_visible(ExplorerView::Timeline)
+            && self.timeline_fetched.as_deref() != self.editor.path.as_deref()
+        {
             match self.editor.path.clone() {
                 Some(path) => {
                     if self.timeline_fetched.as_ref() != Some(&path) {

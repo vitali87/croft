@@ -85,8 +85,8 @@ use on_enter::*;
 use render::*;
 pub use selection::EditorSelection;
 use selection::*;
-pub use tabs::Crumb;
 use tabs::*;
+pub use tabs::{Crumb, TabTitle, TabTitleInputs};
 pub use transforms::CaseTransform;
 #[cfg(test)]
 use transforms::*;

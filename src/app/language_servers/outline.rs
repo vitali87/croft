@@ -10,6 +10,25 @@ impl App {
     /// loaded-empty outline for files no language server tracks, and advance
     /// follow-cursor. Returns whether the highlight moved (for redraw).
     pub fn sync_outline(&mut self) -> bool {
+        // The usual pass: no scrubber, the same file at the edit seq the
+        // outline was last synced for. Compared in place, so a pass with
+        // nothing new copies nothing (#2062); the parse and the caret
+        // follow below run as on every other pass.
+        if self.scrub.scrubber.is_none()
+            && self.scrub.outline_key.is_none()
+            && let Some(path) = self.editor.path.as_ref()
+        {
+            let seq = self.lsp.last_seen.get(path).copied();
+            if self
+                .outline_synced
+                .as_ref()
+                .is_some_and(|(synced, synced_seq)| synced == path && *synced_seq == seq)
+            {
+                let landed = self.drain_outline_parse();
+                self.start_outline_parse();
+                return self.outline.follow_caret(self.editor.cursor_row as u32) | landed;
+            }
+        }
         let Some(path) = self.editor.path.clone() else {
             // Back on the welcome screen: drop any stale outline.
             if self.outline.path.is_some() {
