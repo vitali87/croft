@@ -609,6 +609,17 @@ fn paint_edge_row(
     }
 }
 
+/// Write `glyph` into the one cell at (`x`, `y`) with `style` laid over the
+/// cell's own, as a one-cell `Paragraph` of that glyph and style does, but
+/// without building one: no string, no lines or spans (#2062). A cell off
+/// the buffer is left alone, as the paragraph would leave it.
+pub fn paint_glyph(buf: &mut Buffer, x: u16, y: u16, glyph: char, style: Style) {
+    if let Some(cell) = buf.cell_mut((x, y)) {
+        cell.set_style(style);
+        cell.set_char(glyph);
+    }
+}
+
 /// Draw a seam along `edge` of every frame cell in `rect`, in `color` over
 /// each cell's own background. A row of text on the seam's row (the
 /// scrubber on the editor's bottom edge) keeps its word gaps, as under the

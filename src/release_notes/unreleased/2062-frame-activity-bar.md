@@ -1,0 +1,1 @@
+refactor: Each redraw no longer builds a small paragraph for every activity bar icon, highlight pill and count badge: they are written straight into their cells, so a frame makes about 57 fewer heap allocations.

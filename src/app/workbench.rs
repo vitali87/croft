@@ -1519,25 +1519,11 @@ impl App {
                             is_active: bool,
                             is_hovered: bool| {
             let mid = block.y + block.height.saturating_sub(1) / 2;
+            let buf = frame.buffer_mut();
             if is_active {
-                let pill = Rect {
-                    x: block.x,
-                    y: mid,
-                    width: 1,
-                    height: 1,
-                };
-                frame.render_widget(
-                    ratatui::widgets::Paragraph::new("▎")
-                        .style(Style::default().fg(active_bar).bg(bg_color)),
-                    pill,
-                );
+                let pill = Style::default().fg(active_bar).bg(bg_color);
+                crate::widgets::surface::paint_glyph(buf, block.x, mid, '▎', pill);
             }
-            let cell = Rect {
-                x: glyph_x,
-                y: mid,
-                width: 1,
-                height: 1,
-            };
             // Selected wins over hover; hover is its own step (body text on
             // Croft Loch, the active ink elsewhere).
             let color = if is_active {
@@ -1547,15 +1533,11 @@ impl App {
             } else {
                 inactive_color
             };
-            frame.render_widget(
-                ratatui::widgets::Paragraph::new(glyph.to_string()).style(
-                    Style::default()
-                        .fg(color)
-                        .bg(bg_color)
-                        .add_modifier(glyph_mods),
-                ),
-                cell,
-            );
+            let style = Style::default()
+                .fg(color)
+                .bg(bg_color)
+                .add_modifier(glyph_mods);
+            crate::widgets::surface::paint_glyph(buf, glyph_x, mid, glyph, style);
         };
         // Text analogue of the baked count badge for image-less terminals: an
         // accent cell with the count at the icon's bottom-right corner. Croft
@@ -1576,21 +1558,15 @@ impl App {
             if count == 0 {
                 return;
             }
-            let label = if count > 9 {
-                String::from("9+")
-            } else {
-                count.to_string()
-            };
+            const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            let label = DIGITS.get(count).copied().unwrap_or("9+");
             let w = label.chars().count() as u16;
-            frame.render_widget(
-                ratatui::widgets::Paragraph::new(label).style(badge_style),
-                Rect {
-                    x: block.x + block.width.saturating_sub(w),
-                    y: block.y + block.height.saturating_sub(1),
-                    width: w,
-                    height: 1,
-                },
-            );
+            let x = block.x + block.width.saturating_sub(w);
+            let y = block.y + block.height.saturating_sub(1);
+            let buf = frame.buffer_mut();
+            for (i, ch) in (0u16..).zip(label.chars()) {
+                crate::widgets::surface::paint_glyph(buf, x + i, y, ch, badge_style);
+            }
         };
 
         if !self.overlays.activity.has_images() {
@@ -1610,19 +1586,17 @@ impl App {
                     } else {
                         self.theme.activity_sponsor()
                     };
-                    frame.render_widget(
-                        ratatui::widgets::Paragraph::new(icon.glyph().to_string()).style(
-                            Style::default()
-                                .fg(color)
-                                .bg(bg_color)
-                                .add_modifier(glyph_mods),
-                        ),
-                        Rect {
-                            x: glyph_x,
-                            y: block.y + block.height.saturating_sub(1) / 2,
-                            width: 1,
-                            height: 1,
-                        },
+                    let style = Style::default()
+                        .fg(color)
+                        .bg(bg_color)
+                        .add_modifier(glyph_mods);
+                    let y = block.y + block.height.saturating_sub(1) / 2;
+                    crate::widgets::surface::paint_glyph(
+                        frame.buffer_mut(),
+                        glyph_x,
+                        y,
+                        icon.glyph(),
+                        style,
                     );
                     continue;
                 }
