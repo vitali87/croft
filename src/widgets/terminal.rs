@@ -68,7 +68,7 @@ pub use shell_env::parse_shells;
 #[cfg(test)]
 pub(crate) use shell_env::sequence_editor_command;
 use shell_env::*;
-pub use spawn::{PaneSettings, publish_pane_settings};
+pub use spawn::publish_pane_settings;
 #[cfg(test)]
 use status::*;
 pub use text::FindLine;
