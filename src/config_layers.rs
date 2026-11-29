@@ -231,7 +231,7 @@ pub fn current_platform() -> &'static str {
     }
 }
 
-const PLATFORM_KEYS: &[&str] = &["macos", "linux", "android"];
+pub(crate) const PLATFORM_KEYS: &[&str] = &["macos", "linux", "android"];
 
 /// Testable core: explicit user config dir and platform, with the
 /// machine-local layer in the same dir, as when no profile is active.
