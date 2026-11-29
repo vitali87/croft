@@ -389,6 +389,57 @@ impl App {
     /// than having one: the setting overrides it either way.
     pub(super) const PROJECT_CHECK_AUTO_MAX_FILES: usize = 100_000;
 
+    /// The longest a whole-project checker may run: longer than any check
+    /// croft has been asked to wait for, so only a checker that hangs is
+    /// stopped by it, instead of holding the one check slot for good.
+    const PROJECT_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    /// The most of each output stream a whole-project checker may write: a
+    /// checker past it is stopped and the check refused, never read in part.
+    const PROJECT_CHECK_OUTPUT_CAP: usize = 64 << 20;
+
+    /// Run one whole-project checker, in a session of its own so a stop
+    /// takes what it started (npx's node, tsc's workers) with it. `None` once
+    /// `unwanted` is set: the check was let go of, and its checker killed
+    /// (#2903).
+    pub(super) fn run_project_checker(
+        cmd: &mut std::process::Command,
+        unwanted: &std::sync::atomic::AtomicBool,
+    ) -> Option<std::io::Result<std::process::Output>> {
+        use crate::proc::{Apart, Bounded, Keep, RunError};
+        let ran = Bounded {
+            stdout: Keep::All {
+                cap: Self::PROJECT_CHECK_OUTPUT_CAP,
+            },
+            stderr: Keep::All {
+                cap: Self::PROJECT_CHECK_OUTPUT_CAP,
+            },
+            apart: Apart::Session,
+            limit: Self::PROJECT_CHECK_LIMIT,
+            retry_busy: false,
+        }
+        .run_unless(cmd, unwanted)?;
+        Some(match ran {
+            Ok(ran) => Ok(std::process::Output {
+                status: ran.status,
+                stdout: ran.stdout.into_bytes(),
+                stderr: ran.stderr.into_bytes(),
+            }),
+            Err(RunError::Spawn(e) | RunError::Wait(e) | RunError::Pipe(e)) => Err(e),
+            Err(RunError::TimedOut) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "it ran longer than {} minutes and was stopped",
+                    Self::PROJECT_CHECK_LIMIT.as_secs() / 60
+                ),
+            )),
+            Err(RunError::TooLong { cap, .. }) => Err(std::io::Error::other(format!(
+                "its output passed {} MiB",
+                cap >> 20
+            ))),
+        })
+    }
+
     /// Whether `root` holds more than `limit` files worth counting (#256).
     ///
     /// Stops at `limit + 1` rather than completing the walk. Counting a
