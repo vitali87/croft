@@ -1234,6 +1234,49 @@ fn a_push_that_lands_where_it_started_reports_under_the_commit_box() {
     );
 }
 
+/// #2901 review: in a workspace of two folders, showing the other folder's
+/// repository empties the line under the commit box, which describes the
+/// repository shown: kept, the first repository's push result sat under
+/// the second's commit box.
+#[test]
+fn showing_another_repository_empties_the_line_under_the_commit_box() {
+    let (_tmp, mut app, _a, b) = scm_with_two_repositories();
+    app.finish_push(Err(String::from("rejected")));
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("push failed: rejected")
+    );
+    app.pin_scm_repository(b);
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901 review: a push started for one folder's repository that lands
+/// after Source Control moved to the other folder's says how it went in the
+/// status bar, but not under the other repository's commit box.
+#[test]
+fn a_push_that_lands_after_source_control_shows_another_repository_leaves_its_line_alone() {
+    let (_tmp, mut app, _a, b) = scm_with_two_repositories();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    app.spawn_git_net("push", move || {
+        let _ = wait.recv();
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    app.pin_scm_repository(b);
+    go.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
 #[test]
 fn stage_source_control_entry_runs_git_add_and_flips_kind_to_staged() {
     let tmp = make_committed_repo();

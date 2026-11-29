@@ -1713,9 +1713,10 @@ pub struct App {
     /// so the card stays while the pointer moves along the annotation.
     blame_hover: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
     /// The network git operation in flight (push, pull, fetch, clone...),
-    /// named for the status line, the workspace root it started in, and
-    /// where its finisher arrives. One that lands after a workspace switch
-    /// leaves the line under the commit box alone (#2901).
+    /// named for the status line, the folder whose repository Source
+    /// Control showed when it started, and where its finisher arrives. One
+    /// that lands once another repository is shown (a workspace switch, or
+    /// another folder's) leaves the line under the commit box alone (#2901).
     git_net_job: Option<(String, PathBuf, std::sync::mpsc::Receiver<GitNetDone>)>,
     /// A read-only git view being computed off the UI thread (a TIMELINE
     /// commit diff, a COMMITS patch): a large repo's `git show` or rename
@@ -3644,6 +3645,9 @@ impl App {
             crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
         }
         let loaded_prefs = merged_settings.prefs.clone();
+        // Before the first pane opens below: it takes its settings from here,
+        // reading no settings file of its own (#2905).
+        crate::widgets::terminal::publish_pane_settings(&loaded_prefs);
         let data_dir =
             (!cfg!(test)).then(|| user_data_dir(&croft_cache_dir(), &crate::paths::state_dir()));
         let notes_path = data_dir
