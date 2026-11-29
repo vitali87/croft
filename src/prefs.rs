@@ -1257,8 +1257,13 @@ pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
 /// Take `ext_id` out of the `mcp_consented` lists of the settings file at
 /// `path` (the top level and each platform block), editing the file in
 /// place; nothing is written when it does not list it or does not exist.
+///
+/// Read as the settings loader reads a layer: a file it refused (a named
+/// pipe or a device such as `/dev/zero` named by an `extends`, or one past
+/// its size limit) gave no consent to forget, and reading it here would hang
+/// or never end (#2920 review).
 fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(text) = crate::config_layers::read_layer_file(path, &mut Vec::new()) else {
         return Ok(());
     };
     let Some(edited) = crate::settings_editor::remove_from_list(&text, "mcp_consented", ext_id)
