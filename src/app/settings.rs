@@ -424,7 +424,7 @@ impl App {
         if let Some(ed) = self.settings_editor.as_mut() {
             ed.rows = crate::settings_editor::rows(&merged.prefs, &merged.provenance);
         }
-        self.status = if next_start_setting(key) {
+        self.status = if crate::settings_table::applies_at_next_start(key) {
             format!(
                 "{key} saved to {}; it applies the next time croft starts",
                 path.display()
@@ -443,7 +443,7 @@ impl App {
         let target = self.settings_editor.as_ref()?.target;
         match target {
             LayerKind::Workspace => {
-                if !crate::config_layers::WORKSPACE_ALLOWED_KEYS.contains(&key) {
+                if !crate::settings_table::workspace_may_set(key) {
                     self.status =
                         format!("{key} can only be set in your user settings (Tab switches layer)");
                     return None;
@@ -1466,8 +1466,8 @@ impl App {
     /// start (#2907), applied now when their value changed since the last
     /// apply. Only on a change: a session toggle (the PROBLEMS scope, the
     /// auto-hide side bar) stays as the user left it when another setting
-    /// is saved. `locale` and `disabled_extensions` are read once, at start
-    /// (`next_start_setting`).
+    /// is saved. `locale`, `disabled_extensions` and `layout` are read once,
+    /// at start (`crate::settings_table::Applies::NextStart`).
     fn apply_changed_startup_settings(
         &mut self,
         old: &crate::prefs::Prefs,
@@ -1524,13 +1524,6 @@ impl App {
             self.set_secret_redaction(!p.disable_secret_redaction);
         }
     }
-}
-
-/// Whether `key` is read only when croft starts (#2907): saving it says so,
-/// rather than "saved" with nothing changing. The language's strings are
-/// loaded once, and the extensions are taken from the list read at start.
-pub(super) fn next_start_setting(key: &str) -> bool {
-    matches!(key, "locale" | "disabled_extensions" | "layout")
 }
 
 /// Load the snippets file, writing what could not be read to OUTPUT ·

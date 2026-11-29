@@ -7,6 +7,7 @@
 //! re-merges afterwards.
 
 use crate::config_layers::LayerKind;
+use crate::settings_table::Values;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -37,33 +38,19 @@ pub struct Row {
     pub modified: bool,
 }
 
-/// The string settings whose values come from a fixed set. An empty
-/// (default) value counts as the first choice, so Enter moves it to the
-/// second. An optional setting's first choice is the empty one, its
-/// default, which Enter writes as no value at all (#1555).
+/// The string settings whose values come from a fixed set
+/// ([`crate::settings_table::Values`]). An empty (default) value counts as
+/// the first choice, so Enter moves it to the second. An optional setting's
+/// first choice is the empty one, its default, which Enter writes as no
+/// value at all (#1555).
 pub fn choices(key: &str) -> Option<Vec<String>> {
-    let fixed: &[&str] = match key {
-        "problems_scope" => &["whole_project", "open_files"],
-        // An enum: free text such as `enabled` was saved and then ignored.
-        "code_scanning" => &["off", "on", "prompt"],
-        "locale" => {
+    let fixed = match crate::settings_table::values(key) {
+        Values::OneOf(fixed) | Values::OptionalOneOf(fixed) => fixed,
+        Values::Language => {
             let langs = crate::i18n::languages(&crate::paths::config_dir());
             return Some(std::iter::once(String::new()).chain(langs).collect());
         }
-        "problems_project_scope" => &["auto", "on", "off"],
-        // Optional (#2908): unset, the depth the terminal says it draws.
-        "color_depth" => &["", "truecolor", "256", "16"],
-        "build_column_unit" => &["display", "byte", "char"],
-        "diff_ignore_whitespace" => &["off", "leading", "all"],
-        "render_whitespace" => &["selection", "all", "none"],
-        "line_numbers" => &["on", "relative", "interval", "off"],
-        "word_based_suggestions" => &[
-            "matchingDocuments",
-            "currentDocument",
-            "allDocuments",
-            "off",
-        ],
-        "theme" => {
+        Values::Theme => {
             return Some(
                 crate::theme::Theme::all()
                     .iter()
@@ -71,39 +58,25 @@ pub fn choices(key: &str) -> Option<Vec<String>> {
                     .collect(),
             );
         }
-        _ => return None,
+        Values::Any | Values::OptionalText | Values::OptionalNumber => return None,
     };
     Some(fixed.iter().map(|c| c.to_string()).collect())
 }
 
-/// The optional settings (#1555): unset, their value is `null`, which says
-/// nothing of their type, so it is declared here. Text and Number rows of
-/// these take an empty entry as unset.
-const OPTIONAL_TEXT: &[&str] = &[
-    "codeql_cli_path",
-    "default_formatter",
-    "lane_agent",
-    "review_ai_prefix",
-    "screen_reader_command",
-];
-const OPTIONAL_NUMBER: &[&str] = &["terminal_rewind_mb"];
-
+/// The optional settings (#1555): unset, their value is `null`. Text and
+/// Number rows of these take an empty entry as unset.
 fn is_optional(key: &str) -> bool {
-    OPTIONAL_TEXT.contains(&key)
-        || OPTIONAL_NUMBER.contains(&key)
-        || key == "locale"
-        || key == "color_depth"
+    crate::settings_table::values(key).optional()
 }
 
-/// How an unset (`null`) setting is edited: its declared kind, or, for a
-/// setting with no declaration, the JSON file.
+/// How an unset (`null`) setting is edited: its declared kind, since `null`
+/// says nothing of its type, or, for a setting with no declaration, the JSON
+/// file.
 fn unset_kind(key: &str) -> Kind {
-    if OPTIONAL_TEXT.contains(&key) {
-        Kind::Text
-    } else if OPTIONAL_NUMBER.contains(&key) {
-        Kind::Number
-    } else {
-        choices(key).map_or(Kind::Json, Kind::Choice)
+    match crate::settings_table::values(key) {
+        Values::OptionalText => Kind::Text,
+        Values::OptionalNumber => Kind::Number,
+        _ => choices(key).map_or(Kind::Json, Kind::Choice),
     }
 }
 

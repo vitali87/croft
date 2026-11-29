@@ -103,48 +103,6 @@ pub fn layer_of(provenance: &BTreeMap<String, LayerKind>, key: &str) -> LayerKin
     provenance.get(key).copied().unwrap_or(LayerKind::Default)
 }
 
-/// Keys a repo-controlled layer may set: appearance and editor/terminal
-/// behavior toggles. Everything else — extension enablement, MCP consent and
-/// fingerprints, host accents, machine-state flags — is user-config only,
-/// because a cloned repo must not be able to change what croft trusts or
-/// executes. Extending this list is a deliberate review decision.
-pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
-    "theme",
-    "format_on_save",
-    "default_formatter",
-    "language_formatters",
-    "insert_final_newline",
-    "trim_trailing_whitespace",
-    "trim_final_newlines",
-    "format_on_type",
-    "auto_save",
-    "auto_save_on_focus_change",
-    "render_whitespace",
-    "rulers",
-    "word_based_suggestions",
-    "disable_inline_blame",
-    "disable_auto_close_pairs",
-    "disable_paste_reindent",
-    "disable_quick_suggestions",
-    "disable_inline_values",
-    "disable_save_before_debug",
-    "disable_bracket_colors",
-    "disable_indent_guides",
-    "line_numbers",
-    "disable_inlay_hints",
-    "copy_on_select",
-    "disable_log_highlight",
-    "explorer_views",
-    "disable_compact_folders",
-    "files_exclude",
-    "search_exclude",
-    "files_associations",
-    // Per-language overrides (#1440), which hold only the editor settings
-    // in `crate::prefs::LANGUAGE_KEYS`; any other key in a block is dropped.
-    "languages",
-    "files_encoding",
-];
-
 /// The synced layer's file name (#262). Config sync pushes the projection
 /// of the connecting machine's `config.json` here: a file of its own, so
 /// the push can never overwrite consent or fingerprints the remote keeps in
@@ -153,13 +111,14 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
 pub const SYNCED_CONFIG_NAME: &str = "config.synced.json";
 
 /// The keys of a `config.json` document that may travel to another machine
-/// (#262): the [`WORKSPACE_ALLOWED_KEYS`] appearance and editor toggles,
-/// read from the flat top level. `None` when the document has none of
-/// them, so a machine with nothing to share pushes nothing.
+/// (#262): the appearance and editor toggles a workspace may also set
+/// ([`crate::settings_table::Scope::Workspace`]), read from the flat top
+/// level. `None` when the document has none of them, so a machine with
+/// nothing to share pushes nothing.
 pub fn synced_projection(doc: &Map<String, Value>) -> Option<Map<String, Value>> {
     let out: Map<String, Value> = doc
         .iter()
-        .filter(|(k, _)| WORKSPACE_ALLOWED_KEYS.contains(&k.as_str()))
+        .filter(|(k, _)| crate::settings_table::workspace_may_set(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     (!out.is_empty()).then_some(out)
@@ -332,7 +291,7 @@ pub fn load_merged_with(
         }
         let Some(doc) = doc else { continue };
         for (key, value) in doc {
-            if kind.is_allowlisted() && !WORKSPACE_ALLOWED_KEYS.contains(&key.as_str()) {
+            if kind.is_allowlisted() && !crate::settings_table::workspace_may_set(&key) {
                 warnings.push(format!(
                     "{}: \"{key}\" is user-config only and was ignored ({} layers may set: appearance and editor toggles)",
                     path.display(),
@@ -662,33 +621,30 @@ fn load_vscode_subset(path: &Path, warnings: &mut Vec<String>) -> Option<Map<Str
     // `files.autoSave: "onWindowChange"` while the importer mapped it, so the
     // same file meant different things depending on which path read it.
     //
-    // A workspace layer may only set the appearance and editor toggles in
-    // `WORKSPACE_ALLOWED_KEYS`, so the shared result is filtered to those
-    // here rather than warning about keys the user never wrote.
+    // A workspace layer may only set the appearance and editor toggles
+    // (`crate::settings_table::Scope::Workspace`), so the shared result is
+    // filtered to those here rather than warning about keys the user never
+    // wrote.
     let (mapped, _unmapped, _warnings) = crate::import_vscode::map_settings(obj);
     let out: Map<String, Value> = mapped
         .into_iter()
-        .filter(|(k, _)| WORKSPACE_ALLOWED_KEYS.contains(&k.as_str()))
+        .filter(|(k, _)| crate::settings_table::workspace_may_set(k))
         .collect();
     (!out.is_empty()).then_some(out)
 }
 
-/// Every top-level key a settings layer may hold: each setting's name and
-/// `extends` (#1607).
+/// Every top-level key a settings layer may hold: each setting's name (one
+/// row of [`crate::settings_table::SETTINGS`] each) and `extends` (#1607).
 fn known_setting_keys() -> &'static std::collections::BTreeSet<String> {
     static KEYS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
         std::sync::OnceLock::new();
     KEYS.get_or_init(|| {
-        let mut keys: std::collections::BTreeSet<String> =
-            match serde_json::to_value(Prefs::default()) {
-                Ok(Value::Object(map)) => map.into_iter().map(|(k, _)| k).collect(),
-                _ => Default::default(),
-            };
-        keys.insert(String::from("extends"));
-        // Skipped from the serialized default while it is empty, but a
-        // setting all the same (#1440).
-        keys.insert(String::from("languages"));
-        keys
+        crate::settings_table::SETTINGS
+            .iter()
+            .map(|s| s.key)
+            .chain(["extends"])
+            .map(String::from)
+            .collect()
     })
 }
 
