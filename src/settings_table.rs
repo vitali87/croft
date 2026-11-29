@@ -268,4 +268,97 @@ mod tests {
             }
         }
     }
+
+    /// docs/SETTINGS.md, which names the settings by these rows' groups
+    /// (#2062 settings card step 3), as the key ledger keeps the shortcut
+    /// docs honest.
+    fn settings_doc() -> String {
+        std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/SETTINGS.md"),
+        )
+        .unwrap()
+    }
+
+    /// The text of `doc` from `from` to the first `to` after it.
+    fn between<'a>(doc: &'a str, from: &str, to: &str) -> &'a str {
+        let start = doc
+            .find(from)
+            .unwrap_or_else(|| panic!("docs/SETTINGS.md has no {from:?}"));
+        let rest = &doc[start..];
+        &rest[..rest
+            .find(to)
+            .unwrap_or_else(|| panic!("docs/SETTINGS.md has no {to:?} after {from:?}"))]
+    }
+
+    /// The setting-like words in backticks: lower case, digits and `_`.
+    fn backticked_keys(text: &str) -> BTreeSet<String> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|w| {
+                !w.is_empty()
+                    && w.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            })
+            .map(String::from)
+            .collect()
+    }
+
+    /// The keys of the rows that `keep`.
+    fn rows(keep: impl Fn(&Setting) -> bool) -> BTreeSet<String> {
+        SETTINGS
+            .iter()
+            .filter(|s| keep(s))
+            .map(|s| s.key.to_string())
+            .collect()
+    }
+
+    /// The docs' workspace allowlist is exactly the `Workspace` rows, and
+    /// every setting they name as refused is a user-only row.
+    #[test]
+    fn the_docs_list_exactly_the_settings_a_workspace_may_set() {
+        let doc = settings_doc();
+        let section = between(&doc, "## What workspace layers may set", "\n## ");
+        let (allowed, refused) = section
+            .split_once("Everything else")
+            .expect("the section names what a workspace may not set");
+        assert_eq!(
+            backticked_keys(allowed),
+            rows(|s| s.scope == Scope::Workspace),
+            "docs/SETTINGS.md's allowlist and the table's Workspace rows differ"
+        );
+        let refused = backticked_keys(between(refused, "", "is ignored from workspace layers"));
+        assert!(refused.len() > 10, "fixture: {refused:?}");
+        let not_user: Vec<&String> = refused
+            .iter()
+            .filter(|k| setting(k).is_none_or(|s| s.scope != Scope::User))
+            .collect();
+        assert!(
+            not_user.is_empty(),
+            "docs/SETTINGS.md refuses these from a workspace, and no user-only row says so: {not_user:?}"
+        );
+    }
+
+    /// The docs name exactly the settings that apply at the next start, and
+    /// those that apply to the next terminal pane.
+    #[test]
+    fn the_docs_name_when_each_delayed_setting_applies() {
+        let doc = settings_doc();
+        assert_eq!(
+            backticked_keys(between(
+                &doc,
+                "read once, when croft starts",
+                "Settings (UI) says so"
+            )),
+            rows(|s| s.applies == Applies::NextStart),
+        );
+        assert_eq!(
+            backticked_keys(between(
+                &doc,
+                "re-merge on the spot.",
+                "apply to the next terminal pane"
+            )),
+            rows(|s| s.applies == Applies::NewPane),
+        );
+    }
 }

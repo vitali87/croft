@@ -2564,6 +2564,36 @@ mod tests {
         );
     }
 
+    /// docs/SETTINGS.md's `.vscode/settings.json` table names exactly the
+    /// VS Code keys this table maps to a setting a workspace may set, with
+    /// `files.autoSave`, which is mapped on its own (#2062 settings card
+    /// step 3). It had left out `editor.defaultFormatter` and
+    /// `debug.inlineValues`.
+    #[test]
+    fn the_docs_vscode_table_lists_the_keys_a_workspace_maps() {
+        let doc = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/SETTINGS.md"),
+        )
+        .unwrap();
+        let start = doc
+            .find("| VS Code | croft |")
+            .expect("docs/SETTINGS.md has the VS Code table");
+        let documented: std::collections::BTreeSet<&str> = doc[start..]
+            .lines()
+            .skip(2)
+            .take_while(|l| l.starts_with('|'))
+            .filter_map(|l| l.split('`').nth(1))
+            .map(|k| k.split(':').next().unwrap_or(k))
+            .collect();
+        let mut mapped: std::collections::BTreeSet<&str> = SETTINGS
+            .iter()
+            .filter(|m| crate::settings_table::workspace_may_set(m.croft))
+            .map(|m| m.vscode)
+            .collect();
+        mapped.insert("files.autoSave");
+        assert_eq!(documented, mapped);
+    }
+
     /// croft SEEDS `keybindings.json` and `snippets.json` from commented
     /// templates, so the common case is a file whose header this import would
     /// destroy by parsing JSONC and writing strict JSON back.
