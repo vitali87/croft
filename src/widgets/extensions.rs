@@ -696,7 +696,7 @@ impl Widget for &mut ExtensionsPanel {
         self.last_uninstall_left = uninstall_x;
 
         let visible = self.visible_indices();
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let mut prev_group: Option<u8> = None;
         for (vis_idx, &item_idx) in visible.iter().enumerate().skip(self.scroll) {
             let item = &self.items[item_idx];
@@ -1058,7 +1058,8 @@ mod tests {
     /// unfocused list's selection.
     #[test]
     fn the_selected_row_greys_when_another_pane_has_the_keyboard() {
-        use crate::widgets::surface::{ROW_BAR, selected_row_fill, tones};
+        use crate::theme::tones;
+        use crate::widgets::surface::{ROW_BAR, selected_row_fill};
         let mut panel = ExtensionsPanel::new();
         let t = tones(panel.theme).expect("the default theme is Croft Loch");
         panel.set_items(items());
