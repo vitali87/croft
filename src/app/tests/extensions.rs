@@ -74,6 +74,88 @@ prompt = "Query"
     );
 }
 
+/// #2920: a reload follows the consents the settings file lists. One put in
+/// the file applies; one taken out asks again at the next open or command.
+/// A grant whose save failed was never in the file, so a reload leaves it
+/// for the session.
+#[test]
+fn a_reload_follows_the_extension_consents_in_the_settings_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.consented_extensions.insert("unsaved".into());
+    let mut file = app.applied_settings.clone();
+    file.mcp_consented.insert("listed".into());
+    app.apply_merged_settings(&file);
+    assert!(
+        app.consented_extensions.contains("listed"),
+        "a consent put in the file applies: {:?}",
+        app.consented_extensions
+    );
+    file.mcp_consented.remove("listed");
+    app.apply_merged_settings(&file);
+    assert!(
+        !app.consented_extensions.contains("listed"),
+        "a consent taken out of the file is gone: {:?}",
+        app.consented_extensions
+    );
+    assert!(
+        app.consented_extensions.contains("unsaved"),
+        "a session grant the file never held stays"
+    );
+}
+
+/// #2920: a consent allowed in croft and then taken out of `config.json`
+/// asks again once the settings reload, with no restart. The settings watch
+/// may skip croft's own write of the consent, so the reload compares with a
+/// snapshot that has to hold it.
+#[test]
+fn a_consent_taken_out_of_the_settings_file_asks_again_after_the_reload() {
+    use crate::widgets::input_prompt::InputPurpose;
+    const EXT: &str = r#"
+id = "tconsent"
+name = "tconsent"
+api_version = 1
+[[mcp_servers]]
+id = "srv"
+command = "/bin/false"
+[[commands]]
+id = "tconsent.go"
+title = "tconsent: go"
+server = "srv"
+tool = "go"
+arg = "q"
+prompt = "Query"
+"#;
+    let (_scratch, croft) = scratch_config(&[("tconsent", EXT)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    let asked = |app: &App| {
+        matches!(
+            app.input_prompt.as_ref().map(|p| &p.purpose),
+            Some(InputPurpose::McpConsent { .. })
+        )
+    };
+    app.run_extension_command("tconsent.go");
+    assert!(asked(&app), "fixture: a new extension is asked first");
+    app.submit_input_prompt();
+    app.close_input_prompt();
+    assert!(
+        consent_on_disk(&croft).contains("tconsent"),
+        "fixture: allowing saves the consent"
+    );
+    // The user takes the id out of the file; the reload reads it without.
+    let mut file = app.applied_settings.clone();
+    file.mcp_consented.remove("tconsent");
+    app.apply_merged_settings(&file);
+    app.run_extension_command("tconsent.go");
+    assert!(
+        asked(&app),
+        "the command asks for consent again, not for its argument: {:?}",
+        app.input_prompt.as_ref().map(|p| p.title.clone())
+    );
+}
+
 /// Uninstalling an extension forgets its consent, in the session and on
 /// disk: a later re-add is a fresh install of a program the user has not
 /// approved this time, so the first-run gate asks again. The disabled state

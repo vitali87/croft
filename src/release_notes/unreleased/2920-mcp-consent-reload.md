@@ -1,0 +1,1 @@
+fix: Taking an extension out of `mcp_consented` in your settings now applies at once: its next viewer open or command asks for consent again, where croft used to run it without asking until the next start. A consent added to the file, or kept in `config.local.json`, counts too (#2920).

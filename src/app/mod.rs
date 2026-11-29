@@ -4117,10 +4117,10 @@ impl App {
             editor_layout_area: Rect::default(),
             sidebar_splitter_x: None,
             terminal_splitter_y: None,
-            consented_extensions: crate::startup_trace::after(
-                "extension consents read",
-                crate::prefs::Prefs::load_or_default().mcp_consented,
-            ),
+            // From the merged settings read above, as a reload takes them
+            // (#2920): reading `config.json` again here missed
+            // `config.local.json` and cost a second read before the first frame.
+            consented_extensions: loaded_prefs.mcp_consented.clone(),
             config_dir: crate::paths::config_dir(),
             settings_profile: if cfg!(test) {
                 None
