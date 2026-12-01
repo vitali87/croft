@@ -1324,3 +1324,21 @@ fn the_message_card_keeps_the_whole_text_and_closes_on_escape() {
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
     assert!(app.message_card.is_none());
 }
+
+#[test]
+fn keys_that_go_to_the_message_card_are_not_recorded_in_a_macro() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.focus = Pane::Editor;
+    app.start_macro_recording(None);
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE)).unwrap();
+    app.show_error_card("Boom", &"x".repeat(300));
+    for c in ['j', 'j', 'c', 'q'] {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE)).unwrap();
+    }
+    assert!(app.message_card.is_none(), "q closed the card");
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE)).unwrap();
+    let rec = app.macro_recording.as_ref().expect("still recording");
+    let codes: Vec<_> = rec.recorded.key_events().iter().map(|k| k.code).collect();
+    assert_eq!(codes, vec![KeyCode::Char('a'), KeyCode::Char('b')]);
+}

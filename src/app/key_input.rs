@@ -728,8 +728,13 @@ impl App {
         {
             self.dismiss_ssh_offer();
         }
-        let capture =
-            self.macro_recording.is_some() && !self.macro_replaying && self.focus == Pane::Editor;
+        // A message card owns every key while it is up, the one that closes
+        // it included, so none of them belongs in a macro: replayed without
+        // the card they would type into the document.
+        let capture = self.macro_recording.is_some()
+            && !self.macro_replaying
+            && self.focus == Pane::Editor
+            && self.message_card.is_none();
         let palette_before = self.command_palette.is_some();
         // Esc Esc leaves Zen Mode (#1585), counting only Escapes in the
         // editor that closed or cleared nothing: one that dismisses a popup
