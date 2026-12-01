@@ -24,8 +24,8 @@ impl App {
         let area = frame.area();
         let inner_w = confirm_width(area).saturating_sub(4) as usize;
         let rows = wrap(&card.text, inner_w);
-        // Borders and a blank row each side of the text, plus the key line.
-        let chrome: u16 = 5;
+        // Two borders, the blank row before the key line, and that line.
+        let chrome: u16 = 4;
         let room = area.height.saturating_sub(chrome).max(1) as usize;
         let shown = rows.len().min(room);
         card.view.set((shown, rows.len()));
