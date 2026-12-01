@@ -882,6 +882,10 @@ impl App {
         // at startup. Any key dismisses it for this session; D also persists the
         // dismissal so it never shows again. All keys are swallowed so the user
         // can't accidentally type through into the UI below.
+        if self.message_card.is_some() {
+            self.handle_message_card_key(key);
+            return Ok(());
+        }
         if self.pending_terminal_warning {
             match key.code {
                 KeyCode::Char('d') | KeyCode::Char('D') => self.dismiss_terminal_warning(true),

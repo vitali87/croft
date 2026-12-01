@@ -55,12 +55,14 @@ pub(super) enum Popup {
     Approval,
     /// The unsupported-terminal warning at startup.
     TerminalWarning,
+    /// A long message, an error above all, shown whole.
+    MessageCard,
 }
 
 impl Popup {
     /// Every pop-up, in the order the frame paints them. Nothing reads the
     /// order yet.
-    pub(super) const ALL: [Popup; 28] = [
+    pub(super) const ALL: [Popup; 29] = [
         Popup::Prompt,
         Popup::LocalOpenConfirm,
         Popup::DiscardConfirm,
@@ -89,6 +91,7 @@ impl Popup {
         Popup::ConnectDialog,
         Popup::Approval,
         Popup::TerminalWarning,
+        Popup::MessageCard,
     ];
 
     /// Whether this pop-up is open: the state its painter draws from.
@@ -122,6 +125,7 @@ impl Popup {
             Popup::ConnectDialog => app.connect_dialog.is_some(),
             Popup::Approval => app.approval_ui.is_some(),
             Popup::TerminalWarning => app.pending_terminal_warning,
+            Popup::MessageCard => app.message_card.is_some(),
         }
     }
 
@@ -161,7 +165,8 @@ impl Popup {
             | Popup::LossySaveConfirm
             | Popup::SettingsEditor
             | Popup::Approval
-            | Popup::TerminalWarning => false,
+            | Popup::TerminalWarning
+            | Popup::MessageCard => false,
         }
     }
 }

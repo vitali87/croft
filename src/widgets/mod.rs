@@ -1,6 +1,7 @@
 pub mod agent_lane;
 pub mod approval_popup;
 pub mod branch_picker;
+pub mod message_card;
 pub mod captures;
 pub mod codeql;
 pub mod command_palette;

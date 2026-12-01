@@ -1039,8 +1039,9 @@ impl App {
                     self.status = if cancelled {
                         format!("{name}: turn cancelled")
                     } else if let Some(err) = failed {
-                        let err: String = err.chars().take(80).collect();
-                        format!("{name}: turn failed: {err}")
+                        let short: String = err.chars().take(80).collect();
+                        self.show_error_card(&format!("{name}: turn failed"), &err);
+                        format!("{name}: turn failed: {short}")
                     } else if notes > 0 {
                         format!(
                             "{name} finished: {} · F4 to review",

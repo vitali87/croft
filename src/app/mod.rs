@@ -40,6 +40,7 @@ mod frame;
 mod fs_watch;
 mod git_worker;
 mod host_integration;
+mod message_card;
 mod hover;
 mod inline_images;
 mod key_input;
@@ -2348,6 +2349,8 @@ pub struct App {
     /// and the user hasn't silenced the nudge. Drawn as a dismissible modal
     /// recommending iTerm2 (macOS) / Ghostty (macOS/Linux).
     pending_terminal_warning: bool,
+    /// A message shown whole in a centred card (see `message_card.rs`).
+    message_card: Option<crate::widgets::message_card::MessageCard>,
     /// Cached default-branch name (e.g. "main" / "master"), refreshed
     /// when the workspace root changes. Surfaced in the commit dropdown's
     /// "View Changes vs <name>" label so users know which branch the
@@ -4599,6 +4602,7 @@ impl App {
             run_tasks: Vec::new(),
             last_task: None,
             pending_terminal_warning: false,
+            message_card: None,
             default_branch_label: None,
             default_branch_ask: None,
             trust_local_browser: false,

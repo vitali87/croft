@@ -179,6 +179,7 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
             return Some(hook);
         }
         Popup::TerminalWarning => app.pending_terminal_warning = true,
+        Popup::MessageCard => app.show_error_card("Error", "it broke"),
     }
     None
 }
@@ -217,6 +218,7 @@ pub(super) fn close(app: &mut App, p: Popup) {
             app.approvals.clear();
         }
         Popup::TerminalWarning => app.pending_terminal_warning = false,
+        Popup::MessageCard => app.message_card = None,
     }
 }
 
@@ -404,6 +406,7 @@ fn painter(p: Popup) -> &'static str {
         Popup::ConnectDialog => "render_connect_dialog",
         Popup::Approval => "render_approval_popup",
         Popup::TerminalWarning => "render_terminal_warning",
+        Popup::MessageCard => "render_message_card",
     }
 }
 
@@ -1305,4 +1308,19 @@ fn the_scrubber_never_seeks_under_a_popup() {
         "a click on the slider moved the scrubber under these pop-ups: {}",
         sought.join(", ")
     );
+}
+
+#[test]
+fn the_message_card_keeps_the_whole_text_and_closes_on_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    let text = "x".repeat(300);
+    app.show_error_card("Boom", &text);
+    assert_eq!(app.message_card.as_ref().unwrap().text, text);
+    // Typing goes nowhere; scroll keys keep it open; Escape closes it.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE)).unwrap();
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE)).unwrap();
+    assert!(app.message_card.is_some());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+    assert!(app.message_card.is_none());
 }

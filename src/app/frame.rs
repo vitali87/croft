@@ -2441,6 +2441,7 @@ impl App {
         // The startup unsupported-terminal nudge renders last so it sits above
         // every other overlay until the user dismisses it.
         self.render_approval_popup(frame);
+        self.render_message_card(frame);
         self.render_terminal_warning(frame);
         self.drop_covered_update_controls(frame.buffer_mut());
 
@@ -2814,6 +2815,13 @@ impl App {
             (tr(title), item)
         };
         let yes_no = |yes: &str| format!("{}. {}", tr(yes), tr("N or Escape, no"));
+        if let Some(card) = &self.message_card {
+            return Some(said(
+                &card.title,
+                &[card.text.clone()],
+                &[tr("Escape closes. C copies")],
+            ));
+        }
         if self.pending_terminal_warning {
             return Some(said(
                 "Unsupported terminal",
