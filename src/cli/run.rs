@@ -331,6 +331,7 @@ impl Cli {
                 name,
                 task,
                 provider,
+                endpoint,
                 base_url,
                 context,
                 api,
@@ -363,6 +364,28 @@ impl Cli {
                     .and_then(|r| r.provider.clone())
                     .map(canonical_provider);
                 let provider = provider.map(canonical_provider);
+                let (provider, base_url, listed) = match endpoint {
+                    Some(name) => {
+                        let found = crate::pair::providers::find(&name);
+                        let Some(p) = found else {
+                            let known: Vec<_> = crate::pair::providers::load()
+                                .into_iter()
+                                .map(|p| p.name)
+                                .collect();
+                            anyhow::bail!(
+                                "--endpoint {name}: not in {} (known: {})",
+                                crate::pair::providers::path().display(),
+                                if known.is_empty() { String::from("none") } else { known.join(", ") }
+                            );
+                        };
+                        (
+                            provider.or_else(|| Some(String::from("local"))),
+                            base_url.or_else(|| Some(p.base_url.clone())),
+                            Some(p),
+                        )
+                    }
+                    None => (provider, base_url, None),
+                };
                 // An explicit provider SWITCH starts that backend fresh:
                 // inheriting the other backend's endpoint or model would
                 // mis-configure the new seat (a claude record persists
@@ -372,7 +395,11 @@ impl Cli {
                         .map(str::to_owned)
                         .unwrap_or_else(|| String::from("claude"))
                 };
-                let inherit = provider.is_none() || normal(&provider) == normal(&recorded);
+                let same_server = listed.as_ref().is_none_or(|p| {
+                    current.as_ref().and_then(|r| r.base_url.as_deref()) == Some(p.base_url.as_str())
+                });
+                let inherit = (provider.is_none() || normal(&provider) == normal(&recorded))
+                    && same_server;
                 let model = model.or_else(|| {
                     inherit
                         .then(|| current.as_ref().and_then(|r| r.model.clone()))
@@ -383,28 +410,28 @@ impl Cli {
                         .then(|| current.as_ref().and_then(|r| r.base_url.clone()))
                         .flatten()
                 });
-                let context = context.or_else(|| {
+                let context = context.or(listed.as_ref().and_then(|p| p.context)).or_else(|| {
                     inherit
                         .then(|| current.as_ref().and_then(|r| r.context))
                         .flatten()
                 });
                 let tuning = crate::session::PairTuning {
-                    api: api.or_else(|| {
+                    api: api.or(listed.as_ref().and_then(|p| p.tuning.api.clone())).or_else(|| {
                         inherit
                             .then(|| current.as_ref().and_then(|r| r.tuning.api.clone()))
                             .flatten()
                     }),
-                    max_tokens: max_tokens.or_else(|| {
+                    max_tokens: max_tokens.or(listed.as_ref().and_then(|p| p.tuning.max_tokens)).or_else(|| {
                         inherit
                             .then(|| current.as_ref().and_then(|r| r.tuning.max_tokens))
                             .flatten()
                     }),
-                    reasoning: reasoning.or_else(|| {
+                    reasoning: reasoning.or(listed.as_ref().and_then(|p| p.tuning.reasoning.clone())).or_else(|| {
                         inherit
                             .then(|| current.as_ref().and_then(|r| r.tuning.reasoning.clone()))
                             .flatten()
                     }),
-                    timeout: timeout.or_else(|| {
+                    timeout: timeout.or(listed.as_ref().and_then(|p| p.tuning.timeout)).or_else(|| {
                         inherit
                             .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
                             .flatten()

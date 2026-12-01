@@ -266,6 +266,11 @@ pub enum CliCommand {
         /// "ollama" is the older spelling).
         #[arg(long, value_parser = ["claude", "local", "ollama"])]
         provider: Option<String>,
+        /// A server from `providers.toml` in croft's config directory (implies
+        /// --provider local): its address, wire, key variable and limits.
+        /// Flags given alongside still win.
+        #[arg(long, value_name = "NAME")]
+        endpoint: Option<String>,
         /// The local endpoint for --provider ollama (implies it); defaults
         /// to http://localhost:11434.
         #[arg(long)]

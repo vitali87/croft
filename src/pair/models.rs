@@ -165,7 +165,7 @@ pub(crate) fn fetch(base_url: &str) -> Result<Vec<ModelInfo>, String> {
         .http_status_as_error(false)
         .build()
         .new_agent();
-    let token = std::env::var("ANTHROPIC_AUTH_TOKEN").ok();
+    let token = super::providers::token_for(base_url);
     let (_, bearer) = auth_for(base_url, token.as_deref());
     let mut get = agent.get(endpoint_url(base_url, "/v1/models"));
     if let Some(bearer) = &bearer {

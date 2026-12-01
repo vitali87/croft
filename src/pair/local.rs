@@ -328,7 +328,7 @@ pub(crate) fn stream_turn_until(
     }
     let base_url = plan.base_url.as_str();
     let max_tok = plan.max_tokens;
-    let token = std::env::var("ANTHROPIC_AUTH_TOKEN").ok();
+    let token = super::providers::token_for(base_url);
     let (api_key, bearer) = auth_for(base_url, token.as_deref());
     let send = |api: Api| {
         let (path, req) = match api {

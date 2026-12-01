@@ -852,6 +852,7 @@ fn parses_pair_subcommand() {
             name,
             task,
             provider: None,
+            endpoint: None,
             base_url: None,
             context: None,
             api: None,
@@ -878,6 +879,7 @@ fn parses_pair_subcommand() {
             name: None,
             task: None,
             provider: None,
+            endpoint: None,
             base_url: None,
             context: None,
             api: None,
@@ -1085,5 +1087,17 @@ fn parses_remote_command() {
             assert_eq!(path, Some(String::from("/work")));
         }
         _ => panic!("expected Remote"),
+    }
+}
+
+#[test]
+fn endpoint_names_a_server_from_the_list() {
+    let cli = Cli::parse_from(["croft", "pair", "--endpoint", "opencode", "--model", "glm-5.3-flash"]);
+    match cli.command {
+        Some(CliCommand::Pair { endpoint, provider, base_url, .. }) => {
+            assert_eq!(endpoint.as_deref(), Some("opencode"));
+            assert!(provider.is_none() && base_url.is_none());
+        }
+        _ => panic!("expected Pair"),
     }
 }

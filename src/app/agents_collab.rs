@@ -123,8 +123,7 @@ pub(super) struct PairState {
     pub(super) host: Option<crate::pair_host::PairHost>,
     /// The model list a "Navigator: Choose Model" fetch is bringing back (the
     /// request runs off the UI thread; the tick opens the picker).
-    pub(super) models_rx:
-        Option<std::sync::mpsc::Receiver<Result<Vec<crate::pair::models::ModelInfo>, String>>>,
+    pub(super) models_rx: Option<std::sync::mpsc::Receiver<Vec<ServerModels>>>,
     /// Where the workspace's pair activation record lives. A field so tests
     /// point it at a tempdir instead of the real sessions dir.
     pub(super) record_path: PathBuf,
@@ -1035,81 +1034,161 @@ impl App {
         self.editor.comment_focus = None;
     }
 
-    /// Palette: choose the navigator's model from the endpoint's own model
-    /// list. The fetch runs off the UI thread; [`Self::poll_navigator_models`]
-    /// opens the picker when it lands.
+    /// Palette: choose the navigator's model from the model lists of every
+    /// server in `providers.toml` (or, without that file, of the seat's own
+    /// endpoint). The fetches run off the UI thread;
+    /// [`Self::poll_navigator_models`] opens the picker when they land.
     pub(super) fn choose_navigator_model(&mut self) {
         let record = crate::session::read_pair_record(&self.pair.record_path);
-        let base = record
-            .as_ref()
-            .filter(|r| r.provider.as_deref() == Some("local"))
-            .and_then(|r| r.base_url.clone());
-        let Some(base) = base else {
-            self.status = String::from(
-                "Navigator: choosing a model needs a local endpoint seat \
-                 (croft pair --provider local --base-url <url> --model <name>)",
-            );
-            return;
-        };
+        let mut servers: Vec<(String, String)> = crate::pair::providers::load()
+            .into_iter()
+            .map(|p| (p.name, p.base_url))
+            .collect();
+        if servers.is_empty() {
+            let base = record
+                .as_ref()
+                .filter(|r| r.provider.as_deref() == Some("local"))
+                .and_then(|r| r.base_url.clone());
+            let Some(base) = base else {
+                self.status = String::from(
+                    "Navigator: choosing a model needs a local endpoint seat \
+                     (croft pair --provider local --base-url <url> --model <name>) \
+                     or a providers.toml",
+                );
+                return;
+            };
+            servers.push((String::new(), base));
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::pair::models::fetch(&base));
+            let handles: Vec<_> = servers
+                .into_iter()
+                .map(|(name, base)| {
+                    std::thread::spawn(move || {
+                        let models = crate::pair::models::fetch(&base);
+                        ServerModels { name, base, models }
+                    })
+                })
+                .collect();
+            let all: Vec<_> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+            let _ = tx.send(all);
         });
         self.pair.models_rx = Some(rx);
         self.status = String::from("Navigator: fetching the model list...");
     }
 
-    /// The model list fetch finished: open the picker (or say why not).
+    /// The model list fetches finished: open the picker (or say why not).
     pub(super) fn poll_navigator_models(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         let Some(rx) = &self.pair.models_rx else {
             return false;
         };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
+        let servers = match rx.try_recv() {
+            Ok(servers) => servers,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err(String::from("the request failed")),
+            Err(TryRecvError::Disconnected) => Vec::new(),
         };
         self.pair.models_rx = None;
-        match result {
-            Ok(models) => self.open_navigator_model_picker(&models),
-            Err(e) => self.status = format!("Navigator: cannot list models: {e}"),
+        let failed: Vec<String> = servers
+            .iter()
+            .filter_map(|s| s.models.as_ref().err().map(|e| format!("{}: {e}", s.label())))
+            .collect();
+        if servers.iter().all(|s| s.models.is_err()) {
+            self.status = match failed.first() {
+                Some(e) if failed.len() == 1 => format!("Navigator: cannot list models: {e}"),
+                Some(_) => format!("Navigator: cannot list models: {}", failed.join("; ")),
+                None => String::from("Navigator: cannot list models: the request failed"),
+            };
+            if !failed.is_empty() {
+                self.show_error_card("Navigator: cannot list models", &failed.join("\n"));
+            }
+            return true;
+        }
+        self.open_navigator_model_picker(&servers);
+        if !failed.is_empty() {
+            self.status = format!("Navigator: not listed - {}", failed.join("; "));
         }
         true
     }
 
-    /// The picker over `models` (chat models croft can speak to), the seat's
-    /// current one marked and pre-selected.
-    pub(super) fn open_navigator_model_picker(&mut self, models: &[crate::pair::models::ModelInfo]) {
+    /// The picker over every server's usable chat models, the seat's
+    /// current one marked and pre-selected. With a list of servers each row
+    /// starts with its server's name.
+    pub(super) fn open_navigator_model_picker(&mut self, servers: &[ServerModels]) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
-        let current = crate::session::read_pair_record(&self.pair.record_path).and_then(|r| r.model);
-        let usable: Vec<_> = models.iter().filter(|m| m.usable()).collect();
-        let labels = crate::pair::models::aligned_labels(&usable);
-        let rows: Vec<ListRow> = usable
+        let record = crate::session::read_pair_record(&self.pair.record_path);
+        let current_model = record.as_ref().and_then(|r| r.model.clone());
+        let current_base = record.as_ref().and_then(|r| r.base_url.clone());
+        let listed = crate::pair::providers::load();
+        let same_server = |base: &str| {
+            current_base.as_deref().is_some_and(|c| {
+                crate::pair::providers::for_base(&listed, c)
+                    == crate::pair::providers::for_base(&listed, base)
+                    && (c.trim_end_matches('/') == base.trim_end_matches('/')
+                        || crate::pair::providers::for_base(&listed, c).is_some())
+            })
+        };
+        let mut entries: Vec<(&ServerModels, &crate::pair::models::ModelInfo)> = Vec::new();
+        for s in servers {
+            if let Ok(models) = &s.models {
+                entries.extend(models.iter().filter(|m| m.usable()).map(|m| (s, m)));
+            }
+        }
+        let infos: Vec<&crate::pair::models::ModelInfo> = entries.iter().map(|(_, m)| *m).collect();
+        let labels = crate::pair::models::aligned_labels(&infos);
+        let name_w = servers
+            .iter()
+            .map(|s| s.name.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut selected = 0;
+        let rows: Vec<ListRow> = entries
             .iter()
             .zip(labels)
-            .map(|(m, label)| ListRow {
-                id: m.id.clone(),
-                label: format!(
-                    "{}{label}",
-                    if current.as_deref() == Some(m.id.as_str()) { "● " } else { "  " },
-                ),
+            .enumerate()
+            .map(|(i, ((s, m), label))| {
+                let is_current =
+                    current_model.as_deref() == Some(m.id.as_str()) && same_server(&s.base);
+                if is_current {
+                    selected = i;
+                }
+                let server = if name_w > 0 {
+                    format!("{:<name_w$}  ", s.name)
+                } else {
+                    String::new()
+                };
+                ListRow {
+                    id: format!("{}\u{1}{}", s.name, m.id),
+                    label: format!("{}{server}{label}", if is_current { "● " } else { "  " }),
+                }
             })
             .collect();
         let mut picker = ListPicker::new(ListPurpose::NavigatorModel, "Navigator Model", rows);
-        picker.selected = usable
-            .iter()
-            .position(|m| current.as_deref() == Some(m.id.as_str()))
-            .unwrap_or(0);
-        self.open_list_picker(picker, "Navigator: the endpoint lists no usable chat models");
+        picker.selected = selected;
+        self.open_list_picker(picker, "Navigator: the servers list no usable chat models");
     }
 
     /// Record `model` as the navigator's and reseat it on the new one.
-    pub(super) fn set_navigator_model(&mut self, model: &str) {
+    pub(super) fn set_navigator_model(&mut self, row_id: &str) {
+        // A picker row is "<server>\u{1}<model>"; the server is empty
+        // without a providers.toml.
+        let (server, model) = row_id.split_once('\u{1}').unwrap_or(("", row_id));
         let Some(mut record) = crate::session::read_pair_record(&self.pair.record_path) else {
             self.status = String::from("Navigator: no seat is configured");
             return;
         };
+        if !server.is_empty() {
+            let Some(p) = crate::pair::providers::find(server) else {
+                self.status = format!("Navigator: {server} is no longer in providers.toml");
+                return;
+            };
+            // A server switch starts that server fresh: its address, limits
+            // and wire, never the previous one's.
+            record.provider = Some(String::from("local"));
+            record.base_url = Some(p.base_url);
+            record.context = p.context;
+            record.tuning = p.tuning;
+        }
         record.model = Some(model.to_string());
         if let Err(e) = crate::session::write_pair_record(&self.pair.record_path, &record) {
             self.status = format!("Navigator: cannot save the model: {e}");
@@ -3729,5 +3808,19 @@ pub(super) fn participant_row(
     crate::widgets::list_picker::ListRow {
         id: p.id.to_string(),
         label: format!("{}  {}  ({})", p.name, size, role),
+    }
+}
+
+/// One server's model list, as fetched for the picker.
+pub(crate) struct ServerModels {
+    /// The server's name in `providers.toml`; empty for the seat's own endpoint.
+    pub(crate) name: String,
+    pub(crate) base: String,
+    pub(crate) models: Result<Vec<crate::pair::models::ModelInfo>, String>,
+}
+
+impl ServerModels {
+    fn label(&self) -> &str {
+        if self.name.is_empty() { &self.base } else { &self.name }
     }
 }
