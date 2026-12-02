@@ -750,7 +750,18 @@ impl Widget for &mut Editor {
         // final text column may be narrower than the provisional one.
         let content_cols = self.content_cols(text_width as usize);
         let max_scroll_col = content_cols.saturating_sub(text_width as usize);
-        self.scroll_col = self.scroll_col.min(max_scroll_col);
+        // The caret's own scroll may exceed the text's extent by the cell
+        // after the last character, recomputed for the current width so
+        // widening the pane drops stale offset; manual scrolling may not.
+        let limit = if !self.wrap_enabled()
+            && self.caret_scroll_allowed
+            && self.scroll_col > max_scroll_col
+        {
+            max_scroll_col.max(self.caret_scroll_for_width(text_width as usize, 0))
+        } else {
+            max_scroll_col
+        };
+        self.scroll_col = self.scroll_col.min(limit);
         let hbar_metrics = scrollbar::horizontal_metrics(
             Rect {
                 x: text_x,

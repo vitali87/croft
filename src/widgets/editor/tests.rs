@@ -22763,3 +22763,65 @@ fn a_viewer_forgets_the_new_file_it_replaced() {
         assert!(!e.disk_expect_absent, "{view} must forget the new file");
     }
 }
+
+/// A jump to the end of the longest line keeps the caret on screen: its
+/// cell after the last character needs one more column of scroll than the
+/// text's extent offers, which only the wheel and the bar are held to.
+#[test]
+fn the_caret_after_the_last_character_of_the_longest_line_is_on_screen() {
+    let mut e = editor_with(&"a".repeat(100));
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    let buf = guide_buf(&mut e, 30, 6);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let (cx, cy) = e.cursor_screen_pos().expect("the caret is on screen");
+    assert!(
+        cx >= text_x && cx < e.last_inner.x + e.last_inner.width,
+        "{cx}"
+    );
+    assert_eq!(buf[(cx, cy)].symbol(), " ", "past the last 'a'");
+    assert_eq!(buf[(cx - 1, cy)].symbol(), "a", "right after the last 'a'");
+    // The wheel still stops at the text's own end.
+    e.scroll_right_by(500);
+    render_at(&mut e, 30, 6);
+    let text_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - text_w,
+        "the wheel cannot go past the text"
+    );
+}
+
+#[test]
+fn widening_the_pane_recomputes_the_caret_scroll_allowance() {
+    let mut e = editor_with(&"a".repeat(100));
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    render_at(&mut e, 30, 6);
+    let narrow_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - narrow_w + 1,
+        "narrow pane keeps one extra column for the end-of-line caret"
+    );
+
+    // Widen past the line length: the whole line and caret fit, so scroll_col
+    // must clamp back to 0 instead of keeping the stale narrow offset.
+    render_at(&mut e, 140, 6);
+    assert_eq!(
+        e.scroll_col, 0,
+        "widening the pane must drop the stale caret scroll offset"
+    );
+
+    // Negative check: widening partially recomputes the allowance for the new width.
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    render_at(&mut e, 30, 6);
+    render_at(&mut e, 70, 6);
+    let mid_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - mid_w + 1,
+        "partial widen recomputes the end-of-line caret allowance for the new width"
+    );
+}

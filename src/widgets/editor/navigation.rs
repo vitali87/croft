@@ -201,10 +201,12 @@ impl Editor {
 
     pub fn scroll_left_by(&mut self, n: usize) {
         self.scroll_col = self.scroll_col.saturating_sub(n);
+        self.caret_scroll_allowed = false;
     }
 
     pub fn scroll_right_by(&mut self, n: usize) {
         self.scroll_col = self.scroll_col.saturating_add(n);
+        self.caret_scroll_allowed = false;
     }
 
     /// Recompute the visible text width from `last_inner` / `last_gutter_width`
@@ -216,6 +218,43 @@ impl Editor {
         self.last_inner
             .width
             .saturating_sub(self.last_gutter_width + 2 + scrollbar_w) as usize
+    }
+
+    /// Minimum `scroll_col` at or above `start` that keeps the caret's cell
+    /// inside a viewport `width` cells wide (accounting for tabs, wide glyphs
+    /// and inlay hints). Caller must have synced tab cells first.
+    pub(super) fn caret_scroll_for_width(&self, width: usize, start: usize) -> usize {
+        if width == 0 {
+            return start;
+        }
+        // Hint cells between the scroll origin and the caret consume
+        // viewport width too. Scrolling right drops leading hints out of
+        // the row, so re-measure until the caret fits (the loop is
+        // bounded: `col` only grows, capped at `cursor_col`).
+        let mut col = start;
+        loop {
+            let extra = self.inlay_cells_before_cursor(self.cursor_row, col);
+            let row = RowCells::of_line(
+                self.lines.get(self.cursor_row).map_or("", String::as_str),
+                col,
+            );
+            let cells = row.text_before(self.cursor_col) + extra;
+            if cells < width {
+                break;
+            }
+            // Scroll right by the cells the caret overflows by (a tab or
+            // wide character is several), measured in columns.
+            let overflow = cells + 1 - width;
+            let mut target = col;
+            while target < self.cursor_col && row.text_before(target) < overflow {
+                target += 1;
+            }
+            if target <= col {
+                break;
+            }
+            col = target.min(self.cursor_col);
+        }
+        col
     }
 
     /// Pull `scroll_col` so the cursor sits inside the current viewport.
@@ -234,34 +273,10 @@ impl Editor {
         if self.cursor_col < self.scroll_col {
             self.scroll_col = self.cursor_col;
         } else {
-            // Hint cells between the scroll origin and the caret consume
-            // viewport width too. Scrolling right drops leading hints out of
-            // the row, so re-measure until the caret fits (the loop is
-            // bounded: `scroll_col` only grows, capped at `cursor_col`).
             self.sync_tab_cells();
-            loop {
-                let extra = self.inlay_cells_before_cursor(self.cursor_row, self.scroll_col);
-                let row = RowCells::of_line(
-                    self.lines.get(self.cursor_row).map_or("", String::as_str),
-                    self.scroll_col,
-                );
-                let cells = row.text_before(self.cursor_col) + extra;
-                if cells < width {
-                    break;
-                }
-                // Scroll right by the cells the caret overflows by (a tab or
-                // wide character is several), measured in columns.
-                let overflow = cells + 1 - width;
-                let mut target = self.scroll_col;
-                while target < self.cursor_col && row.text_before(target) < overflow {
-                    target += 1;
-                }
-                if target <= self.scroll_col {
-                    break;
-                }
-                self.scroll_col = target.min(self.cursor_col);
-            }
+            self.scroll_col = self.caret_scroll_for_width(width, self.scroll_col);
         }
+        self.caret_scroll_allowed = true;
     }
 
     /// One screen worth of rows, derived from the editor's last rendered
@@ -463,6 +478,7 @@ impl Editor {
             return false;
         };
         self.scroll_col = scrollbar::scroll_for_x(metrics, x);
+        self.caret_scroll_allowed = false;
         true
     }
 
@@ -498,6 +514,35 @@ impl Editor {
     /// a symbol tab's symbol (#369), else the whole buffer.
     pub fn minimap_span(&self) -> (usize, usize) {
         self.symbol_clip().unwrap_or((0, self.lines.len()))
+    }
+
+    /// Put the caret on the 1-based status-bar column `col` of its line: the
+    /// column `Ln X, Col Y` reports, where a tab counts its cells and every
+    /// other character one. A column inside a tab lands after it, one past
+    /// the end of the line lands at the end, and 0 counts as 1. Scrolls
+    /// sideways to show the caret on a long line.
+    pub fn goto_visual_col(&mut self, col: usize) {
+        self.sync_tab_cells();
+        let Some(line) = self.lines.get(self.cursor_row) else {
+            return;
+        };
+        let want = col.max(1);
+        let mut visual = 1;
+        let mut at = 0;
+        for c in line.chars() {
+            if visual >= want {
+                break;
+            }
+            visual += if c == '\t' {
+                super::render::tab_cells_at(visual - 1)
+            } else {
+                1
+            };
+            at += 1;
+        }
+        self.cursor_col = floor_grapheme_col(&self.lines[self.cursor_row], at);
+        self.ensure_cursor_col_visible();
+        self.last_edit_kind = None;
     }
 
     /// Move the cursor to `line` and center the viewport on it (minimap click /
