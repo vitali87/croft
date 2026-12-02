@@ -27,7 +27,7 @@ croft devcontainer --config native       # the `.devcontainer/native` config, fr
 `croft devcontainer` builds or pulls the image in `devcontainer.json`, starts the container with the folder mounted, runs `postCreateCommand` once, installs croft into it the same way, and runs it there.
 
 - A single `.devcontainer/devcontainer.json` or `.devcontainer.json` is used as before. Several configs live in `.devcontainer/<name>/devcontainer.json` (for example `native` and `cross`); pass `--config <name>`. With no name, the names are listed and nothing is started. Each name keeps its own container.
-- Supported keys: `image`, `build`, `mounts`, `forwardPorts`, `postCreateCommand`, `workspaceFolder`, `containerEnv`, `remoteUser` and `runArgs`.
+- Supported keys: `image`, `build`, `mounts`, `forwardPorts`, `postCreateCommand`, `workspaceFolder`, `containerEnv`, `containerUser`, `remoteUser` and `runArgs`.
 - The next run reuses the container.
 - If `devcontainer.json` has changed since (comments and formatting don't count), it keeps the container and says so, since replacing it discards everything made inside it.
 - `--rebuild` replaces it, and refuses while croft is still running in it from another terminal.
