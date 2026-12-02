@@ -2667,6 +2667,57 @@ fn line_commands_on_a_non_text_view_say_so_and_leave_the_tab_clean() {
 }
 
 #[test]
+fn align_commands_on_a_non_text_view_say_so_and_leave_the_tab_clean() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let bin = tmp.path().join("a.bin");
+    std::fs::write(&bin, [0u8, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    app.editor.hex = Some(crate::hex::HexView::open(&bin).unwrap());
+    assert!(app.editor.has_non_text_view(), "precondition");
+    for cmd in [
+        Command::AlignCursors,
+        Command::AlignCursorsPadFront,
+        Command::AlignCursorsUsingTabs,
+        Command::AlignCursorsUsingAuto,
+        Command::AlignLineLastCursors,
+    ] {
+        app.run_command(cmd);
+        assert_eq!(app.status, format!("{} needs a text file", cmd.title()));
+        assert!(!app.editor.dirty, "{cmd:?} left the preview dirty");
+    }
+}
+
+/// Palette-invoked Cursor Align commands must refuse a Markdown preview just as
+/// the keyboard chords do, leaving the hidden Markdown source untouched.
+#[test]
+fn align_commands_on_a_markdown_preview_say_so_and_leave_source_unchanged() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let md = tmp.path().join("note.md");
+    std::fs::write(&md, "a = 1\nlong = 2\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&md).unwrap();
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 2);
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(1, 5)];
+    app.toggle_markdown_preview();
+    assert!(app.editor.markdown_preview.is_some(), "precondition");
+    let before = app.editor.lines.clone();
+    for cmd in [
+        Command::AlignCursors,
+        Command::AlignCursorsPadFront,
+        Command::AlignCursorsUsingTabs,
+        Command::AlignCursorsUsingAuto,
+        Command::AlignLineLastCursors,
+    ] {
+        app.run_command(cmd);
+        assert_eq!(app.status, format!("{} needs a text file", cmd.title()));
+        assert_eq!(app.editor.lines, before, "{cmd:?} mutated hidden Markdown");
+        assert!(!app.editor.dirty, "{cmd:?} dirtied the Markdown preview");
+    }
+}
+
+#[test]
 fn rename_symbol_defers_the_prompt_until_a_verdict_arrives() {
     // #254 item 6: F2 no longer opens the prompt straight away — it fires
     // prepareRename and parks, so the prompt can pre-fill the server's own

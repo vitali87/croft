@@ -577,6 +577,35 @@ commands! {
         title: "Toggle Multi-Cursor Persistence",
         hint: "Cmd+K Shift+K",
     }
+    /// Cursor Align (#2339): line several carets' selections up into one
+    /// column, ported from the VS Code extension of the same name.
+    AlignCursors {
+        id: "align_cursors",
+        title: "Align Cursors",
+        hint: "Alt+A",
+    }
+    AlignCursorsPadFront {
+        id: "align_cursors_pad_front",
+        title: "Align Cursors (Pad Front)",
+        hint: "Alt+F",
+    }
+    AlignCursorsUsingTabs {
+        id: "align_cursors_using_tabs",
+        title: "Align Cursors Using Tabs",
+        hint: "Ctrl+Alt+A",
+    }
+    AlignCursorsUsingAuto {
+        id: "align_cursors_using_auto",
+        title: "Align Cursors Using Indentation Settings",
+        hint: "Ctrl+Alt+U",
+    }
+    AlignLineLastCursors {
+        id: "align_line_last_cursors",
+        title: "Align Line Last Cursors",
+        // Not Ctrl+Alt+Shift+A: that is Cmd+Opt+Shift+A's Linux spelling,
+        // which upstream's Sort Lines Ascending already takes.
+        hint: "Ctrl+Alt+L",
+    }
     ColumnSelectUp {
         id: "column_select_up",
         title: "Column Select Up",
