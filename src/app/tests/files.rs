@@ -469,7 +469,7 @@ fn macos_watch_walk_stops_when_the_dir_budget_is_spent() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_watch_targets_never_root_a_stream_above_a_noise_dir() {
-    use crate::widgets::file_finder::is_noise_dir;
+    use crate::file_index::is_noise_dir;
     // A parent-of-repos layout (~/Documents-shaped): root has no top-level
     // noise, but each repo nested under it carries target/, node_modules/, .git.
     let tmp = tempfile::tempdir().unwrap();
@@ -885,7 +885,7 @@ fn watched_file_events_cover_a_moved_directory_and_an_atomic_save() {
     for f in ["old/a.rs", "old/sub/b.rs", "old2.rs", "lib.rs"] {
         std::fs::write(root.join(f), "x").unwrap();
     }
-    let index = crate::widgets::file_finder::build_file_index(root);
+    let index = crate::file_index::build_file_index(root);
     let mut app = App::new(root.to_path_buf()).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     app.fs_watch.set_test_events(rx);
@@ -2653,7 +2653,7 @@ fn cmd_k_y_yields_the_active_file_and_commentary_reaches_output() {
 
     let mut cmd = std::process::Command::new("python3");
     cmd.arg(&script).arg(&log).arg("notes");
-    app.pair_host =
+    app.pair.host =
         Some(crate::pair_host::PairHost::spawn_cmd(&socket, "navigator", None, cmd).unwrap());
     assert!(app.handle_cmd_k_chord(key(KeyCode::Char('y'), KeyModifiers::NONE)));
     assert!(
@@ -4173,7 +4173,8 @@ fn a_file_that_did_not_exist_yet_says_so() {
     app.scrub_history();
     app.handle_scrubber_key(KeyCode::Left);
     let view = app
-        .scrub_view
+        .scrub
+        .view
         .as_ref()
         .expect("a view even for a missing file");
     assert!(view.lines[0].contains("did not exist"), "{:?}", view.lines);
@@ -4268,7 +4269,7 @@ fn a_read_that_began_before_a_write_settled_does_not_undo_it() {
         let tmp = tempfile::tempdir().unwrap();
         let (gh, _log) = viewed_sync_gh(tmp.path(), "  *FileAsViewed*) echo '{}' ;;");
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.review_gh = gh.display().to_string();
+        app.review.gh = gh.display().to_string();
         let pr = || {
             crate::pr_review::parse_pr(
                 r#"{"number": 42, "url": "https://github.com/x/y/pull/42", "files": [{"path": "a.rs"}]}"#,
@@ -4280,14 +4281,14 @@ fn a_read_that_began_before_a_write_settled_does_not_undo_it() {
         // Tick a.rs: its mutation is queued, then sent.
         app.handle_pr_review_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
         app.poll_pr_viewed();
-        assert!(app.pr_viewed_write.is_some(), "in flight");
+        assert!(app.review.pr_viewed_write.is_some(), "in flight");
         // A refresh replaces the view and starts a read while it is.
         app.open_pr_review(pr(), String::from("x/y#42"));
         let (tx, rx) = std::sync::mpsc::channel();
-        app.pr_viewed_fetch = Some((String::from("x/y#42"), app.pr_viewed_seq, rx));
+        app.review.pr_viewed_fetch = Some((String::from("x/y#42"), app.review.pr_viewed_seq, rx));
         // The write lands and settles before the read answers ...
         settle_viewed_writes(&mut app);
-        assert!(app.pr_viewed_queue.is_empty() && app.pr_viewed_write.is_none());
+        assert!(app.review.pr_viewed_queue.is_empty() && app.review.pr_viewed_write.is_none());
         // ... with what GitHub said before it: unviewed.
         let mut states = std::collections::BTreeMap::new();
         states.insert(
@@ -4306,7 +4307,7 @@ fn a_read_that_began_before_a_write_settled_does_not_undo_it() {
         );
         // A read that begins after the write settled is trusted again.
         let (tx, rx) = std::sync::mpsc::channel();
-        app.pr_viewed_fetch = Some((String::from("x/y#42"), app.pr_viewed_seq, rx));
+        app.review.pr_viewed_fetch = Some((String::from("x/y#42"), app.review.pr_viewed_seq, rx));
         let mut states = std::collections::BTreeMap::new();
         states.insert(
             String::from("a.rs"),

@@ -321,11 +321,11 @@ fn outline_scrollbar_drag_is_not_hijacked_by_the_sidebar_splitter() {
         bar.y + bar.height - 1,
     ));
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "pressing the outline scrollbar must not start a sidebar splitter drag"
     );
     assert!(
-        app.outline_scrollbar_drag,
+        app.gesture == Some(Gesture::Scrollbar(Bar::Outline)),
         "pressing the outline scrollbar must arm the outline scrollbar drag"
     );
 }
@@ -1583,7 +1583,7 @@ fn stale_document_symbol_reply_must_not_replace_the_fresher_outline() {
     app.open_file_at_launch(&file);
     // The LSP manager tracks this file at edit seq 7; the newest outline
     // request was issued for that seq.
-    app.lsp_last_seen.insert(file.clone(), 7);
+    app.lsp.last_seen.insert(file.clone(), 7);
     app.sync_outline();
     assert!(
         app.outline
@@ -1792,6 +1792,60 @@ fn a_files_bookmarks_outlive_its_last_tab() {
     app.editor.open_in_new_tab(&a).unwrap();
     assert!(app.settle_bookmarks(), "the new tab takes the mark back");
     assert_eq!(app.editor.bookmarked_lines(), vec![2]);
+}
+
+/// A diff opened over a file's own tab replaces that tab; the file's marks
+/// are kept as if the tab had been closed.
+#[test]
+fn a_diff_replacing_a_files_tab_keeps_its_bookmarks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&a).unwrap();
+    app.editor.cursor_row = 1;
+    app.toggle_bookmark();
+    app.editor
+        .open_head_diff_with_text(PathBuf::from("a.txt@HEAD"), "one\nthree\n", &a, true)
+        .unwrap();
+    app.settle_bookmarks();
+    let saved = app.capture_session_state().bookmarks;
+    assert_eq!(
+        saved.get(&a).map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![2]),
+        "the session keeps a.txt's mark"
+    );
+}
+
+/// A diff that replaced the only tab of a split group, then moved to the
+/// other group, empties the group the layout prunes: the marks the
+/// replaced tab left must be kept before the group goes.
+#[test]
+fn moving_a_diff_out_of_its_group_keeps_the_marks_its_tab_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    std::fs::write(&b, "x\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&b).unwrap();
+    app.split_editor_dir(crate::app::editor_layout::SplitDir::Horizontal, true);
+    // The new, active group holds a.txt alone.
+    app.editor.open_in_new_tab(&a).unwrap();
+    assert!(app.editor.close_tab(0));
+    app.editor.cursor_row = 1;
+    app.toggle_bookmark();
+    app.editor
+        .open_head_diff_with_text(PathBuf::from("a.txt@HEAD"), "one\nthree\n", &a, true)
+        .unwrap();
+    app.move_active_editor_to_group(Some(0), crate::app::editor_layout::Dir::Left);
+    app.settle_bookmarks();
+    let saved = app.capture_session_state().bookmarks;
+    assert_eq!(
+        saved.get(&a).map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![2]),
+        "the session keeps a.txt's mark"
+    );
 }
 
 /// A tab closed on unsaved edits leaves its marks on their lines as saved,
@@ -2293,9 +2347,9 @@ fn a_symbol_tab_minimap_draws_and_maps_only_its_symbol() {
     assert_eq!(app.editor.minimap_span(), (3, 6));
     // `  fn b`: column 0 is indentation.
     assert!(!lit(&app.editor.minimap_rgba(4, 3, 3, bg, fg)));
-    app.minimap_img_rect = Rect::new(0, 0, 2, 3);
+    app.minimap.img_rect = Rect::new(0, 0, 2, 3);
     app.cell_pixel = Some((1, 1));
-    app.minimap_content_h = 3;
+    app.minimap.content_h = 3;
     app.minimap_scroll_to_row(0);
     assert_eq!(
         app.editor.cursor_row, 3,
@@ -2379,10 +2433,10 @@ fn switching_between_same_length_symbol_tabs_repaints_the_minimap() {
     let strip = Rect::new(100, 1, 6, 20);
     app.editor.select(a);
     app.update_minimap_overlay(strip);
-    assert_eq!(app.minimap_base.as_ref().map(|m| m.sig.5), Some((0, 3)));
+    assert_eq!(app.minimap.base.as_ref().map(|m| m.sig.5), Some((0, 3)));
     app.editor.select(b);
     app.update_minimap_overlay(strip);
-    assert_eq!(app.minimap_base.as_ref().map(|m| m.sig.5), Some((3, 6)));
+    assert_eq!(app.minimap.base.as_ref().map(|m| m.sig.5), Some((3, 6)));
     app.editor.selection = Some(crate::widgets::editor::EditorSelection {
         anchor: (3, 0),
         head: (4, 2),
@@ -3205,11 +3259,12 @@ fn settle_scrub_outline(app: &mut App) {
         app.drain_scrub_views();
         app.sync_outline();
         let commit = app
+            .scrub
             .scrubber
             .as_ref()
             .and_then(|s| s.commit())
             .map(|c| c.hash.clone());
-        if commit.is_some() && app.outline_scrub_key.as_ref().map(|(_, c)| c.clone()) == commit {
+        if commit.is_some() && app.scrub.outline_key.as_ref().map(|(_, c)| c.clone()) == commit {
             return;
         }
         assert!(
@@ -3266,7 +3321,7 @@ fn the_outline_and_breadcrumbs_follow_the_scrubbed_commit() {
     // and the breadcrumbs name it from there.
     let target = app.outline.jump_target(0).unwrap().1;
     assert!(app.jump_in_scrub_view(target));
-    assert_eq!(app.scrub_view.as_ref().unwrap().cursor_row, 0);
+    assert_eq!(app.scrub.view.as_ref().unwrap().cursor_row, 0);
     app.editor.cursor_row = 7; // the live caret, inside `gamma`
     let crumbs: Vec<String> = app
         .build_breadcrumbs()
@@ -3413,6 +3468,7 @@ fn an_empty_jump_reply_says_nothing_was_found_and_clears_the_request() {
     app.request_definition_at_cursor();
     let id = app.definition_request_id.expect("F12 sent a request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_definition_for_test(DefinitionResult {
@@ -3427,6 +3483,7 @@ fn an_empty_jump_reply_says_nothing_was_found_and_clears_the_request() {
     app.request_declaration_at_cursor();
     let id = app.declaration_request_id.expect("a declaration request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_declaration_for_test(DeclarationResult {
@@ -3443,6 +3500,7 @@ fn an_empty_jump_reply_says_nothing_was_found_and_clears_the_request() {
         .type_definition_request_id
         .expect("a type definition request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_type_definition_for_test(TypeDefinitionResult {
@@ -3466,6 +3524,7 @@ fn a_stale_jump_reply_changes_nothing_and_a_found_target_still_jumps() {
     app.request_definition_at_cursor();
     let id = app.definition_request_id.expect("F12 sent a request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_definition_for_test(DefinitionResult {
@@ -3477,6 +3536,7 @@ fn a_stale_jump_reply_changes_nothing_and_a_found_target_still_jumps() {
     assert_eq!(app.definition_request_id, Some(id), "still waiting");
 
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_definition_for_test(DefinitionResult {
@@ -3614,6 +3674,7 @@ fn a_peek_definition_reply_opens_the_peek_popup_instead_of_jumping() {
         .expect("Alt+F12 sent a peek request");
     assert_eq!(app.definition_request_id, None, "and no jump request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_definition_for_test(DefinitionResult {
@@ -3634,6 +3695,7 @@ fn a_peek_definition_reply_opens_the_peek_popup_instead_of_jumping() {
     app.request_definition_at_cursor();
     let jump = app.definition_request_id.expect("F12 sent a request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_definition_for_test(DefinitionResult {
@@ -3674,6 +3736,7 @@ fn a_resting_caret_asks_for_its_highlights_once() {
         "no second request while the reply is out"
     );
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_document_highlights_for_test(DocumentHighlightsResult {

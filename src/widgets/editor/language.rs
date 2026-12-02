@@ -205,15 +205,16 @@ impl Editor {
     /// are scoped `javascriptreact`, and never applied while a `.jsx` file
     /// was called `javascript`.
     pub fn scope_id(&self) -> &'static str {
-        let ext = self
-            .path
-            .as_deref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
-        match (self.lang, ext.as_deref()) {
-            (Some(LangKind::JavaScript), Some("jsx")) => "javascriptreact",
-            (Some(LangKind::Json), Some("jsonc")) => "jsonc",
+        let ext_is = |want: &str| {
+            self.path
+                .as_deref()
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(want))
+        };
+        match self.lang {
+            Some(LangKind::JavaScript) if ext_is("jsx") => "javascriptreact",
+            Some(LangKind::Json) if ext_is("jsonc") => "jsonc",
             _ => language_scope_id(self.lang),
         }
     }

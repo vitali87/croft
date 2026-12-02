@@ -81,12 +81,12 @@ impl App {
     /// set as they are now (#1842): one added, removed or toggled serves its
     /// files, or stops serving them, without a relaunch.
     pub(super) fn reload_lsp_extensions(&mut self) {
-        if self.lsp.is_none() {
+        if self.lsp.manager.is_none() {
             return;
         }
         let sources = crate::lsp::manifest::read_extension_sources(&self.extensions_dir());
         let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
-        let gone = match self.lsp.as_mut() {
+        let gone = match self.lsp.manager.as_mut() {
             Some(lsp) => lsp.reload_extensions(&sources, &self.disabled_extensions),
             None => return,
         };
@@ -96,11 +96,12 @@ impl App {
         // The worker withdraws what a server it stops reported only on the
         // documents it held open; what it reported on files never opened
         // would stay in PROBLEMS with nothing left to clear it.
-        for by_source in self.lsp_diagnostics.values_mut() {
+        for by_source in self.lsp.diagnostics.values_mut() {
             by_source
                 .retain(|key, _| !gone.contains(&crate::lsp::manager::diagnostics_source(key)));
         }
-        self.lsp_diagnostics
+        self.lsp
+            .diagnostics
             .retain(|_, by_source| !by_source.is_empty());
         self.rebuild_problems();
     }
@@ -292,8 +293,18 @@ impl App {
     /// than swallowed, since the user would otherwise be asked again next
     /// launch with no idea why.
     pub(super) fn persist_extension_consent(&mut self, ext_id: &str) {
-        if let Err(e) = crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id) {
-            self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
+        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id) {
+            // Noted as the file's value, so taking it out of the file again
+            // revokes it on the reload (#2920): the settings watch may skip
+            // croft's own write, and the reload compares with this snapshot.
+            Ok(()) => {
+                self.applied_settings
+                    .mcp_consented
+                    .insert(ext_id.to_string());
+            }
+            Err(e) => {
+                self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
+            }
         }
     }
 
@@ -301,7 +312,9 @@ impl App {
     /// returning whether prefs took it.
     pub(super) fn forget_extension_consent(&mut self, id: &str) -> anyhow::Result<()> {
         self.consented_extensions.remove(id);
-        crate::prefs::forget_mcp_consent_in(&self.config_dir, id)
+        crate::prefs::forget_mcp_consent_in(&self.config_dir, id)?;
+        self.applied_settings.mcp_consented.remove(id);
+        Ok(())
     }
 
     /// The user's added extensions, under the app's config dir.
@@ -355,7 +368,7 @@ impl App {
             .map(|(name, lines, bytes)| ChannelMem { name, lines, bytes })
             .collect();
         let mut servers: std::collections::BTreeMap<&str, ServerMem> = Default::default();
-        for by_server in self.lsp_diagnostics.values() {
+        for by_server in self.lsp.diagnostics.values() {
             // A server's pushed and pulled entries are one file (#1102).
             let mut counted = std::collections::HashSet::new();
             for (key, diags) in by_server {
@@ -504,6 +517,7 @@ impl App {
             );
         }
         palette.set_hidden(hidden);
+        palette.set_pinned(crate::user_menu::UserMenu::load().pinned());
         // The chords as keybindings.json leaves them (#1482): a user's own
         // chord, and no built-in chord a user binding gave to another command.
         palette.hint_overrides = crate::widgets::command_palette::ALL_COMMANDS
@@ -930,6 +944,7 @@ impl App {
     /// their dedicated chords use, so the palette can never drift from the
     /// keyboard surface.
     pub(crate) fn run_command(&mut self, cmd: crate::widgets::command_palette::Command) {
+        let _turn = crate::proc::UiTurn::enter();
         use crate::widgets::command_palette::Command as Cmd;
         use crate::widgets::editor::CaseTransform;
         // The tab a tab command acts on (#1427): the clicked tab when a
@@ -1031,7 +1046,7 @@ impl App {
             | Cmd::AlignCursorsUsingTabs
             | Cmd::AlignLineLastCursors
             | Cmd::AlignCursorsUsingAuto
-                if self.editor.has_non_text_view() =>
+                if !self.editor_is_text() =>
             {
                 self.status = format!("{} needs a text file", cmd.title());
             }
@@ -1443,7 +1458,8 @@ impl App {
             Cmd::NextBookmark => self.goto_bookmark(true),
             Cmd::PreviousBookmark => self.goto_bookmark(false),
             Cmd::ClearBookmarks => self.clear_bookmarks(),
-            Cmd::ViewBookmarks => self.open_bookmark_picker(),
+            Cmd::ViewBookmarks => self.open_bookmark_picker(false),
+            Cmd::ViewAllBookmarks => self.open_bookmark_picker(true),
             Cmd::SaveFile => self.save(),
             Cmd::SaveAs => self.open_save_as_prompt(),
             Cmd::SaveWithSudo => self.save_with_sudo(),
@@ -1500,6 +1516,19 @@ impl App {
             Cmd::MoveEditorToNextGroup => self.move_active_editor_to_adjacent_group(true),
             Cmd::MoveEditorToPreviousGroup => self.move_active_editor_to_adjacent_group(false),
             Cmd::SplitEditor => self.split_editor(),
+            Cmd::SplitEditorUp => self.split_editor_dir(editor_layout::SplitDir::Vertical, false),
+            Cmd::SplitEditorDown => self.split_editor_dir(editor_layout::SplitDir::Vertical, true),
+            Cmd::SplitEditorLeft => {
+                self.split_editor_dir(editor_layout::SplitDir::Horizontal, false)
+            }
+            Cmd::SplitEditorInGroup => self.split_in_group(),
+            Cmd::MoveEditorToAboveGroup => self.move_active_editor(editor_layout::Dir::Up),
+            Cmd::MoveEditorToBelowGroup => self.move_active_editor(editor_layout::Dir::Down),
+            Cmd::MoveEditorToLeftGroup => self.move_active_editor(editor_layout::Dir::Left),
+            Cmd::MoveEditorToRightGroup => self.move_active_editor(editor_layout::Dir::Right),
+            Cmd::MoveEditorToNewWindow => self.move_into_new_window(tab_target),
+            Cmd::CopyEditorToNewWindow => self.copy_into_new_window(tab_target),
+            Cmd::RevealActiveFileInExplorer => self.reveal_active_file_in_explorer(),
             // The chords' own moves (#843): Cmd+Opt+Left / Right have no
             // `Ctrl` form off macOS.
             Cmd::FocusLeftEditorGroup => self.focus_editor_group(true),
@@ -2035,6 +2064,7 @@ impl App {
             Cmd::SetQuickInputPosition => self.open_quick_input_position_picker(),
             Cmd::CustomizeLayout => self.open_customize_layout_menu(),
             Cmd::ToggleMinimap => self.toggle_minimap(),
+            Cmd::ToggleMinimapSide => self.toggle_minimap_side(),
             Cmd::ProblemsToggleProjectAuto => {
                 // auto -> on -> off -> auto. Cycling rather than a boolean
                 // because `auto` is a distinct answer from both, not a
@@ -2060,9 +2090,12 @@ impl App {
                     _ => " (runs on its own unless the workspace is very large)",
                 };
                 self.status = format!("Whole-project check: {next}{effect}");
-                if !cfg!(test) {
-                    self.report_unsaved_setting(crate::prefs::save_problems_project_scope(next));
-                }
+                let saved = if cfg!(test) {
+                    Ok(())
+                } else {
+                    crate::prefs::save_problems_project_scope(next)
+                };
+                self.note_saved_setting(saved, |s| s.problems_project_scope = String::from(next));
             }
             Cmd::ProblemsCheckProject => {
                 // An explicit ask always runs: the cap governs UNASKED runs
@@ -2099,10 +2132,13 @@ impl App {
                         // set where the hint is RECEIVED, which is the only
                         // point that knows one was warranted.
                         let hinted = self.project_check_hinted;
-                        let job = crate::jobs::Job::spawn(
+                        // Stoppable: one let go of (a workspace switch, #2903)
+                        // kills its checker instead of compiling the old
+                        // project to the end beside the new one's.
+                        let job = crate::jobs::Job::spawn_stoppable(
                             "check-project",
                             crate::jobs::Start::Now,
-                            move || {
+                            move |unwanted| {
                                 // The cap's one-time hint (#256 criterion 5).
                                 // Computed HERE, on the thread already spawned
                                 // for the compile, because it is a whole-
@@ -2120,18 +2156,29 @@ impl App {
                                 {
                                     let _ = hint_tx.send(());
                                 }
-                                // .output(), never .status(): the checker must not
-                                // inherit croft's TTY, or its diagnostics spray
-                                // over the UI. One run per referenced project,
-                                // merged: both streams concatenated, and the
-                                // last failing status kept, so one failing
-                                // project fails the sweep.
+                                // Both streams kept, never inherited: the checker
+                                // must not reach croft's TTY, or its diagnostics
+                                // spray over the UI. One run per referenced
+                                // project, merged: both streams concatenated,
+                                // and the last failing status kept, so one
+                                // failing project fails the sweep.
                                 let mut done: Option<std::io::Result<std::process::Output>> = None;
+                                // tsc (or npx) is a Node program: under the
+                                // node croft found off its PATH (#2809).
+                                let node = crate::node::dir();
                                 for (program, args) in runs {
-                                    let out = std::process::Command::new(&program)
-                                        .args(&args)
-                                        .current_dir(&root_for_thread)
-                                        .output();
+                                    let mut cmd = std::process::Command::new(&program);
+                                    cmd.args(&args).current_dir(&root_for_thread);
+                                    crate::node::put(&mut cmd, node.as_deref());
+                                    let Some(out) = Self::run_project_checker(&mut cmd, unwanted)
+                                    else {
+                                        // Let go of: nobody reads the result.
+                                        done = Some(Err(std::io::Error::new(
+                                            std::io::ErrorKind::Interrupted,
+                                            "the whole-project check was stopped",
+                                        )));
+                                        break;
+                                    };
                                     done = Some(match (done, out) {
                                         (Some(Ok(mut acc)), Ok(o)) => {
                                             acc.stdout.extend(o.stdout);
@@ -2174,11 +2221,13 @@ impl App {
                 self.rebuild_problems();
                 self.refresh_problems_badge();
                 self.status = format!("Problems: {}", self.problems.scope.label());
-                if !cfg!(test) {
-                    self.report_unsaved_setting(crate::prefs::save_problems_scope(
-                        self.problems.scope.to_config(),
-                    ));
-                }
+                let scope = self.problems.scope.to_config();
+                let saved = if cfg!(test) {
+                    Ok(())
+                } else {
+                    crate::prefs::save_problems_scope(scope)
+                };
+                self.note_saved_setting(saved, |s| s.problems_scope = String::from(scope));
             }
             Cmd::DiffToggleIgnoreWhitespace => self.diff_cycle_whitespace_mode(),
             Cmd::RunSelectedText => self.run_selected_text_in_terminal(),
@@ -2248,6 +2297,14 @@ impl App {
                 self.dispatch_scm_action(crate::widgets::scm_menu::ScmAction::CheckoutTo)
             }
             Cmd::GitStash => self.dispatch_scm_action(crate::widgets::scm_menu::ScmAction::Stash),
+            Cmd::GitShowSourceControlActions => self.open_scm_actions_menu_from_keyboard(),
+            Cmd::GitShowCommitActions => self.open_commit_actions_menu_from_keyboard(),
+            Cmd::GitOpenChanges => self.git_file_command(super::scm::GitFileCommand::Open),
+            Cmd::GitStageChanges => self.git_file_command(super::scm::GitFileCommand::Stage),
+            Cmd::GitUnstageChanges => self.git_file_command(super::scm::GitFileCommand::Unstage),
+            Cmd::GitDiscardChanges => self.git_file_command(super::scm::GitFileCommand::Discard),
+            Cmd::GitRefresh => self.refresh_source_control_from_key(),
+            Cmd::GitInitializeRepository => self.initialize_repository_command(),
             Cmd::ToggleTerminalSuggestions => self.toggle_terminal_suggestions(),
             Cmd::ToggleScreenReader => self.toggle_screen_reader(),
             Cmd::OpenKeyboardShortcuts => self.open_keyboard_shortcuts(),
@@ -2265,6 +2322,7 @@ impl App {
             Cmd::ShowOutgoingCalls => self.request_call_hierarchy_at_cursor(false),
             Cmd::EditBreakpointCondition => self.debug_edit_condition(),
             Cmd::StepOver => self.debug_step("next"),
+            Cmd::ShowContextMenu => self.show_context_menu(),
             Cmd::ContinueDebugging => self.debug_continue(),
             Cmd::StepInto => self.debug_step("stepIn"),
             Cmd::StepOut => self.debug_step("stepOut"),
@@ -2299,9 +2357,9 @@ impl App {
             Cmd::NoteAdd => self.open_sticky_note_prompt(),
             Cmd::NoteDelete => self.delete_sticky_note_here(),
             Cmd::ReviewDiscardPending => {
-                let n = self.review_pending.len();
-                self.review_pending.clear();
-                self.review_pending_pr = None;
+                let n = self.review.pending.len();
+                self.review.pending.clear();
+                self.review.pending_pr = None;
                 self.status = format!("Discarded {n} pending comment(s)");
             }
             Cmd::ToggleSessionRecording => self.toggle_session_recording(),
@@ -2464,6 +2522,11 @@ impl App {
             Cmd::OpenTriggersJson => self.open_config_file_in_editor(
                 crate::triggers::triggers_path(),
                 ConfigFileSeed::Triggers,
+            ),
+            Cmd::OpenUserMenu => self.open_user_menu(),
+            Cmd::OpenUserMenuJson => self.open_config_file_in_editor(
+                crate::user_menu::menu_path(),
+                ConfigFileSeed::UserMenu,
             ),
             Cmd::OpenMatchersJson => self.open_config_file_in_editor(
                 crate::problem_matchers::matchers_path(),

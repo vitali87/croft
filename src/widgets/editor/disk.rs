@@ -696,6 +696,7 @@ impl Editor {
         // batch triggered by the seq bump arrives.
         self.semantic_data = Vec::new();
         self.semantic_overlay = Vec::new();
+        self.semantic_base = PackedLines::default();
         self.semantic_is_full = false;
         // Same for inlay hints: anchors measured against another file's text
         // must never splice into this one.
@@ -945,6 +946,42 @@ impl Editor {
         }
     }
 
+    /// A PDF rebuild that landed (#2827): the tab is in step with disk, and
+    /// the sweep's report says it reloaded.
+    pub(super) fn pdf_reload_landed(&mut self) {
+        self.disk_report = None;
+        self.pdf_jobs.failed_found = None;
+        self.pdf_jobs.reload_outcome = Some(ExternalChange::Reloaded);
+    }
+
+    /// A PDF rebuild that did not render (#2827): the last good page and the
+    /// reader's place stay (#72), and the version it read is not taken, so
+    /// the sweep tries it again, quietly, as it does any failed reload
+    /// (#900). The failure is reported once per version on disk, and not at
+    /// all when the file has been written again since: a half-written
+    /// rebuild caught mid-write is not news, and the next sweep renders the
+    /// newer one.
+    pub(super) fn pdf_reload_failed(
+        &mut self,
+        before: Option<(SystemTime, u64)>,
+        found: Option<(SystemTime, u64)>,
+    ) {
+        self.disk_stamp = before;
+        self.disk_report = Some(DiskReport {
+            synced: before,
+            found,
+            deleted: false,
+        });
+        let written_since = self
+            .path
+            .as_deref()
+            .is_some_and(|path| Self::disk_stamp_of(path) != found);
+        if !written_since && self.pdf_jobs.failed_found != Some(found) {
+            self.pdf_jobs.failed_found = Some(found);
+            self.pdf_jobs.reload_outcome = Some(ExternalChange::ReloadFailed);
+        }
+    }
+
     /// Reload from disk *only if* there are no unsaved local edits. Returns
     /// `Some(Ok(()))` if a reload happened, `Some(Err(_))` if reload failed,
     /// `None` if reload was skipped because the buffer is dirty (caller
@@ -972,8 +1009,9 @@ impl Editor {
         // must not snap the reader back to page 1. `open_pdf` consumes the
         // request and comes up on that page directly — restoring it with a
         // second render after the open left a window where that render's
-        // transient failure lost the reader's place (#72).
-        self.pdf_restore_page = self.pdf_page().filter(|&p| p > 1);
+        // transient failure lost the reader's place (#72). The page asked
+        // for, which may still be rendering on a job (#2824).
+        self.pdf_restore_page = self.pdf_target_page().filter(|&p| p > 1);
         // A SARIF viewer keeps the reader's place, and the logs added to
         // it, across a rewrite of its log (#577).
         let old_sarif = self.sarif.take();
@@ -1136,6 +1174,12 @@ impl Editor {
     /// A failed reload or a deletion is reported once, then the sweep stays
     /// quiet until disk changes again (#900).
     pub fn reload_or_flag_conflict(&mut self) -> ExternalChange {
+        // A PDF rebuild still rendering is this tab's reload under way: one
+        // renders at a time, and the sweep looks again once it has landed
+        // (#2827).
+        if self.pdf_jobs.reloading() {
+            return ExternalChange::Unchanged;
+        }
         if !self.disk_changed_externally() {
             self.disk_report = None;
             return ExternalChange::Unchanged;
@@ -1161,6 +1205,8 @@ impl Editor {
             // working again with nothing on disk moving, as when a
             // permission is put back.
             return match self.reload_from_disk() {
+                // A PDF renders on a job; it reports when it lands (#2827).
+                Ok(()) if self.pdf_jobs.reloading() => ExternalChange::Unchanged,
                 Ok(()) => {
                     self.disk_report = None;
                     ExternalChange::Reloaded
@@ -1195,6 +1241,8 @@ impl Editor {
             };
         }
         match self.reload_from_disk() {
+            // A PDF renders on a job; it reports when it lands (#2827).
+            Ok(()) if self.pdf_jobs.reloading() => ExternalChange::Unchanged,
             Ok(()) => ExternalChange::Reloaded,
             Err(_) => {
                 // Keyed on the stamp as the failed open left it, which is
@@ -1714,6 +1762,42 @@ pub fn decode_blob(bytes: &[u8], enc: &'static encoding_rs::Encoding) -> Option<
     Some(enc.decode(bytes).0.into_owned())
 }
 
+/// A file's text decoded the way the editor decodes it on open (a byte-order
+/// mark first, else the remembered, `.editorconfig` or default encoding,
+/// else UTF-8), for a list that only quotes lines of it. `None` for what the
+/// editor would not open as text: over `MAX_FILE_BYTES`, unreadable or binary.
+pub fn read_text_for_listing(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
+    let enc = match encoding_rs::Encoding::for_bom(&bytes) {
+        Some((enc, _)) => enc,
+        None => {
+            if is_binary(&bytes) {
+                return None;
+            }
+            crate::file_encoding::declared_for(path, &crate::editorconfig::for_file(path))
+                .map_or(encoding_rs::UTF_8, |c| c.encoding)
+        }
+    };
+    Some(enc.decode(&bytes).0.into_owned())
+}
+
 pub(super) fn is_binary(data: &[u8]) -> bool {
     let sample = &data[..data.len().min(4096)];
     if sample.contains(&0) {
@@ -1727,13 +1811,4 @@ pub(super) fn is_binary(data: &[u8]) -> bool {
         .filter(|&&b| !(b >= 0x20 || matches!(b, b'\n' | b'\r' | b'\t' | 0x0c | 0x08)))
         .count();
     (nontext as f32 / sample.len() as f32) > 0.30
-}
-
-/// Fold every line-ending convention to `\n` so callers can split on it
-/// alone. Shared by the file loader and the find bar's replacement paths: a
-/// replacement carrying `\r` (VS Code's escape, or pasted CRLF text) must
-/// become a real line break, never a bare CR sitting inside a line — a CRLF
-/// buffer would then save `\r\r\n` and every line count would disagree.
-pub(crate) fn normalize_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
 }

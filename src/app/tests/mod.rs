@@ -25,6 +25,7 @@ mod input;
 #[cfg(target_os = "linux")]
 mod key_ledger;
 mod keybindings;
+mod keyboard_routes;
 mod layout;
 mod lsp;
 mod menus;
@@ -36,6 +37,8 @@ mod popups;
 mod problems;
 mod remote;
 mod review;
+#[cfg(target_os = "linux")]
+mod right_click;
 mod sarif;
 mod scm;
 mod search;
@@ -179,6 +182,12 @@ fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, mods)
 }
 
+/// Whether side-bar `view` has the keyboard: the side bar has focus and
+/// shows it, which is what the side bar draws the view's focus from.
+fn side_view_has_keys(app: &App, view: SidebarView) -> bool {
+    app.focus == Pane::Tree && app.sidebar_view == view
+}
+
 /// A key check of the key router.
 #[cfg(not(target_os = "macos"))]
 type KeyPredicate = fn(KeyEvent) -> bool;
@@ -219,6 +228,7 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_align_cursors_key,
         is_align_cursors_pad_front_key,
         is_align_cursors_using_tabs_key,
+        is_align_cursors_using_auto_key,
         is_align_line_last_cursors_key,
         is_switch_header_source_key,
         is_tree_zoxide_jump_key,
@@ -306,6 +316,7 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_peek_definition_key,
         is_go_to_references_key,
         is_run_to_cursor_key,
+        is_show_context_menu_key,
         is_peek_references_key,
         is_go_to_declaration_key,
         is_go_to_type_definition_key,
@@ -374,6 +385,30 @@ fn await_terminal_probe(app: &mut App, probe: &str) {
         budget.as_millis() / base.as_millis().max(1),
         app.terminal().visible_text()
     );
+}
+
+/// `text` with every word that reads as a commit id (7 to 40 lowercase hex
+/// digits, letters among them or not) as `<id>`: a commit's id changes with
+/// the clock. Only the Linux-only ledgers use it.
+#[cfg(target_os = "linux")]
+fn no_commit_ids(text: &str) -> String {
+    let id = |w: &str| {
+        (7..=40).contains(&w.len())
+            && w.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in text.chars().map(Some).chain([None]) {
+        if let Some(c) = c.filter(char::is_ascii_alphanumeric) {
+            word.push(c);
+            continue;
+        }
+        out.push_str(if id(&word) { "<id>" } else { &word });
+        word.clear();
+        out.extend(c);
+    }
+    out
 }
 
 /// Display label of a menu entry ("---" for a divider) — test helper for the
@@ -1369,7 +1404,7 @@ fn python_module(defs: usize) -> String {
 /// outline keys on it.
 fn note_edit_for_outline(app: &mut App) {
     let path = app.editor.path.clone().unwrap();
-    app.lsp_last_seen.insert(path, app.editor.edit_seq);
+    app.lsp.last_seen.insert(path, app.editor.edit_seq);
 }
 
 fn diag(
@@ -1652,10 +1687,10 @@ fn owner_and_pilot_on(tmp: &tempfile::TempDir, text: &str) -> (App, crate::colla
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab_config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     owner.open_file_at_launch(&file);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while owner.collab.is_none() {
+    while owner.collab.session.is_none() {
         assert!(Instant::now() < deadline, "owner never joined the relay");
         owner.poll_collab();
         std::thread::sleep(Duration::from_millis(5));
@@ -1777,6 +1812,30 @@ fn wheel(app: &mut App, kind: crossterm::event::MouseEventKind, col: u16, row: u
     app.handle_mouse(mouse(kind, col, row));
 }
 
+/// Let the PDF previews' work that runs off the UI thread land (#2824): a
+/// page turn, the page count and a click's link read are jobs, and the tick
+/// shows what finished.
+fn settle_pdf(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        app.poll_pdf_previews();
+        let busy = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|group| group.editors.iter())
+            .any(|ed| ed.pdf_jobs.busy() || ed.pdf_jobs.waiting_click.is_some());
+        if !busy {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the PDF work must land; status: {}",
+            app.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn require_pdf_backend() {
     assert!(
         crate::pdf::detect_backend().is_some(),
@@ -1793,12 +1852,12 @@ fn click_open_in_explorer(app: &mut App, name: &str) {
         width: 32,
         height: 20,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 5,
         y: 1,
         width: 30,
         height: 18,
-    };
+    });
     app.focus_pane(Pane::Tree);
     let idx = app
         .tree
@@ -2041,12 +2100,14 @@ fn linked_tick_only(app: &mut App) -> Option<u64> {
 }
 
 fn answer_linked(app: &App, id: u64, ranges: Vec<(u32, u32, u32, u32)>) {
-    app.lsp.as_ref().unwrap().push_linked_editing_for_test(
-        crate::lsp::manager::LinkedEditingResult {
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .push_linked_editing_for_test(crate::lsp::manager::LinkedEditingResult {
             request_id: id,
             ranges,
-        },
-    );
+        });
 }
 
 /// A file with two functions, `fn b` the LAST thing in it (no trailing
@@ -2357,7 +2418,7 @@ fn app_with_breakpoints() -> (tempfile::TempDir, App, PathBuf, PathBuf) {
 /// Poll until the set shrinks below `from` members or two seconds pass.
 fn poll_until_shrinks(app: &mut App, from: usize) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while app.debug_sessions.len() >= from && std::time::Instant::now() < deadline {
+    while app.debug.sessions.len() >= from && std::time::Instant::now() < deadline {
         app.poll_dap();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -2638,7 +2699,7 @@ fn fake_codeql(dir: &std::path::Path, body: &str, code: i32, err: &str) -> std::
 /// Drain the query run until it lands, or fail after a few seconds.
 fn wait_for_codeql(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.codeql_run.is_some() {
+    while app.codeql_jobs.run.is_some() {
         app.drain_codeql_run();
         assert!(
             std::time::Instant::now() < deadline,
@@ -2819,7 +2880,7 @@ fn settle_viewed_writes(app: &mut App) {
         "the viewed mutations",
         || {
             app.poll_pr_gh();
-            app.pr_viewed_queue.is_empty() && app.pr_viewed_write.is_none()
+            app.review.pr_viewed_queue.is_empty() && app.review.pr_viewed_write.is_none()
         },
     );
 }

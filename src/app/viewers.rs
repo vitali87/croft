@@ -435,7 +435,7 @@ impl App {
     /// moved anything.
     pub fn sync_markdown_scroll(&mut self) -> bool {
         let active = &*self.editor;
-        let Some(path) = active.path.clone() else {
+        let Some(path) = active.path.as_deref() else {
             self.md_scroll_synced = None;
             return false;
         };
@@ -447,10 +447,15 @@ impl App {
             },
             None => (false, active.scroll),
         };
-        let key = (path.clone(), leads_preview, line);
-        if self.md_scroll_synced.as_ref() == Some(&key) {
+        // Compared in place: a pass where neither pane moved copies nothing.
+        if self
+            .md_scroll_synced
+            .as_ref()
+            .is_some_and(|(p, l, n)| p == path && *l == leads_preview && *n == line)
+        {
             return false;
         }
+        let path = path.to_path_buf();
         let mut moved = false;
         for group in self.editor_layout.inactive_groups_mut() {
             let idx = group.active_index();
@@ -472,7 +477,7 @@ impl App {
                 _ => {}
             }
         }
-        self.md_scroll_synced = Some(key);
+        self.md_scroll_synced = Some((path, leads_preview, line));
         moved
     }
 
@@ -485,6 +490,21 @@ impl App {
     /// again. The preview's buffer is never touched, so it stays clean.
     /// Returns true when a preview was rebuilt.
     pub fn sync_markdown_side_previews(&mut self) -> bool {
+        // Most passes have no such preview in front of any pane: nothing to
+        // pair, and no list of the front tabs to build.
+        let side_preview = |ed: &crate::widgets::editor::Editor| {
+            ed.markdown_preview
+                .as_ref()
+                .is_some_and(|md| !md.notebook && md.doc_path.is_none())
+        };
+        if !self.editor_layout.all_groups(&self.editor).any(|group| {
+            group
+                .editors
+                .get(group.active_index())
+                .is_some_and(side_preview)
+        }) {
+            return false;
+        }
         let mut tabs: Vec<&mut crate::widgets::editor::Editor> = self
             .editor_layout
             .all_groups_mut(&mut self.editor)
@@ -574,17 +594,18 @@ impl App {
 
     /// Wheel paging for the PDF preview. Differs from the key path twice
     /// over: it clamps at the document ends (no scroll wheel wraps a PDF),
-    /// and a same-direction repeat inside the cooldown is dropped - every
-    /// page step is a synchronous rasteriser run on the UI thread, so a
-    /// momentum flick's burst of wheel events must coalesce instead of
-    /// freezing the TUI for one render per event. A reversal is deliberate
+    /// and a same-direction repeat inside the cooldown is dropped - a
+    /// momentum flick's burst of wheel events must coalesce into one page
+    /// step, not race through a page per event. A reversal is deliberate
     /// and always passes.
     pub(super) fn wheel_pdf_page(&mut self, delta: i32) {
         let doc = self.editor.path.clone();
         if pdf_wheel_cooling(self.last_pdf_wheel.as_ref(), delta, &doc) {
             return;
         }
-        let Some(cur) = self.editor.pdf_page() else {
+        // From the page asked for last: the one on screen may still be
+        // rendering the previous step (#2824).
+        let Some(cur) = self.editor.pdf_target_page() else {
             return;
         };
         let target = if delta >= 0 {
@@ -593,11 +614,6 @@ impl App {
             cur.saturating_sub(delta.unsigned_abs()).max(1)
         };
         self.editor.set_pdf_page(target);
-        // Stamped AFTER the rasterise: the flick's remaining events queued
-        // while the render ran, so a stamp taken at entry had already aged
-        // by the render's duration when they were processed — a render
-        // slower than the cooldown let every queued event through, one
-        // blocking render each.
         self.last_pdf_wheel = Some((std::time::Instant::now(), delta.signum(), doc));
     }
 
@@ -606,8 +622,10 @@ impl App {
     }
 
     /// Resolve the PDF link under a click at screen cell (`col`, `row`) on
-    /// the focused PDF preview, extracting the current page's link regions
-    /// on first use (and caching them on the tab until the page changes).
+    /// the focused PDF preview, from the current page's link regions, kept
+    /// on the tab until the page changes. Before the first click on a page
+    /// they are read on a job (#2824), and the click acts when they are in
+    /// ([`Self::poll_pdf_previews`]).
     pub(super) fn pdf_link_target_at(
         &mut self,
         col: u16,
@@ -634,19 +652,113 @@ impl App {
                 (image.pixel_w, image.pixel_h),
             )?
         };
-        let pdf = self.editor.image.as_mut()?.pdf.as_mut()?;
-        if pdf.links.is_none() {
-            match crate::pdf::page_links(&pdf.source_path, pdf.current_page) {
-                Ok(links) => pdf.links = Some(links),
-                // Not cached: a mid-write extraction failure (pdflatex
-                // rebuilding the file) heals on the next click.
-                Err(e) => {
-                    self.status = format!("PDF links unavailable: {e}");
-                    return None;
+        let pdf = self.editor.image.as_ref()?.pdf.as_ref()?;
+        let Some(links) = pdf.links.as_ref() else {
+            self.editor.read_pdf_links_for(frac);
+            return None;
+        };
+        Some(links.link_at(frac)?.target.clone())
+    }
+
+    /// Settle the PDF previews' work that finished off the UI thread
+    /// (#2824): a page that landed is shown, and a click that waited for its
+    /// page's links acts now. Whether anything on screen changed.
+    pub(super) fn poll_pdf_previews(&mut self) -> bool {
+        let mut changed = false;
+        // What the tab in front says once its work lands: a page that would
+        // not render, or a file the PDF viewer turned away to the hex viewer.
+        // Its open said "Opened …" long before (#2829 review).
+        // Only the tab's own PDF work writes its status, so a tab with none
+        // running keeps what it said and it is not copied.
+        let said = self
+            .editor
+            .pdf_jobs
+            .busy()
+            .then(|| self.editor.status.clone());
+        // Whether a rebuild on disk finished rendering, said or not.
+        let mut rebuilt = false;
+        for (g, group) in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .enumerate()
+        {
+            let active = group.active_index();
+            for (i, editor) in group.editors.iter_mut().enumerate() {
+                let rebuilding = editor.pdf_jobs.reloading();
+                changed |= editor.poll_pdf_jobs();
+                rebuilt |= rebuilding && !editor.pdf_jobs.reloading();
+                // A click acts on the preview in front: one left waiting on
+                // a tab or group the user has since left is dropped, so it
+                // never fires on their return.
+                if (g, i) != (0, active) {
+                    editor.pdf_jobs.waiting_click = None;
                 }
             }
         }
-        Some(pdf.links.as_ref()?.link_at(frac)?.target.clone())
+        if said.is_some_and(|said| self.editor.status != said) {
+            self.status = self.editor.status.clone();
+            changed = true;
+        }
+        // A rebuild on disk that landed is said as the sweep says a reload
+        // (#2827).
+        let mut landed = self.editor.take_landed_reloads();
+        for group in self.editor_layout.inactive_groups_mut() {
+            let more = group.take_landed_reloads();
+            landed.reloaded.extend(more.reloaded);
+            landed.failed.extend(more.failed);
+        }
+        if !landed.is_empty() {
+            self.announce_external_changes(landed);
+            changed = true;
+        }
+        if rebuilt {
+            // The file may have been written again while it rendered, and
+            // the sweeps meanwhile left it alone (one rebuild at a time):
+            // look again now, or that write waits for some other change on
+            // disk to be noticed at all. A rebuild that failed quietly,
+            // because the file had moved on, is the likeliest case of all
+            // (#2830 review).
+            self.reload_open_file_after_external_change();
+            changed = true;
+        }
+        let links_in = self
+            .editor
+            .image
+            .as_ref()
+            .and_then(|i| i.pdf.as_ref())
+            .is_some_and(|pdf| pdf.links.is_some());
+        let clicked = links_in
+            .then(|| self.editor.pdf_jobs.waiting_click.take())
+            .flatten();
+        if let Some(frac) = clicked {
+            let target = self
+                .editor
+                .image
+                .as_ref()
+                .and_then(|i| i.pdf.as_ref())
+                .and_then(|pdf| pdf.links.as_ref())
+                .and_then(|links| links.link_at(frac))
+                .map(|link| link.target.clone());
+            if let Some(target) = target {
+                self.follow_pdf_link(target);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Follow a PDF link: an external URL opens in the browser, an internal
+    /// target flips to its page.
+    pub(super) fn follow_pdf_link(&mut self, target: crate::pdf::LinkTarget) {
+        match target {
+            crate::pdf::LinkTarget::Url(url) => {
+                self.status = match open_url(&url) {
+                    Ok(()) => format!("Opened {url}"),
+                    Err(e) => format!("Could not open {url}: {e}"),
+                };
+            }
+            crate::pdf::LinkTarget::Page(page) => self.jump_pdf_page(page),
+        }
     }
 
     pub(super) fn focused_image_side(&self) -> usize {
