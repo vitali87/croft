@@ -3,6 +3,7 @@
 //! .code-workspace files, re-rooting, file watching and outside changes, zoxide jump.
 
 use super::*;
+use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
 /// The toggleable sub-views stacked inside the Explorer side panel, mirroring
 /// VS Code's "Views and More Actions" (⋯) menu on the EXPLORER header. Ordered
@@ -384,8 +385,9 @@ impl App {
     /// exist yet; its appearing is a change like any other.
     pub(super) fn polled_open_file_paths(&self) -> Vec<PathBuf> {
         let mut paths = self.open_tab_paths();
-        let wal = std::iter::once(&self.editor)
-            .chain(self.editor_layout.inactive_groups())
+        let wal = self
+            .editor_layout
+            .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .filter(|e| {
                 e.sheet
@@ -405,8 +407,8 @@ impl App {
     /// stats these, so a background tab in a dir that carries no watch still
     /// sees an external write.
     pub(super) fn open_tab_paths(&self) -> Vec<PathBuf> {
-        std::iter::once(&self.editor)
-            .chain(self.editor_layout.inactive_groups())
+        self.editor_layout
+            .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .filter_map(|e| e.path.clone())
             .collect()
@@ -438,6 +440,23 @@ impl App {
         if report.is_empty() {
             return settled;
         }
+        self.announce_external_changes(report);
+        // Keep the watcher's active-file baseline aligned with the reload so
+        // a just-applied change doesn't re-trigger on the next poll.
+        self.sync_open_file_poll_mtime();
+        true
+    }
+
+    /// Say what a sweep found: a conflict asks, a deletion or a failed
+    /// reload is said in the status line, a reload says what was reloaded.
+    /// Also for a PDF rebuild that lands on a job after its sweep (#2827),
+    /// which is why the watcher's baselines are left to the sweep: moved
+    /// here, a landing would take in writes to other files that no sweep
+    /// had looked at, and they would never reload.
+    pub(super) fn announce_external_changes(
+        &mut self,
+        report: crate::widgets::editor::ExternalReloadReport,
+    ) {
         // The active file changed on disk under a clean buffer: its coverage
         // marks describe the old text now, so they dim like an edit's (#263).
         if let Some(active) = self.editor.path.as_ref()
@@ -507,10 +526,6 @@ impl App {
                 self.status = format!("Reloaded {n} files changed on disk");
             }
         }
-        // Keep the watcher's active-file baseline aligned with the reload so
-        // a just-applied change doesn't re-trigger on the next poll.
-        self.sync_open_file_poll_mtime();
-        true
     }
 
     /// A dirty buffer collided with an external write. Surface it unmissably
@@ -566,6 +581,10 @@ impl App {
                 self.kick_file_finder_index_rebuild();
             }
         }
+        // Git used outside croft writes only to git's own folder, which the
+        // watcher skips: a few stamps there, on the same cadence (#2577).
+        // The status it asks for lands through `drain_git_responses`.
+        self.refresh_git_status_if_git_moved();
         // Stamp-gated, so an idle poll costs a stat per open diff view; on
         // hosts without a native watcher this is how a diff follows the
         // file (#471).
@@ -610,31 +629,38 @@ impl App {
     pub(super) fn sync_explorer_panels(&mut self) -> bool {
         let mut changed = false;
 
-        // --- OPEN EDITORS: a pure projection of the focused group's tabs. ---
+        // --- OPEN EDITORS: a pure projection of the focused group's tabs,
+        // rebuilt only when what the rows are made of changed (#2062). ---
         let active = self.editor.active_index();
-        // Same disambiguated titles as the tab strip (#167), so the two
-        // views never name one file two ways.
-        let labels = self.editor.tab_display_labels();
-        let items: Vec<OpenEditorItem> = self
-            .editor
-            .iter_tabs()
-            .enumerate()
-            .filter_map(|(i, ed)| {
-                ed.path.as_ref().map(|p| OpenEditorItem {
-                    path: p.clone(),
-                    name: labels
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_else(|| p.display().to_string()),
-                    dirty: ed.dirty,
-                    active: i == active,
+        if !self.open_editors.built_from(active, &self.editor.editors) {
+            // Same disambiguated titles as the tab strip (#167), so the two
+            // views never name one file two ways.
+            let labels = self.editor.tab_display_labels();
+            let items: Vec<OpenEditorItem> = self
+                .editor
+                .iter_tabs()
+                .enumerate()
+                .filter_map(|(i, ed)| {
+                    ed.path.as_ref().map(|p| OpenEditorItem {
+                        path: p.clone(),
+                        name: labels
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| p.display().to_string()),
+                        dirty: ed.dirty,
+                        active: i == active,
+                    })
                 })
-            })
-            .collect();
-        changed |= self.open_editors.set_items(items);
+                .collect();
+            changed |= self
+                .open_editors
+                .set_items_from(items, active, &self.editor.editors);
+        }
 
         // --- TIMELINE: git history of the active file, fetched off-thread. ---
-        if self.explorer_views.is_visible(ExplorerView::Timeline) {
+        if self.explorer_views.is_visible(ExplorerView::Timeline)
+            && self.timeline_fetched.as_deref() != self.editor.path.as_deref()
+        {
             match self.editor.path.clone() {
                 Some(path) => {
                     if self.timeline_fetched.as_ref() != Some(&path) {
@@ -651,28 +677,42 @@ impl App {
                             .ok()
                             .map(|r| r.to_string_lossy().into_owned());
                         let root = timeline_root;
-                        let tx = self.timeline_tx.clone();
                         let history_root = self.history_root.clone();
                         let abs = path.clone();
                         let now = now_millis();
-                        std::thread::spawn(move || {
-                            // Merge git commits with local snapshots so the
-                            // TIMELINE shows both sources, like VS Code. Git
-                            // history only exists inside the workspace, but
-                            // snapshots are path-keyed and repo-free, so a
-                            // file outside the root still lists its versions.
-                            let commits = rel
-                                .map(|rel| crate::git::file_history(&root, &rel, 50))
-                                .unwrap_or_default();
-                            let snaps = crate::history::entries_in(&history_root, &abs);
-                            let entries = crate::history::merged_timeline(commits, &snaps, now);
-                            let _ = tx.send((path, entries));
-                        });
+                        let job = crate::jobs::Job::spawn(
+                            "timeline",
+                            crate::jobs::Start::Now,
+                            move || {
+                                // Merge git commits with local snapshots so the
+                                // TIMELINE shows both sources, like VS Code. Git
+                                // history only exists inside the workspace, but
+                                // snapshots are path-keyed and repo-free, so a
+                                // file outside the root still lists its versions.
+                                let commits = rel
+                                    .map(|rel| crate::git::file_history(&root, &rel, 50))
+                                    .unwrap_or_default();
+                                let snaps = crate::history::entries_in(&history_root, &abs);
+                                let entries = crate::history::merged_timeline(commits, &snaps, now);
+                                (path, entries)
+                            },
+                        );
+                        // A lookup still running, for this file or the one
+                        // just left, is dropped: its list is older (#2575).
+                        match job {
+                            Ok(job) => self.timeline_fetch = Some(job),
+                            Err(e) => {
+                                self.timeline_fetch = None;
+                                self.timeline.set_failed();
+                                self.status = format!("Could not load the file's history: {e}");
+                            }
+                        }
                     }
                 }
                 None => {
                     if self.timeline_fetched.is_some() {
                         self.timeline_fetched = None;
+                        self.timeline_fetch = None;
                         self.timeline.clear();
                         changed = true;
                     }
@@ -693,11 +733,21 @@ impl App {
         }
         // A history snapshot finished writing: refetch the TIMELINE so the
         // new version shows (resetting the marker before the write landed
-        // would list the store without it).
+        // would list the store without it), and have every tab of that file
+        // look at its history again, which now holds the snapshot and who
+        // typed each line of it (#2925).
         while let Ok(path) = self.history_done_rx.try_recv() {
             if self.editor.path.as_deref() == Some(path.as_path()) {
                 self.timeline_fetched = None;
                 changed = true;
+            }
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+                .filter(|ed| ed.path.as_deref() == Some(path.as_path()))
+            {
+                ed.provenance_synced_seq = None;
             }
         }
         // The workspace is too large for the sweep to start on its own.
@@ -728,8 +778,8 @@ impl App {
         }
         // A CodeQL database's folder size landed; drop one for a database
         // removed while it was being summed.
-        while let Ok((path, size)) = self.codeql_size_rx.try_recv() {
-            self.codeql_size_pending.remove(&path);
+        while let Ok((path, size)) = self.codeql_jobs.size_rx.try_recv() {
+            self.codeql_jobs.size_pending.remove(&path);
             if let Some(size) = size
                 && self.codeql.databases.iter().any(|db| db.path == path)
             {
@@ -737,21 +787,56 @@ impl App {
                 changed = true;
             }
         }
-        // Drain any TIMELINE replies; ignore one for a since-closed file.
-        while let Ok((path, entries)) = self.timeline_rx.try_recv() {
-            if self.editor.path.as_deref() == Some(path.as_path()) {
-                self.timeline.set_history(path, entries);
-                changed = true;
+        // Collect the TIMELINE lookup; ignore a list for a since-closed file.
+        let settled = match self.timeline_fetch.as_ref().map(crate::jobs::Job::poll) {
+            None | Some(crate::jobs::Poll::Pending) => None,
+            Some(crate::jobs::Poll::Done(reply)) => Some(Some(reply)),
+            // Its thread crashed, and the crash notice said so. The section
+            // says the history could not be loaded instead of "Loading" until
+            // another file is opened (#2574).
+            Some(crate::jobs::Poll::Died) => Some(None),
+        };
+        if let Some(reply) = settled {
+            self.timeline_fetch = None;
+            match reply {
+                Some((path, entries)) => {
+                    if self.editor.path.as_deref() == Some(path.as_path()) {
+                        self.timeline.set_history(path, entries);
+                        changed = true;
+                    }
+                }
+                None => {
+                    self.timeline.set_failed();
+                    changed = true;
+                }
             }
         }
-        // Drain any COMMITS graph replies; ignore one for a since-left root.
-        while let Ok((root, revspec, rows)) = self.graph_rx.try_recv() {
-            self.graph_fetch_inflight = false;
-            if root == self.active_scm_root && revspec == self.graph_revspec {
+        // Collect the COMMITS graph fetch; ignore a reply for a since-left root.
+        let settled = match self.graph_fetch.as_ref().map(crate::jobs::Job::poll) {
+            None | Some(crate::jobs::Poll::Pending) => None,
+            Some(crate::jobs::Poll::Done(reply)) => Some(Some(reply)),
+            // Its thread crashed, and the crash notice said so. It is no
+            // longer running, so the next refresh fetches again instead of
+            // waiting on it until a restart (#2564).
+            Some(crate::jobs::Poll::Died) => Some(None),
+        };
+        if let Some(reply) = settled {
+            self.graph_fetch = None;
+            if let Some((root, revspec, rows)) = reply
+                && root == self.active_scm_root
+                && revspec == self.graph_revspec
+            {
                 self.commit_graph.set_rows(rows);
+                // COMMITS took the keys before its history landed (#871):
+                // the newest commit is picked now, as Tab would have.
+                if self.source_control.keys == crate::widgets::source_control::KeyStop::Commits
+                    && self.commit_graph.selected_commit().is_none()
+                {
+                    self.commit_graph.select(0);
+                }
                 changed = true;
             }
-            // A trigger arrived while this reply was in flight: what it
+            // A trigger arrived while this fetch was in flight: what it
             // asked for (new root, newer HEAD) is not what just landed.
             if self.graph_refetch_queued {
                 self.graph_refetch_queued = false;
@@ -765,27 +850,52 @@ impl App {
         // detection: a root with no recognised manifest detects nothing, so it
         // is hidden and dropped from the ⋯ menu (the rule every reference editor
         // follows). The fetch only fires when the section is actually shown. ---
-        let root = self.tree.root.clone();
-        if self.deps_fetched.as_ref() != Some(&root) {
+        // Compared in place: the root is copied only when it moved (#2062).
+        if self.deps_fetched.as_ref() != Some(&self.tree.root) {
+            let root = self.tree.root.clone();
             self.deps_fetched = Some(root.clone());
-            self.dep_ecosystems = crate::widgets::dependencies::detect_ecosystems(&root);
+            self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
             self.dependencies
                 .set_header(crate::widgets::dependencies::header_label(
                     &self.dep_ecosystems,
                 ));
             changed = true;
+            // Whatever ran for the folder just left is dropped here, so its
+            // list cannot land in this one's (#2573).
+            self.deps_fetch = None;
             if !self.dep_ecosystems.is_empty()
                 && self.explorer_views.is_visible(ExplorerView::Dependencies)
             {
-                let tx = self.deps_tx.clone();
-                std::thread::spawn(move || {
-                    let deps = crate::widgets::dependencies::fetch_dependencies(&root);
-                    let _ = tx.send(deps);
-                });
+                let job =
+                    crate::jobs::Job::spawn("dependencies", crate::jobs::Start::Now, move || {
+                        crate::dependencies::fetch_dependencies(&root)
+                    });
+                match job {
+                    Ok(job) => {
+                        self.dependencies.lookup_started();
+                        self.deps_fetch = Some(job);
+                    }
+                    Err(e) => {
+                        self.dependencies.set_failed();
+                        self.status = format!("Could not list the dependencies: {e}");
+                    }
+                }
             }
         }
-        while let Ok(deps) = self.deps_rx.try_recv() {
-            self.dependencies.set_deps(deps);
+        let settled = match self.deps_fetch.as_ref().map(crate::jobs::Job::poll) {
+            None | Some(crate::jobs::Poll::Pending) => None,
+            Some(crate::jobs::Poll::Done(deps)) => Some(Some(deps)),
+            // Its thread crashed, and the crash notice said so. The section
+            // says the list could not be made instead of "Loading" until the
+            // folder changes (#2572).
+            Some(crate::jobs::Poll::Died) => Some(None),
+        };
+        if let Some(deps) = settled {
+            self.deps_fetch = None;
+            match deps {
+                Some(deps) => self.dependencies.set_deps(deps),
+                None => self.dependencies.set_failed(),
+            }
             changed = true;
         }
 
@@ -1143,6 +1253,10 @@ impl App {
         let lane_rows = self.agent_lane_panel_rows();
         self.agent_lane_panel.set_rows(lane_rows);
 
+        // The sections share the Explorer's focus, as VS Code dims them
+        // together when the side bar loses the keyboard.
+        let cx =
+            self.view_cx(self.focus == Pane::Tree && self.sidebar_view == SidebarView::Explorer);
         let folders_visible = self.explorer_views.is_visible(ExplorerView::Folders);
         if !folders_visible {
             // The tree isn't painted, so zero its geometry too — otherwise a
@@ -1152,7 +1266,7 @@ impl App {
         }
         if area.height == 0 || area.width == 0 {
             if folders_visible {
-                frame.render_widget(&mut self.tree, area);
+                self.tree.draw(&cx, area, frame.buffer_mut());
             }
             return;
         }
@@ -1229,11 +1343,11 @@ impl App {
             y = y.saturating_add(h);
             match v {
                 ExplorerView::Folders => {
-                    frame.render_widget(&mut self.tree, rect);
+                    self.tree.draw(&cx, rect, frame.buffer_mut());
                     // Croft Loch: every stacked section ends on a hairline,
                     // so the tree's blank bottom padding row takes the same
                     // seam when a section follows it.
-                    if let Some(t) = crate::widgets::surface::tones(self.theme)
+                    if let Some(t) = crate::theme::tones(self.theme)
                         && rect.bottom() < area.bottom()
                         && rect.height > 1
                     {
@@ -1249,11 +1363,13 @@ impl App {
                         );
                     }
                 }
-                ExplorerView::OpenEditors => frame.render_widget(&mut self.open_editors, rect),
-                ExplorerView::Outline => frame.render_widget(&mut self.outline, rect),
-                ExplorerView::Timeline => frame.render_widget(&mut self.timeline, rect),
-                ExplorerView::Dependencies => frame.render_widget(&mut self.dependencies, rect),
-                ExplorerView::AgentLane => frame.render_widget(&mut self.agent_lane_panel, rect),
+                ExplorerView::OpenEditors => self.open_editors.draw(&cx, rect, frame.buffer_mut()),
+                ExplorerView::Outline => self.outline.draw(&cx, rect, frame.buffer_mut()),
+                ExplorerView::Timeline => self.timeline.draw(&cx, rect, frame.buffer_mut()),
+                ExplorerView::Dependencies => self.dependencies.draw(&cx, rect, frame.buffer_mut()),
+                ExplorerView::AgentLane => {
+                    self.agent_lane_panel.draw(&cx, rect, frame.buffer_mut())
+                }
             }
         }
     }
@@ -1329,13 +1445,13 @@ impl App {
     /// a server like ty watches nothing itself, so a `git checkout` or an
     /// agent's edit to a file no tab holds stayed stale in it.
     pub(super) fn forward_disk_changes_to_lsp(&mut self, drain: &fs_watch::FsDrain) {
-        if self.lsp.is_none() {
+        if self.lsp.manager.is_none() {
             return;
         }
         let known = self.file_finder_index.clone();
         let known = known.as_deref().map_or(&[][..], Vec::as_slice);
         let changes = fs_watch::watched_file_changes(drain, known);
-        if let Some(lsp) = self.lsp.as_mut().filter(|_| !changes.is_empty()) {
+        if let Some(lsp) = self.lsp.manager.as_mut().filter(|_| !changes.is_empty()) {
             lsp.did_change_watched_files(changes);
         }
     }
@@ -1544,10 +1660,6 @@ impl App {
         };
     }
 
-    pub fn consume_zoxide_jump_image_clear(&mut self) -> bool {
-        self.overlays.zoxide_jump_clear.consume()
-    }
-
     /// Open the zoxide jump popup and seed it with the full frecency list
     /// (`zoxide query -l`), so it shows the user's top directories before
     /// they type anything — like pressing `j<Tab>` in the shell.
@@ -1585,14 +1697,14 @@ impl App {
             zoxide_jump_status(&jump)
         };
         self.zoxide_jump = Some(jump);
-        self.overlays.zoxide_jump_clear.request();
+        self.overlays.popup_clear.request();
         self.status = status;
     }
 
     pub(super) fn close_zoxide_jump(&mut self) {
         self.zoxide_add_folder = false;
         if self.zoxide_jump.take().is_some() {
-            self.overlays.zoxide_jump_clear.request();
+            self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
             self.overlays.hero.mark_dirty();
@@ -1785,31 +1897,10 @@ impl App {
         let Some(jump) = self.zoxide_jump.as_mut() else {
             return;
         };
-        let inside = rect_contains(jump.last_rect, m.column, m.row);
-        match m.kind {
-            MouseEventKind::ScrollDown => {
-                for _ in 0..3 {
-                    jump.select_next();
-                }
-            }
-            MouseEventKind::ScrollUp => {
-                for _ in 0..3 {
-                    jump.select_prev();
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Down(MouseButton::Right)
-                if !inside =>
-            {
-                self.close_zoxide_jump();
-            }
-            // Click a row to jump to it, the way VS Code's quick-pick behaves.
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(idx) = jump.row_index_at(m.row) {
-                    jump.selected = idx;
-                    self.apply_zoxide_jump_selection();
-                }
-            }
-            _ => {}
+        match answer_mouse(jump, m) {
+            PickerMouse::Close => self.close_zoxide_jump(),
+            PickerMouse::Accept => self.apply_zoxide_jump_selection(),
+            PickerMouse::Stay => {}
         }
     }
 
@@ -1945,8 +2036,9 @@ impl App {
         let _ = self
             .search_query_tx
             .send(SearchRequest::SetRoots(roots.clone()));
+        self.search_roots_changed();
         self.search.roots = roots.clone();
-        if let Some(lsp) = &self.lsp {
+        if let Some(lsp) = &self.lsp.manager {
             lsp.set_extra_roots(roots.into_iter().skip(1).collect());
         }
     }
@@ -2127,48 +2219,26 @@ impl App {
         // into a child repo left rust-analyzer running `cargo metadata` against
         // the parent, which has no Cargo.toml, so every opened .rs came back as
         // an `unlinked-file` with no hover / completion / semantic tokens.
-        // Spawn a fresh manager rooted at new_root. The old one's Drop shuts
-        // its servers down and waits up to 3 s for them, so it is dropped
-        // off the UI thread, as the build pause does (#737). Clearing
-        // lsp_last_seen makes the next sync_lsp() re-open every live editor tab
-        // against the new servers; the stale diagnostics / progress from the
-        // old root are dropped with it.
-        //
-        // Not while a source build of croft has the servers stopped (#694):
-        // starting them now would put rust-analyzer back beside the compile.
-        // The manager drops either way, and the end of the build starts one
-        // at the new root, since the resume reads `workspace_root()`.
-        if let Some(old) = self.lsp.take() {
-            fs_watch::offload_drop(old);
+        // `LspState::rebind` drops the old manager off the UI thread (#737)
+        // and starts one at the new root, unless a source build of croft has
+        // the servers stopped (#694). What the old servers were sent and
+        // reported goes with them: the next sync_lsp() re-opens every live
+        // tab against the new servers, and their questions, whose answers
+        // would go back to a server that is gone, are dropped (#2880).
+        if let Some(msg) = self.lsp.rebind(&new_root) {
+            // Not stderr: the TUI owns the screen here, and text written
+            // around ratatui stays on it (#537's class of leak).
+            crate::output::push("Language Servers", crate::output::OutputLevel::Error, &msg);
+            self.status = msg;
         }
-        self.lsp = match self.lsp_paused_for_build {
-            true => None,
-            false => match crate::lsp::LspManager::new(new_root.clone()) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    // Not stderr: the TUI owns the screen here, and text written
-                    // around ratatui stays on it (#537's class of leak).
-                    let msg = format!("Language servers could not restart: {e}");
-                    crate::output::push(
-                        "Language Servers",
-                        crate::output::OutputLevel::Error,
-                        &msg,
-                    );
-                    self.status = msg;
-                    None
-                }
-            },
-        };
-        self.lsp_last_seen.clear();
-        self.lsp_diagnostics.clear();
-        self.lsp_progress.clear();
-        // A new manager numbers semantic replies from 0 again (see the
-        // build resume, which hits the same thing).
-        self.semantic_generation_seen.clear();
-        // Build diagnostics describe the OLD workspace's files; a re-root
-        // that kept them showed the previous project's errors forever.
-        self.build_diagnostics.clear();
-        self.build_diag_files_by_pane.clear();
+        if self
+            .list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ServerQuestion)
+        {
+            self.close_list_picker();
+        }
+        self.forget_build_problems();
         // Refresh the window/icon title: it was emitted once at startup from
         // the launch dir and never updated, so after a re-root it kept showing
         // the parent (e.g. "Documents") instead of the repo. OSC 0 is
@@ -2193,100 +2263,50 @@ impl App {
         // A re-root collapses the workspace to one folder: the secondary
         // watchers go with their roots (#147).
         self.fs_watch_extra.clear();
-        // A re-root collapses the git side too (#149): the secondary
-        // workers drop with their roots, the active repo IS the new
-        // primary, and the per-repo HEAD markers restart.
-        self.git_extra.clear();
-        self.active_scm_root = new_root.clone();
-        self.git_head_oids.clear();
-        self.git.bypass_debounce();
-        // Rebind the worker's root before any query, otherwise the next
-        // Status / Changes request runs against the stale root captured
-        // at App::new and the Source Control panel keeps reporting the
-        // OLD repo's state (or "no repo") even after a Make Root that
-        // landed inside a real git tree.
-        self.git.set_root(new_root.clone());
-        self.refresh_git_status_debounced();
-        // Drop the old repo's graph before the refresh (inside
-        // refresh_source_control) refetches for the new root; a reply still
-        // in flight for the old root is dropped by the drain's root tag.
-        self.commit_graph.clear();
-        self.refresh_source_control();
+        self.rebind_source_control(&new_root);
         // Rebind the test runner too, else `cargo test -- --list` keeps running
         // in the launch dir captured at spawn (e.g. ~/Documents, no Cargo.toml)
         // and the Testing view stays empty after a Make Root into a child repo.
-        // Then drop the old project's tree: its cases are unrelated, they keep
-        // the beaker badge counting dead failures, and a non-empty panel blocks
-        // open_testing_view's discover-on-empty, so the new project would never
-        // be discovered. Results still streaming from the old root are dropped
-        // by the drain's epoch tag (same idea as the commit graph's root tag).
-        // With the Testing view in front, re-discover right away; otherwise the
-        // now-empty panel discovers on its next open.
-        self.active_test_root = new_root.clone();
-        self.test_worker.set_root(new_root.clone());
-        self.testing.reset();
-        // Drop any in-flight `cargo test --no-run`: the drain would refuse
-        // its root-mismatched binary anyway, but the occupied slot kept
-        // refusing NEW debug builds until the stale compile finished.
-        self.disarm_failure_breakpoint();
-        self.pending_test_debug = None;
+        // The reset is the folder follow's own (#2900). With the Testing view
+        // in front, re-discover right away; otherwise the now-empty panel
+        // discovers on its next open.
+        self.reset_testing_to(new_root.clone());
+        self.forget_workspace_launches();
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }
-        // Rebind the search worker and the panel's display root to the new
-        // Explorer root so the next search targets this directory and its
-        // subdirectories, not the root captured when the worker was spawned.
-        // Drop the old root's hits so nothing stale lingers in the panel.
-        let _ = self
-            .search_query_tx
-            .send(SearchRequest::SetRoot(new_root.clone()));
-        self.search.root = new_root.clone();
-        self.search.roots = vec![new_root.clone()];
-        self.search.hits.clear();
-        self.search.selected = 0;
-        self.search.scroll = 0;
-        // Drop any in-flight walker for the OLD root so its result is
-        // discarded when it tries to send. Then kick a fresh walk
-        // against the new root. file_finder_index keeps the old entries
-        // for now so a Cmd+P press during the rebuild window shows
-        // stale-but-immediate results instead of a UI freeze.
-        self.file_finder_index_rx = None;
-        self.file_finder_index_dirty = false;
-        self.kick_file_finder_index_rebuild();
+        self.rebind_search(&new_root);
+        self.restart_file_index();
         // Rebind the resident navigator: the activation record, relay
-        // socket, and single-host lock are all keyed by workspace root
-        // (captured at App::new), so without this a `croft pair` run in the
-        // NEW root writes a record this window never reads and the
-        // navigator can never seat again after a re-root. Any seat from the
-        // old root is torn down with its comment boxes; if this window had
-        // self-appointed the old root's collab owner, that session goes too
-        // (a fresh activation self-appoints against the new root).
-        if let Some(host) = self.pair_host.take() {
-            let sites = host.caret_sites();
-            self.collab_carets.retain(|s, _| !sites.contains(s));
+        // socket, and single-host lock are all keyed by workspace root, so
+        // without this a `croft pair` run in the NEW root writes a record
+        // this window never reads and the navigator can never seat again
+        // after a re-root. Everything else the navigator keeps starts over
+        // with it (`PairState::rebind`): the old root's comment boxes, turn,
+        // death latch and refusal already said (#2878, #2879). Its seat is
+        // torn down here; if this window had self-appointed the old root's
+        // collab owner, that session goes too (a fresh activation
+        // self-appoints against the new root).
+        let (host, host_lock) = self.pair.rebind(&new_root);
+        if let Some(_host) = host {
             self.status = String::from("Navigator unseated (workspace changed)");
         }
-        self.navigator_notes.clear();
-        self.pair_commentary_buf.clear();
-        self.pair_turn_origin = None;
         self.clear_problem_fix();
         self.editor.comment_focus = None;
-        if self.pair_host_lock.take().is_some() {
-            self.collab = None;
-            self.collab_config = None;
+        // The multiplayer session starts over with the navigator: one this
+        // window hosted ends with the host lock, and old-root merge bases
+        // and peer carets go (`CollabState::rebind`). A stream that ended
+        // with the session closes its undo step here (#2891).
+        if let Some(stream) = self.collab.rebind(host_lock.is_some()) {
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+            {
+                ed.end_remote_undo_group(stream.undo_group);
+            }
         }
-        // Old-root merge bases are keyed by root-relative file, like the
-        // carets below: never let them merge into a same-named file here.
-        self.collab_offline_base.clear();
-        self.pair_record_path = crate::session::pair_record_path(&new_root);
-        self.pair_socket = crate::session::collab_socket_path(&new_root);
-        self.pair_host_lock_path = crate::session::pair_host_lock_path(&new_root);
-        self.navigator_down = false; // the death latch belonged to the old root
-        self.last_pair_check = None; // read the new record this tick, not in 1s
-        // Old-workspace carets are keyed by root-relative file, so a
-        // same-named file under the new root would wear a departed peer's
-        // caret. The live session repopulates its own on the next poll.
-        self.collab_carets.clear();
+        drop(host_lock);
         // The new primary's saved folder set comes back with it (#153),
         // the same way its terminal layout does: re-rooting into a
         // workspace restores that workspace's arrangement.
@@ -2520,8 +2540,7 @@ impl App {
     /// not just the focused one: a tab in the other split kept the old path,
     /// raised a disk conflict, and a save brought the old file back.
     pub(super) fn rename_open_path_everywhere(&mut self, old: &Path, new: &Path) {
-        self.editor.rename_open_path(old, new);
-        for group in self.editor_layout.inactive_groups_mut() {
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             group.rename_open_path(old, new);
         }
     }
@@ -2556,8 +2575,7 @@ impl App {
                 // edits away while the trash only held the saved copy.
                 let mut kept = 0;
                 for path in &paths {
-                    kept += self.editor.close_clean_tabs_under(path);
-                    for group in self.editor_layout.inactive_groups_mut() {
+                    for group in self.editor_layout.all_groups_mut(&mut self.editor) {
                         kept += group.close_clean_tabs_under(path);
                     }
                 }
@@ -2750,11 +2768,12 @@ impl App {
         }
         let Some(lsp) = self
             .lsp
+            .manager
             .as_mut()
             .filter(|l| l.any_server_wants_file_renames())
         else {
             if self.run_file_move(op)
-                && let Some(lsp) = self.lsp.as_mut()
+                && let Some(lsp) = self.lsp.manager.as_mut()
             {
                 lsp.did_rename_files(renames);
             }
@@ -2779,7 +2798,7 @@ impl App {
             return false;
         };
         let mut answer = None;
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             while let Some(result) = lsp.drain_will_rename_files() {
                 if result.request_id == pending.request_id {
                     answer = Some(result.edits);
@@ -2836,7 +2855,7 @@ impl App {
                 }
             }
         }
-        if let Some(lsp) = self.lsp.as_mut() {
+        if let Some(lsp) = self.lsp.manager.as_mut() {
             lsp.did_rename_files(pending.renames);
         }
     }

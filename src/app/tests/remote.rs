@@ -99,6 +99,83 @@ fn cancelling_the_remote_handoff_stays_here_with_the_edits() {
     assert!(app.status.contains("did not connect"), "{}", app.status);
 }
 
+/// A remote install whose thread crashed fails the connect and its dialog
+/// says so, reading as failed and closing like any failed connect, even
+/// while a helper of the install still holds its log (#2607 review). It used
+/// to show the install as under way for good.
+#[test]
+fn a_remote_install_whose_thread_crashed_fails_the_connect() {
+    // A failed install is remembered on disk: keep it off this machine's.
+    let _serial = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let _restore = override_cache_dir(tmp.path().join("cache"));
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.connect_dialog = Some(crate::widgets::connect_dialog::ConnectDialog::new(
+        String::from("devbox"),
+    ));
+    app.install_session = Some(crate::install_session::InstallSession::crashing("devbox"));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the crashed install to end",
+        || {
+            app.poll_install_session();
+            app.install_session.is_none()
+        },
+    );
+    let dialog = app.connect_dialog.as_ref().expect("the dialog says why");
+    assert_eq!(
+        dialog.phase,
+        crate::widgets::connect_dialog::DialogPhase::Failed
+    );
+    assert_eq!(
+        dialog.error.as_deref(),
+        Some(crate::install_session::CRASHED_DETAIL)
+    );
+    assert!(
+        !app.status.contains("Remote install failed"),
+        "the status line is left to the crash notice: {}",
+        app.status
+    );
+    app.handle_connect_dialog_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.connect_dialog.is_none(), "Esc closes it");
+}
+
+/// #2610: a failed install closes the SSH connection it was handed, its
+/// socket's private directory included, instead of leaving it open until
+/// croft exits.
+#[test]
+fn a_failed_remote_install_closes_its_ssh_connection() {
+    // A failed install is remembered on disk: keep it off this machine's.
+    let _serial = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let _restore = override_cache_dir(tmp.path().join("cache"));
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let socket_dir = tmp.path().join("ctl");
+    std::fs::create_dir(&socket_dir).unwrap();
+    let adopted = crate::remote::AdoptedMaster {
+        host: String::from("devbox"),
+        socket_dir: socket_dir.clone(),
+        socket_path: socket_dir.join("ctl"),
+    };
+    app.connect_dialog = Some(crate::widgets::connect_dialog::ConnectDialog::new(
+        String::from("devbox"),
+    ));
+    app.install_session = Some(crate::install_session::InstallSession::with_events(
+        "devbox",
+        None,
+        Some(adopted),
+        vec![crate::install_session::InstallEvent::Done(Err(
+            String::from("no space left on device"),
+        ))],
+    ));
+    app.poll_install_session();
+    assert!(app.install_session.is_none());
+    assert!(
+        !socket_dir.exists(),
+        "the connection's socket directory is gone"
+    );
+}
+
 /// #862 negative: S at the handoff prompt whose save is refused (the file
 /// changed on disk) stays here, and drops the launch: left armed, the next
 /// ordinary Ctrl+Q would have connected instead of quitting.
@@ -124,7 +201,7 @@ fn ssh_empty_state_overlay_arms_image_clear_when_user_switches_off_remote_view()
     // Simulate the post-emit state without actually writing OSC bytes.
     app.overlays.ssh.set_displayed(true);
     app.set_sidebar_view(SidebarView::Explorer);
-    app.flush_ssh_empty_state_overlay();
+    app.flush_ssh_empty_state_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
     assert!(
         app.consume_ssh_empty_state_image_clear(),
         "leaving the Remote view after the illustration was painted must arm one terminal.clear() so iTerm2 evicts the cached image cells — otherwise the server-rack PNG ghosts onto the Explorer tree the user just clicked to"
@@ -140,7 +217,7 @@ fn ssh_empty_state_overlay_arms_image_clear_when_modal_opens_on_top() {
     app.overlays.ssh.set_displayed(true);
     app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
         .unwrap();
-    app.flush_ssh_empty_state_overlay();
+    app.flush_ssh_empty_state_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
     assert!(
         app.consume_ssh_empty_state_image_clear(),
         "F1 opening the shortcuts modal over the SSH empty state must arm an image-clear so the illustration doesn't bleed through the modal text"
@@ -427,7 +504,7 @@ fn clicking_the_ports_tab_switches_the_panel_view() {
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let r = app.ports_tab_rect;
+    let r = app.panel_hits.ports_tab;
     assert!(r.width > 0, "the PORTS tab must have a hit rect");
     left_click(&mut app, r.x, r.y);
     assert_eq!(
@@ -452,6 +529,40 @@ fn a_detected_port_renders_in_the_ports_panel() {
     let text: String = buf.content().iter().map(|c| c.symbol()).collect();
     assert!(text.contains("3000"), "the detected port is listed");
     assert!(text.contains("node"), "its process is listed");
+}
+
+/// #2568: a port poll whose thread crashed is no longer in flight. The
+/// crash notice tells the user; the next poll then starts on cadence,
+/// instead of no poll ever starting again until a restart.
+#[test]
+fn a_port_poll_whose_thread_crashed_lets_the_next_one_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(
+        app.terminals.iter().any(|t| t.pid().is_some()),
+        "setup: a pane with a shell to poll"
+    );
+    app.port_poll = Some(
+        crate::jobs::Job::spawn("port-poll", crate::jobs::Start::Now, || -> PortPoll {
+            panic!("the poll crashed (on purpose, in a test)")
+        })
+        .unwrap(),
+    );
+    // Not yet time for the next poll, so only the crashed one settles.
+    app.last_port_poll = std::time::Instant::now();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the crashed poll to settle",
+        || {
+            app.drain_ports_and_poll();
+            app.port_poll.is_none()
+        },
+    );
+    app.last_port_poll = std::time::Instant::now()
+        .checked_sub(crate::app::bottom_panel::PORT_POLL_INTERVAL)
+        .expect("the clock is past one poll interval");
+    app.drain_ports_and_poll();
+    assert!(app.port_poll.is_some(), "the next poll started");
 }
 
 #[test]
@@ -623,7 +734,7 @@ fn croft_loch_port_toast_is_a_raised_card() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.theme = crate::theme::Theme::from_id("loch");
-    let t = crate::widgets::surface::tones(app.theme).unwrap();
+    let t = crate::theme::tones(app.theme).unwrap();
     app.show_port_toast(3000, Some("node".into()));
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -672,15 +783,15 @@ fn losing_the_relay_reconnects_instead_of_typing_into_the_void() {
     // A hand-rolled "relay": accepts, then hangs up on command.
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab_config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
     guest.poll_collab();
-    assert!(guest.collab.is_some(), "first connect");
+    assert!(guest.collab.session.is_some(), "first connect");
     let (peer, _) = listener.accept().unwrap();
     drop(peer); // the relay dies
 
     // Detection: the dead session is dropped.
     let deadline = Instant::now() + Duration::from_secs(3);
-    while guest.collab.is_some() {
+    while guest.collab.session.is_some() {
         assert!(
             Instant::now() < deadline,
             "the dead session was never dropped"
@@ -690,7 +801,7 @@ fn losing_the_relay_reconnects_instead_of_typing_into_the_void() {
     }
     // Recovery: a fresh session connects (the listener's backlog accepts).
     let deadline = Instant::now() + Duration::from_secs(5);
-    while guest.collab.is_none() {
+    while guest.collab.session.is_none() {
         assert!(Instant::now() < deadline, "never reconnected");
         guest.poll_collab();
         std::thread::sleep(Duration::from_millis(50));
@@ -706,14 +817,14 @@ fn losing_the_relay_reconnects_instead_of_typing_into_the_void() {
 fn a_relay_failure_releases_the_host_lock() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
+    app.pair.record_path = tmp.path().join("x.pair.json");
     // A socket inside a directory that does not exist: the relay can never
     // bind it, so ensure_relay fails after its aliveness poll.
-    app.pair_socket = tmp.path().join("missing-dir").join("collab.sock");
-    app.pair_host_lock_path = tmp.path().join("x.host.lock");
-    app.pair_spawn_override = Some(Box::new(|_| panic!("must not reach the spawn")));
+    app.pair.socket = tmp.path().join("missing-dir").join("collab.sock");
+    app.pair.host_lock_path = tmp.path().join("x.host.lock");
+    app.pair.spawn_override = Some(Box::new(|_| panic!("must not reach the spawn")));
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "nav".into(),
@@ -724,16 +835,16 @@ fn a_relay_failure_releases_the_host_lock() {
         },
     )
     .unwrap();
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
-    assert!(app.pair_host.is_none());
+    assert!(app.pair.host.is_none());
     assert!(
         app.status.contains("relay failed"),
         "the failure is announced: {}",
         app.status
     );
     assert!(
-        app.pair_host_lock.is_none(),
+        app.pair.host_lock.is_none(),
         "a window without a relay cannot host; the lock must be released"
     );
 }
@@ -782,11 +893,10 @@ fn a_fleet_run_reports_through_the_channel_rather_than_blocking() {
             elapsed: std::time::Duration::ZERO,
         },
     ];
-    app.fleet_running = true;
-    app.fleet_tx.send(results).unwrap();
+    app.fleet_run = Some(crate::jobs::Job::finished(results));
 
     assert!(app.drain_fleet_results(), "a delivered result must report");
-    assert!(!app.fleet_running, "the run is no longer in flight");
+    assert!(app.fleet_run.is_none(), "the run is no longer in flight");
     assert!(
         app.status.contains("2 identical") && app.status.contains("1 differ"),
         "the summary must reach the user: {}",
@@ -1106,14 +1216,11 @@ fn fleet_output_shows_each_hosts_time_and_the_lines_that_differ() {
         exit: Some(0),
         elapsed: std::time::Duration::from_millis(ms),
     };
-    app.fleet_running = true;
-    app.fleet_tx
-        .send(vec![
-            r("zz363-a", "Linux\n6.8.0-45", 120),
-            r("zz363-b", "Linux\n6.8.0-45", 80),
-            r("zz363-odd", "Linux\n6.8.0-31", 1500),
-        ])
-        .unwrap();
+    app.fleet_run = Some(crate::jobs::Job::finished(vec![
+        r("zz363-a", "Linux\n6.8.0-45", 120),
+        r("zz363-b", "Linux\n6.8.0-45", 80),
+        r("zz363-odd", "Linux\n6.8.0-31", 1500),
+    ]));
     assert!(app.drain_fleet_results());
     let lines: Vec<String> = crate::output::snapshot(crate::output::CHANNEL_FLEET)
         .unwrap()
@@ -1142,6 +1249,43 @@ fn fleet_output_shows_each_hosts_time_and_the_lines_that_differ() {
             .any(|l| l.ends_with(" Linux") && l.starts_with("    ")),
         "an equal line is not marked"
     );
+}
+
+/// #2566: a fleet run whose thread crashed is no longer in flight. The
+/// crash notice tells the user and FLEET says the run stopped; the next run
+/// then starts instead of answering "A fleet run is already in flight".
+#[test]
+fn a_fleet_run_whose_thread_crashed_lets_the_next_one_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.fleet_run = Some(
+        crate::jobs::Job::spawn("fleet-run", crate::jobs::Start::Now, || {
+            panic!("the run crashed (on purpose, in a test)")
+        })
+        .unwrap(),
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the crashed run to settle",
+        || {
+            app.drain_fleet_results();
+            app.fleet_run.is_none()
+        },
+    );
+    let lines: Vec<String> = crate::output::snapshot(crate::output::CHANNEL_FLEET)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "the fleet run stopped without results"),
+        "{lines:?}"
+    );
+    app.run_fleet_command("localhost: echo fleet-again");
+    assert_eq!(app.status, "Fleet: running on 1 hosts…");
+    assert!(app.fleet_run.is_some(), "the next run started");
 }
 
 /// #363 end to end: a fleet run's results open as tiles in the Fleet tab,
@@ -1256,7 +1400,7 @@ fn only_a_remote_launched_croft_polls_the_build_marker() {
         app.build_marker_checked.is_none(),
         "a local croft read the marker"
     );
-    assert!(app.lsp.is_some());
+    assert!(app.lsp.manager.is_some());
 
     app.update_watch = Some(crate::update_watch::UpdateWatch::start(
         tmp.path().to_path_buf(),

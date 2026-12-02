@@ -16,8 +16,8 @@ use ratatui::{
 };
 
 use crate::git::FileHistoryEntry;
-use crate::theme::Theme;
 use crate::widgets::scrollbar;
+use crate::widgets::view_cx::ViewCx;
 
 const COLOR_DIM: Color = Color::Rgb(0x60, 0x68, 0x78);
 const COLOR_SUMMARY: Color = Color::Rgb(0xCC, 0xCC, 0xCC);
@@ -26,19 +26,27 @@ const COLOR_SUMMARY: Color = Color::Rgb(0xCC, 0xCC, 0xCC);
 /// the file rows above (this panel draws only a bottom separator).
 const CONTENT_INDENT: u16 = 1;
 
+/// Where the tracked file's history stands, which picks the message an
+/// empty list shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listing {
+    /// The lookup has not answered yet.
+    Loading,
+    /// The lookup answered, even with nothing.
+    Listed,
+    /// The lookup crashed or never started (#2574).
+    Failed,
+}
+
 pub struct TimelinePanel {
     pub collapsed: bool,
     /// The file the current history describes; `None` until the first fetch.
     pub path: Option<PathBuf>,
     entries: Vec<FileHistoryEntry>,
-    /// `true` once a fetch (even an empty one) has landed for `path`, so the
-    /// panel can show "No history" instead of spinning on "Loading".
-    loaded: bool,
+    /// Whether the lookup for `path` has answered, so an empty list shows
+    /// "No history" or the failure instead of spinning on "Loading".
+    listing: Listing,
     scroll: usize,
-    pub focus_gradient: bool,
-    pub theme: Theme,
-    pub focused: bool,
-    pub hover_pointer: Option<(u16, u16)>,
 
     pub last_area: Rect,
     pub last_scrollbar: Rect,
@@ -57,12 +65,8 @@ impl TimelinePanel {
             collapsed: true,
             path: None,
             entries: Vec::new(),
-            loaded: false,
+            listing: Listing::Loading,
             scroll: 0,
-            focus_gradient: false,
-            theme: Theme::default(),
-            focused: false,
-            hover_pointer: None,
             last_area: Rect::default(),
             last_scrollbar: Rect::default(),
             last_header_row: 0,
@@ -80,35 +84,41 @@ impl TimelinePanel {
         let same_file = self.path.as_ref() == Some(&path);
         self.path = Some(path);
         self.entries = entries;
-        self.loaded = true;
+        self.listing = Listing::Listed;
         if !same_file {
             self.scroll = 0;
         }
     }
 
     /// Mark the panel as loading history for `path` (the active file just
-    /// changed). Shows "Loading" until the background fetch lands. No-op when
-    /// already tracking `path`, so it never resets a fetched view.
+    /// changed). Shows "Loading" until the background fetch lands. When
+    /// already tracking `path` it never resets a fetched view, but a lookup
+    /// that had failed is loading again.
     pub fn begin_loading(&mut self, path: PathBuf) {
         if self.path.as_ref() != Some(&path) {
             self.path = Some(path);
             self.entries.clear();
-            self.loaded = false;
+            self.listing = Listing::Loading;
             self.scroll = 0;
+        } else if self.listing == Listing::Failed {
+            self.listing = Listing::Loading;
         }
+    }
+
+    /// The lookup crashed or could not start: say so rather than "Loading"
+    /// for a history that is not coming (#2574).
+    pub fn set_failed(&mut self) {
+        self.entries.clear();
+        self.listing = Listing::Failed;
+        self.scroll = 0;
     }
 
     /// Forget the history (the editor returned to the welcome screen).
     pub fn clear(&mut self) {
         self.path = None;
         self.entries.clear();
-        self.loaded = false;
+        self.listing = Listing::Loading;
         self.scroll = 0;
-    }
-
-    /// The file the panel currently tracks, for the app's fetch bookkeeping.
-    pub fn tracked_path(&self) -> Option<&PathBuf> {
-        self.path.as_ref()
     }
 
     pub fn toggle_collapse(&mut self) {
@@ -202,12 +212,13 @@ impl Default for TimelinePanel {
     }
 }
 
-impl Widget for &mut TimelinePanel {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl TimelinePanel {
+    /// Draw the section into `area` with this frame's [`ViewCx`].
+    pub fn draw(&mut self, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let block = crate::widgets::surface::section_block(
-            self.theme,
+            cx.theme,
             Borders::BOTTOM,
-            Style::default().fg(self.theme.ui(COLOR_DIM)),
+            Style::default().fg(cx.theme.ui(COLOR_DIM)),
         );
         let inner = block.inner(area);
         block.render(area, buf);
@@ -233,11 +244,11 @@ impl Widget for &mut TimelinePanel {
         crate::widgets::surface::paint_section_header(
             buf,
             header_row,
-            self.theme,
+            cx.theme,
             !self.collapsed,
             &crate::i18n::tr("TIMELINE"),
             Vec::new(),
-            crate::widgets::hover::contains(header_row, self.hover_pointer),
+            crate::widgets::hover::contains(header_row, cx.pointer),
         );
         self.last_header_row = header_y;
         self.last_header_x = inner.x;
@@ -253,16 +264,15 @@ impl Widget for &mut TimelinePanel {
         self.viewport_rows = body_h;
 
         if self.entries.is_empty() {
-            let msg = if self.path.is_some() && !self.loaded {
-                "Loading"
-            } else if self.path.is_some() {
-                "No history"
-            } else {
-                "No file open"
+            let msg = match (&self.path, self.listing) {
+                (None, _) => "No file open",
+                (Some(_), Listing::Loading) => "Loading",
+                (Some(_), Listing::Listed) => "No history",
+                (Some(_), Listing::Failed) => "Could not load history",
             };
             Paragraph::new(Line::from(Span::styled(
                 msg,
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             )))
             .render(
                 Rect {
@@ -311,13 +321,13 @@ impl Widget for &mut TimelinePanel {
                 height: 1,
             };
             if let Some(bg) =
-                crate::widgets::hover::row_hover_bg(summary_rect, self.hover_pointer, self.theme)
+                crate::widgets::hover::row_hover_bg(summary_rect, cx.pointer, cx.theme)
             {
                 buf.set_style(summary_rect, Style::default().bg(bg));
             }
             Paragraph::new(Line::from(Span::styled(
                 entry.summary.clone(),
-                Style::default().fg(self.theme.ui(COLOR_SUMMARY)),
+                Style::default().fg(cx.theme.ui(COLOR_SUMMARY)),
             )))
             .render(summary_rect, buf);
 
@@ -330,7 +340,7 @@ impl Widget for &mut TimelinePanel {
                 );
                 Paragraph::new(Line::from(Span::styled(
                     meta,
-                    Style::default().fg(self.theme.ui(COLOR_DIM)),
+                    Style::default().fg(cx.theme.ui(COLOR_DIM)),
                 )))
                 .render(
                     Rect {
@@ -346,7 +356,7 @@ impl Widget for &mut TimelinePanel {
 
         if let Some(metrics) = bar {
             self.last_scrollbar = metrics.area;
-            scrollbar::render_vertical_on_chrome(buf, metrics, self.focused, self.theme);
+            scrollbar::render_vertical_on_chrome(buf, metrics, cx.focused, cx.theme);
         }
     }
 }
@@ -392,6 +402,21 @@ mod tests {
         assert!(text.contains("No history"), "got:\n{text}");
     }
 
+    /// #2574: a lookup that crashed says so, and the next lookup for the
+    /// same file shows "Loading" again rather than the old failure.
+    #[test]
+    fn a_failed_lookup_says_so_until_the_next_one_starts() {
+        let mut p = TimelinePanel::new();
+        p.collapsed = false;
+        p.begin_loading("a.rs".into());
+        p.set_failed();
+        let text = rendered_text(&mut p, 30, 6);
+        assert!(text.contains("Could not load history"), "got:\n{text}");
+        p.begin_loading("a.rs".into());
+        let text = rendered_text(&mut p, 30, 6);
+        assert!(text.contains("Loading"), "got:\n{text}");
+    }
+
     #[test]
     fn row_at_resolves_both_rows_of_a_commit_to_one_index() {
         let mut p = TimelinePanel::new();
@@ -407,7 +432,7 @@ mod tests {
             height: 8,
         };
         let mut buf = Buffer::empty(area);
-        (&mut p).render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
         // header at y=0; commit 0 at rows 1-2, commit 1 at rows 3-4.
         assert_eq!(p.row_at(0), None, "header is not a commit");
         assert_eq!(p.row_at(1), Some(0));
@@ -428,7 +453,7 @@ mod tests {
             height,
         };
         let mut buf = Buffer::empty(area);
-        p.render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
         let mut out = String::new();
         for y in 0..height {
             for x in 0..width {

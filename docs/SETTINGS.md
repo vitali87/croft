@@ -30,9 +30,13 @@ key by key:
 - Or the palette commands "Preferences: Open Settings (JSON)" and
   "Preferences: Open Workspace Settings (JSON) / — Local (JSON)".
 - Saving a layer file applies live: theme, editor toggles, save behavior
-  and host accents re-merge at once.
-- The few startup-read settings (layout, terminal scrollback) still need a
-  relaunch.
+  and host accents re-merge on the spot.
+- `terminal_scrollback`, `terminal_rewind_mb` and `terminal_persistent_panes`
+  apply to the next terminal pane you open.
+- Four settings are read once, when croft starts, and need a relaunch:
+  `layout`, `locale`, `disabled_extensions` (the Extensions view's own
+  switches apply at once) and `tour_done` (whether the welcome page offers
+  its tour); Settings (UI) says so when you save one.
 - A layer, or a file one `extends`, changed outside croft (a `git pull`, an
   edit in the terminal, a dotfiles sync, another croft window) applies
   within about two seconds.
@@ -64,7 +68,11 @@ root. Re-rooting re-merges against the new primary.
 - **Arrays and scalars replace.** A later `host_accents` list replaces the
   whole earlier list. Lists never concatenate, so a layer can narrow as well
   as extend. The two exclusion lists are the exception (see
-  [Project exclusions](#project-exclusions)).
+  [Project exclusions](#project-exclusions)), and so is `mcp_consented`: an
+  extension allowed in `config.json` or in `config.local.json` is allowed,
+  and croft records a new consent in `config.json`. Uninstalling an
+  extension takes its consent out of every one of your settings files that
+  lists it, platform blocks and `extends` files included.
 - **Comments are fine.** All layer files tolerate `//` and `/* */` comments
   and trailing commas (JSONC), like `.vscode/tasks.json`.
 - **A mistyped value only loses itself.** `"terminal_scrollback": "lots"`
@@ -110,19 +118,18 @@ Workspace files (4–6 above) are repo-controlled input: cloning a repo must
 never change what croft trusts or executes. They are limited to an explicit
 allowlist — appearance and editor/terminal behavior:
 
-`theme`, `format_on_save`, `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
+`theme`, `format_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
+which croft runs only when it has it), `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
 `render_whitespace`, `rulers`, `word_based_suggestions`, `disable_inline_blame`, `disable_auto_close_pairs`, `disable_paste_reindent`, `disable_quick_suggestions`,
 `disable_inline_values`, `disable_save_before_debug`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
-`disable_inlay_hints`, `copy_on_select`, `disable_secret_redaction`, `disable_log_highlight`, `explorer_views`,
+`disable_inlay_hints`, `copy_on_select`, `disable_log_highlight`, `explorer_views`,
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
 per-language editor keys; see below), `files_encoding`.
 
-Everything else is ignored from workspace layers with a visible warning:
-
-`disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `code_scanning`, `lane_agent`,
-`mcp_tool_fingerprints`, `host_accents`, `notifications`, `screen_reader`, `screen_reader_command`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`, and any future key not explicitly
-allowlisted.
-
+Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `code_scanning`, `lane_agent`,
+`mcp_tool_fingerprints`, `host_accents`, `notifications`, `screen_reader`, `screen_reader_command`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
+`disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
+allowlisted — is ignored from workspace layers with a visible warning.
 Extending the allowlist is a deliberate review decision, not a default.
 
 ## The `.vscode/settings.json` subset
@@ -137,6 +144,7 @@ setting means the same thing on either path.
 | VS Code | croft |
 |---------|-------|
 | `editor.formatOnSave` | `format_on_save` |
+| `editor.defaultFormatter` | `default_formatter` (an extension id such as `biomejs.biome`; inside a `"[typescript]"` block it sets that language's entry in `language_formatters`) |
 | `editor.formatOnType` | `format_on_type` |
 | `files.insertFinalNewline` | `insert_final_newline` |
 | `files.trimTrailingWhitespace` | `trim_trailing_whitespace` |
@@ -152,6 +160,7 @@ setting means the same thing on either path.
 | `editor.lineNumbers` | `line_numbers` (`on` / `relative` / `interval` / `off`) |
 | `editor.inlayHints.enabled` | `disable_inlay_hints` (negated) |
 | `editor.autoClosingBrackets: "never"` | `disable_auto_close_pairs` |
+| `debug.inlineValues` | `disable_inline_values` (`false` or `"off"` turns them off) |
 | `debug.saveBeforeStart: "none"` | `disable_save_before_debug` (every other value saves before a launch, a task or a Testing run) |
 | `terminal.integrated.copyOnSelection` | `copy_on_select` |
 | `explorer.compactFolders` | `disable_compact_folders` (negated) |
@@ -607,3 +616,21 @@ drops `COLORTERM`, set it yourself:
 * `"color_depth": "truecolor"` (also `"24bit"`), `"256"` or `"16"`.
 
 User-config only; it is read at startup.
+
+### Underline colours
+
+Some underlines are coloured: the active tab's name and some underlines in
+the editor.
+
+- A terminal that cannot read underline colours misreads them, and xterm hid
+  the rest of the screen (#2661), so croft sends them only to terminals known
+  to read them: iTerm2, WezTerm, Ghostty, kitty, Alacritty, foot, VS Code's
+  terminal, tmux, croft's own terminal, GNOME Terminal and other VTE
+  terminals, and a few others.
+- Elsewhere the underline is drawn in the text's colour.
+- Over SSH and in a dev container croft carries the answer along; in a
+  persistent remote session, which terminals from different machines may
+  attach to over its life, each attached terminal gets underline colours only
+  if it reads them.
+- For a terminal left off the list that does read them, set
+  `CROFT_UNDERLINE_COLORS=1` in its environment (`0` turns them off).

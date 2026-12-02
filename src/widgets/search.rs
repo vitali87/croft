@@ -1,8 +1,4 @@
-use globset::{Glob, GlobSet, GlobSetBuilder};
-use grep_matcher::{LineMatchKind, LineTerminator, Match, Matcher, NoCaptures, NoError};
-use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkMatch};
-use ignore::{WalkBuilder, WalkState};
+use crate::widgets::view_cx::ViewCx;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -12,77 +8,29 @@ use ratatui::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::UnicodeWidthStr;
 
-use crate::glob_list::split_globs;
-
 mod fields;
-mod highlight;
 mod hit_test;
-mod matcher;
-mod path_filter;
 mod render;
 mod replace;
 mod results;
-mod walk;
-mod worker;
-pub use highlight::split_for_highlight;
-pub(crate) use matcher::Pattern;
-use matcher::*;
-pub use path_filter::PathFilter;
-use path_filter::*;
-pub use replace::preserve_case;
-use replace::*;
-pub(crate) use walk::as_typed;
-pub use walk::line_may_match;
-pub use walk::search_workspace_streaming_filtered;
-use walk::*;
-pub use worker::SearchEvent;
-pub use worker::SearchRequest;
-pub use worker::search_worker_loop;
+use crate::search::*;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchHit {
-    pub path: PathBuf,
-    /// 1-indexed line number, the way humans / editors talk about lines.
-    pub line_no: usize,
-    /// The matched line without its line break, length capped, and with
-    /// any indent before the first match trimmed.
-    pub line_text: String,
-    /// How many times the query matches on this line, counted as Replace All
-    /// replaces them. The header counts these, as VS Code does, not lines
-    /// (#860).
-    pub matches: usize,
-}
-
-/// Mode toggles that drive `search_workspace`. Mirror VS Code's three
-/// search input toggles, in the same left-to-right order:
-///   - `case_sensitive` (Aa)
-///   - `whole_word` (ab with underline)
-///   - `use_regex` (.*)
-///   - `preserve_case` (AB, on the replace row): each replacement takes the
-///     case of the text it replaces (#1612)
-///
-/// All-false matches the original case-insensitive substring behaviour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct SearchOpts {
-    pub case_sensitive: bool,
-    pub whole_word: bool,
-    pub use_regex: bool,
-    pub preserve_case: bool,
-}
-
-impl SearchOpts {
-    /// Whether `other` finds the same hits: Preserve Case shapes the
-    /// replacements only, so a worker's results under either value of it
-    /// still belong to the query.
-    pub fn same_matching(&self, other: &SearchOpts) -> bool {
-        self.case_sensitive == other.case_sensitive
-            && self.whole_word == other.whole_word
-            && self.use_regex == other.use_regex
-    }
+/// How far the Search panel's run got (#2608).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchProgress {
+    /// Its hits are still streaming in.
+    Running,
+    /// It looked at every file: the list is the whole answer.
+    Finished,
+    /// It was stopped before it looked at every file, when the panel left
+    /// Search, or the workspace's folders changed after it ran: the list is
+    /// not the whole answer, and coming back to Search runs it again.
+    Cancelled,
+    /// Its scan crashed before it looked at every file: the list is not the
+    /// whole answer, and Refresh runs it again (#2611).
+    Crashed,
 }
 
 /// Side-panel widget shown when the active sidebar view is "Search".
@@ -91,14 +39,6 @@ pub struct SearchPanel {
     pub hits: Vec<SearchHit>,
     pub selected: usize,
     pub scroll: usize,
-    pub focused: bool,
-    /// True under the Black theme: overpaint the focused outer border with the
-    /// orange→green brand gradient instead of the legacy solid blue. Set by the
-    /// app's focus/theme sync.
-    pub focus_gradient: bool,
-    /// Active color theme; drives the scrollbar track/thumb colors. Set by the
-    /// app's theme sync.
-    pub theme: crate::theme::Theme,
     pub last_inner: Rect,
     pub last_area: Rect,
     pub root: PathBuf,
@@ -129,9 +69,6 @@ pub struct SearchPanel {
     /// scrollbar. Empty when there's no overflow. Used by the mouse
     /// handler to route track clicks / drags to `scroll_to_bar_y`.
     pub last_scrollbar: Rect,
-    /// Render-time pointer cell, fed from `App::pointer_cell` each frame so a
-    /// hovered (but unselected) result row can lift to the hover background.
-    pub hover_pointer: Option<(u16, u16)>,
 
     // --- Replace + files-to-include/exclude (VS Code Search sidebar) ---
     /// Replacement text. Editable only while the Replace row is expanded.
@@ -149,10 +86,13 @@ pub struct SearchPanel {
     /// Which input field currently receives typed characters. Tab cycles
     /// through the visible fields; clicking an input focuses it directly.
     pub field: SearchField,
-    /// True once the worker's `Done` for the CURRENT query has drained:
-    /// Replace All refuses while hits are still streaming, or files found
-    /// after confirmation would be silently missed (#124 review).
-    pub complete: bool,
+    /// The number of the search run the panel shows: the worker's events
+    /// for any other run are dropped (#2608).
+    pub run: u64,
+    /// How far that run got. Replace All goes ahead only once it is
+    /// `Finished`: while hits still stream, or after the run stopped early,
+    /// files the scan never reached would be silently missed (#124 review).
+    pub progress: SearchProgress,
     /// Selection range within the currently focused field's text.
     pub field_selection: Option<(usize, usize)>,
     /// Caret of each field as a char index (#1729), indexed by
@@ -201,6 +141,10 @@ pub struct SearchPanel {
     /// down. `results_viewport_height` and `hit_at_y` read this so scrolling
     /// and click mapping stay aligned with the rendered layout.
     pub results_start_offset: u16,
+    /// The scroll the rows were drawn with (#2751). A click is matched
+    /// against it: the screen shows it until the next frame, while a key or
+    /// wheel step read in the same burst has already moved `scroll`.
+    pub last_scroll: usize,
     /// Screen cell of the focused field's text caret, captured each render so
     /// the app can drive the host's blinking hardware caret there (matching
     /// the Source Control commit box). `None` when no field is focused or the
@@ -238,9 +182,6 @@ impl SearchPanel {
             hits: Vec::new(),
             selected: 0,
             scroll: 0,
-            focused: false,
-            focus_gradient: false,
-            theme: crate::theme::Theme::default(),
             last_inner: Rect::default(),
             last_area: Rect::default(),
             root,
@@ -257,14 +198,14 @@ impl SearchPanel {
             paste_button_w: 0,
             selection: None,
             last_scrollbar: Rect::default(),
-            hover_pointer: None,
             replace: String::new(),
             include: String::new(),
             exclude: String::new(),
             replace_open: false,
             details_open: false,
             field: SearchField::Query,
-            complete: false,
+            run: 0,
+            progress: SearchProgress::Running,
             field_selection: None,
             carets: [None; 4],
             field_origin: [(0, 0); 4],
@@ -286,6 +227,7 @@ impl SearchPanel {
             project_exclude: Vec::new(),
             use_exclude_settings: true,
             results_start_offset: 5,
+            last_scroll: 0,
             caret_cell: None,
         }
     }
