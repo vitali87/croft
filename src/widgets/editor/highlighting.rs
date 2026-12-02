@@ -832,6 +832,15 @@ pub(super) fn parse_rgb_color(line: &str, i: usize) -> Option<((u8, u8, u8), usi
     } else {
         return None;
     };
+    if i > 0 {
+        let prev = line.as_bytes()[i - 1];
+        if prev.is_ascii_alphanumeric()
+            || prev == b'_'
+            || (i >= 2 && &line.as_bytes()[i - 2..i] == b"::")
+        {
+            return None;
+        }
+    }
     let close = rest.find(')')?;
     let inner = &rest[lower_prefix_len..close];
     let mut nums = inner
@@ -963,6 +972,15 @@ pub(super) fn parse_hsl_color(line: &str, i: usize) -> Option<((u8, u8, u8), usi
     } else {
         return None;
     };
+    if i > 0 {
+        let prev = line.as_bytes()[i - 1];
+        if prev.is_ascii_alphanumeric()
+            || prev == b'_'
+            || (i >= 2 && &line.as_bytes()[i - 2..i] == b"::")
+        {
+            return None;
+        }
+    }
     let close = rest.find(')')?;
     let inner = &rest[prefix_len..close];
     let mut nums = inner
@@ -980,6 +998,64 @@ pub(super) fn parse_hsl_color(line: &str, i: usize) -> Option<((u8, u8, u8), usi
 /// Their visible lines are scanned at draw time instead.
 pub(super) const COLOR_SWATCH_SCAN_MAX_BYTES: usize = 1_000_000;
 
+/// Maximum byte margin around a visible row slice inspected by
+/// [`scan_color_swatches_in_window`] so literals straddling a wrap or
+/// horizontal-scroll edge still tint cleanly without scanning an oversized line.
+const COLOR_SWATCH_WINDOW_PAD: usize = 128;
+
+/// Scan `line` for color literals starting in `[scan_start, scan_end)` whose
+/// closing delimiter lies within `line[..search_end]`, emitting hits that end
+/// strictly past `emit_after`. `start_col` is the char column of `scan_start`.
+fn scan_color_swatches_range(
+    line: &str,
+    scan_start: usize,
+    scan_end: usize,
+    search_end: usize,
+    emit_after: usize,
+    start_col: usize,
+    decimal_short: bool,
+) -> Vec<(usize, usize, Color, Color)> {
+    let capped = &line[..search_end];
+    let bytes = capped.as_bytes();
+    let mut out = Vec::new();
+    // The char column of byte `i`, advanced alongside it: this runs on
+    // every recompute over the whole buffer, so no per-line lookup table.
+    let mut col = start_col;
+    let mut i = scan_start;
+    while i < scan_end {
+        let hit = parse_hex_color(bytes, i, decimal_short)
+            .or_else(|| parse_code_rgb_color(capped, i))
+            .or_else(|| parse_rgb_color(capped, i))
+            .or_else(|| parse_hsl_color(capped, i));
+        match hit {
+            Some(((r, g, b), consumed)) => {
+                // Every literal form is ASCII up to its closing `)`, but
+                // `rgb(` may enclose anything, so count rather than assume.
+                let width = capped[i..i + consumed].chars().count();
+                if i + consumed > emit_after {
+                    out.push((
+                        col,
+                        col + width,
+                        Color::Rgb(r, g, b),
+                        swatch_fg_for_bg(r, g, b),
+                    ));
+                }
+                col += width;
+                i += consumed;
+            }
+            None => {
+                // Advance by one char (not one byte) to stay on a UTF-8
+                // boundary for the next `line[i..]` slice a color parser
+                // takes.
+                let step = capped[i..].chars().next().map_or(1, char::len_utf8);
+                i += step;
+                col += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Inline color-literal decoration scan (the `naumovs.color-highlight`
 /// convention): per line, the `(start char col, end char col, background,
 /// foreground)` of every `#hex` / `rgb()` / `rgba()` / `hsl()` / `hsla()` /
@@ -993,42 +1069,45 @@ pub(super) fn scan_color_swatches(
     lines: &[String],
     decimal_short: bool,
 ) -> Vec<Vec<(usize, usize, Color, Color)>> {
-    let mut out = vec![Vec::new(); lines.len()];
-    for (li, line) in lines.iter().enumerate() {
-        let bytes = line.as_bytes();
-        // The char column of byte `i`, advanced alongside it: this runs on
-        // every recompute over the whole buffer, so no per-line lookup table.
-        let mut col = 0usize;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let hit = parse_hex_color(bytes, i, decimal_short)
-                .or_else(|| parse_code_rgb_color(line, i))
-                .or_else(|| parse_rgb_color(line, i))
-                .or_else(|| parse_hsl_color(line, i));
-            match hit {
-                Some(((r, g, b), consumed)) => {
-                    // Every literal form is ASCII up to its closing `)`, but
-                    // `rgb(` may enclose anything, so count rather than assume.
-                    let width = line[i..i + consumed].chars().count();
-                    out[li].push((
-                        col,
-                        col + width,
-                        Color::Rgb(r, g, b),
-                        swatch_fg_for_bg(r, g, b),
-                    ));
-                    col += width;
-                    i += consumed;
-                }
-                None => {
-                    // Advance by one char (not one byte) to stay on a UTF-8
-                    // boundary for the next `line[i..]` slice a color parser
-                    // takes.
-                    let step = line[i..].chars().next().map_or(1, char::len_utf8);
-                    i += step;
-                    col += 1;
-                }
-            }
-        }
+    lines
+        .iter()
+        .map(|line| scan_color_swatches_range(line, 0, line.len(), line.len(), 0, 0, decimal_short))
+        .collect()
+}
+
+/// Draw-time fallback for buffers above [`COLOR_SWATCH_SCAN_MAX_BYTES`]: scan
+/// only the visible row slice `[byte_start, byte_end)` plus
+/// [`COLOR_SWATCH_WINDOW_PAD`] bytes on each side so multi-megabyte wrapped
+/// lines never stall drawing.
+pub(super) fn scan_color_swatches_in_window(
+    line: &str,
+    byte_start: usize,
+    byte_end: usize,
+    row_start: usize,
+    decimal_short: bool,
+) -> Vec<(usize, usize, Color, Color)> {
+    let byte_end = byte_end.min(line.len());
+    if byte_start >= byte_end {
+        return Vec::new();
     }
-    out
+    let mut win_start = byte_start.saturating_sub(COLOR_SWATCH_WINDOW_PAD);
+    while win_start < byte_start && !line.is_char_boundary(win_start) {
+        win_start += 1;
+    }
+    let lead_chars = line[win_start..byte_start].chars().count();
+    let mut win_end = byte_end
+        .saturating_add(COLOR_SWATCH_WINDOW_PAD)
+        .min(line.len());
+    while win_end < line.len() && !line.is_char_boundary(win_end) {
+        win_end += 1;
+    }
+    scan_color_swatches_range(
+        line,
+        win_start,
+        byte_end,
+        win_end,
+        byte_start,
+        row_start.saturating_sub(lead_chars),
+        decimal_short,
+    )
 }

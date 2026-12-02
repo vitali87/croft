@@ -1520,18 +1520,21 @@ impl Editor {
         // bracket colorization so a color literal's own brackets (e.g.
         // `rgb(...)`) still read against the tint, and before the
         // overlays below (selection, search) so those still win over it.
-        // A buffer past the scan cap keeps no table; its visible lines
-        // are scanned here, a handful per frame, so a big file's
-        // literals are tinted too.
+        // A buffer past the scan cap keeps no table; its visible row slices
+        // are scanned here with a bounded window so a big wrapped line's
+        // literals are tinted without scanning the whole line per row.
         let scanned;
         let hits = match self.color_swatches.get(line_idx) {
-            Some(hits) => Some(hits),
+            Some(hits) => Some(hits.as_slice()),
             None if self.show_color_swatches => {
-                scanned = scan_color_swatches(
-                    std::slice::from_ref(&self.lines[line_idx]),
+                scanned = scan_color_swatches_in_window(
+                    raw,
+                    byte_start,
+                    byte_end,
+                    row_start,
                     self.swatch_decimal_short(),
                 );
-                scanned.first()
+                Some(scanned.as_slice())
             }
             None => None,
         };
