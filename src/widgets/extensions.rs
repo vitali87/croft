@@ -1118,10 +1118,11 @@ mod tests {
 
     #[test]
     fn the_knob_is_two_half_circles_in_adjacent_cells_inside_the_pill() {
+        let mut cx = ViewCx::default();
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        panel.theme = Theme::BLACK;
-        let (buf, _) = render(&mut panel, 44, 16);
+        cx.theme = Theme::BLACK;
+        let (buf, _) = render(&mut panel, &cx, 44, 16);
         let sw_x = panel.last_switch_left;
         // Row 0 is enabled (knob right, cells 2-3), row 1 disabled (cells 1-2).
         for (row, left) in [(0usize, 2u16), (1, 1)] {
