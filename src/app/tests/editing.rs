@@ -3021,3 +3021,47 @@ fn tab_expands_each_word_of_an_array_prefix() {
         "if __name__ == '__main__':"
     );
 }
+
+#[test]
+fn vim_j_and_k_carry_the_column_across_short_lines_and_l_clears_it() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    let mut app = editor_app_with_lines(&[long, "abc", long]);
+    app.vim.enabled = true;
+    app.editor.cursor_col = 20;
+
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (2, 20),
+        "Vim j must keep the carried column across a short line"
+    );
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (0, 20),
+        "Vim k must keep the carried column across a short line"
+    );
+
+    // Negative check: a horizontal Vim motion clears the carried column even at
+    // the end of a short line where cursor_col does not change.
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (2, 3),
+        "horizontal Vim motion must drop the carried column"
+    );
+}
