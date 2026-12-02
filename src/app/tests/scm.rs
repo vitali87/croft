@@ -48,7 +48,6 @@ fn git_gutter_baselines_are_fetched_for_inactive_split_groups() {
     let inactive_baselines: Vec<Option<std::path::PathBuf>> = app
         .editor_layout
         .inactive_groups()
-        .into_iter()
         .flat_map(|g| g.editors.iter())
         .filter(|e| e.path.as_deref() == Some(f.as_path()))
         .map(|e| e.git_baseline_for.clone())
@@ -137,6 +136,58 @@ fn clicking_an_scm_entry_below_a_stale_tree_last_area_still_selects_and_opens() 
     );
 }
 
+/// #2860: Source Control's change list draws a scrollbar once its rows
+/// outgrow the panel, and the bar answers the mouse as every other one
+/// does: a press on the track jumps the list there, and dragging the thumb
+/// keeps it under the pointer.
+#[test]
+fn pressing_and_dragging_the_change_list_scrollbar_scrolls_the_list() {
+    use crate::git::{ChangeEntry, ChangeKind};
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::SourceControl);
+    // After set_sidebar_view, whose refresh reads the (empty) live status.
+    app.source_control.status.in_repo = true;
+    app.source_control.status.branch = Some("main".into());
+    app.source_control.entries = (0..80)
+        .map(|i| ChangeEntry {
+            path: format!("file{i:02}.py"),
+            kind: ChangeKind::Untracked,
+            ..Default::default()
+        })
+        .collect();
+    let backend = ratatui::backend::TestBackend::new(80, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let bar = app.source_control.last_scrollbar;
+    assert!(
+        bar.width > 0 && bar.height > 2,
+        "80 changes in a 30-row window must draw a scrollbar"
+    );
+    assert_eq!(app.source_control.scroll, 0, "the list starts at the top");
+
+    // A press near the track's foot jumps the list toward its end.
+    let foot = bar.y + bar.height - 1;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, foot));
+    term.draw(|f| app.render(f)).unwrap();
+    let jumped = app.source_control.scroll;
+    assert!(
+        jumped > 20,
+        "a press on the scrollbar's foot must jump the list down, but it scrolled {jumped} rows"
+    );
+
+    // Dragging the thumb back to the top follows the pointer up.
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), bar.x, bar.y));
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.source_control.scroll, 0,
+        "dragging the thumb to the track's top must bring the first rows back"
+    );
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bar.x, bar.y));
+}
+
 #[test]
 fn click_on_a_deleted_source_control_entry_opens_unified_diff_with_head_lines_all_removed() {
     // A file that's tracked in HEAD but missing from the working
@@ -180,7 +231,7 @@ fn click_on_a_deleted_source_control_entry_opens_unified_diff_with_head_lines_al
     assert!(
         diff.rows
             .iter()
-            .all(|r| matches!(r, crate::widgets::diff::DiffRow::Removed { .. })),
+            .all(|r| matches!(r, crate::diff::DiffRow::Removed { .. })),
         "every visible row must be Removed so the whole pane paints red"
     );
 }
@@ -706,8 +757,7 @@ fn mouse_wheel_over_the_commits_graph_scrolls_it() {
             age_secs: 0,
         })
         .collect();
-    app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(commits));
+    app.commit_graph.set_rows(crate::git::layout_graph(commits));
 
     let backend = ratatui::backend::TestBackend::new(100, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -818,7 +868,7 @@ fn a_commit_graph_fetch_whose_thread_crashed_lets_the_next_one_run() {
             || -> (
                 std::path::PathBuf,
                 Option<String>,
-                Vec<crate::widgets::commit_graph::GraphRow>,
+                Vec<crate::git::GraphRow>,
             ) { panic!("the fetch crashed (on purpose, in a test)") },
         )
         .unwrap(),
@@ -861,8 +911,7 @@ fn commits_graph_scrollbar_thumb_drag_follows_the_pointer() {
             age_secs: 0,
         })
         .collect();
-    app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(commits));
+    app.commit_graph.set_rows(crate::git::layout_graph(commits));
 
     let backend = ratatui::backend::TestBackend::new(100, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -1105,6 +1154,127 @@ fn change_workspace_root_into_a_git_subdir_flips_source_control_into_repo_state(
         app.source_control.status,
     );
     assert_eq!(app.source_control.status.branch.as_deref(), Some("main"));
+}
+
+/// #2901: the line under the commit box describes the repository the
+/// panel shows, so a workspace switch empties it: kept, it showed the last
+/// push or commit of the repository left behind.
+#[test]
+fn a_workspace_switch_empties_the_line_under_the_commit_box() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let mut app = App::new(a).unwrap();
+    app.finish_push(Err(String::from("rejected")));
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("push failed: rejected")
+    );
+    assert!(app.source_control.commit_feedback_is_error);
+
+    app.change_workspace_root(b);
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901: a push started in the workspace left behind still says how it
+/// went in the status bar when it lands after the switch, but not under
+/// the new workspace's commit box.
+#[test]
+fn a_push_that_lands_after_a_workspace_switch_leaves_the_commit_box_line_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let mut app = App::new(a).unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    app.spawn_git_net("push", move || {
+        let _ = wait.recv();
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    assert!(app.git_net_job.is_some(), "the push is in flight");
+
+    app.change_workspace_root(b);
+    go.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901 negative: a push that lands in the workspace it started in says
+/// how it went under the commit box, as before.
+#[test]
+fn a_push_that_lands_where_it_started_reports_under_the_commit_box() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.spawn_git_net("push", || {
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("pushed")
+    );
+}
+
+/// #2901 review: in a workspace of two folders, showing the other folder's
+/// repository empties the line under the commit box, which describes the
+/// repository shown: kept, the first repository's push result sat under
+/// the second's commit box.
+#[test]
+fn showing_another_repository_empties_the_line_under_the_commit_box() {
+    let (_tmp, mut app, _a, b) = scm_with_two_repositories();
+    app.finish_push(Err(String::from("rejected")));
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("push failed: rejected")
+    );
+    app.pin_scm_repository(b);
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901 review: a push started for one folder's repository that lands
+/// after Source Control moved to the other folder's says how it went in the
+/// status bar, but not under the other repository's commit box.
+#[test]
+fn a_push_that_lands_after_source_control_shows_another_repository_leaves_its_line_alone() {
+    let (_tmp, mut app, _a, b) = scm_with_two_repositories();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    app.spawn_git_net("push", move || {
+        let _ = wait.recv();
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    app.pin_scm_repository(b);
+    go.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
 }
 
 #[test]
@@ -1786,7 +1956,7 @@ fn a_rebase_names_the_branch_being_rebased() {
         panel.set_status(st, Vec::new());
         let area = ratatui::layout::Rect::new(0, 0, 60, 12);
         let mut buf = ratatui::buffer::Buffer::empty(area);
-        ratatui::widgets::Widget::render(&mut panel, area, &mut buf);
+        panel.draw(&crate::widgets::view_cx::ViewCx::default(), area, &mut buf);
         let panel_text: String = (0..area.height)
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .map(|xy| buf[xy].symbol())
@@ -2605,6 +2775,937 @@ fn arrows_and_enter_in_source_control_open_the_selected_changes_diff() {
     assert!(app.focus == Pane::Editor);
 }
 
+/// The open menu's label at the keyboard's row, on the level it is on.
+fn scm_menu_cursor(app: &App) -> String {
+    let menu = app.context_menu.as_ref().expect("a menu is open");
+    let entry = match menu.open_submenu.and_then(|i| menu.items.get(i)) {
+        Some(MenuEntry::Submenu { items, .. }) => items.get(menu.submenu_selected),
+        _ => menu.items.get(menu.selected),
+    };
+    match entry {
+        Some(MenuEntry::Item { label, .. } | MenuEntry::Submenu { label, .. }) => label.clone(),
+        other => panic!("the cursor is on {other:?}"),
+    }
+}
+
+fn scm_actions_menu_open(app: &App) -> bool {
+    app.context_menu
+        .as_ref()
+        .is_some_and(|m| matches!(m.look, MenuLook::ScmActions { .. }))
+}
+
+/// #871: Cmd+K Shift+A (Git: Show Source Control Actions) brings Source
+/// Control up from another view with its `⋯` menu open and the first action
+/// highlighted; the arrows walk the rows, past the separator, and Enter runs
+/// the one highlighted.
+#[test]
+fn cmd_k_shift_a_opens_source_control_actions_and_enter_runs_a_row() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.focus_pane(Pane::Editor);
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::SourceControl);
+    assert!(scm_actions_menu_open(&app));
+    assert!(app.context_menu.as_ref().unwrap().keyed);
+    draw(&mut app, 120, 40);
+    assert!(scm_actions_menu_open(&app), "drawn, it stays open");
+    assert_eq!(scm_menu_cursor(&app), "Pull");
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(scm_menu_cursor(&app), "Checkout to");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.context_menu.is_none(), "running a row closes the menu");
+    assert!(
+        app.branch_picker.is_some(),
+        "Checkout to opens the branch picker"
+    );
+}
+
+/// #871: → opens a fly-out with its first row highlighted and ← closes it;
+/// Esc backs out of an open fly-out first, then closes the menu.
+#[test]
+fn source_control_actions_fly_outs_open_and_close_from_the_keyboard() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    app.open_scm_actions_menu_from_keyboard();
+    draw(&mut app, 120, 40);
+    for _ in 0..5 {
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(
+        scm_menu_cursor(&app),
+        "Commit",
+        "Down steps over the separator"
+    );
+    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(scm_menu_cursor(&app), "Commit", "the fly-out's first row");
+    assert!(app.context_menu.as_ref().unwrap().open_submenu.is_some());
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(scm_menu_cursor(&app), "Commit Staged");
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.context_menu.as_ref().unwrap().open_submenu.is_none());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.context_menu.as_ref().unwrap().open_submenu.is_some(),
+        "Enter opens it too"
+    );
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(scm_actions_menu_open(&app), "Esc closes the fly-out first");
+    assert!(app.context_menu.as_ref().unwrap().open_submenu.is_none());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.context_menu.is_none());
+}
+
+/// #871: a click on `⋯` opens the menu as it always has, with no row
+/// highlighted; the first key shows the highlight where it stands, and the
+/// next moves it. A second click on `⋯` closes the menu.
+#[test]
+fn a_click_on_the_more_pill_opens_the_menu_with_no_highlight_until_a_key() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    draw(&mut app, 120, 40);
+    let more = app.source_control.header_more_btn;
+    assert!(more.width > 0);
+    left_click(&mut app, more.x, more.y);
+    assert!(scm_actions_menu_open(&app));
+    assert!(!app.context_menu.as_ref().unwrap().keyed);
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.context_menu.as_ref().unwrap().keyed);
+    assert_eq!(
+        scm_menu_cursor(&app),
+        "Pull",
+        "the first key only shows the row"
+    );
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(scm_menu_cursor(&app), "Push");
+    draw(&mut app, 120, 40);
+    left_click(&mut app, more.x, more.y);
+    assert!(app.context_menu.is_none(), "a second click on ⋯ closes it");
+}
+
+/// #871: a click on a fly-out's row opens the fly-out, and a click on one
+/// of its rows runs it and closes the menu.
+#[test]
+fn a_click_on_a_fly_out_row_runs_it() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    draw(&mut app, 120, 40);
+    let more = app.source_control.header_more_btn;
+    left_click(&mut app, more.x, more.y);
+    draw(&mut app, 120, 40);
+    let branch = app
+        .context_menu
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .position(|e| matches!(e, MenuEntry::Submenu { label, .. } if label == "Branch"))
+        .unwrap();
+    let row = app.scm_menu_layout().unwrap().top.row(branch).unwrap();
+    left_click(&mut app, row.x + 2, row.y);
+    assert_eq!(
+        app.context_menu.as_ref().unwrap().open_submenu,
+        Some(branch)
+    );
+    draw(&mut app, 120, 40);
+    let (_, fly_out) = app.scm_menu_layout().unwrap().fly_out.unwrap();
+    let rename = fly_out.row(2).unwrap();
+    left_click(&mut app, rename.x + 2, rename.y);
+    assert!(app.context_menu.is_none());
+    assert!(
+        app.input_prompt.is_some(),
+        "Rename Branch asks for the new name"
+    );
+}
+
+/// #871: the menu hangs from the view's `⋯` pill, so it closes when the
+/// view, or the side bar it is in, leaves the screen; it never takes the
+/// keys while unseen.
+#[test]
+fn the_source_control_actions_menu_closes_when_its_view_leaves_the_screen() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    app.open_scm_actions_menu_from_keyboard();
+    draw(&mut app, 120, 40);
+    assert!(scm_actions_menu_open(&app));
+    app.show_tree = false;
+    draw(&mut app, 120, 40);
+    assert!(app.context_menu.is_none(), "the side bar hid");
+    app.open_scm_actions_menu_from_keyboard();
+    assert!(app.show_tree, "the keyboard brings the side bar back");
+    draw(&mut app, 120, 40);
+    assert!(scm_actions_menu_open(&app));
+    app.sidebar_view = SidebarView::Explorer;
+    draw(&mut app, 120, 40);
+    assert!(app.context_menu.is_none(), "another view took the side bar");
+}
+
+/// #871 review: on a terminal too short for every row, the menu shows a
+/// window of its rows kept around the keyboard's row, so the row Enter
+/// would run is always the one highlighted on screen.
+#[test]
+fn a_short_terminal_scrolls_the_actions_menu_to_the_keyboards_row() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    app.open_scm_actions_menu_from_keyboard();
+    draw(&mut app, 120, 12);
+    let layout = app.scm_menu_layout().expect("the menu is drawn");
+    assert!(
+        layout.top.shown() < layout.rows.len(),
+        "12 rows cannot show all of it"
+    );
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(scm_menu_cursor(&app), "Show Git Output");
+    let buf = draw_buffer(&mut app, 120, 12);
+    let selected = app.context_menu.as_ref().unwrap().selected;
+    let row = app
+        .scm_menu_layout()
+        .and_then(|l| l.top.row(selected))
+        .expect("the keyboard's row is drawn");
+    let text: String = (row.x..row.right())
+        .map(|x| buf[(x, row.y)].symbol().to_string())
+        .collect();
+    assert!(text.contains("Show Git Output"), "{text:?}");
+    assert_eq!(
+        app.scm_menu_layout()
+            .and_then(|l| l.top.row_at(row.x + 2, row.y)),
+        Some(selected),
+        "a click there picks the same row"
+    );
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    draw(&mut app, 120, 12);
+    assert!(
+        app.scm_menu_layout().and_then(|l| l.top.row(0)).is_some(),
+        "Home scrolls back to the first row"
+    );
+}
+
+fn commit_dropdown_open(app: &App) -> bool {
+    app.context_menu
+        .as_ref()
+        .is_some_and(|m| m.look == MenuLook::CommitActions)
+}
+
+/// #871: Cmd+K Shift+C (Git: Show Commit Actions) brings Source Control up
+/// with the Commit button's dropdown open and its first row highlighted;
+/// the arrows walk it and Enter runs the row highlighted.
+#[test]
+fn cmd_k_shift_c_opens_the_commit_dropdown_and_enter_runs_a_row() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.focus_pane(Pane::Editor);
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::SourceControl);
+    assert!(commit_dropdown_open(&app));
+    assert!(app.context_menu.as_ref().unwrap().keyed);
+    draw(&mut app, 120, 40);
+    assert!(commit_dropdown_open(&app), "drawn, it stays open");
+    assert_eq!(scm_menu_cursor(&app), "Commit & Push");
+    for _ in 0..4 {
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(scm_menu_cursor(&app), "Checkout / Create Branch");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.context_menu.is_none(),
+        "running a row closes the dropdown"
+    );
+    assert!(
+        app.branch_picker.is_some(),
+        "the row opens the branch picker"
+    );
+}
+
+/// #871: in the terminal, Cmd+K Shift+C keeps copying the last command's
+/// output; it opens no dropdown.
+#[test]
+fn cmd_k_shift_c_in_the_terminal_still_acts_on_the_last_command() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    app.focus_pane(Pane::Terminal);
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(app.context_menu.is_none());
+    assert_eq!(app.status, "No finished commands yet");
+}
+
+/// #871 review: on the panel's other tabs (Output, Problems, Ports,
+/// Captures) the panel has focus but no shell, so Cmd+K Shift+C opens the
+/// Commit dropdown there too.
+#[test]
+fn cmd_k_shift_c_on_the_problems_tab_opens_the_commit_dropdown() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    app.set_bottom_panel_tab(BottomPanelTab::Problems);
+    assert!(app.focus == Pane::Terminal, "the panel has focus");
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(commit_dropdown_open(&app), "{}", app.status);
+}
+
+/// #871: a click on `▾` opens the dropdown with no row highlighted, a click
+/// on a row runs it, a second click on `▾` closes it, and Esc closes it.
+#[test]
+fn the_commit_dropdown_answers_clicks_and_esc() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    draw(&mut app, 120, 40);
+    let caret = app.source_control.last_commit_caret_area;
+    assert!(caret.width > 0);
+    left_click(&mut app, caret.x, caret.y);
+    assert!(commit_dropdown_open(&app));
+    assert!(!app.context_menu.as_ref().unwrap().keyed);
+    draw(&mut app, 120, 40);
+    left_click(&mut app, caret.x, caret.y);
+    assert!(app.context_menu.is_none(), "a second click on ▾ closes it");
+    draw(&mut app, 120, 40);
+    assert!(app.context_menu.is_none(), "and it stays closed");
+    left_click(&mut app, caret.x, caret.y);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.context_menu.is_none(), "Esc closes it");
+    left_click(&mut app, caret.x, caret.y);
+    draw(&mut app, 120, 40);
+    let row = app.scm_menu_layout().unwrap().top.row(4).unwrap();
+    left_click(&mut app, row.x + 2, row.y);
+    assert!(app.context_menu.is_none());
+    assert!(app.branch_picker.is_some(), "Checkout / Create Branch runs");
+}
+
+/// #871: a click outside the dropdown closes it and still does what it
+/// does there, as it always has: here, the header's refresh.
+#[test]
+fn a_click_outside_the_commit_dropdown_closes_it_and_goes_on() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    draw(&mut app, 120, 40);
+    let caret = app.source_control.last_commit_caret_area;
+    left_click(&mut app, caret.x, caret.y);
+    draw(&mut app, 120, 40);
+    assert!(commit_dropdown_open(&app));
+    let refresh = app.source_control.header_refresh_btn;
+    assert!(refresh.width > 0);
+    left_click(&mut app, refresh.x, refresh.y);
+    assert!(app.context_menu.is_none());
+    assert_eq!(app.status, "Refreshed Source Control");
+}
+
+/// #871 step 4: Source Control with `seed.txt` modified and `scratch.txt`
+/// new, and `seed.txt` open in the editor with the editor focused.
+fn scm_with_seed_open() -> (tempfile::TempDir, App) {
+    let (tmp, mut app) = scm_with_two_changes();
+    assert!(app.open_file_at_launch(&tmp.path().join("seed.txt")));
+    app.focus_pane(Pane::Editor);
+    (tmp, app)
+}
+
+fn staged_names(tmp: &tempfile::TempDir) -> String {
+    git_stdout(tmp.path(), &["diff", "--cached", "--name-only"])
+}
+
+/// Run a *Git: … Changes* command and wait for its read of the changes to
+/// land and the command to act (#871).
+fn run_git_file_command(app: &mut App, command: crate::widgets::command_palette::Command) {
+    app.run_command(command);
+    settle_git_file_commands(app);
+}
+
+/// Drain the *Git: … Changes* commands until none is reading and none can
+/// start: the queue is empty, or a discard is asking first.
+fn settle_git_file_commands(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        app.drain_git_file_lookup();
+        let idle = app.git_file_lookup.is_none()
+            && (app.git_file_queue.is_empty() || app.pending_discard.is_some());
+        if idle {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "the read lands");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// #871 step 4: from the editor, Git: Stage Changes stages the open file
+/// and Git: Unstage Changes unstages it again, leaving the other change
+/// alone, as VS Code's do.
+#[test]
+fn git_stage_and_unstage_changes_act_on_the_open_file() {
+    use crate::widgets::command_palette::Command;
+    let (tmp, mut app) = scm_with_seed_open();
+    run_git_file_command(&mut app, Command::GitStageChanges);
+    assert_eq!(staged_names(&tmp).trim(), "seed.txt", "{}", app.status);
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .entries
+        .iter()
+        .any(
+            |e| e.path == "seed.txt" && e.kind.section() == crate::git::ChangeSection::Staged
+        )));
+    run_git_file_command(&mut app, Command::GitUnstageChanges);
+    assert_eq!(staged_names(&tmp).trim(), "", "{}", app.status);
+    assert!(git_stdout(tmp.path(), &["status", "--porcelain"]).contains("?? scratch.txt"));
+}
+
+/// #871 step 4: from the editor, Git: Discard Changes asks before it
+/// discards the open file, and Git: Open Changes opens its diff.
+#[test]
+fn git_discard_and_open_changes_act_on_the_open_file() {
+    use crate::widgets::command_palette::Command;
+    let (_tmp, mut app) = scm_with_seed_open();
+    run_git_file_command(&mut app, Command::GitDiscardChanges);
+    let pending = app.pending_discard.as_ref().expect("Discard asks first");
+    assert_eq!(pending.rel_path, "seed.txt");
+    app.pending_discard = None;
+    run_git_file_command(&mut app, Command::GitOpenChanges);
+    let diff = app
+        .editor
+        .diff
+        .as_ref()
+        .expect("Open Changes opens the diff");
+    assert!(diff.right_path.ends_with("seed.txt"));
+}
+
+/// #871 step 4: with the change list focused, the commands do exactly what
+/// the list's own keys do to the selected row, which are their shortcuts.
+#[test]
+fn git_file_commands_act_on_the_selected_row_in_the_change_list() {
+    use crate::widgets::command_palette::Command;
+    let (tmp, mut app) = scm_with_two_changes();
+    app.set_sidebar_view(SidebarView::SourceControl);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.source_control.keys,
+        crate::widgets::source_control::KeyStop::List
+    );
+    let scratch = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "scratch.txt")
+        .unwrap();
+    app.source_control.selected_change = Some(scratch);
+    app.run_command(Command::GitStageChanges);
+    assert_eq!(staged_names(&tmp).trim(), "scratch.txt", "{}", app.status);
+}
+
+/// #871 step 4: a file with nothing to stage, or no open file, says so.
+#[test]
+fn git_file_commands_say_why_they_do_nothing() {
+    use crate::widgets::command_palette::Command;
+    let (tmp, mut app) = scm_with_seed_open();
+    run_git_file_command(&mut app, Command::GitUnstageChanges);
+    assert_eq!(app.status, "No staged changes in seed.txt");
+    std::fs::write(tmp.path().join("clean.txt"), "same\n").unwrap();
+    assert!(git_succeeds(tmp.path(), &["add", "clean.txt"]));
+    assert!(git_succeeds(tmp.path(), &["commit", "-q", "-m", "clean"]));
+    assert!(app.open_file_at_launch(&tmp.path().join("clean.txt")));
+    app.focus_pane(Pane::Editor);
+    run_git_file_command(&mut app, Command::GitStageChanges);
+    assert_eq!(app.status, "No changes in clean.txt");
+    assert_eq!(staged_names(&tmp).trim(), "");
+}
+
+/// #871 (review of #2732): the commands read the changes themselves.
+/// Source Control's list loads only while the view is open, so a file
+/// changed before the view was ever opened said "No changes" and stayed
+/// unstaged.
+#[test]
+fn git_file_commands_read_the_changes_before_source_control_opens() {
+    use crate::widgets::command_palette::Command;
+    let tmp = make_committed_repo();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| a.git.status().in_repo));
+    std::fs::write(tmp.path().join("seed.txt"), b"changed\n").unwrap();
+    assert!(app.open_file_at_launch(&tmp.path().join("seed.txt")));
+    app.focus_pane(Pane::Editor);
+    assert!(
+        app.source_control.entries.is_empty(),
+        "Source Control has not loaded the change"
+    );
+    run_git_file_command(&mut app, Command::GitStageChanges);
+    assert_eq!(staged_names(&tmp).trim(), "seed.txt", "{}", app.status);
+}
+
+/// #871 (review of #2732): a deleted file's view names `/dev/null` as its
+/// new side, which the commands took for the file and called outside the
+/// repository; they act on the deleted file.
+#[test]
+fn git_file_commands_act_on_a_deleted_files_view() {
+    use crate::widgets::command_palette::Command;
+    let tmp = make_committed_repo();
+    std::fs::remove_file(tmp.path().join("seed.txt")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| !a
+        .source_control
+        .entries
+        .is_empty()));
+    app.set_sidebar_view(SidebarView::SourceControl);
+    let row = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .expect("the deletion is listed");
+    app.open_source_control_entry(row);
+    let diff = app.editor.diff.as_ref().expect("the deletion's view");
+    assert_eq!(diff.right_path, Path::new("/dev/null"));
+    app.focus_pane(Pane::Editor);
+    run_git_file_command(&mut app, Command::GitStageChanges);
+    assert_eq!(
+        git_stdout(tmp.path(), &["diff", "--cached", "--name-status"]).trim(),
+        "D\tseed.txt",
+        "{}",
+        app.status
+    );
+}
+
+/// #871 (review of #2732): a workspace opened through a symlink names its
+/// files one way and git names its root the other (macOS's `/var` is
+/// `/private/var`); the commands found every file outside the repository.
+#[cfg(unix)]
+#[test]
+fn git_file_commands_find_the_file_through_a_symlinked_folder() {
+    use crate::widgets::command_palette::Command;
+    let tmp = make_committed_repo();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("through-a-link");
+    std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+    std::fs::write(tmp.path().join("seed.txt"), b"changed\n").unwrap();
+    let mut app = App::new(link.clone()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| a.git.status().in_repo));
+    assert!(app.open_file_at_launch(&link.join("seed.txt")));
+    app.focus_pane(Pane::Editor);
+    run_git_file_command(&mut app, Command::GitStageChanges);
+    assert_eq!(staged_names(&tmp).trim(), "seed.txt", "{}", app.status);
+}
+
+/// #871 (review of #2732): before git's first status lands, the app takes the
+/// workspace folder for the repository's root. A folder inside a repository
+/// is not where git's paths start, so the command ran `git add sub/f.txt`
+/// from `sub` and failed; it acts in the repository its own read found.
+#[test]
+fn git_file_commands_act_in_the_repository_their_read_found() {
+    use crate::widgets::command_palette::Command;
+    let tmp = make_committed_repo();
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("f.txt"), b"one\n").unwrap();
+    assert!(git_succeeds(tmp.path(), &["add", "sub/f.txt"]));
+    assert!(git_succeeds(tmp.path(), &["commit", "-q", "-m", "sub"]));
+    std::fs::write(sub.join("f.txt"), b"two\n").unwrap();
+    let mut app = App::new(sub.clone()).unwrap();
+    assert!(app.open_file_at_launch(&sub.join("f.txt")));
+    app.focus_pane(Pane::Editor);
+    assert_eq!(
+        app.git.status().repo_root,
+        None,
+        "git's first status has not landed"
+    );
+    run_git_file_command(&mut app, Command::GitStageChanges);
+    assert_eq!(staged_names(&tmp).trim(), "sub/f.txt", "{}", app.status);
+}
+
+/// #871 (review of #2732): a command run while another is still reading the
+/// changes waits its turn; it replaced the first, which never ran.
+#[test]
+fn git_file_commands_run_while_one_is_reading_wait_their_turn() {
+    use crate::widgets::command_palette::Command;
+    let (tmp, mut app) = scm_with_seed_open();
+    app.run_command(Command::GitStageChanges);
+    assert!(
+        app.git_file_lookup.is_some(),
+        "Stage on seed.txt is reading"
+    );
+    assert!(app.open_file_at_launch(&tmp.path().join("scratch.txt")));
+    app.focus_pane(Pane::Editor);
+    run_git_file_command(&mut app, Command::GitStageChanges);
+    let staged = staged_names(&tmp);
+    assert!(
+        staged.contains("seed.txt") && staged.contains("scratch.txt"),
+        "both are staged: {staged:?} ({})",
+        app.status
+    );
+}
+
+/// #871 (review of #2732): a command waiting its turn does not run while a
+/// discard is asking first. A second Discard replaced the question's file,
+/// so answering yes discarded the wrong one; it now asks after the first is
+/// answered.
+#[test]
+fn a_waiting_command_holds_while_a_discard_asks_first() {
+    use crate::widgets::command_palette::Command;
+    let (tmp, mut app) = scm_with_seed_open();
+    app.run_command(Command::GitDiscardChanges);
+    assert!(app.open_file_at_launch(&tmp.path().join("scratch.txt")));
+    app.focus_pane(Pane::Editor);
+    run_git_file_command(&mut app, Command::GitDiscardChanges);
+    let asking = |app: &App| app.pending_discard.as_ref().map(|p| p.rel_path.clone());
+    assert_eq!(asking(&app).as_deref(), Some("seed.txt"));
+    for _ in 0..20 {
+        app.drain_git_file_lookup();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        asking(&app).as_deref(),
+        Some("seed.txt"),
+        "the question stays on its own file"
+    );
+    app.confirm_pending_discard();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("seed.txt")).unwrap(),
+        git_stdout_untrimmed(tmp.path(), &["show", "HEAD:seed.txt"]),
+        "yes discarded seed.txt"
+    );
+    assert!(
+        tmp.path().join("scratch.txt").exists(),
+        "scratch.txt is kept"
+    );
+    settle_git_file_commands(&mut app);
+    assert_eq!(asking(&app).as_deref(), Some("scratch.txt"));
+}
+
+/// #871 (review of #2732): a command whose read is in flight when a discard
+/// in the change list starts asking does not land behind the question. Its
+/// Discard replaced the file the question was about, so yes deleted the
+/// wrong one; it now reads again once the question is answered.
+#[test]
+fn a_command_reading_when_a_discard_asks_reads_again_after() {
+    use crate::widgets::command_palette::Command;
+    let (tmp, mut app) = scm_with_seed_open();
+    app.run_command(Command::GitDiscardChanges);
+    assert!(
+        app.git_file_lookup.is_some(),
+        "Discard on seed.txt is reading"
+    );
+    let scratch = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "scratch.txt")
+        .expect("scratch.txt is listed");
+    app.request_discard_source_control_entry(scratch);
+    let asking = |app: &App| app.pending_discard.as_ref().map(|p| p.rel_path.clone());
+    for _ in 0..20 {
+        app.drain_git_file_lookup();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        asking(&app).as_deref(),
+        Some("scratch.txt"),
+        "the question stays on its own file"
+    );
+    app.confirm_pending_discard();
+    assert!(
+        !tmp.path().join("scratch.txt").exists(),
+        "yes discarded scratch.txt"
+    );
+    assert_ne!(
+        std::fs::read_to_string(tmp.path().join("seed.txt")).unwrap(),
+        git_stdout_untrimmed(tmp.path(), &["show", "HEAD:seed.txt"]),
+        "seed.txt is untouched"
+    );
+    settle_git_file_commands(&mut app);
+    assert_eq!(asking(&app).as_deref(), Some("seed.txt"));
+}
+
+/// #871 (review of #2732): a command run while an earlier one waits its
+/// turn joins the back of the line. Run between a discard's answer and the
+/// next tick, Unstage started ahead of the Stage set aside for the question,
+/// and the Stage then staged the whole file.
+#[test]
+fn a_command_run_while_one_waits_goes_behind_it() {
+    use crate::widgets::command_palette::Command;
+    let (tmp, mut app) = scm_with_seed_open();
+    app.run_command(Command::GitStageChanges);
+    let scratch = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "scratch.txt")
+        .expect("scratch.txt is listed");
+    app.request_discard_source_control_entry(scratch);
+    app.drain_git_file_lookup();
+    assert!(app.git_file_lookup.is_none(), "Stage is set aside");
+    assert_eq!(app.git_file_queue.len(), 1);
+    app.cancel_pending_discard();
+    app.run_command(Command::GitUnstageChanges);
+    settle_git_file_commands(&mut app);
+    assert_eq!(app.status, "Unstaged seed.txt");
+    assert_eq!(
+        staged_names(&tmp).trim(),
+        "",
+        "Stage ran first, then Unstage"
+    );
+}
+
+/// #871 step 5: a repository with `n` commits and a clean tree, Source
+/// Control showing its COMMITS loaded and drawn at 120x40.
+fn scm_with_history(n: usize) -> (tempfile::TempDir, App) {
+    let tmp = make_committed_repo();
+    for i in 1..n {
+        std::fs::write(tmp.path().join("seed.txt"), format!("change {i}\n")).unwrap();
+        assert!(git_succeeds(
+            tmp.path(),
+            &["commit", "-q", "-am", &format!("change {i}")]
+        ));
+    }
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .status
+        .in_repo));
+    app.set_sidebar_view(SidebarView::SourceControl);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !(app.commit_graph.is_loaded() && app.commit_graph.last_row() + 1 == n) {
+        app.sync_explorer_panels();
+        assert!(std::time::Instant::now() < deadline, "COMMITS loads");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    draw(&mut app, 120, 40);
+    (tmp, app)
+}
+
+fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    app.handle_key(key(code, mods)).unwrap();
+}
+
+/// #871 step 5: Tab steps message box -> change list -> COMMITS -> message
+/// box, and Shift+Tab goes round the other way.
+#[test]
+fn tab_steps_through_source_control_message_list_and_commits() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !app.commit_graph.is_loaded() {
+        app.sync_explorer_panels();
+        assert!(std::time::Instant::now() < deadline, "COMMITS loads");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    draw(&mut app, 120, 40);
+    let at = |app: &App| match app.source_control.keys {
+        crate::widgets::source_control::KeyStop::Message => "message",
+        crate::widgets::source_control::KeyStop::List => "list",
+        crate::widgets::source_control::KeyStop::Commits => "commits",
+        crate::widgets::source_control::KeyStop::Repositories => "repositories",
+        crate::widgets::source_control::KeyStop::Card => "card",
+    };
+    assert_eq!(at(&app), "message");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(at(&app), "list");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(at(&app), "commits");
+    assert!(
+        app.commit_graph.selected_commit().is_some(),
+        "a commit is picked"
+    );
+    // One stop has the keys at a time: the message box shows no caret
+    // while COMMITS has them.
+    draw(&mut app, 120, 40);
+    assert_eq!(app.source_control.cursor_screen_pos(true), None);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(at(&app), "message");
+    draw(&mut app, 120, 40);
+    assert!(app.source_control.cursor_screen_pos(true).is_some());
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(at(&app), "commits");
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(at(&app), "list");
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(at(&app), "message");
+}
+
+/// #871 step 5: a clean repository has no change list, so Tab goes from
+/// the message box straight to COMMITS.
+#[test]
+fn tab_skips_an_empty_change_list_to_commits() {
+    let (_tmp, mut app) = scm_with_history(3);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(
+        app.source_control.keys,
+        crate::widgets::source_control::KeyStop::Commits
+    );
+}
+
+/// #871 (review of #2733): Tab to COMMITS before its history has loaded
+/// picks the newest commit once it lands, so Enter opens it; nothing stayed
+/// picked until an arrow was pressed.
+#[test]
+fn commits_given_the_keys_while_loading_pick_the_newest_once_loaded() {
+    let tmp = make_committed_repo();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .status
+        .in_repo));
+    app.set_sidebar_view(SidebarView::SourceControl);
+    assert!(!app.commit_graph.is_loaded(), "COMMITS is still loading");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(
+        app.source_control.keys,
+        crate::widgets::source_control::KeyStop::Commits
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !app.commit_graph.is_loaded() {
+        app.sync_explorer_panels();
+        assert!(std::time::Instant::now() < deadline, "COMMITS loads");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        app.commit_graph
+            .selected_commit()
+            .map(|c| c.summary.as_str()),
+        Some("init")
+    );
+}
+
+/// #871 (review of #2733): with COMMITS holding the keys, screen reader mode
+/// reads COMMITS and the picked commit, which Enter opens; it read the change
+/// list's selected file, or nothing in a clean repository.
+#[test]
+fn screen_reader_mode_reads_the_picked_commit() {
+    let (_tmp, mut app) = scm_with_history(3);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    let read = |app: &App| {
+        let snap = app.a11y_snapshot();
+        (snap.focus, snap.item)
+    };
+    let picked = |app: &App| {
+        let c = app.commit_graph.selected_commit().unwrap();
+        format!("{}, by {}, {}", c.summary, c.author, c.short_hash)
+    };
+    let (focus, item) = read(&app);
+    assert_eq!(focus, "Source Control, Commits, 3 commits");
+    assert_eq!(item, Some(picked(&app)));
+    assert!(item.unwrap().starts_with("change 2, by "));
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    let (_, item) = read(&app);
+    assert!(item.as_deref().unwrap().starts_with("change 1, by "));
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    assert_eq!(
+        read(&app),
+        (String::from("Source Control, Commits, collapsed"), None)
+    );
+}
+
+/// #871 step 5: in COMMITS the arrows, Home / End and PageUp / PageDown
+/// pick a commit and keep it on screen, Enter opens the picked commit,
+/// and Left / Right collapse and expand the section.
+#[test]
+fn commits_answer_the_keyboard() {
+    let (_tmp, mut app) = scm_with_history(40);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    let summary = |app: &App| app.commit_graph.selected_commit().unwrap().summary.clone();
+    assert_eq!(summary(&app), "change 39", "the newest commit first");
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(summary(&app), "change 38");
+    press(&mut app, KeyCode::End, KeyModifiers::NONE);
+    assert_eq!(summary(&app), "init");
+    let buf = draw_buffer(&mut app, 120, 40);
+    let area = app.commit_graph.last_area;
+    let drawn: String = (area.y..area.bottom())
+        .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+        .map(|(x, y)| buf[(x, y)].symbol().to_string())
+        .collect();
+    assert!(
+        drawn.contains("init"),
+        "End scrolls the oldest commit on screen"
+    );
+    press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+    assert_ne!(summary(&app), "init");
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    assert_eq!(summary(&app), "change 39");
+    let short = app
+        .commit_graph
+        .selected_commit()
+        .unwrap()
+        .short_hash
+        .clone();
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.status, format!("Loading commit {short}\u{2026}"));
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    assert!(app.commit_graph.collapsed);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(
+        summary(&app),
+        "change 39",
+        "a collapsed section does not move"
+    );
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    assert!(!app.commit_graph.collapsed);
+}
+
+/// #871 step 5: a click on a commit picks it and gives COMMITS the keys; a
+/// click back in the message box takes them away.
+#[test]
+fn a_click_on_a_commit_picks_it_for_the_keyboard() {
+    let (tmp, mut app) = scm_with_history(5);
+    let row_y = (0..40)
+        .find(|&y| {
+            app.commit_graph
+                .commit_at(y)
+                .is_some_and(|c| c.summary == "change 2")
+        })
+        .expect("the commit is drawn");
+    let x = app.commit_graph.last_area.x + 4;
+    left_click(&mut app, x, row_y);
+    assert_eq!(
+        app.source_control.keys,
+        crate::widgets::source_control::KeyStop::Commits
+    );
+    assert_eq!(
+        app.commit_graph.selected_commit().unwrap().summary,
+        "change 2"
+    );
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(
+        app.commit_graph.selected_commit().unwrap().summary,
+        "change 1"
+    );
+    draw(&mut app, 120, 40);
+    let input = app.source_control.last_input_area;
+    left_click(&mut app, input.x + 1, input.y);
+    assert_eq!(
+        app.source_control.keys,
+        crate::widgets::source_control::KeyStop::Message
+    );
+    drop(tmp);
+}
+
+/// #871 step 5: R in the change list or COMMITS refreshes, as the header's
+/// button does (Git: Refresh); in the message box it is a letter.
+#[test]
+fn r_refreshes_from_the_lists_and_types_in_the_message_box() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    assert_eq!(app.source_control.message, "r");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    app.status.clear();
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    assert_eq!(app.status, "Refreshed Source Control");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    app.status.clear();
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    assert_eq!(app.status, "Refreshed Source Control");
+}
+
 /// #871: in the list `s` stages the selected row, `u` unstages it and `d`
 /// asks before discarding it, each staying on the file it moved.
 #[test]
@@ -3369,7 +4470,7 @@ fn focused_source_control_input_drives_a_visible_caret_at_the_message_cursor() {
     );
     let (cx, cy) = app
         .source_control
-        .cursor_screen_pos()
+        .cursor_screen_pos(true)
         .expect("focused SC panel must expose a caret cell");
     let r = app.source_control.last_input_area;
     assert!(
@@ -3628,8 +4729,8 @@ fn a_stale_commit_graph_scrollbar_rect_cannot_deaden_the_splitter() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(
-        app.splitter_drag,
-        Some(SplitterDrag::Sidebar),
+        app.gesture,
+        Some(Gesture::Splitter(SplitterDrag::Sidebar)),
         "a stale graph scrollbar rect must not deaden the seam outside Source Control"
     );
     app.handle_mouse(crossterm::event::MouseEvent {
@@ -3647,7 +4748,7 @@ fn a_stale_commit_graph_scrollbar_rect_cannot_deaden_the_splitter() {
         modifiers: KeyModifiers::NONE,
     });
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "the live graph scrollbar keeps its exemption from the grab zone"
     );
 }
@@ -4075,10 +5176,10 @@ fn hovering_the_inline_blame_shows_its_commits_whole_message() {
         "the commit's card",
         || {
             app.drain_blame_hover();
-            app.hover_popup.is_some()
+            app.hover.popup.is_some()
         },
     );
-    let card = app.hover_popup.as_ref().unwrap().lines.join("\n");
+    let card = app.hover.popup.as_ref().unwrap().lines.join("\n");
     assert!(card.starts_with("Bo Chen <bo@example.com>\n"), "{card}");
     assert!(
         card.contains("Raise b to 20\n\nThe old limit overflowed."),
@@ -4086,11 +5187,11 @@ fn hovering_the_inline_blame_shows_its_commits_whole_message() {
     );
     app.handle_mouse(mouse(MouseEventKind::Moved, col + 3, row));
     assert!(
-        app.hover_popup.is_some(),
+        app.hover.popup.is_some(),
         "the card stays along the annotation"
     );
     app.handle_mouse(mouse(MouseEventKind::Moved, col, row - 1));
-    assert!(app.hover_popup.is_none(), "and goes off it");
+    assert!(app.hover.popup.is_none(), "and goes off it");
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     crate::test_budget::await_spawned(
         std::time::Duration::from_millis(500),
@@ -4136,18 +5237,18 @@ fn a_blame_card_for_a_commit_no_longer_under_the_pointer_is_dropped() {
     );
     crate::test_budget::await_spawned(std::time::Duration::from_millis(500), "f.py's card", || {
         app.drain_blame_hover();
-        app.blame_hover.is_none() || app.hover_popup.is_some()
+        app.blame_hover.is_none() || app.hover.popup.is_some()
     });
     assert!(
-        app.hover_popup.is_none(),
+        app.hover.popup.is_none(),
         "f.py's card shows over g.py's blame"
     );
     app.hover_at_cell(col, row);
     crate::test_budget::await_spawned(std::time::Duration::from_millis(500), "g.py's card", || {
         app.drain_blame_hover();
-        app.hover_popup.is_some()
+        app.hover.popup.is_some()
     });
-    let card = app.hover_popup.as_ref().unwrap().lines.join("\n");
+    let card = app.hover.popup.as_ref().unwrap().lines.join("\n");
     assert!(card.starts_with("Ann Lee <ann@example.com>\n"), "{card}");
 }
 
@@ -4183,9 +5284,7 @@ fn commit_graph_app(p: &std::path::Path) -> App {
     app.show_tree = true;
     app.source_control.status.in_repo = true;
     app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(
-            crate::git::commit_graph(p, 100),
-        ));
+        .set_rows(crate::git::layout_graph(crate::git::commit_graph(p, 100)));
     draw(&mut app, 110, 44);
     app
 }
@@ -5008,7 +6107,7 @@ fn the_scrubber_consumes_its_own_keys_and_no_others() {
         author: String::from("t"),
         age_secs: 0,
     };
-    app.scrubber = Some(crate::scrubber::Scrubber::new(vec![
+    app.scrub.scrubber = Some(crate::scrubber::Scrubber::new(vec![
         fake("aaaaaaa1", "newest"),
         fake("bbbbbbb2", "older"),
     ]));
@@ -5016,7 +6115,7 @@ fn the_scrubber_consumes_its_own_keys_and_no_others() {
     // Left steps back and lands on HEAD, not past it.
     assert!(app.handle_scrubber_key(KeyCode::Left));
     assert_eq!(
-        app.scrubber.as_ref().unwrap().position(),
+        app.scrub.scrubber.as_ref().unwrap().position(),
         crate::scrubber::Position::At(0)
     );
     assert!(app.status.contains("aaaaaaa"), "status: {}", app.status);
@@ -5030,7 +6129,7 @@ fn the_scrubber_consumes_its_own_keys_and_no_others() {
     assert!(app.handle_scrubber_key(KeyCode::Left));
     assert!(app.handle_scrubber_key(KeyCode::Home));
     assert_eq!(
-        app.scrubber.as_ref().unwrap().position(),
+        app.scrub.scrubber.as_ref().unwrap().position(),
         crate::scrubber::Position::Working
     );
 
@@ -5040,12 +6139,15 @@ fn the_scrubber_consumes_its_own_keys_and_no_others() {
         !app.handle_scrubber_key(KeyCode::Char('x')),
         "an unrelated key must pass through"
     );
-    assert!(app.scrubber.is_some(), "and must not close the scrubber");
+    assert!(
+        app.scrub.scrubber.is_some(),
+        "and must not close the scrubber"
+    );
 
     // Esc closes, and the live buffer is simply what is there — the
     // scrubber never replaced it, so closing cannot lose unsaved work.
     assert!(app.handle_scrubber_key(KeyCode::Esc));
-    assert!(app.scrubber.is_none());
+    assert!(app.scrub.scrubber.is_none());
     // With no scrubber open, its keys are not consumed either.
     assert!(!app.handle_scrubber_key(KeyCode::Left));
 }
@@ -5382,7 +6484,7 @@ fn the_sequence_editor_command_quotes_the_binary_path() {
 /// replace the plain stand-in (#371); the builder runs on its own thread.
 fn settle_scrub_view(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !matches!(app.scrub_view_key, Some((_, true))) {
+    while !matches!(app.scrub.view_key, Some((_, true))) {
         assert!(
             std::time::Instant::now() < deadline,
             "the scrubber's view was never built"
@@ -5406,18 +6508,18 @@ fn stepping_back_to_a_finished_scrub_view_reuses_it() {
     settle_scrub_view(&mut app);
     assert!(app.handle_scrubber_key(KeyCode::Right), "back to HEAD");
     assert!(
-        matches!(app.scrub_view_key, Some((_, true))),
+        matches!(app.scrub.view_key, Some((_, true))),
         "HEAD's finished view was kept"
     );
     assert_eq!(
-        app.scrub_view.as_ref().unwrap().lines,
+        app.scrub.view.as_ref().unwrap().lines,
         vec!["v1", "v2", "v3"]
     );
     // Home drops the view; Esc drops the kept ones with the builder.
     assert!(app.handle_scrubber_key(KeyCode::Home));
-    assert!(app.scrub_view.is_none() && app.scrub_view_key.is_none());
+    assert!(app.scrub.view.is_none() && app.scrub.view_key.is_none());
     assert!(app.handle_scrubber_key(KeyCode::Esc));
-    assert!(app.scrub_views.is_empty() && app.scrub_builder.is_none());
+    assert!(app.scrub.views.is_empty() && app.scrub.builder.is_none());
 }
 
 #[test]
@@ -5430,7 +6532,7 @@ fn scrubbing_shows_the_file_at_each_commit_and_its_changes() {
     app.scrub_history();
     assert!(app.handle_scrubber_key(KeyCode::Left), "to HEAD");
     settle_scrub_view(&mut app);
-    let view = app.scrub_view.as_mut().expect("a historical view at HEAD");
+    let view = app.scrub.view.as_mut().expect("a historical view at HEAD");
     assert_eq!(view.lines, vec!["v1", "v2", "v3"]);
     assert_eq!(
         view.git_mark_at(2),
@@ -5439,7 +6541,7 @@ fn scrubbing_shows_the_file_at_each_commit_and_its_changes() {
     assert_eq!(view.git_mark_at(1), None, "unchanged in that commit");
     assert!(app.handle_scrubber_key(KeyCode::Left), "one older");
     settle_scrub_view(&mut app);
-    let view = app.scrub_view.as_mut().unwrap();
+    let view = app.scrub.view.as_mut().unwrap();
     assert_eq!(view.lines, vec!["v1", "v2"]);
     assert_eq!(
         view.git_mark_at(1),
@@ -5447,7 +6549,7 @@ fn scrubbing_shows_the_file_at_each_commit_and_its_changes() {
     );
     assert!(app.handle_scrubber_key(KeyCode::Left), "the root commit");
     settle_scrub_view(&mut app);
-    let view = app.scrub_view.as_mut().unwrap();
+    let view = app.scrub.view.as_mut().unwrap();
     assert_eq!(view.lines, vec!["v1"]);
     assert_eq!(
         view.git_mark_at(0),
@@ -5514,7 +6616,7 @@ fn scrubbing_follows_a_renamed_file_back_past_the_rename() {
     fn step(app: &mut App) -> &mut crate::widgets::editor::Editor {
         assert!(app.handle_scrubber_key(KeyCode::Left));
         settle_scrub_view(app);
-        app.scrub_view.as_mut().unwrap()
+        app.scrub.view.as_mut().unwrap()
     }
     assert_eq!(step(&mut app).lines, lines_of(texts[2]), "v3");
     assert_eq!(step(&mut app).lines, lines_of(texts[1]), "unrelated");
@@ -5549,7 +6651,7 @@ fn the_scrub_bar_names_the_file_as_it_was_called_before_a_rename() {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         term.draw(|f| app.render(f)).unwrap();
         let buf = term.backend().buffer();
-        let y = app.scrub_slider.y;
+        let y = app.scrub.slider.y;
         (0..buf.area.width)
             .map(|x| buf[(x, y)].symbol().to_string())
             .collect::<String>()
@@ -5576,7 +6678,7 @@ fn a_file_added_later_still_did_not_exist_before_it() {
         assert!(app.handle_scrubber_key(KeyCode::Left));
     }
     settle_scrub_view(&mut app);
-    let view = app.scrub_view.as_ref().unwrap();
+    let view = app.scrub.view.as_ref().unwrap();
     assert_eq!(view.lines.len(), 1, "{:?}", view.lines);
     assert!(
         view.lines[0].starts_with("(notes.txt did not exist at "),
@@ -5603,7 +6705,7 @@ fn leaving_the_scrubber_restores_the_live_buffer_with_its_unsaved_edits() {
     assert_eq!(app.editor.lines, live, "the live buffer took no keystroke");
     assert!(app.status.contains("history"), "{}", app.status);
     app.handle_scrubber_key(KeyCode::Esc);
-    assert!(app.scrub_view.is_none(), "the historical view is gone");
+    assert!(app.scrub.view.is_none(), "the historical view is gone");
     assert_eq!(app.editor.lines, live);
     assert!(app.editor.dirty, "dirty state untouched");
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
@@ -5702,6 +6804,7 @@ fn the_scrubber_opens_a_commits_version_here_or_diffs_it_to_the_working_tree() {
     assert!(app.handle_scrubber_key(KeyCode::Left), "to HEAD");
     assert!(app.handle_scrubber_key(KeyCode::Left), "to v2");
     let short = app
+        .scrub
         .scrubber
         .as_ref()
         .unwrap()
@@ -5711,7 +6814,7 @@ fn the_scrubber_opens_a_commits_version_here_or_diffs_it_to_the_working_tree() {
         .clone();
 
     assert!(app.handle_scrubber_key(KeyCode::Enter));
-    assert!(app.scrubber.is_none() && app.scrub_view.is_none());
+    assert!(app.scrub.scrubber.is_none() && app.scrub.view.is_none());
     assert_eq!(
         app.editor.path.as_deref(),
         Some(Path::new(&format!("a.txt @ {short}")))
@@ -5726,7 +6829,7 @@ fn the_scrubber_opens_a_commits_version_here_or_diffs_it_to_the_working_tree() {
     assert!(app.handle_scrubber_key(KeyCode::Left));
     assert!(app.handle_scrubber_key(KeyCode::Left));
     app.run_command(crate::widgets::command_palette::Command::ScrubDiffToWorkingTree);
-    assert!(app.scrubber.is_none());
+    assert!(app.scrub.scrubber.is_none());
     let diff = app.editor.diff.as_ref().expect("a diff tab");
     assert_eq!(diff.left_lines, vec!["v1", "v2"]);
     assert_eq!(
@@ -5751,13 +6854,13 @@ fn switching_files_while_scrubbing_shows_the_new_files_history() {
     app.scrub_history();
     assert!(app.handle_scrubber_key(KeyCode::Left), "to HEAD");
     assert_eq!(
-        app.scrub_view.as_ref().unwrap().lines,
+        app.scrub.view.as_ref().unwrap().lines,
         vec!["v1", "v2", "v3"]
     );
     app.editor.open(&repo.path().join("new.txt")).unwrap();
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let view = app.scrub_view.as_ref().expect("still scrubbing");
+    let view = app.scrub.view.as_ref().expect("still scrubbing");
     assert!(
         view.lines[0].contains("new.txt did not exist"),
         "{:?}",
@@ -5776,7 +6879,7 @@ fn the_scrubber_slider_seeks_on_click_and_drag() {
     app.scrub_history();
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let track = app.scrub_slider;
+    let track = app.scrub.slider;
     assert!(track.width > 10, "the slider lays out: {track:?}");
     let row: String = (0..120)
         .map(|x| term.backend().buffer()[(x, track.y)].symbol().to_string())
@@ -5796,7 +6899,7 @@ fn the_scrubber_slider_seeks_on_click_and_drag() {
         track.x,
     );
     assert_eq!(
-        app.scrub_view.as_ref().unwrap().lines,
+        app.scrub.view.as_ref().unwrap().lines,
         vec!["v1"],
         "the oldest commit"
     );
@@ -5812,14 +6915,14 @@ fn the_scrubber_slider_seeks_on_click_and_drag() {
         crossterm::event::MouseEventKind::Drag(MouseButton::Left),
         track.x + track.width + 5,
     );
-    assert!(app.scrub_view.is_none(), "back at the working tree");
+    assert!(app.scrub.view.is_none(), "back at the working tree");
     mouse(
         &mut app,
         crossterm::event::MouseEventKind::Up(MouseButton::Left),
         0,
     );
-    assert!(!app.scrub_dragging);
-    assert!(app.scrubber.is_some(), "the scrubber stays open");
+    assert!(!app.scrub.dragging);
+    assert!(app.scrub.scrubber.is_some(), "the scrubber stays open");
 }
 
 /// #371's criterion, measured: after a warm-up pass, holding an arrow key
@@ -5847,7 +6950,7 @@ fn scrubbing_the_biggest_file_stays_under_a_frame_per_step() {
     let mut app = App::new(root.clone()).unwrap();
     app.editor.open(&biggest).unwrap();
     app.scrub_history();
-    let steps = app.scrubber.as_ref().map_or(0, |s| s.len()).min(200);
+    let steps = app.scrub.scrubber.as_ref().map_or(0, |s| s.len()).min(200);
     assert!(steps > 20, "only {steps} commits to scrub");
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
@@ -7043,7 +8146,7 @@ fn a_windows_1252_file_opens_its_source_control_diff() {
     let changed = diff
         .rows
         .iter()
-        .filter(|r| !matches!(r, crate::widgets::diff::DiffRow::Equal { .. }))
+        .filter(|r| !matches!(r, crate::diff::DiffRow::Equal { .. }))
         .count();
     assert_eq!(changed, 1, "only the added line differs");
 }
@@ -7325,6 +8428,7 @@ fn discarding_a_submodule_refuses_instead_of_claiming_success() {
     let inner_head = git_stdout_untrimmed(&root.join("lib"), &["rev-parse", "HEAD"]);
     let mut app = App::new(root.clone()).unwrap();
     app.pending_discard = Some(PendingDiscard {
+        root: root.clone(),
         rel_path: "lib".into(),
         untracked: false,
         staged: false,
@@ -7355,6 +8459,7 @@ fn a_plain_file_beside_a_submodule_still_discards() {
     std::fs::write(root.join("a.txt"), "changed\n").unwrap();
     let mut app = App::new(root.clone()).unwrap();
     app.pending_discard = Some(PendingDiscard {
+        root: root.clone(),
         rel_path: "a.txt".into(),
         untracked: false,
         staged: false,
@@ -7762,4 +8867,502 @@ fn copy_permalink_refuses_an_unpushed_commit() {
     let mut empty = App::new(tmp.path().to_path_buf()).unwrap();
     empty.run_command(Command::GitCopyPermalink);
     assert_eq!(empty.status, "Open a file to link to its lines");
+}
+
+/// #2629: the Source Control badge counts the same with and without
+/// pictures, as VS Code's does: every row of every folder's repository. A
+/// partly staged file is two rows (Staged Changes and Changes), and a change
+/// in another workspace folder counts too (#161: work pending in a
+/// background folder must never be invisible).
+#[test]
+fn the_source_control_badge_counts_every_row_in_every_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mk_repo = |name: &str| {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "a@b"],
+            vec!["config", "user.name", "a"],
+        ] {
+            git_ok(&dir, &args);
+        }
+        std::fs::write(dir.join("f.txt"), "one\n").unwrap();
+        git_ok(&dir, &["add", "f.txt"]);
+        git_ok(&dir, &["commit", "-q", "-m", "first"]);
+        dir
+    };
+    // Folder A: f.txt partly staged (a staged edit and a later unstaged one).
+    let a = mk_repo("repa");
+    std::fs::write(a.join("f.txt"), "two\n").unwrap();
+    git_ok(&a, &["add", "f.txt"]);
+    std::fs::write(a.join("f.txt"), "three\n").unwrap();
+    // Folder B: one unstaged edit.
+    let b = mk_repo("repb");
+    std::fs::write(b.join("f.txt"), "changed\n").unwrap();
+
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    let b_canon = b.canonicalize().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let _ = app.drain_git_responses();
+        app.sync_focus_flags();
+        let a_dirty = app.git.status().dirty;
+        let b_dirty = app.git_worker_for_root(&b_canon).status().dirty;
+        if a_dirty && b_dirty {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "both repositories never reported their changes"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // With pictures: the count the badge picture is built for.
+    app.refresh_activity_badges();
+    assert_eq!(
+        app.activity_badges[ActivityIcon::SourceControl as usize].count(),
+        3,
+        "two rows for the partly staged file in A, one for B's edit"
+    );
+
+    // Without pictures: the count drawn at the icon's bottom-right corner.
+    assert!(!app.overlays.activity.has_images());
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let block = app.sidebar_areas.activity_icons[ActivityIcon::SourceControl];
+    let corner = (
+        block.x + block.width - 1,
+        block.y + block.height.saturating_sub(1),
+    );
+    assert_eq!(
+        term.backend().buffer()[corner].symbol(),
+        "3",
+        "the same count as with pictures"
+    );
+}
+
+/// #871 review: the Commit dropdown keeps the keyboard's row on screen too,
+/// when the terminal is too short for all ten rows below the button.
+#[test]
+fn a_short_terminal_scrolls_the_commit_dropdown_to_the_keyboards_row() {
+    let (_tmp, mut app) = scm_with_two_changes();
+    app.open_commit_actions_menu_from_keyboard();
+    draw(&mut app, 120, 18);
+    let layout = app.scm_menu_layout().expect("the dropdown is drawn");
+    assert!(
+        layout.top.shown() < layout.rows.len(),
+        "18 rows cannot show all of it"
+    );
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    assert!(scm_menu_cursor(&app).starts_with("View Changes vs "));
+    let buf = draw_buffer(&mut app, 120, 18);
+    let selected = app.context_menu.as_ref().unwrap().selected;
+    let row = app
+        .scm_menu_layout()
+        .and_then(|l| l.top.row(selected))
+        .expect("the keyboard's row is drawn");
+    let text: String = (row.x..row.right())
+        .map(|x| buf[(x, row.y)].symbol().to_string())
+        .collect();
+    assert!(text.contains("View Changes vs "), "{text:?}");
+}
+
+/// With two folders open, Source Control shows the folder of the focused
+/// file; its Initialize Repository button turns THAT folder into a
+/// repository, not the first folder (which already is one).
+#[test]
+fn initialize_repository_inits_the_folder_source_control_shows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("repa");
+    std::fs::create_dir(&a).unwrap();
+    git_ok(&a, &["init", "-q"]);
+    std::fs::write(a.join("f.txt"), "x\n").unwrap();
+    let b = tmp.path().join("plain");
+    std::fs::create_dir(&b).unwrap();
+    std::fs::write(b.join("g.txt"), "y\n").unwrap();
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    let b = b.canonicalize().unwrap();
+    app.set_sidebar_view(SidebarView::SourceControl);
+    app.editor.open_pinned(&b.join("g.txt")).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let _ = app.drain_git_responses();
+        let _ = draw_buffer(&mut app, 140, 50);
+        if app.active_scm_root == b && app.source_control.last_init_repo_button_area.width > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Source Control never showed the plain folder's card"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let btn = app.source_control.last_init_repo_button_area;
+    left_click(&mut app, btn.x + btn.width / 2, btn.y + 1);
+    assert!(
+        b.join(".git").is_dir(),
+        "the shown folder became a repository; status: {}",
+        app.status
+    );
+    // And Source Control then shows it as one.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !app.source_control.status.in_repo {
+        let _ = app.drain_git_responses();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the card stayed after Initialize"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Once Initialize Repository has made the folder a repository, the spot
+/// where its button was is the change list's (or nothing's): a click there
+/// does what is drawn there now, and never runs `git init` again (#2736).
+#[test]
+fn a_click_where_initialize_was_does_not_init_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.txt"), "x\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::SourceControl);
+    let _ = draw_buffer(&mut app, 140, 50);
+    let btn = app.source_control.last_init_repo_button_area;
+    assert!(btn.width > 0, "the card offers Initialize Repository");
+    let (x, y) = (btn.x + btn.width / 2, btn.y + 1);
+    left_click(&mut app, x, y);
+    assert!(tmp.path().join(".git").is_dir(), "status: {}", app.status);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !app.source_control.status.in_repo {
+        let _ = app.drain_git_responses();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Source Control never showed the new repository"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = draw_buffer(&mut app, 140, 50);
+    app.status.clear();
+    left_click(&mut app, x, y);
+    assert!(
+        !app.status.starts_with("Initialized"),
+        "a click where the button was ran git init again: {}",
+        app.status
+    );
+}
+
+use crate::widgets::source_control::KeyStop;
+
+/// Two open folders that are both repositories, with Source Control open
+/// on the first and REPOSITORIES drawn: (temp dir, app, first, second).
+fn scm_with_two_repositories() -> (
+    tempfile::TempDir,
+    App,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mk_repo = |name: &str| {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        git_ok(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("f.txt"), "x\n").unwrap();
+        dir.canonicalize().unwrap()
+    };
+    let (a, b) = (mk_repo("repa"), mk_repo("repb"));
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    app.set_sidebar_view(SidebarView::SourceControl);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let _ = app.drain_git_responses();
+        app.sync_focus_flags();
+        draw(&mut app, 120, 40);
+        if app.source_control.repo_row_areas.len() == 2 && app.source_control.status.in_repo {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "REPOSITORIES never drew both rows"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    (tmp, app, a, b)
+}
+
+/// Source Control open on `app`'s folder, drawn at `w` x `h` until git
+/// has answered for it, so the no-repository card has the keys.
+fn scm_card_ready(app: &mut App, w: u16, h: u16) {
+    app.set_sidebar_view(SidebarView::SourceControl);
+    app.sync_focus_flags();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let _ = app.drain_git_responses();
+        draw(app, w, h);
+        if app.source_control.status_known {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "git never answered for the folder"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    draw(app, w, h);
+}
+
+/// #871 step 5b: REPOSITORIES is the first Tab stop. Shift+Tab from the
+/// message box reaches it on the shown repository's row, the arrows move,
+/// Enter shows the row's repository and keeps the keys there, and Tab goes
+/// on to the message box; Tab from COMMITS comes round to it.
+#[test]
+fn the_repositories_rows_answer_the_keyboard() {
+    let (_tmp, mut app, a, b) = scm_with_two_repositories();
+    assert_eq!(app.source_control.keys, KeyStop::Message);
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(app.source_control.keys, KeyStop::Repositories);
+    assert_eq!(app.active_scm_root, a);
+    assert_eq!(app.source_control.repo_cursor, 0, "on the shown row");
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(app.source_control.repo_cursor, 1);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(app.source_control.repo_cursor, 1, "stops at the last row");
+    assert_eq!(app.active_scm_root, a, "moving shows nothing yet");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.active_scm_root, b, "Enter shows the row's repository");
+    assert_eq!(app.scm_pin.as_ref(), Some(&b), "pinned, as a click pins");
+    assert_eq!(app.source_control.keys, KeyStop::Repositories);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    assert_eq!(app.source_control.repo_cursor, 0);
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    assert_eq!(app.active_scm_root, a, "Space shows it too");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(app.source_control.keys, KeyStop::Message);
+    // Round the other way: from COMMITS, Tab comes back to REPOSITORIES.
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(app.source_control.keys, KeyStop::Commits);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(app.source_control.keys, KeyStop::Repositories);
+}
+
+/// While REPOSITORIES has the keys, the keyboard's row wears the focused
+/// selection band and the shown repository's row only its bold label; with
+/// the keys back in the message box the band returns to the shown row,
+/// greyed, as the change list's does without the keys.
+#[test]
+fn the_repositories_band_follows_the_keyboard_row() {
+    let (_tmp, mut app, _, _) = scm_with_two_repositories();
+    let rows = app.source_control.repo_row_areas.clone();
+    let bg = |app: &mut App, row: usize| {
+        let buf = draw_buffer(app, 120, 40);
+        let r = rows[row].0;
+        buf[(r.x + r.width / 2, r.y)].bg
+    };
+    let shown_unkeyed = bg(&mut app, 0);
+    let other_unkeyed = bg(&mut app, 1);
+    assert_ne!(shown_unkeyed, other_unkeyed, "the shown row has the band");
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    let shown_keyed = bg(&mut app, 0);
+    let cursor_keyed = bg(&mut app, 1);
+    assert_eq!(shown_keyed, other_unkeyed, "the band left the shown row");
+    assert_ne!(
+        cursor_keyed, shown_unkeyed,
+        "the keyed band wears the focus"
+    );
+    assert_ne!(
+        cursor_keyed, other_unkeyed,
+        "the keyboard's row has the band"
+    );
+}
+
+/// A click on a REPOSITORIES row gives the rows the keys on that row, as a
+/// click on a change does for the change list; a click elsewhere in the
+/// view takes them back.
+#[test]
+fn a_click_on_a_repository_row_gives_it_the_keys() {
+    let (_tmp, mut app, _, b) = scm_with_two_repositories();
+    let (rect, _) = app.source_control.repo_row_areas[1].clone();
+    left_click(&mut app, rect.x + 2, rect.y);
+    assert_eq!(app.active_scm_root, b);
+    assert_eq!(app.source_control.keys, KeyStop::Repositories);
+    assert_eq!(app.source_control.repo_cursor, 1);
+    draw(&mut app, 120, 40);
+    let input = app.source_control.last_input_area;
+    left_click(&mut app, input.x + 2, input.y + 1);
+    assert_eq!(app.source_control.keys, KeyStop::Message);
+}
+
+/// #871 step 5b: in a folder with no repository the card's Initialize
+/// Repository has the keys (typing writes nowhere), Enter presses it, and
+/// once the folder is a repository the keys are the message box's.
+#[test]
+fn the_no_repository_card_answers_the_keyboard() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.txt"), "x\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    scm_card_ready(&mut app, 120, 40);
+    assert_eq!(app.source_control.keys, KeyStop::Card);
+    assert_eq!(
+        app.source_control.keyed_card_button(),
+        Some(crate::widgets::source_control::CardButton::Initialize)
+    );
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    assert_eq!(app.source_control.message, "", "no hidden message box");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(app.source_control.keys, KeyStop::Card, "the only stop");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(tmp.path().join(".git").is_dir(), "status: {}", app.status);
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .status
+        .in_repo));
+    assert_eq!(app.source_control.keys, KeyStop::Message);
+}
+
+/// With repositories in subfolders, the card's Open buttons are its stops:
+/// Tab and Down walk them, Shift+Tab and Up walk back, and Enter opens the
+/// one with the keys.
+#[test]
+fn tab_walks_the_cards_open_buttons() {
+    let (tmp, _) = nested_repo_1227();
+    let other = tmp.path().join("zother");
+    std::fs::create_dir(&other).unwrap();
+    git_init_with_identity(&other);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    scm_card_ready(&mut app, 140, 50);
+    assert_eq!(app.source_control.nested_repo_button_areas.len(), 2);
+    assert_eq!(app.source_control.keys, KeyStop::Card);
+    assert_eq!(app.source_control.card_button, 0);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(app.source_control.card_button, 1);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(app.source_control.card_button, 0, "round again");
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(app.source_control.card_button, 1, "from the last");
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(app.source_control.card_button, 0);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    let target = app.source_control.nested_repo_button_areas[1].1.clone();
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.workspace_root(), target.as_path());
+}
+
+/// The card's button with the keys lifts as a hovered one does, on a
+/// surfaces theme and on a plain one, and only while Source Control is
+/// focused.
+#[test]
+fn the_keyed_card_button_lifts() {
+    for theme in [crate::theme::Theme::LOCH, crate::theme::Theme::DARK_BLUE] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.apply_theme_visuals(theme);
+        scm_card_ready(&mut app, 120, 40);
+        let buf = draw_buffer(&mut app, 120, 40);
+        let b = app.source_control.last_init_repo_button_area;
+        let keyed = buf[(b.x + 1, b.y + 1)].bg;
+        app.focus_pane(Pane::Editor);
+        app.sync_focus_flags();
+        let buf = draw_buffer(&mut app, 120, 40);
+        let unkeyed = buf[(b.x + 1, b.y + 1)].bg;
+        assert_ne!(keyed, unkeyed, "{theme:?}: the keys show on the button");
+    }
+}
+
+/// Screen reader mode names the new stops: a REPOSITORIES row with its
+/// branch, changes and whether it is the one shown, and the card's button.
+#[test]
+fn screen_reader_names_the_repository_row_and_the_card_button() {
+    let (_tmp, mut app, _, _) = scm_with_two_repositories();
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    let (focus, item) = app.source_control_a11y();
+    assert_eq!(focus, "Source Control, Repositories, 2 repositories");
+    let item = item.unwrap();
+    assert!(
+        item.starts_with("repa, ") && item.ends_with(", selected"),
+        "{item}"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    scm_card_ready(&mut app, 120, 40);
+    assert_eq!(
+        app.source_control_a11y(),
+        (
+            String::from("Source Control, No repository detected"),
+            Some(String::from("Initialize Repository, button"))
+        )
+    );
+}
+
+/// Git: Initialize Repository from the palette in a folder that already
+/// is a repository says so and runs nothing.
+#[test]
+fn initialize_repository_in_a_repository_says_so() {
+    let (_tmp, mut app) = scm_with_history(1);
+    app.run_command(crate::command_registry::Command::GitInitializeRepository);
+    assert!(
+        app.status.ends_with("is already in a Git repository"),
+        "{}",
+        app.status
+    );
+}
+
+/// Until git has answered, Source Control's status is a default that reads
+/// as "no repository" and the card is drawn; the keys stay with the message
+/// box, as before the card took any, so Enter pressed that early in a
+/// repository commits rather than running `git init`. Once git says the
+/// folder is in none, the card has them.
+#[test]
+fn the_card_takes_the_keys_only_once_git_has_answered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::SourceControl);
+    app.sync_focus_flags();
+    draw(&mut app, 120, 40);
+    assert!(!app.source_control.status_known);
+    assert_eq!(app.source_control.keys, KeyStop::Message);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        !tmp.path().join(".git").exists(),
+        "Enter before git answered ran git init"
+    );
+    scm_card_ready(&mut app, 120, 40);
+    assert_eq!(app.source_control.keys, KeyStop::Card);
+}
+
+/// Git: Initialize Repository in a folder whose subfolders are repositories
+/// runs nothing, as the card offers only their Open there: `git init` would
+/// wrap them (#871).
+#[test]
+fn initialize_repository_leaves_a_folder_of_repositories_alone() {
+    let (tmp, _) = nested_repo_1227();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.run_command(crate::command_registry::Command::GitInitializeRepository);
+    assert!(!tmp.path().join(".git").exists(), "status: {}", app.status);
+    assert!(app.status.contains("subfolders"), "{}", app.status);
+}
+
+/// Initialize Repository asks git itself whether the folder is inside a
+/// repository, so a folder below one is never given a nested repository,
+/// even before Source Control's own status has arrived (#871).
+#[test]
+fn initialize_repository_inside_a_repository_runs_no_git_init() {
+    let tmp = make_committed_repo();
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let mut app = App::new(sub.clone()).unwrap();
+    assert!(!app.source_control.status_known, "git has not answered yet");
+    app.run_command(crate::command_registry::Command::GitInitializeRepository);
+    assert!(!sub.join(".git").exists(), "status: {}", app.status);
+    assert!(
+        app.status.ends_with("is already in a Git repository"),
+        "{}",
+        app.status
+    );
 }

@@ -31,18 +31,18 @@ fn clicking_the_position_readout_does_not_open_problems() {
     // The right cluster begins with " Ln", so its left edge is one cell before.
     let rx = ln_col.saturating_sub(1);
     assert!(
-        app.status_diag_rect.right() <= rx,
+        app.status_hits.diagnostics.right() <= rx,
         "the diagnostics hit rect must stop where the right cluster starts \
          (rect {:?} reaches {}, cluster starts at {}); row reads {text:?}",
-        app.status_diag_rect,
-        app.status_diag_rect.right(),
+        app.status_hits.diagnostics,
+        app.status_hits.diagnostics.right(),
         rx
     );
     // And concretely: the cells that visibly read "Col 1" must not be a
     // diagnostics target.
     let col_at = text.find("Col ").unwrap() as u16;
     assert!(
-        !rect_contains(app.status_diag_rect, col_at, row),
+        !rect_contains(app.status_hits.diagnostics, col_at, row),
         "clicking the column readout opened PROBLEMS"
     );
 }
@@ -160,7 +160,12 @@ fn sync_markdown_lint_stands_down_only_for_files_rumdl_reports_on() {
     assert!(has_md025(&app, &file), "the built-in lint reports MD025");
     assert!(has_md025(&app, &other));
 
-    let lsp = || app.lsp.as_ref().expect("a test App has an LSP manager");
+    let lsp = || {
+        app.lsp
+            .manager
+            .as_ref()
+            .expect("a test App has an LSP manager")
+    };
     lsp().set_document_servers_for_test(&file, &["marksman", "rumdl"]);
     lsp().set_document_servers_for_test(&other, &["marksman"]);
     assert!(app.sync_markdown_lint(), "standing down is a change");
@@ -177,6 +182,7 @@ fn sync_markdown_lint_stands_down_only_for_files_rumdl_reports_on() {
 
     // Retired from pulls, or crashed for good: rumdl leaves the file.
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .set_document_servers_for_test(&file, &["marksman"]);
@@ -270,7 +276,6 @@ fn sync_markdown_lint_covers_inactive_split_groups() {
     let held_inactive = app
         .editor_layout
         .inactive_groups()
-        .into_iter()
         .flat_map(|g| g.editors.iter())
         .any(|e| e.path.as_deref() == Some(file.as_path()));
     assert!(held_inactive, "the inactive group holds doc.md");
@@ -318,14 +323,14 @@ fn problems_panel_aggregates_the_store_across_files() {
             diag(2, 3, DiagnosticSeverity::Warning),
         ],
     );
-    app.lsp_diagnostics.insert(a, s1);
+    app.lsp.diagnostics.insert(a, s1);
     let b = tmp.path().join("b.rs");
     let mut s2 = std::collections::HashMap::new();
     s2.insert(
         String::from("rustc"),
         vec![diag(0, 1, DiagnosticSeverity::Error)],
     );
-    app.lsp_diagnostics.insert(b, s2);
+    app.lsp.diagnostics.insert(b, s2);
 
     app.rebuild_problems();
     assert_eq!(
@@ -345,7 +350,7 @@ fn clicking_the_problems_tab_switches_the_panel_view() {
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
-    let r = app.problems_tab_rect;
+    let r = app.panel_hits.problems_tab;
     assert!(r.width > 0, "the PROBLEMS tab must have a hit rect");
     left_click(&mut app, r.x, r.y);
     assert_eq!(
@@ -354,7 +359,7 @@ fn clicking_the_problems_tab_switches_the_panel_view() {
         "a click on the PROBLEMS tab activates that view",
     );
     // And the TERMINAL tab switches back.
-    let t = app.terminal_tab_rect;
+    let t = app.panel_hits.terminal_tab;
     left_click(&mut app, t.x, t.y);
     assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
 }
@@ -397,7 +402,7 @@ fn typing_in_the_problems_panel_filters_and_esc_clears_before_leaving() {
             },
         ],
     );
-    app.lsp_diagnostics.insert(file.clone(), by_server);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
     app.rebuild_problems();
     app.bottom_panel_tab = BottomPanelTab::Problems;
     app.focus_pane(Pane::Terminal);
@@ -449,7 +454,7 @@ fn clicking_a_problem_row_opens_that_file_at_the_line() {
             origin: None,
         }],
     );
-    app.lsp_diagnostics.insert(file.clone(), by_server);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
     app.rebuild_problems();
     app.bottom_panel_tab = BottomPanelTab::Problems;
 
@@ -496,7 +501,7 @@ fn clicking_a_related_location_row_opens_that_place() {
     };
     let d = crate::lsp::client::convert_diagnostic("rust-analyzer", &wire);
     let by_server = std::collections::HashMap::from([(String::from("rust-analyzer"), vec![d])]);
-    app.lsp_diagnostics.insert(main, by_server);
+    app.lsp.diagnostics.insert(main, by_server);
     app.rebuild_problems();
     assert_eq!(
         app.problems.groups()[0].items[0].related[0].rel_path,
@@ -543,7 +548,7 @@ fn hints_stay_out_of_the_problems_list_and_its_count() {
             diag(10, 12, DiagnosticSeverity::Warning),
         ],
     );
-    app.lsp_diagnostics.insert(a.clone(), by_server);
+    app.lsp.diagnostics.insert(a.clone(), by_server);
     app.rebuild_problems();
     assert_eq!(
         app.problems.total_count(),
@@ -584,13 +589,13 @@ fn a_file_with_only_hints_has_no_problems_group_but_information_is_listed() {
             diag(4, 7, DiagnosticSeverity::Hint),
         ],
     );
-    app.lsp_diagnostics.insert(hints, h);
+    app.lsp.diagnostics.insert(hints, h);
     let mut i = std::collections::HashMap::new();
     i.insert(
         String::from("ty"),
         vec![diag(0, 3, DiagnosticSeverity::Information)],
     );
-    app.lsp_diagnostics.insert(info.clone(), i);
+    app.lsp.diagnostics.insert(info.clone(), i);
     app.rebuild_problems();
     let paths: Vec<&std::path::PathBuf> = app.problems.groups().iter().map(|g| &g.path).collect();
     assert_eq!(paths, vec![&info]);
@@ -610,7 +615,7 @@ fn the_problems_count_paints_an_orange_pill_in_the_tab_strip() {
         String::from("rustc"),
         vec![diag(0, 1, DiagnosticSeverity::Error)],
     );
-    app.lsp_diagnostics.insert(a, s1);
+    app.lsp.diagnostics.insert(a, s1);
     app.rebuild_problems();
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -618,7 +623,7 @@ fn the_problems_count_paints_an_orange_pill_in_the_tab_strip() {
     let buf = term.backend().buffer();
     // Somewhere along the PROBLEMS tab the count badge fills with the brand
     // gradient's orange corner, the "circle" the user asked for.
-    let strip = app.problems_tab_rect;
+    let strip = app.panel_hits.problems_tab;
     let orange = crate::gradient::rgb_color(crate::gradient::GRAD_TR);
     let painted = (strip.x..strip.x + strip.width).any(|x| buf[(x, strip.y)].bg == orange);
     assert!(painted, "the problem count wears an orange pill");
@@ -636,20 +641,20 @@ fn croft_loch_problems_count_is_a_tinted_chip_without_caps() {
     use crate::lsp::manager::DiagnosticSeverity;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let t = crate::widgets::surface::tones(app.theme).expect("Croft Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Croft Loch is the default");
     let a = tmp.path().join("a.rs");
     let mut s1 = std::collections::HashMap::new();
     s1.insert(
         String::from("rustc"),
         vec![diag(0, 1, DiagnosticSeverity::Error)],
     );
-    app.lsp_diagnostics.insert(a, s1);
+    app.lsp.diagnostics.insert(a, s1);
     app.rebuild_problems();
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     let buf = term.backend().buffer();
-    let tab = app.problems_tab_rect;
+    let tab = app.panel_hits.problems_tab;
     let cells: Vec<_> = (tab.x..tab.right()).map(|x| &buf[(x, tab.y)]).collect();
     let text: String = cells.iter().map(|c| c.symbol()).collect();
     assert!(text.ends_with(" 1 "), "{text:?}");
@@ -942,7 +947,7 @@ fn the_project_check_count_is_its_own_not_the_panels() {
         String::from("rust-analyzer"),
         vec![diag(0, 4, DiagnosticSeverity::Error)],
     );
-    app.lsp_diagnostics.insert(other.clone(), by_server);
+    app.lsp.diagnostics.insert(other.clone(), by_server);
 
     app.finish_project_check_for_test(
         tmp.path(),
@@ -1080,7 +1085,7 @@ fn problems_shows_diagnostics_for_a_file_that_was_never_opened() {
         String::from("rust-analyzer"),
         vec![diag(0, 4, DiagnosticSeverity::Error)],
     );
-    app.lsp_diagnostics.insert(never.clone(), by_server);
+    app.lsp.diagnostics.insert(never.clone(), by_server);
     app.rebuild_problems();
 
     let paths: Vec<_> = app.problems.groups().iter().map(|g| &g.path).collect();
@@ -1110,7 +1115,7 @@ fn problems_scope_toggle_filters_unopened_files_and_the_badge_follows() {
             String::from("rust-analyzer"),
             vec![diag(0, 4, DiagnosticSeverity::Error)],
         );
-        app.lsp_diagnostics.insert(p.clone(), by_server);
+        app.lsp.diagnostics.insert(p.clone(), by_server);
     }
 
     app.problems.scope = ProblemScope::WholeProject;
@@ -1153,7 +1158,7 @@ fn opening_a_file_refreshes_a_scoped_problems_panel() {
         String::from("rust-analyzer"),
         vec![diag(0, 4, DiagnosticSeverity::Error)],
     );
-    app.lsp_diagnostics.insert(later.clone(), by_server);
+    app.lsp.diagnostics.insert(later.clone(), by_server);
     app.rebuild_problems();
     assert!(
         app.problems.groups().is_empty(),
@@ -1681,4 +1686,369 @@ fn a_watch_batch_gets_the_build_column_conversion() {
     let rows = &app.build_diagnostics[&tmp.path().join("t.c")];
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1.col, 7, "display column 28 is the `u`, char 7");
+}
+
+/// With the bottom panel hidden, the spot where a PROBLEMS row was drawn is
+/// the editor's: a right-click there opens the editor's menu, not the hidden
+/// problem's.
+#[test]
+fn a_hidden_problems_panel_takes_no_right_click() {
+    use crate::lsp::manager::DiagnosticSeverity;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("hello.rs");
+    let text: String = (0..60).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    std::fs::write(&file, &text).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    let mut by_server = std::collections::HashMap::new();
+    by_server.insert(
+        String::from("rustc"),
+        vec![crate::lsp::manager::Diagnostic {
+            start_line: 2,
+            start_char: 3,
+            end_line: 2,
+            end_char: 6,
+            severity: DiagnosticSeverity::Warning,
+            message: String::from("function `f2` is never used"),
+            tags: Default::default(),
+            code: None,
+            origin: None,
+        }],
+    );
+    app.lsp.diagnostics.insert(file.clone(), by_server);
+    app.rebuild_problems();
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    app.focus_pane(Pane::Editor);
+    let _ = draw_buffer(&mut app, 140, 50);
+    let list = app.problems.last_area;
+    // Right of the line numbers the editor draws once it fills the spot.
+    let (x, y) = (list.x + 30, list.y + 2);
+    assert!(
+        app.problems.diagnostic_at(y).is_some(),
+        "a problem row is there"
+    );
+    app.show_terminal = false;
+    let _ = draw_buffer(&mut app, 140, 50);
+    assert!(
+        rect_contains(app.editor.last_area, x, y),
+        "the editor now covers the spot"
+    );
+    app.handle_mouse(mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        x,
+        y,
+    ));
+    let labels: Vec<String> = app
+        .context_menu
+        .as_ref()
+        .map(|m| {
+            menu_labels(&m.items)
+                .into_iter()
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !labels
+            .iter()
+            .any(|l| l.contains("Navigator") && l.contains("Fix")),
+        "the hidden problem's menu opened: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l.contains("Command Palette")),
+        "the editor's menu opens there: {labels:?}"
+    );
+}
+
+/// #2848: PROBLEMS draws a scrollbar once its rows outgrow the panel, and
+/// the bar answers the mouse as every other one does: a press on the track
+/// jumps the list there, and dragging the thumb keeps it under the pointer.
+#[test]
+fn pressing_and_dragging_the_problems_scrollbar_scrolls_the_list() {
+    use crate::lsp::manager::DiagnosticSeverity;
+    use crate::widgets::problems::ProblemHit;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("many.rs");
+    std::fs::write(&file, "fn a() {}\n".repeat(120)).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let diagnostics = (0..120)
+        .map(|line| crate::lsp::manager::Diagnostic {
+            start_line: line,
+            start_char: 3,
+            end_line: line,
+            end_char: 4,
+            severity: DiagnosticSeverity::Warning,
+            message: format!("warning on line {line}"),
+            tags: Default::default(),
+            code: None,
+            origin: None,
+        })
+        .collect();
+    let mut by_server = std::collections::HashMap::new();
+    by_server.insert(String::from("rustc"), diagnostics);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
+    app.rebuild_problems();
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+
+    let backend = ratatui::backend::TestBackend::new(140, 50);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let bar = app.problems.last_scrollbar;
+    assert!(
+        bar.width > 0 && bar.height > 2,
+        "120 problems in the panel must draw a scrollbar"
+    );
+    let top_line = |app: &App| match app.problems.hit_at(bar.y) {
+        Some(ProblemHit::Diagnostic { line, .. }) => Some(line),
+        _ => None,
+    };
+    assert!(
+        matches!(app.problems.hit_at(bar.y), Some(ProblemHit::Header(_))),
+        "the list starts at the file's header"
+    );
+
+    // A press near the track's foot jumps the list toward its end.
+    let foot = bar.y + bar.height - 1;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, foot));
+    term.draw(|f| app.render(f)).unwrap();
+    let jumped = top_line(&app);
+    assert!(
+        jumped.is_some_and(|l| l > 20),
+        "a press on the scrollbar's foot must jump the list down, but its top row is line {jumped:?}"
+    );
+
+    // Dragging the thumb back to the top follows the pointer up.
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), bar.x, bar.y));
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        matches!(app.problems.hit_at(bar.y), Some(ProblemHit::Header(_))),
+        "dragging the thumb to the track's top must bring the header back"
+    );
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bar.x, bar.y));
+    assert!(app.gesture.is_none(), "the release ends the drag");
+}
+
+/// #2863: a scrollbar drag belongs to the bar it started on. Press OUTPUT's
+/// bar, switch the panel to PROBLEMS from the keyboard with the button still
+/// held (Ctrl+Shift+M), and drag: PROBLEMS must not scroll. The press used
+/// to record only the panel, and each drag scrolled whichever list the panel
+/// showed by then.
+#[test]
+fn a_drag_begun_on_the_output_scrollbar_leaves_problems_alone_after_a_tab_switch() {
+    use crate::lsp::manager::DiagnosticSeverity;
+    use crate::widgets::problems::ProblemHit;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("many.rs");
+    std::fs::write(&file, "fn a() {}\n".repeat(120)).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let diagnostics = (0..120)
+        .map(|line| crate::lsp::manager::Diagnostic {
+            start_line: line,
+            start_char: 3,
+            end_line: line,
+            end_char: 4,
+            severity: DiagnosticSeverity::Warning,
+            message: format!("warning on line {line}"),
+            tags: Default::default(),
+            code: None,
+            origin: None,
+        })
+        .collect();
+    let mut by_server = std::collections::HashMap::new();
+    by_server.insert(String::from("rustc"), diagnostics);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
+    app.rebuild_problems();
+    // The bus is process-wide, so the channel carries a name no other test
+    // uses.
+    let channel = "Tab Switch Drag 2863";
+    for i in 0..200 {
+        crate::output::push(
+            channel,
+            crate::output::OutputLevel::Info,
+            &format!("log line {i:03}"),
+        );
+    }
+    app.output.sync();
+    assert!(app.output.select_by_name(channel));
+    app.bottom_panel_tab = BottomPanelTab::Output;
+
+    let backend = ratatui::backend::TestBackend::new(140, 50);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let bar = app.output.last_scrollbar;
+    assert!(bar.width > 0 && bar.height > 2, "OUTPUT draws a scrollbar");
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, bar.y));
+
+    // Ctrl+Shift+M with the button still held.
+    app.set_bottom_panel_tab(BottomPanelTab::Problems);
+    term.draw(|f| app.render(f)).unwrap();
+    let problems_bar = app.problems.last_scrollbar;
+    assert!(problems_bar.width > 0, "PROBLEMS draws a scrollbar");
+    assert!(
+        matches!(
+            app.problems.hit_at(problems_bar.y),
+            Some(ProblemHit::Header(_))
+        ),
+        "PROBLEMS opens at its first file's header"
+    );
+
+    let foot = bar.y + bar.height - 1;
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), bar.x, foot));
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        matches!(
+            app.problems.hit_at(problems_bar.y),
+            Some(ProblemHit::Header(_))
+        ),
+        "a drag begun on OUTPUT's bar must not scroll PROBLEMS"
+    );
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bar.x, foot));
+}
+
+/// #2903: a whole-project check still running at a workspace switch is
+/// let go. Its rows describe the old project: kept, they landed in the new
+/// workspace's PROBLEMS when the check finished, and until then a check of
+/// the new workspace was refused as already running.
+#[cfg(unix)]
+#[test]
+fn a_workspace_switch_lets_go_of_the_old_projects_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir_all(a.join("src")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("src/x.ts"), "let x: number = 's';\n").unwrap();
+    let mut app = App::new(a.clone()).unwrap();
+    // The check has finished on its thread but not landed yet.
+    app.queue_project_check_result_for_test(
+        &a,
+        "src/x.ts(1,5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+        "",
+        false,
+    );
+
+    app.change_workspace_root(b);
+    assert!(app.project_check.is_none(), "the old project's check");
+    app.drain_project_check();
+    app.rebuild_problems();
+    assert_eq!(app.problems.total_count(), 0, "{}", app.status);
+    assert!(app.status.starts_with("Workspace root:"), "{}", app.status);
+}
+
+/// #2903 review: letting go of the old project's check at a workspace
+/// switch stops its checker. Kept running, the old project's compile went on
+/// beside the new one's, one more for each switch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workspace_switch_stops_the_old_projects_checker() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    std::fs::write(
+        a.path().join("tsconfig.json"),
+        r#"{ "files": ["main.ts"] }"#,
+    )
+    .unwrap();
+    std::fs::write(a.path().join("main.ts"), "let n = 1;\n").unwrap();
+    let bin = a.path().join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A checker that says where it is, then compiles for half a minute.
+    std::fs::write(
+        bin.join("tsc"),
+        "#!/bin/sh\necho $$ > pid.tmp && mv pid.tmp pid\nexec sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("tsc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut app = App::new(a.path().to_path_buf()).unwrap();
+    app.run_command(crate::widgets::command_palette::Command::ProblemsCheckProject);
+    assert!(app.project_check.is_some(), "{}", app.status);
+    let pid_file = a.path().join("pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !pid_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the checker never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    app.change_workspace_root(b.path().to_path_buf());
+    let running = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let after = stat.rsplit_once(')')?.1.to_string();
+                after.split_whitespace().next().map(|state| state != "Z")
+            })
+            .unwrap_or(false)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while running(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !running(pid),
+        "the old project's checker is still compiling"
+    );
+}
+
+/// #2896: after a workspace switch PROBLEMS and its badge list nothing from
+/// the old workspace, as after Restart Language Servers, instead of keeping its
+/// build and language-server problems until a server of the new root reports.
+#[test]
+fn a_workspace_switch_empties_problems_of_the_old_workspace() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let file = a.path().join("t.c");
+    std::fs::write(&file, "int u;\n").unwrap();
+    let mut app = App::new(a.path().to_path_buf()).unwrap();
+    let row = crate::build_matchers::BuildDiag {
+        file: String::from("t.c"),
+        line: 1,
+        col: 5,
+        severity: crate::lsp::manager::DiagnosticSeverity::Warning,
+        message: String::from("unused"),
+        source: String::from("build"),
+        needs_file: false,
+    };
+    app.install_build_diags(
+        7,
+        Some(a.path()),
+        vec![row],
+        crate::build_matchers::DEFAULT_TABSTOP,
+    );
+    let mut by_server = std::collections::HashMap::new();
+    by_server.insert(
+        String::from("clangd"),
+        vec![crate::lsp::manager::Diagnostic {
+            start_line: 0,
+            start_char: 4,
+            end_line: 0,
+            end_char: 5,
+            severity: crate::lsp::manager::DiagnosticSeverity::Warning,
+            message: String::from("unused variable"),
+            tags: Default::default(),
+            code: None,
+            origin: None,
+        }],
+    );
+    app.lsp.diagnostics.insert(file, by_server);
+    app.rebuild_problems();
+    app.refresh_problems_badge();
+    assert_eq!(app.problems.total_count(), 2);
+
+    app.change_workspace_root(b.path().to_path_buf());
+
+    assert_eq!(
+        app.problems.total_count(),
+        0,
+        "PROBLEMS lists nothing from the workspace that was left"
+    );
+    assert_eq!(app.problems_badge_count, 0, "and its badge counts nothing");
 }

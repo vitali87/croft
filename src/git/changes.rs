@@ -324,21 +324,27 @@ pub fn parse_decorations(
     out
 }
 
-/// How many changed entries `git status --porcelain -z` output lists: one
-/// per record, not counting the source record a rename or copy carries.
-pub(super) fn porcelain_z_count(porcelain: &[u8]) -> usize {
-    let mut count = 0;
+/// How many rows the Source Control list shows for `git status --porcelain
+/// -z` output, by the same rule it lists them ([`status_kinds`]): a staged
+/// and an unstaged change of one file are two rows (Staged Changes and
+/// Changes), an untracked or conflicted file one. VS Code's count badge
+/// counts the same (#2629). A rename's or copy's source record is not a row.
+pub(super) fn porcelain_z_rows(porcelain: &[u8]) -> usize {
+    let mut rows = 0;
     let mut records = porcelain.split(|b| *b == 0);
     while let Some(record) = records.next() {
-        if record.is_empty() {
+        let [x, y, ..] = record else {
             continue;
-        }
-        count += 1;
-        if matches!(record.first(), Some(b'R' | b'C')) {
+        };
+        rows += status_kinds(*x as char, *y as char)
+            .into_iter()
+            .flatten()
+            .count();
+        if matches!(x, b'R' | b'C') {
             records.next();
         }
     }
-    count
+    rows
 }
 
 /// Run `git status --porcelain` against `root` and return parsed entries.
@@ -359,10 +365,12 @@ pub fn query_changes(root: &Path) -> Vec<ChangeEntry> {
         Some(s) => s,
         None => return Vec::new(),
     };
-    let output = match Command::new("git")
-        // Poll without taking index.lock; see run_git.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["-C", path_str, "status", "--porcelain", "--untracked-files=all"])
+    let output = match Git::new()
+        .at(path_str)
+        // A poll: it must not take index.lock.
+        .without_optional_locks()
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .into_command()
         .output()
     {
         Ok(o) if o.status.success() => o,
@@ -429,15 +437,17 @@ pub(super) fn numstat_map(
     workdir: &str,
     args: &[&str],
 ) -> std::collections::HashMap<String, (usize, usize)> {
-    let output = match Command::new("git")
-        // Poll without taking index.lock; see run_git. `git diff` does not
-        // honour GIT_OPTIONAL_LOCKS: a file whose timestamp changed but
-        // whose bytes did not has it write the refreshed index back, so its
-        // refresh is turned off too (#2593). The counts are the same: a
-        // file with the same bytes has none either way.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["-c", "diff.autoRefreshIndex=false", "-C", workdir])
+    let output = match Git::new()
+        // A poll: it must not take index.lock. `git diff` does not honour
+        // GIT_OPTIONAL_LOCKS: a file whose timestamp changed but whose bytes
+        // did not has it write the refreshed index back, so its refresh is
+        // turned off too (#2593). The counts are the same: a file with the
+        // same bytes has none either way.
+        .config("diff.autoRefreshIndex", "false")
+        .at(workdir)
+        .without_optional_locks()
         .args(args)
+        .into_command()
         .output()
     {
         Ok(o) if o.status.success() => o,

@@ -1152,17 +1152,17 @@ fn resident_seating_never_replays_a_persisted_task() {
     let socket = tmp.path().join("collab.sock");
     let seen_task = std::rc::Rc::new(std::cell::RefCell::new(Some(String::from("sentinel"))));
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
-    app.pair_socket = socket.clone();
-    app.pair_host_lock_path = tmp.path().join("x.pair-host.lock");
-    app.collab_config = Some((socket, crate::collab::CollabRole::Owner));
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.socket = socket.clone();
+    app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
+    app.collab.config = Some((socket, crate::collab::CollabRole::Owner));
     let seen2 = seen_task.clone();
-    app.pair_spawn_override = Some(Box::new(move |cfg| {
+    app.pair.spawn_override = Some(Box::new(move |cfg| {
         *seen2.borrow_mut() = cfg.task.clone();
         anyhow::bail!("stop before a real child");
     }));
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "nav".into(),
@@ -1173,7 +1173,7 @@ fn resident_seating_never_replays_a_persisted_task() {
         },
     )
     .unwrap();
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
     assert_eq!(
         *seen_task.borrow(),
@@ -1292,7 +1292,14 @@ fn a_task_problem_matcher_owns_its_pane_and_watch_publishes_win() {
 #[test]
 fn a_task_pane_whose_shell_left_the_directory_is_not_reused() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("Makefile"), "build:\n\ttrue\n").unwrap();
+    // Only the build's own shell works out the sum, so the pane shows
+    // `built_42` once the build has run and never before: the typed
+    // `make build` line cannot contain it.
+    std::fs::write(
+        tmp.path().join("Makefile"),
+        "build:\n\t@echo built_$$((40 + 2))\n",
+    )
+    .unwrap();
     std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let chord = key(
@@ -1301,15 +1308,21 @@ fn a_task_pane_whose_shell_left_the_directory_is_not_reused() {
     );
     app.handle_key(chord).unwrap();
 
-    // Wait for the pane's shell to reach its prompt, as the reuse path
-    // requires an idle pane.
+    // Wait for the build to finish and the pane's shell to come back to its
+    // prompt in the task's folder, as the reuse path requires an idle pane.
+    // The shell alone is not enough: a fresh pane's shell owns the
+    // foreground before it has even started the build, so under load the
+    // wait could pass at once and the check below meet `make` running
+    // (#2650; #2167 fixed the same race in the rerun test).
     let root = tmp.path().canonicalize().unwrap();
     crate::test_budget::await_spawned(
         std::time::Duration::from_secs(10),
-        "the task pane's shell",
+        "the build to run and the task pane's shell to return to its prompt",
         || {
             let t = &app.terminals[app.active_terminal];
-            t.foreground_is_shell() && t.kernel_shell_cwd() == Some(root.clone())
+            t.visible_text().contains("built_42")
+                && t.foreground_is_shell()
+                && t.kernel_shell_cwd() == Some(root.clone())
         },
     );
     let idx = app.active_terminal;
@@ -1352,11 +1365,11 @@ fn a_task_pane_whose_shell_left_the_directory_is_not_reused() {
 #[test]
 fn stopping_a_session_runs_its_post_debug_task_once() {
     let (_tmp, mut app) = app_with_cleanup_task();
-    app.debug_sessions.push("A", stub_member(false));
-    app.debug_post_tasks = vec![String::from("cleanup")];
+    app.debug.sessions.push("A", stub_member(false));
+    app.debug.post_tasks = vec![String::from("cleanup")];
     app.debug_stop_by_user();
     assert_eq!(last_task_label(&app).as_deref(), Some("cleanup"));
-    assert!(app.debug_post_tasks.is_empty(), "it runs once, not again");
+    assert!(app.debug.post_tasks.is_empty(), "it runs once, not again");
 }
 
 /// With nothing running there is no session to clean up after: a launch
@@ -1364,7 +1377,7 @@ fn stopping_a_session_runs_its_post_debug_task_once() {
 #[test]
 fn stopping_with_no_session_runs_no_post_debug_task() {
     let (_tmp, mut app) = app_with_cleanup_task();
-    app.debug_post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![String::from("cleanup")];
     app.debug_stop_by_user();
     assert_eq!(last_task_label(&app), None);
 }
@@ -1373,10 +1386,10 @@ fn stopping_with_no_session_runs_no_post_debug_task() {
 #[test]
 fn a_session_ending_on_its_own_runs_its_post_debug_task() {
     let (_tmp, mut app) = app_with_cleanup_task();
-    app.debug_sessions.push("A", stub_member(true));
-    app.debug_post_tasks = vec![String::from("cleanup")];
+    app.debug.sessions.push("A", stub_member(true));
+    app.debug.post_tasks = vec![String::from("cleanup")];
     poll_until_shrinks(&mut app, 1);
-    assert!(app.debug_sessions.is_empty(), "the stub terminated");
+    assert!(app.debug.sessions.is_empty(), "the stub terminated");
     assert_eq!(last_task_label(&app).as_deref(), Some("cleanup"));
 }
 
@@ -1386,10 +1399,10 @@ fn a_session_ending_on_its_own_runs_its_post_debug_task() {
 fn a_post_debug_task_message_outlives_the_end_message() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug_sessions.push("out.py", stub_member(true));
-    app.debug_post_tasks = vec![String::from("missing")];
+    app.debug.sessions.push("out.py", stub_member(true));
+    app.debug.post_tasks = vec![String::from("missing")];
     poll_until_shrinks(&mut app, 1);
-    assert!(app.debug_sessions.is_empty(), "the stub terminated");
+    assert!(app.debug.sessions.is_empty(), "the stub terminated");
     assert!(
         app.status
             .starts_with("postDebugTask \"missing\" not found"),

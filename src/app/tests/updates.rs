@@ -408,7 +408,7 @@ fn an_update_offer_raises_the_bottom_left_card_later_folds_it_and_skip_dismisses
         assert!(app.staged_install.is_none(), "Later stages nothing");
 
         // The pill opens the card again.
-        let pill = app.status_offer_rect;
+        let pill = app.status_hits.offer;
         assert!(pill.width > 0, "the pill is a click target");
         left_click(&mut app, pill.x + 2, pill.y);
         assert!(app.update_toast.as_ref().is_some_and(|t| t.open));
@@ -863,8 +863,8 @@ fn the_update_card_holds_back_the_activity_icons_it_covers() {
             .map(|(cell, _)| *cell)
             .collect()
     };
-    let gear = app.sidebar_areas.settings_icon;
-    let heart = app.sidebar_areas.sponsor_icon;
+    let gear = app.sidebar_areas.activity_icons[ActivityIcon::Settings];
+    let heart = app.sidebar_areas.activity_icons[ActivityIcon::Sponsor];
     assert!(sent(&app).contains(&(gear.x, gear.y)), "precondition");
     app.overlays.activity.mark_emitted();
     term.draw(|f| app.render(f)).unwrap();
