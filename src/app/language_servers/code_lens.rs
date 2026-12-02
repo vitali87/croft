@@ -13,13 +13,13 @@ impl App {
         if !self.code_lens_enabled {
             return;
         }
-        let Some(path) = self.editor.path.clone() else {
+        let Some(path) = self.editor.path.as_deref() else {
             return;
         };
-        let Some(&seq) = self.lsp.last_seen.get(&path) else {
+        let Some(&seq) = self.lsp.last_seen.get(path) else {
             return;
         };
-        if self.code_lens_requested.get(&path) == Some(&seq)
+        if self.code_lens_requested.get(path) == Some(&seq)
             || self
                 .editor
                 .last_edit_at
@@ -28,8 +28,8 @@ impl App {
             return;
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
-            lsp.request_code_lens(path.clone(), seq);
-            self.code_lens_requested.insert(path, seq);
+            lsp.request_code_lens(path.to_path_buf(), seq);
+            self.code_lens_requested.insert(path.to_path_buf(), seq);
         }
     }
 

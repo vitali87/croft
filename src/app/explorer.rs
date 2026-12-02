@@ -629,31 +629,38 @@ impl App {
     pub(super) fn sync_explorer_panels(&mut self) -> bool {
         let mut changed = false;
 
-        // --- OPEN EDITORS: a pure projection of the focused group's tabs. ---
+        // --- OPEN EDITORS: a pure projection of the focused group's tabs,
+        // rebuilt only when what the rows are made of changed (#2062). ---
         let active = self.editor.active_index();
-        // Same disambiguated titles as the tab strip (#167), so the two
-        // views never name one file two ways.
-        let labels = self.editor.tab_display_labels();
-        let items: Vec<OpenEditorItem> = self
-            .editor
-            .iter_tabs()
-            .enumerate()
-            .filter_map(|(i, ed)| {
-                ed.path.as_ref().map(|p| OpenEditorItem {
-                    path: p.clone(),
-                    name: labels
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_else(|| p.display().to_string()),
-                    dirty: ed.dirty,
-                    active: i == active,
+        if !self.open_editors.built_from(active, &self.editor.editors) {
+            // Same disambiguated titles as the tab strip (#167), so the two
+            // views never name one file two ways.
+            let labels = self.editor.tab_display_labels();
+            let items: Vec<OpenEditorItem> = self
+                .editor
+                .iter_tabs()
+                .enumerate()
+                .filter_map(|(i, ed)| {
+                    ed.path.as_ref().map(|p| OpenEditorItem {
+                        path: p.clone(),
+                        name: labels
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| p.display().to_string()),
+                        dirty: ed.dirty,
+                        active: i == active,
+                    })
                 })
-            })
-            .collect();
-        changed |= self.open_editors.set_items(items);
+                .collect();
+            changed |= self
+                .open_editors
+                .set_items_from(items, active, &self.editor.editors);
+        }
 
         // --- TIMELINE: git history of the active file, fetched off-thread. ---
-        if self.explorer_views.is_visible(ExplorerView::Timeline) {
+        if self.explorer_views.is_visible(ExplorerView::Timeline)
+            && self.timeline_fetched.as_deref() != self.editor.path.as_deref()
+        {
             match self.editor.path.clone() {
                 Some(path) => {
                     if self.timeline_fetched.as_ref() != Some(&path) {
@@ -726,11 +733,21 @@ impl App {
         }
         // A history snapshot finished writing: refetch the TIMELINE so the
         // new version shows (resetting the marker before the write landed
-        // would list the store without it).
+        // would list the store without it), and have every tab of that file
+        // look at its history again, which now holds the snapshot and who
+        // typed each line of it (#2925).
         while let Ok(path) = self.history_done_rx.try_recv() {
             if self.editor.path.as_deref() == Some(path.as_path()) {
                 self.timeline_fetched = None;
                 changed = true;
+            }
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+                .filter(|ed| ed.path.as_deref() == Some(path.as_path()))
+            {
+                ed.provenance_synced_seq = None;
             }
         }
         // The workspace is too large for the sweep to start on its own.
@@ -833,8 +850,9 @@ impl App {
         // detection: a root with no recognised manifest detects nothing, so it
         // is hidden and dropped from the ⋯ menu (the rule every reference editor
         // follows). The fetch only fires when the section is actually shown. ---
-        let root = self.tree.root.clone();
-        if self.deps_fetched.as_ref() != Some(&root) {
+        // Compared in place: the root is copied only when it moved (#2062).
+        if self.deps_fetched.as_ref() != Some(&self.tree.root) {
+            let root = self.tree.root.clone();
             self.deps_fetched = Some(root.clone());
             self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
             self.dependencies

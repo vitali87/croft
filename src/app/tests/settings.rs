@@ -2773,3 +2773,139 @@ fn saving_a_setting_read_at_start_says_it_applies_at_the_next_start() {
     app.write_setting("format_on_save", serde_json::json!(true));
     assert!(!app.status.contains("next time"), "{}", app.status);
 }
+
+/// #2062 settings card step 2: `App::new` reads from the loaded settings
+/// only those that apply at the next start. Every other setting reaches the
+/// App through the apply step a reload runs too, so a setting cannot be read
+/// at start and missed on reload (#2907's class of bug). The loaded settings
+/// may go whole only to that step, to the defaults the App is built with,
+/// and to the terminal panes, the first of which opens before the App.
+#[test]
+fn app_new_reads_only_the_next_start_settings_itself() {
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app/mod.rs"),
+    )
+    .unwrap();
+    const DEFINED: &str = "let loaded_prefs = merged_settings.prefs.clone();";
+    let start = src
+        .find(DEFINED)
+        .expect("App::new reads the merged settings")
+        + DEFINED.len();
+    let end = start
+        + src[start..]
+            .find("        Ok(app)\n")
+            .expect("App::new ends");
+    let body = &src[start..end];
+    const WHOLE: &[&str] = &[
+        "settings_to_build_with(&loaded_prefs)",
+        "publish_pane_settings(&loaded_prefs)",
+        "apply_merged_settings(&loaded_prefs)",
+    ];
+    let whole: std::collections::BTreeSet<usize> = WHOLE
+        .iter()
+        .flat_map(|w| {
+            let inner = w.find("loaded_prefs").unwrap();
+            body.match_indices(w).map(move |(at, _)| at + inner)
+        })
+        .collect();
+    let mut fields = Vec::new();
+    let mut stray = Vec::new();
+    for (at, _) in body.match_indices("loaded_prefs") {
+        let after = body[at + "loaded_prefs".len()..].trim_start();
+        if let Some(field) = after.strip_prefix('.') {
+            let key: String = field
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            fields.push(key);
+        } else if !whole.contains(&at) {
+            let line = body[..at].rsplit('\n').next().unwrap_or("");
+            stray.push(format!("{line}loaded_prefs"));
+        }
+    }
+    assert!(
+        fields.iter().any(|k| k == "layout"),
+        "fixture: the scan sees App::new's reads: {fields:?}"
+    );
+    let live: Vec<&String> = fields
+        .iter()
+        .filter(|k| !crate::settings_table::applies_at_next_start(k))
+        .collect();
+    assert!(
+        live.is_empty(),
+        "App::new reads these itself, where only the apply step a reload runs should: {live:?}"
+    );
+    assert!(
+        stray.is_empty(),
+        "the loaded settings go whole only to {WHOLE:?}, not to: {stray:?}"
+    );
+    // And every setting the App is built from is one the apply step sets:
+    // otherwise it would keep its default after start.
+    let settings = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app/settings.rs"),
+    )
+    .unwrap();
+    let from = settings
+        .find("pub(super) fn apply_merged_settings")
+        .expect("the apply step");
+    let to = from
+        + settings[from..]
+            .find("pub(super) fn settings_to_build_with")
+            .expect("the apply step's end");
+    let apply = &settings[from..to];
+    // `var.key`, also split over two lines as rustfmt writes a long chain.
+    let keys = |text: &str, var: &str| -> std::collections::BTreeSet<String> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        text.match_indices(var)
+            .filter(|(at, _)| !text[..*at].ends_with(word))
+            .filter_map(|(at, _)| {
+                let field = text[at + var.len()..].trim_start().strip_prefix('.')?;
+                Some(field.chars().take_while(|c| word(*c)).collect())
+            })
+            .collect()
+    };
+    let built = keys(body, "built");
+    let applied = keys(apply, "p");
+    assert!(
+        built.len() > 20 && applied.len() > 20,
+        "fixture: the scan sees both: {built:?} {applied:?}"
+    );
+    let missed: Vec<&String> = built
+        .iter()
+        .filter(|k| *k != "clone" && !applied.contains(*k))
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "App::new builds from these, and the apply step never sets them: {missed:?}"
+    );
+}
+
+/// #2062 settings card step 2: a workspace's settings reach the App at start
+/// through the apply step, as they did when `App::new` set each field, and
+/// the reload snapshot holds what start applied.
+#[test]
+fn start_applies_the_loaded_settings_through_the_reload_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layer = crate::config_layers::workspace_config_path(tmp.path());
+    std::fs::create_dir_all(layer.parent().unwrap()).unwrap();
+    std::fs::write(
+        &layer,
+        r#"{"format_on_save": true, "rulers": [80, 100], "render_whitespace": "all",
+            "disable_inlay_hints": true, "line_numbers": "relative"}"#,
+    )
+    .unwrap();
+    let app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.format_on_save);
+    assert_eq!(app.rulers, vec![80, 100]);
+    assert_eq!(
+        app.whitespace_mode,
+        crate::widgets::editor::WhitespaceMode::All
+    );
+    assert!(!app.inlay_hints_enabled);
+    assert_eq!(
+        app.line_numbers,
+        crate::widgets::editor::LineNumbers::from_pref("relative")
+    );
+    assert_eq!(app.applied_settings.rulers, vec![80, 100]);
+    assert!(app.applied_settings.format_on_save);
+}

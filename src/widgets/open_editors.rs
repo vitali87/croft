@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 
+use crate::widgets::editor::{Editor, TabTitle, TabTitleInputs};
+
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -60,6 +62,10 @@ pub struct OpenEditorsPanel {
     /// wheel step read in the same burst has already moved `scroll`.
     last_scroll: usize,
     viewport_rows: u16,
+    /// The active tab and each tab's title inputs the rows were built from
+    /// (#2062): the rows are a function of them, so a pass that finds them
+    /// unchanged has nothing to rebuild.
+    built_from: Option<(usize, Vec<TabTitleInputs>)>,
 }
 
 impl OpenEditorsPanel {
@@ -80,7 +86,38 @@ impl OpenEditorsPanel {
             visible_rows: 0,
             last_scroll: 0,
             viewport_rows: 0,
+            built_from: None,
         }
+    }
+
+    /// Whether the rows were built from these tabs with `active` focused,
+    /// compared in place so a pass that finds nothing changed allocates
+    /// nothing (#2062).
+    pub fn built_from(&self, active: usize, tabs: &[Editor]) -> bool {
+        self.built_from
+            .as_ref()
+            .is_some_and(|(was_active, inputs)| {
+                *was_active == active
+                    && inputs.len() == tabs.len()
+                    && inputs.iter().zip(tabs).all(|(i, t)| *i == TabTitle::of(t))
+            })
+    }
+
+    /// Replace the rows with `items`, built from `tabs` with `active`
+    /// focused, returning whether anything changed (see [`Self::set_items`]).
+    pub fn set_items_from(
+        &mut self,
+        items: Vec<OpenEditorItem>,
+        active: usize,
+        tabs: &[Editor],
+    ) -> bool {
+        self.built_from = Some((
+            active,
+            tabs.iter()
+                .map(|t| TabTitleInputs::from(TabTitle::of(t)))
+                .collect(),
+        ));
+        self.set_items(items)
     }
 
     /// Replace the row set with the current tabs, returning whether anything
@@ -377,6 +414,36 @@ mod tests {
             dirty,
             active,
         }
+    }
+
+    /// #2062: the rows are kept while what they are made of stays, and a
+    /// change to any of it (the file, the dirty dot, the focused tab, a
+    /// tab more) says they must be built again, so keeping them never
+    /// hides a change.
+    #[test]
+    fn rows_are_rebuilt_only_when_what_they_are_made_of_changes() {
+        let mut a = Editor::new();
+        a.path = Some(PathBuf::from("/repo/a.rs"));
+        let mut b = Editor::new();
+        b.path = Some(PathBuf::from("/repo/b.rs"));
+        let mut tabs = vec![a, b];
+        let mut p = OpenEditorsPanel::new();
+        assert!(!p.built_from(0, &tabs), "nothing is built at first");
+        p.set_items_from(vec![item("a.rs", false, true)], 0, &tabs);
+        assert!(p.built_from(0, &tabs), "the same tabs need no rebuild");
+        assert!(!p.built_from(1, &tabs), "another focused tab does");
+        tabs[1].dirty = true;
+        assert!(!p.built_from(0, &tabs), "a dirty dot does");
+        tabs[1].dirty = false;
+        assert!(p.built_from(0, &tabs));
+        tabs[0].path = Some(PathBuf::from("/repo/c.rs"));
+        assert!(!p.built_from(0, &tabs), "another file does");
+        tabs[0].path = Some(PathBuf::from("/repo/a.rs"));
+        tabs[1].write_protected = true;
+        assert!(!p.built_from(0, &tabs), "a read-only mark does");
+        tabs[1].write_protected = false;
+        tabs.push(Editor::new());
+        assert!(!p.built_from(0, &tabs), "a tab more does");
     }
 
     #[test]

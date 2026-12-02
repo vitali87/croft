@@ -580,6 +580,11 @@ fn is_frame_cell(cell: &Cell) -> bool {
 /// `i`th with `color(i)`, over the frame cells only. A lone space between
 /// two painted characters is a title's word gap (`REMOTE EXPLORER`), not
 /// padding, so it stays a space.
+///
+/// Each cell is judged by what the row held before any of it was painted:
+/// its neighbours' frame flags ride along (#2062), the left one kept from
+/// before it was painted and the right one not painted yet, so a seam
+/// allocates nothing.
 fn paint_edge_row(
     buf: &mut Buffer,
     x: u16,
@@ -588,21 +593,30 @@ fn paint_edge_row(
     glyph: &str,
     color: impl Fn(u16) -> Color,
 ) {
-    let frame: Vec<bool> = (0..width)
-        .map(|i| is_frame_cell(&buf[(x + i, y)]))
-        .collect();
+    let frame_at = |buf: &Buffer, i: u16| i < width && is_frame_cell(&buf[(x + i, y)]);
+    let mut left = false;
+    let mut here = frame_at(buf, 0);
     for i in 0..width {
-        let i_us = usize::from(i);
-        let word_gap = i_us > 0
-            && i_us + 1 < frame.len()
-            && !frame[i_us - 1]
-            && !frame[i_us + 1]
-            && buf[(x + i, y)].symbol() == " ";
-        if frame[i_us] && !word_gap {
+        let right = frame_at(buf, i + 1);
+        let word_gap = i > 0 && i + 1 < width && !left && !right && buf[(x + i, y)].symbol() == " ";
+        if here && !word_gap {
             let cell = &mut buf[(x + i, y)];
             cell.set_symbol(glyph);
             cell.set_fg(color(i));
         }
+        left = here;
+        here = right;
+    }
+}
+
+/// Write `glyph` into the one cell at (`x`, `y`) with `style` laid over the
+/// cell's own, as a one-cell `Paragraph` of that glyph and style does, but
+/// without building one: no string, no lines or spans (#2062). A cell off
+/// the buffer is left alone, as the paragraph would leave it.
+pub fn paint_glyph(buf: &mut Buffer, x: u16, y: u16, glyph: char, style: Style) {
+    if let Some(cell) = buf.cell_mut((x, y)) {
+        cell.set_style(style);
+        cell.set_char(glyph);
     }
 }
 

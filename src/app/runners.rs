@@ -101,11 +101,13 @@ impl App {
     /// [`Self::followed_test_root`] for the per-tick follow, off the UI
     /// thread (#1973): the answer reads manifests and, with the CodeQL runner
     /// added, walks the folder four deep for test packs, which in a home
-    /// folder held the first frame for seconds. `None` while a thread works
-    /// it out; that thread waits for the first frame, and only one runs at
-    /// a time, so switching tabs fast queues no pile of walks.
-    pub(super) fn poll_followed_test_root(&mut self, root: PathBuf) -> Option<PathBuf> {
-        let key = (root, self.editor.path.clone());
+    /// folder held the first frame for seconds. The folder the Testing stack
+    /// should be bound to, when it is bound anywhere else; `None` while a
+    /// thread works it out, and once the stack is where it belongs, which a
+    /// pass with focus unmoved finds by comparing in place. That thread waits
+    /// for the first frame, and only one runs at a time, so switching tabs
+    /// fast queues no pile of walks.
+    pub(super) fn poll_test_root_rebind(&mut self) -> Option<PathBuf> {
         if let Some((asked, rx)) = &self.test_root_pending {
             let answer = match rx.try_recv() {
                 Ok(found) => Some(found),
@@ -120,12 +122,15 @@ impl App {
                 self.test_root_pending = None;
             }
         }
-        if let Some((k, v)) = &self.test_root_follow
-            && *k == key
+        let root = self.active_workspace_root_path();
+        if let Some(((folder, file), found)) = &self.test_root_follow
+            && folder == root
+            && *file == self.editor.path
         {
-            return Some(v.clone());
+            return (*found != self.active_test_root).then(|| found.clone());
         }
         if self.test_root_pending.is_none() {
+            let key = (root.to_path_buf(), self.editor.path.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             let extensions = self.extensions_dir();
             let (root, file) = key.clone();
@@ -374,8 +379,8 @@ impl App {
                 self.status = format!("Coverage: {pct:.0}% of lines");
             }
         }
-        let path = self.editor.path.clone();
-        if fresh || path != self.coverage_lens_path {
+        if fresh || self.editor.path != self.coverage_lens_path {
+            let path = self.editor.path.clone();
             self.coverage_lens_path = path.clone();
             let stale = path
                 .as_ref()
@@ -1884,12 +1889,11 @@ impl App {
     /// Fold what each kernel said into its notebook. A notebook that is not
     /// the active tab keeps its events until it is.
     pub(super) fn poll_notebook_kernels(&mut self) -> bool {
-        let active = self.editor.path.clone();
         let mut changed = self.poll_kernel_listing();
         let mut choice = None;
         let mut failed = None;
         for (path, run) in self.notebook_kernels.iter_mut() {
-            if !run.collect() || active.as_ref() != Some(path) {
+            if !run.collect() || self.editor.path.as_ref() != Some(path) {
                 continue;
             }
             let text = self.editor.lines.join("\n");

@@ -161,13 +161,13 @@ impl App {
         const LINKED_IDLE: std::time::Duration = std::time::Duration::from_millis(250);
         let mirrored = self.editor.mirror_linked_edit();
         let eligible = self.editor_is_text() && self.lsp.manager.is_some();
-        let Some(path) = self.editor.path.clone().filter(|_| eligible) else {
+        if !eligible || self.editor.path.is_none() {
             self.linked_observed = None;
             self.linked_request = None;
             self.linked_asked = false;
             self.editor.clear_linked_ranges();
             return mirrored;
-        };
+        }
         let (row, col) = (self.editor.cursor_row, self.editor.cursor_col);
         // While the caret stays inside the live set, keep it — the whole
         // point is typing inside a range. (The mirror above re-synced
@@ -178,14 +178,14 @@ impl App {
             }
             self.editor.clear_linked_ranges();
         }
-        let cur = CaretSpot {
-            path,
-            row,
-            col,
-            seq: self.editor.edit_seq,
-        };
-        if self.linked_observed.as_ref() != Some(&cur) {
-            self.linked_observed = Some(cur);
+        // A caret that has not moved is the usual pass: compared in place,
+        // so it copies nothing (#2062).
+        let unmoved = self
+            .linked_observed
+            .as_ref()
+            .is_some_and(|spot| spot.is_caret_of(&self.editor));
+        if !unmoved {
+            self.linked_observed = CaretSpot::of(&self.editor);
             self.linked_observed_at = std::time::Instant::now();
             self.linked_request = None;
             self.linked_asked = false;
@@ -194,6 +194,9 @@ impl App {
         if self.linked_asked || self.linked_observed_at.elapsed() < LINKED_IDLE {
             return mirrored;
         }
+        let Some(cur) = self.linked_observed.clone() else {
+            return mirrored;
+        };
         let (uline, uchar) = self.editor.cursor_position_utf16();
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return mirrored;

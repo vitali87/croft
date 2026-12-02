@@ -860,11 +860,18 @@ impl App {
             Pane::Editor => 1,
             Pane::Terminal => 2,
         };
-        let sig = (pane, self.editor.active_index(), self.editor.path.clone());
-        match self.last_focus_signature.replace(sig.clone()) {
+        let tab = self.editor.active_index();
+        // Compared in place: focus that stayed put copies nothing.
+        let moved = match &self.last_focus_signature {
             None => false,
-            Some(prev) => prev != sig,
+            Some((was_pane, was_tab, was_path)) => {
+                (*was_pane, *was_tab) != (pane, tab) || *was_path != self.editor.path
+            }
+        };
+        if moved || self.last_focus_signature.is_none() {
+            self.last_focus_signature = Some((pane, tab, self.editor.path.clone()));
         }
+        moved
     }
 
     /// The shared auto-save sweep. `require_delay` selects the mode:

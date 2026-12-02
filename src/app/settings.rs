@@ -1489,12 +1489,13 @@ impl App {
         self.apply_changed_startup_settings(&old, p);
     }
 
-    /// The settings `App::new` reads that a reload applied only at the next
-    /// start (#2907), applied now when their value changed since the last
-    /// apply. Only on a change: a session toggle (the PROBLEMS scope, the
-    /// auto-hide side bar) stays as the user left it when another setting
-    /// is saved. `locale`, `disabled_extensions` and `layout` are read once,
-    /// at start (`crate::settings_table::Applies::NextStart`).
+    /// The settings a reload applied only at the next start before #2907,
+    /// applied when their value changed since the last apply, at start (from
+    /// [`settings_to_build_with`]) as on every reload. Only on a change: a
+    /// session toggle (the PROBLEMS scope, the auto-hide side bar) stays as
+    /// the user left it when another setting is saved. `locale`,
+    /// `disabled_extensions`, `layout` and `tour_done` are read once, at start
+    /// (`crate::settings_table::Applies::NextStart`).
     fn apply_changed_startup_settings(
         &mut self,
         old: &crate::prefs::Prefs,
@@ -1560,6 +1561,32 @@ impl App {
         for granted in p.mcp_consented.difference(&old.mcp_consented) {
             self.consented_extensions.insert(granted.clone());
         }
+    }
+}
+
+/// The settings `App::new` builds the App with, before the loaded settings
+/// go through [`App::apply_merged_settings`], the step every reload runs
+/// (#2062 settings card step 2). The defaults, so that a setting read at
+/// start and missed on reload is missed at start too, where it shows at
+/// once. Four hold their loaded value while the App is built:
+/// - `theme`: the first frame is drawn in it, and applying it afterwards
+///   would announce the theme and send the terminal its colours again;
+/// - `disable_log_highlight`: it seeds the log view's process-wide default,
+///   which the App only writes on a change;
+/// - `disable_secret_redaction`: it picks the trigger set, read from disk,
+///   which a change would read a second time before the first frame;
+/// - `codeql_cli_path`: start resolves the CodeQL program from it once.
+///
+/// The settings read only at start (`Applies::NextStart` in
+/// `crate::settings_table`) are read from the loaded settings directly, and
+/// a test keeps `App::new` to those.
+pub(super) fn settings_to_build_with(loaded: &crate::prefs::Prefs) -> crate::prefs::Prefs {
+    crate::prefs::Prefs {
+        theme: loaded.theme.clone(),
+        disable_log_highlight: loaded.disable_log_highlight,
+        disable_secret_redaction: loaded.disable_secret_redaction,
+        codeql_cli_path: loaded.codeql_cli_path.clone(),
+        ..crate::prefs::Prefs::default()
     }
 }
 

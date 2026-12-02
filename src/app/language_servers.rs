@@ -57,6 +57,10 @@ pub(super) struct LspState {
     /// manager. sync_lsp diffs every tick against the current tabs to
     /// emit did_open / did_change / did_close.
     pub(super) last_seen: std::collections::HashMap<PathBuf, u64>,
+    /// What the last full `sync_lsp` worked from and left behind (#2062):
+    /// while none of it has moved, a pass has nothing to send, close or
+    /// rebuild, and finds that out without copying anything.
+    pub(super) synced: Option<LspSynced>,
     /// Newest semantic-token request generation already applied per path.
     /// `seq` alone is not enough: two full requests can be in flight at the
     /// same seq (`sync_lsp` plus a server-driven refresh), and the request
@@ -92,6 +96,25 @@ pub(super) struct LspState {
     pub(super) paused_for_build: bool,
 }
 
+/// The inputs of the last full [`App::sync_lsp`] and the `last_seen` it
+/// left: the sync reads nothing else, so while every one of them still
+/// matches, running it again would do nothing.
+pub(super) struct LspSynced {
+    /// Each tab whose text the servers are sent, in order: its file, its
+    /// edit seq, and whether it spoke for the file (the first tab holding
+    /// it, and not held back for a proposal check), so that the file's
+    /// `last_seen` entry is that seq.
+    pub(super) docs: Vec<(PathBuf, u64, bool)>,
+    /// The file a proposal check held back (#347), and its `last_seen`
+    /// entry then.
+    pub(super) held: Option<(PathBuf, Option<u64>)>,
+    /// How many files `last_seen` held: with the entries above, it was
+    /// exactly those.
+    pub(super) seen: usize,
+    /// Every tab's file, in order, which PROBLEMS' open set is built from.
+    pub(super) buffers: Vec<PathBuf>,
+}
+
 impl LspState {
     /// With `manager` (`None` when it could not start), and nothing synced or
     /// reported yet.
@@ -99,6 +122,7 @@ impl LspState {
         Self {
             manager,
             last_seen: std::collections::HashMap::new(),
+            synced: None,
             semantic_generation_seen: std::collections::HashMap::new(),
             diagnostics: std::collections::HashMap::new(),
             progress: std::collections::HashMap::new(),
@@ -148,6 +172,27 @@ pub(super) struct CaretSpot {
     pub(super) row: usize,
     pub(super) col: usize,
     pub(super) seq: u64,
+}
+
+impl CaretSpot {
+    /// Where the caret rests in `ed` now, as a spot.
+    pub(super) fn of(ed: &crate::widgets::editor::Editor) -> Option<Self> {
+        Some(Self {
+            path: ed.path.clone()?,
+            row: ed.cursor_row,
+            col: ed.cursor_col,
+            seq: ed.edit_seq,
+        })
+    }
+
+    /// Whether the caret still rests here in `ed`, compared in place so a
+    /// pass that finds it unmoved copies nothing (#2062).
+    pub(super) fn is_caret_of(&self, ed: &crate::widgets::editor::Editor) -> bool {
+        ed.path.as_deref() == Some(self.path.as_path())
+            && ed.cursor_row == self.row
+            && ed.cursor_col == self.col
+            && ed.edit_seq == self.seq
+    }
 }
 
 /// A language-server request still waited on, with the file and the edit

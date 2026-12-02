@@ -969,22 +969,27 @@ impl App {
         // The active editor re-decodes when its file was touched this tick OR
         // when it now shows a file whose stored diagnostics it hasn't applied
         // yet (a tab switch: diagnostics are pushed, never re-requested).
-        if let Some(path) = self.editor.path.clone() {
-            let stale = self.editor.diagnostics_path() != Some(path.as_path());
-            if stale || touched.contains(&path) {
-                let merged = self.merged_diagnostics(&path);
-                self.editor.apply_diagnostics(path, merged);
-                changed = true;
-            }
+        // Judged in place: a path is copied only for an editor that is due
+        // (#2062), so a pass with nothing new copies none.
+        let due = |path: &Path, shown: Option<&Path>| shown != Some(path) || touched.contains(path);
+        if let Some(path) = self
+            .editor
+            .path
+            .as_deref()
+            .filter(|p| due(p, self.editor.diagnostics_path()))
+            .map(Path::to_path_buf)
+        {
+            let merged = self.merged_diagnostics(&path);
+            self.editor.apply_diagnostics(path, merged);
+            changed = true;
         }
         // Same for every inactive group, computed without overlapping borrows.
         let mut split_targets: Vec<PathBuf> = self
             .editor_layout
-            .inactive_groups_mut()
+            .inactive_groups()
             .filter_map(|s| {
-                let p = s.path.clone()?;
-                let stale = s.diagnostics_path() != Some(p.as_path());
-                (stale || touched.contains(&p)).then_some(p)
+                let p = s.path.as_deref()?;
+                due(p, s.diagnostics_path()).then(|| p.to_path_buf())
             })
             .collect();
         split_targets.dedup();

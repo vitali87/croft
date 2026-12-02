@@ -1,0 +1,1 @@
+refactor: Each redraw no longer builds a throwaway list for every row of the lines between panes: the seam painter judges each cell and its two neighbours as it goes, so a frame makes about 100 fewer heap allocations.

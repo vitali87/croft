@@ -26,10 +26,11 @@ Open any layer from **Preferences: Open Settings** (the hub lists all four
 editable layers) or the palette commands "Preferences: Open Settings (JSON)"
 and "Preferences: Open Workspace Settings (JSON) / — Local (JSON)". Saving a
 layer file applies live: theme, editor toggles, save behavior, and host
-accents re-merge on the spot. Terminal scrollback applies to the next pane
-you open. Three settings are read once, when croft starts, and need a
-relaunch: `layout`, `locale` and `disabled_extensions` (the Extensions
-view's own switches apply at once); Settings (UI) says so when you save one. A layer, or a file one
+accents re-merge on the spot. `terminal_scrollback`, `terminal_rewind_mb` and
+`terminal_persistent_panes` apply to the next terminal pane you open. Four
+settings are read once, when croft starts, and need a relaunch: `layout`, `locale`, `disabled_extensions` (the Extensions
+view's own switches apply at once) and `tour_done` (whether the welcome page
+offers its tour); Settings (UI) says so when you save one. A layer, or a file one
 `extends`, changed outside croft (a `git pull`, an edit in the terminal, a
 dotfiles sync, another croft window) applies the same way within about two
 seconds. The hub shows where a value came
@@ -106,15 +107,17 @@ Workspace files (4–6 above) are repo-controlled input: cloning a repo must
 never change what croft trusts or executes. They are limited to an explicit
 allowlist — appearance and editor/terminal behavior:
 
-`theme`, `format_on_save`, `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
+`theme`, `format_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
+which croft runs only when it has it), `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
 `render_whitespace`, `rulers`, `word_based_suggestions`, `disable_inline_blame`, `disable_auto_close_pairs`, `disable_paste_reindent`, `disable_quick_suggestions`,
 `disable_inline_values`, `disable_save_before_debug`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
-`disable_inlay_hints`, `copy_on_select`, `disable_secret_redaction`, `disable_log_highlight`, `explorer_views`,
+`disable_inlay_hints`, `copy_on_select`, `disable_log_highlight`, `explorer_views`,
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
 per-language editor keys; see below), `files_encoding`.
 
 Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `code_scanning`, `lane_agent`,
-`mcp_tool_fingerprints`, `host_accents`, `notifications`, `screen_reader`, `screen_reader_command`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`, and any future key not explicitly
+`mcp_tool_fingerprints`, `host_accents`, `notifications`, `screen_reader`, `screen_reader_command`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
+`disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.
 Extending the allowlist is a deliberate review decision, not a default.
 
@@ -129,6 +132,7 @@ means the same thing whichever path reads it.
 | VS Code | croft |
 |---------|-------|
 | `editor.formatOnSave` | `format_on_save` |
+| `editor.defaultFormatter` | `default_formatter` (an extension id such as `biomejs.biome`; inside a `"[typescript]"` block it sets that language's entry in `language_formatters`) |
 | `editor.formatOnType` | `format_on_type` |
 | `files.insertFinalNewline` | `insert_final_newline` |
 | `files.trimTrailingWhitespace` | `trim_trailing_whitespace` |
@@ -144,6 +148,7 @@ means the same thing whichever path reads it.
 | `editor.lineNumbers` | `line_numbers` (`on` / `relative` / `interval` / `off`) |
 | `editor.inlayHints.enabled` | `disable_inlay_hints` (negated) |
 | `editor.autoClosingBrackets: "never"` | `disable_auto_close_pairs` |
+| `debug.inlineValues` | `disable_inline_values` (`false` or `"off"` turns them off) |
 | `debug.saveBeforeStart: "none"` | `disable_save_before_debug` (every other value saves before a launch, a task or a Testing run) |
 | `terminal.integrated.copyOnSelection` | `copy_on_select` |
 | `explorer.compactFolders` | `disable_compact_folders` (negated) |

@@ -831,6 +831,53 @@ fn provenance_comes_back_after_every_same_path_swap() {
     );
 }
 
+/// A tab's history is looked at once per buffer generation (#2925): a file
+/// with no history was looked up on disk on every pass of the loop, 125
+/// times a second for every such tab. When croft finishes recording a
+/// snapshot of the file, its tabs look again and pick up who typed it.
+#[test]
+fn a_tab_with_no_history_is_looked_up_once_until_croft_records_one() {
+    use crate::provenance::Seat;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("note.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.open(&f).unwrap();
+    app.sync_provenance();
+    assert_eq!(
+        app.editor.provenance_synced_seq,
+        Some(app.editor.edit_seq),
+        "a file with no history is looked at once, not on every pass"
+    );
+    // A snapshot and its record land, as a save's worker writes them...
+    let mut seats = crate::provenance::Provenance::new();
+    seats.record(0..1, Seat::Navigator);
+    crate::history::record_with_seats_in(
+        hist.path(),
+        &f,
+        &std::fs::read(&f).unwrap(),
+        1_000,
+        &seats,
+    )
+    .unwrap();
+    app.sync_provenance();
+    assert_eq!(
+        app.editor.provenance.attributed(),
+        0,
+        "the next pass does not look again"
+    );
+    // ...and the worker says it is done.
+    app.history_done_tx.send(f.clone()).unwrap();
+    app.sync_explorer_panels();
+    app.sync_provenance();
+    assert_eq!(
+        app.editor.provenance, seats,
+        "a snapshot croft records is looked at"
+    );
+}
+
 /// Two tabs on one file are two buffers (#349 review): a split opens the
 /// same path in a fresh group, whose tab sits at the same `edit_seq` as the
 /// first one did when it was synced. The marker is per buffer, so the split
