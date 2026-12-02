@@ -1142,30 +1142,6 @@ struct TreeTypeahead {
     last: std::time::Instant,
 }
 
-/// State for an in-progress drag inside the explorer pane. The drag is only
-/// "armed" once the pointer has actually moved off the original cell, so a
-/// stationary mouse-down → mouse-up still behaves like a click.
-#[derive(Clone, Debug)]
-struct ExplorerDrag {
-    /// Paths the drag is moving (or copying, when Alt is held).
-    paths: Vec<PathBuf>,
-    /// Tree row of the drop target under the pointer. `None` means the
-    /// pointer is over empty space or outside the tree.
-    target_idx: Option<usize>,
-    /// True once we've seen a Drag event with a different cell from the
-    /// initial Down. Until then we treat the gesture as a still-pending click.
-    armed: bool,
-    /// (instant, x, y) of the initiating mouse-down.
-    started_at: (std::time::Instant, u16, u16),
-    /// Index of the row the user pressed on. Used as the toggle target if
-    /// the gesture turns out to be a stationary Alt-click rather than a drag.
-    start_idx: usize,
-    /// True when the initiating mouse-down was an Alt/Ctrl click. A
-    /// non-armed release toggles the start row's mark; an armed release
-    /// performs a copy-drop instead of the default move-drop.
-    toggle_on_release: bool,
-}
-
 struct ContextMenu {
     /// Top-left of the menu in absolute terminal coordinates.
     origin: (u16, u16),
@@ -2045,14 +2021,11 @@ pub struct App {
     /// scrollback. `None` whenever the pointer is inside the pane or the
     /// button is released.
     terminal_select_autoscroll: Option<TerminalSelectAutoScroll>,
-    /// The drag a left press started on a splitter, a scrollbar, the
-    /// minimap or the breakpoint lane, until its release. One value, so two
-    /// cannot be under way at once; a new press replaces it (#2859).
+    /// The drag a left press started (splitter, scrollbar, minimap,
+    /// breakpoint lane, scrubber, Explorer drag, editor line/tab drag, or
+    /// terminal pane drag), until its release. One value, so two cannot be
+    /// under way at once; a new press replaces it (#2859).
     gesture: Option<Gesture>,
-    /// The line a triple-click or a line-number press selected (#1570): a
-    /// drag from it selects whole lines, from this one to the line under
-    /// the pointer. Cleared on the release and on the next press.
-    editor_line_drag: Option<usize>,
     /// The secondary side bar's own view of the Outline (scroll and hit
     /// rects), swapped into `outline` around that bar's render and mouse
     /// handling so the two hosts scroll and click independently (#1326).
@@ -2222,8 +2195,6 @@ pub struct App {
     /// the sidebar is collapsed). The zoxide jump popup anchors over this
     /// so it drops from the Explorer rather than centering on the frame.
     last_sidebar_area: Option<Rect>,
-    /// Active explorer drag-and-drop, if any.
-    tree_drag: Option<ExplorerDrag>,
     /// Pending SCP uploads queued by a Finder drag-drop onto the Remote
     /// Explorer. These are intentionally NOT run inline — the main loop
     /// drains the queue after suspending the alt-screen so scp can use
@@ -2450,14 +2421,6 @@ pub struct App {
     /// scrollback so the rendered log view can index it from disk (#257).
     /// `~/.cache/croft/scrollback` normally; a test points it at a temp dir.
     scrollback_dir: PathBuf,
-    /// Index of the terminal being drag-reordered (grabbed by its pane label
-    /// or its maximize-rail row). The reorder is live: crossing another pane
-    /// or rail row moves the terminal there immediately, and this follows it.
-    terminal_drag_from: Option<usize>,
-    /// Index of the editor tab being drag-reordered (#1565), set by a press
-    /// on a tab and cleared on release. Live like `terminal_drag_from`:
-    /// crossing another tab moves the dragged one there, and this follows.
-    editor_tab_drag_from: Option<usize>,
     /// A left press that was FORWARDED to a pane because its child tracks
     /// the mouse (#474), live until the release. The release goes to the
     /// same pane, clamped to its grid if the pointer left it. What the drag
@@ -2472,13 +2435,9 @@ pub struct App {
     /// copy-on-select -- is aimed at THAT pane, never at the active one:
     /// the keyboard can move the active pane while the button is held.
     ///
-    /// Same hole as `terminal_drag_from`: a modal that takes the screen
-    /// while the button is held swallows the mouse-up in `handle_mouse`'s
-    /// overlay gates, so the latch stays set until the next release. Two
-    /// consequences the older latch never had: the child keeps a button it
-    /// believes is down until its next click, and the auto-scroll tick keeps
-    /// standing down for a pane that is not active. Reaching it needs a
-    /// keystroke with the button held.
+    /// A modal that takes the screen while the button is held calls
+    /// `abandon_mouse_gestures` on the release so the child still gets its
+    /// release and the latch does not linger.
     terminal_pointer_forwarded: Option<ForwardedPointer>,
     /// True while one terminal pane fills the panel's width and the others
     /// are listed in the right-side rail (the per-pane `⛶` button / Cmd+K M).
@@ -4019,7 +3978,6 @@ impl App {
             ports_click: ClickTracker::default(),
             terminal_select_autoscroll: None,
             gesture: None,
-            editor_line_drag: None,
             secondary_outline: Default::default(),
             welcome,
             ext_index_refresh,
@@ -4081,7 +4039,6 @@ impl App {
             compare_anchor: None,
             last_frame_area: Rect::default(),
             last_sidebar_area: None,
-            tree_drag: None,
             pending_scp_uploads: Vec::new(),
             pending_remote_pulls: Vec::new(),
             pending_relay_copies: Vec::new(),
@@ -4145,8 +4102,6 @@ impl App {
             scrollback_dir: crate::session_state::dirs_cache_croft().join("scrollback"),
             terminal_rail_scroll: 0,
             terminal_rail_revealed: None,
-            terminal_drag_from: None,
-            editor_tab_drag_from: None,
             terminal_pointer_forwarded: None,
             terminal_pane_maximized: false,
             bottom_panel_tab: BottomPanelTab::Terminal,

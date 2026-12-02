@@ -1,0 +1,1 @@
+fix: dragging an Explorer file out onto the editor now cancels the drop instead of moving it into the last hovered folder or starting an editor selection, and dragging editor line numbers across the Explorer no longer moves the tree selection (#2947).
