@@ -146,7 +146,12 @@ impl App {
             text.chars().for_each(|c| dialog.push_input_char(c));
             return true;
         }
-        if self.shortcuts_modal.is_some() {
+        if let Some(modal) = self.shortcuts_modal.as_mut() {
+            if modal.editing {
+                let mut f = modal.filter.clone();
+                f.push_str(&text);
+                modal.set_filter(f);
+            }
             return true;
         }
         if self.input_prompt.is_none()
