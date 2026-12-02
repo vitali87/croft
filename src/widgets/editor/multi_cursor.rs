@@ -40,6 +40,8 @@ pub enum CaretMotion {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
     WordLeft,
     WordRight,
     Home,
@@ -60,6 +62,7 @@ impl Editor {
     /// Esc, mouse clicks, and any movement that isn't a multi-cursor edit.
     pub fn collapse_carets(&mut self) {
         self.multi_typing = None;
+        self.multi_vertical_goals.clear();
         self.carets.clear();
     }
 
@@ -315,30 +318,93 @@ impl Editor {
     /// that land together are merged, as VS Code does.
     pub fn multi_move(&mut self, motion: CaretMotion, extend: bool) {
         self.multi_typing = None;
+        let vertical = matches!(
+            motion,
+            CaretMotion::Up | CaretMotion::Down | CaretMotion::PageUp | CaretMotion::PageDown
+        );
+        let prev_goals = if vertical {
+            std::mem::take(&mut self.multi_vertical_goals)
+        } else {
+            self.multi_vertical_goals.clear();
+            Vec::new()
+        };
         let mut all = self.caret_selections();
-        for sel in &mut all {
+        let count = all.len();
+        let page = self.page_size();
+        let mut next_goals: Vec<Option<(usize, usize, usize)>> = Vec::with_capacity(count);
+        for (i, sel) in all.iter_mut().enumerate() {
             // Park the editor on this caret and let the one-caret mover do
             // the walking; the selection (when extending) keeps its anchor.
+            // Each caret gets only its own carried vertical goal, never
+            // another caret's.
             self.selection = extend.then_some(*sel);
             self.cursor_row = sel.head.0;
             self.cursor_col = sel.head.1;
+            self.vertical_goal = if vertical && prev_goals.len() == count {
+                prev_goals[i]
+            } else {
+                None
+            };
             match motion {
                 CaretMotion::Left => self.move_left(),
                 CaretMotion::Right => self.move_right(),
                 CaretMotion::Up => self.arrow_up(),
                 CaretMotion::Down => self.arrow_down(),
+                CaretMotion::PageUp => {
+                    for _ in 0..page {
+                        self.move_up();
+                    }
+                }
+                CaretMotion::PageDown => {
+                    for _ in 0..page {
+                        self.move_down();
+                    }
+                }
                 CaretMotion::WordLeft => self.move_word_left(),
                 CaretMotion::WordRight => self.move_word_right(),
                 CaretMotion::Home => self.home_key(),
                 CaretMotion::End => self.end_key(),
             }
             let head = (self.cursor_row, self.cursor_col);
+            next_goals.push(if vertical { self.vertical_goal } else { None });
             *sel = EditorSelection {
                 anchor: if extend { sel.anchor } else { head },
                 head,
             };
         }
+        self.vertical_goal = None;
         self.set_selections(&all);
+        if vertical {
+            let surviving = self.caret_selections();
+            if surviving.len() == all.len() {
+                self.multi_vertical_goals = next_goals;
+            } else {
+                self.multi_vertical_goals = surviving
+                    .iter()
+                    .map(|s| {
+                        all.iter()
+                            .zip(next_goals.iter())
+                            .find_map(|(old, g)| (old.head == s.head).then_some(*g).flatten())
+                    })
+                    .collect();
+            }
+            if self.carets.is_empty() {
+                self.vertical_goal = self.multi_vertical_goals.first().copied().flatten();
+                self.multi_vertical_goals.clear();
+            }
+        }
+        if !self.wrap_enabled() {
+            match motion {
+                CaretMotion::PageDown => {
+                    let max_row = self.lines.len().saturating_sub(1);
+                    self.scroll = (self.scroll + page).min(max_row).min(self.cursor_row);
+                }
+                CaretMotion::PageUp => {
+                    self.scroll = self.scroll.saturating_sub(page);
+                }
+                _ => {}
+            }
+        }
         self.ensure_cursor_col_visible();
     }
 
@@ -352,6 +418,7 @@ impl Editor {
             self.lines.push(String::new());
         }
         self.multi_typing = None;
+        self.multi_vertical_goals.clear();
         self.pin_on_edit();
         self.break_undo_coalescing();
         self.push_undo(EditKind::MultiEdit);
@@ -411,6 +478,7 @@ impl Editor {
     /// a typing burst. Carets are processed bottom-to-top so an edit never
     /// shifts the coordinates of a caret still to be processed.
     pub(super) fn multi_apply(&mut self, edit: CaretEdit) {
+        self.multi_vertical_goals.clear();
         // A Backspace right after a keystroke that paired at every caret
         // takes both sides of each empty pair, as one caret's does (#1597).
         let armed: Vec<(usize, usize)> = match self.multi_auto_pair.take() {
@@ -783,6 +851,7 @@ impl Editor {
     /// that line's length). No-op at the last row.
     pub fn add_cursor_below(&mut self) {
         self.multi_typing = None;
+        self.multi_vertical_goals.clear();
         let max_row = self
             .carets
             .iter()
@@ -963,6 +1032,7 @@ impl Editor {
     /// No-op at the first row.
     pub fn add_cursor_above(&mut self) {
         self.multi_typing = None;
+        self.multi_vertical_goals.clear();
         let min_row = self
             .carets
             .iter()

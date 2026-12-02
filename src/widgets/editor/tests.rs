@@ -6263,6 +6263,29 @@ fn multi_move_down_steps_every_caret_and_clamps_to_its_own_line() {
     assert_eq!(e.caret_places(), vec![(1, 1), (3, 3)], "row 1 is one char");
 }
 
+/// Each caret keeps its own vertical goal column: moving the first caret onto
+/// a short line that matches the second caret's starting cell must not hand
+/// the first caret's goal column to the second caret.
+#[test]
+fn multi_move_down_keeps_each_carets_vertical_goal_separate() {
+    let mut e = editor_with("abcdefgh\nx\nabcdefgh\nabcdefgh");
+    e.cursor_row = 0;
+    e.cursor_col = 6;
+    e.carets = vec![EditorSelection::new(1, 1)];
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(
+        e.caret_places(),
+        vec![(1, 1), (2, 1)],
+        "second caret keeps column 1 instead of inheriting the first caret's goal 6"
+    );
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(
+        e.caret_places(),
+        vec![(2, 6), (3, 1)],
+        "first caret still restores its own goal 6 while second stays at column 1"
+    );
+}
+
 /// Two Downs on three carets over three lines keep all three, one row on.
 #[test]
 fn multi_move_down_keeps_three_carets_moving_together() {

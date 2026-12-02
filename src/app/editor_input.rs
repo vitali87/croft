@@ -849,6 +849,23 @@ impl App {
             self.editor.column_select(rows, cols);
             return;
         }
+        // Add Cursor Above / Below (Cmd+Opt+Up / Down, Ctrl+Alt+Up / Down):
+        // ahead of the multi-cursor collapse below so repeating the chord adds
+        // another caret instead of collapsing the existing extra carets first.
+        if self.editor.has_multi_cursor()
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && (key.modifiers.contains(KeyModifiers::SUPER)
+                || key.modifiers.contains(KeyModifiers::CONTROL))
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            match key.code {
+                KeyCode::Up => self.editor.add_cursor_above(),
+                KeyCode::Down => self.editor.add_cursor_below(),
+                _ => unreachable!(),
+            }
+            return;
+        }
         // While multi-cursor mode is live, printable typing / backspace /
         // delete fan out to every caret and Esc collapses back to one cursor.
         // Any other key collapses the carets and falls through to normal
@@ -3213,10 +3230,10 @@ pub(super) fn is_plain_letter(key: KeyEvent, letter: char) -> bool {
 }
 
 /// The multi-caret motion `key` asks for when `multi_cursor_persist` is on,
-/// and whether Shift extends the selection: arrows, Alt/Ctrl+Left/Right
-/// word-wise (Alt is the word modifier on macOS and Linux, as in the
-/// single-caret path), Home and End. Chords that mean something else on the
-/// way in — Alt+Up/Down moves a line, Cmd+Alt adds a caret,
+/// and whether Shift extends the selection: arrows, PageUp/PageDown,
+/// Alt/Ctrl+Left/Right word-wise (Alt is the word modifier on macOS and Linux,
+/// as in the single-caret path), Home and End. Chords that mean something else
+/// on the way in — Alt+Up/Down moves a line, Cmd+Alt adds a caret,
 /// Shift+Alt+Left/Right grows a selection, Cmd+Home/End jumps to the file's
 /// ends — are left to their own handlers, so the preference only ever takes
 /// plain movement.
@@ -3231,6 +3248,8 @@ fn multi_caret_motion(key: KeyEvent) -> Option<(crate::widgets::editor::CaretMot
     match key.code {
         KeyCode::Up if !ctrl && !alt => Some((CaretMotion::Up, shift)),
         KeyCode::Down if !ctrl && !alt => Some((CaretMotion::Down, shift)),
+        KeyCode::PageUp if !ctrl && !alt => Some((CaretMotion::PageUp, shift)),
+        KeyCode::PageDown if !ctrl && !alt => Some((CaretMotion::PageDown, shift)),
         KeyCode::Left if !(alt && shift) => Some((
             if alt || ctrl {
                 CaretMotion::WordLeft

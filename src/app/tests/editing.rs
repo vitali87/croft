@@ -1800,6 +1800,95 @@ fn cmd_k_shift_k_toggles_multi_cursor_persist_without_taking_cmd_k_k() {
     assert!(!app.multi_cursor_persist, "plain Cmd+K K must not toggle");
 }
 
+/// With `multi_cursor_persist` on, PageDown and Shift+PageUp move and extend
+/// every caret by one page instead of collapsing to one; with it off,
+/// PageDown still collapses extra carets.
+#[test]
+fn multi_cursor_persist_pages_every_caret_and_extends_with_shift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body: String = (0..40).map(|i| format!("line-{i:02}-abcdef\n")).collect();
+    let mut app = app_with_open_file(tmp.path(), "pages.txt", &body);
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: true,
+        ..Default::default()
+    });
+    // Use a 5-row viewport and two carets 10 rows apart so Shift+PageUp
+    // produces two disjoint page-sized selections instead of overlapping.
+    app.editor.last_inner = ratatui::layout::Rect::new(0, 0, 80, 5);
+    let page = app.editor.page_size();
+    assert_eq!(page, 5);
+    (app.editor.cursor_row, app.editor.cursor_col) = (1, 2);
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(11, 5)];
+
+    let all_carets = |app: &App| -> Vec<(usize, usize)> {
+        std::iter::once((app.editor.cursor_row, app.editor.cursor_col))
+            .chain(app.editor.carets.iter().map(|c| c.head))
+            .collect()
+    };
+    app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        all_carets(&app),
+        vec![(1 + page, 2), (11 + page, 5)],
+        "PageDown moves every caret by one page"
+    );
+
+    app.handle_key(key(KeyCode::PageUp, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(
+        app.editor.selection.unwrap().normalised(),
+        ((1, 2), (1 + page, 2))
+    );
+    assert_eq!(app.editor.carets.len(), 1);
+    assert_eq!(app.editor.carets[0].normalised(), ((11, 5), (11 + page, 5)));
+
+    // Negative: with persistence off, PageDown still collapses extra carets.
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: false,
+        ..Default::default()
+    });
+    app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        !app.editor.has_multi_cursor(),
+        "with persistence off, PageDown collapses extra carets"
+    );
+}
+
+/// Repeating Add Cursor Below/Above (Ctrl+Alt+Down/Up) keeps every existing
+/// caret and adds another instead of collapsing back to one first.
+#[test]
+fn repeating_add_cursor_below_and_above_keeps_existing_carets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "lines.txt", "a0\na1\na2\na3\na4\n");
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: true,
+        ..Default::default()
+    });
+    (app.editor.cursor_row, app.editor.cursor_col) = (2, 1);
+
+    let all_carets = |app: &App| -> Vec<(usize, usize)> {
+        std::iter::once((app.editor.cursor_row, app.editor.cursor_col))
+            .chain(app.editor.carets.iter().map(|c| c.head))
+            .collect()
+    };
+    let add_down = key(KeyCode::Down, KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let add_up = key(KeyCode::Up, KeyModifiers::CONTROL | KeyModifiers::ALT);
+    app.handle_key(add_down).unwrap();
+    app.handle_key(add_down).unwrap();
+    assert_eq!(
+        all_carets(&app),
+        vec![(2, 1), (3, 1), (4, 1)],
+        "two Add Cursor Below chords yield three carets"
+    );
+    app.handle_key(add_up).unwrap();
+    assert_eq!(
+        all_carets(&app),
+        vec![(2, 1), (3, 1), (4, 1), (1, 1)],
+        "Add Cursor Above adds on row 1 without dropping existing carets"
+    );
+}
+
 #[test]
 fn cmd_shift_k_deletes_the_current_line() {
     let tmp = tempfile::tempdir().unwrap();
