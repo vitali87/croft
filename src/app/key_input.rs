@@ -786,6 +786,14 @@ impl App {
     }
 
     pub(super) fn handle_key_inner(&mut self, key: KeyEvent) -> Result<()> {
+        // A message card owns every key while open, even over a peek popup,
+        // an armed shortcut capture/conflict prompt, or a Cmd+K leader.
+        if self.message_card.is_some() {
+            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                self.handle_message_card_key(key);
+            }
+            return Ok(());
+        }
         // Peek Definition popup: Enter converts to the real jump, Esc
         // closes, and any other key closes it and keeps its normal
         // meaning — the popup is a glance, never a mode (#115). Gated on
@@ -894,10 +902,6 @@ impl App {
         // at startup. Any key dismisses it for this session; D also persists the
         // dismissal so it never shows again. All keys are swallowed so the user
         // can't accidentally type through into the UI below.
-        if self.message_card.is_some() {
-            self.handle_message_card_key(key);
-            return Ok(());
-        }
         if self.pending_terminal_warning {
             match key.code {
                 KeyCode::Char('d') | KeyCode::Char('D') => self.dismiss_terminal_warning(true),

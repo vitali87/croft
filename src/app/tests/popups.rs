@@ -1318,10 +1318,13 @@ fn the_message_card_keeps_the_whole_text_and_closes_on_escape() {
     app.show_error_card("Boom", &text);
     assert_eq!(app.message_card.as_ref().unwrap().text, text);
     // Typing goes nowhere; scroll keys keep it open; Escape closes it.
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE)).unwrap();
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE)).unwrap();
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
     assert!(app.message_card.is_some());
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
     assert!(app.message_card.is_none());
 }
 
@@ -1331,14 +1334,83 @@ fn keys_that_go_to_the_message_card_are_not_recorded_in_a_macro() {
     let mut app = App::new(dir.path().to_path_buf()).unwrap();
     app.focus = Pane::Editor;
     app.start_macro_recording(None);
-    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE)).unwrap();
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+        .unwrap();
     app.show_error_card("Boom", &"x".repeat(300));
     for c in ['j', 'j', 'c', 'q'] {
-        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE)).unwrap();
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
     }
     assert!(app.message_card.is_none(), "q closed the card");
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE)).unwrap();
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
     let rec = app.macro_recording.as_ref().expect("still recording");
     let codes: Vec<_> = rec.recorded.key_events().iter().map(|k| k.code).collect();
     assert_eq!(codes, vec![KeyCode::Char('a'), KeyCode::Char('b')]);
+}
+
+#[test]
+fn message_card_owns_keys_over_armed_shortcut_capture() {
+    use crate::widgets::command_palette::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.keybindings_file = dir.path().join("keybindings.json");
+    let chord = key(
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    app.shortcut_capture = Some(ShortcutCapture::Confirming {
+        cmd: Command::TransformUpper,
+        chord,
+        owners: vec![Command::ToggleLineComment],
+    });
+    app.show_error_card("Error", "something failed");
+
+    // Enter must close the card, not confirm the armed shortcut reassignment.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.message_card.is_none(), "Enter closes the message card");
+    assert!(
+        matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { .. })
+        ),
+        "the shortcut conflict prompt stays armed while the card owns keys"
+    );
+    assert!(
+        !app.keybindings_file.exists(),
+        "closing the card must not write keybindings.json"
+    );
+
+    // Negative check: once the card is closed, a later Enter reaches the prompt.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.shortcut_capture.is_none());
+    assert!(app.keybindings_file.exists());
+
+    // Recording mode is also protected while a message card is open.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut app2 = App::new(dir2.path().to_path_buf()).unwrap();
+    app2.keybindings_file = dir2.path().join("keybindings.json");
+    app2.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd: Command::TransformUpper,
+        since: std::time::Instant::now(),
+    });
+    app2.show_error_card("Error", "something failed");
+    app2.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app2.message_card.is_some());
+    assert!(matches!(
+        app2.shortcut_capture,
+        Some(ShortcutCapture::Recording { .. })
+    ));
+    app2.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app2.message_card.is_none());
+    assert!(matches!(
+        app2.shortcut_capture,
+        Some(ShortcutCapture::Recording { .. })
+    ));
+    assert!(!app2.keybindings_file.exists());
 }

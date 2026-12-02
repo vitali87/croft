@@ -2735,7 +2735,7 @@ impl App {
         if let Some(card) = &self.message_card {
             return Some(said(
                 &card.title,
-                &[card.text.clone()],
+                std::slice::from_ref(&card.text),
                 &[tr("Escape closes. C copies")],
             ));
         }

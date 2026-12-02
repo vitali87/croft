@@ -110,7 +110,10 @@ mod tests {
         for width in [10, 20, 37, 80] {
             let rows = wrap(text, width);
             assert_eq!(joined(&rows), text.replace(' ', ""), "width {width}");
-            assert!(rows.iter().all(|r| UnicodeWidthStr::width(r.as_str()) <= width));
+            assert!(
+                rows.iter()
+                    .all(|r| UnicodeWidthStr::width(r.as_str()) <= width)
+            );
         }
     }
 
