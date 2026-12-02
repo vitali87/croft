@@ -355,6 +355,17 @@ impl Editor {
         self.end_caret_action();
     }
 
+    /// Like [`Self::end_undo_group`], but when no undo group was open it keeps
+    /// the carried vertical column (`vertical_goal`) so repeated Vim `j`/`k`
+    /// motions preserve `curswant` across short lines.
+    pub fn end_undo_group_keeping_goal(&mut self) {
+        if self.undo_group.take().is_some() {
+            self.end_caret_action();
+        } else {
+            self.last_edit_kind = None;
+        }
+    }
+
     /// Whether a group [`Self::begin_undo_group`] opened is still open: a
     /// vim change is under way (#934).
     pub fn undo_group_open(&self) -> bool {

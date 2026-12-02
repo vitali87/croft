@@ -324,7 +324,7 @@ impl Editor {
         let page = self.page_size();
         if self.wrap_enabled() {
             let top = self.top_visual_row(self.visible_text_width());
-            self.wrap_set_top(top + page);
+            self.wrap_page_to(top + page);
             return;
         }
         let max_row = self.lines.len().saturating_sub(1);
@@ -343,7 +343,7 @@ impl Editor {
         let page = self.page_size();
         if self.wrap_enabled() {
             let top = self.top_visual_row(self.visible_text_width());
-            self.wrap_set_top(top.saturating_sub(page));
+            self.wrap_page_to(top.saturating_sub(page));
             return;
         }
         let new_top = self.scroll.saturating_sub(page);

@@ -23063,3 +23063,49 @@ fn wrapped_up_is_not_stuck_after_landing_in_a_non_final_row() {
     e.move_up();
     assert_eq!((e.cursor_row, e.cursor_col), (0, 7));
 }
+
+#[test]
+fn wrapped_page_down_and_up_carry_the_column_while_wheel_scroll_clears_it() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    // Viewport height 4 text rows (height 6 with borders), width 40 so each
+    // line is one wrapped segment and Page Down steps 4 rows at a time.
+    let mut e = editor_with(&format!(
+        "{long}\na\na\n{long}\nab\na\na\na\n{long}\na\na\na\n"
+    ));
+    e.wrap_override = Some(true);
+    render_at(&mut e, 40, 6);
+    assert_eq!(e.page_size(), 4);
+    e.cursor_col = 15;
+
+    e.page_down_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (4, 2));
+    e.page_down_one_screen();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (8, 15),
+        "wrapped Page Down must keep the carried column across a short line"
+    );
+    e.page_up_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (7, 1));
+    e.page_up_one_screen();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (3, 15),
+        "wrapped Page Up must keep the carried column across a short line"
+    );
+
+    // Negative check: wheel scrolling drops the carried column.
+    let mut e2 = editor_with(&format!("{long}\na\n{long}\na\na\na\n"));
+    e2.wrap_override = Some(true);
+    render_at(&mut e2, 40, 6);
+    e2.cursor_col = 15;
+    e2.move_down();
+    assert_eq!((e2.cursor_row, e2.cursor_col), (1, 1));
+    e2.scroll_down(1);
+    e2.move_down();
+    assert_eq!(
+        (e2.cursor_row, e2.cursor_col),
+        (2, 1),
+        "wheel scroll must clear the carried column"
+    );
+}
