@@ -345,7 +345,7 @@ fn cmd_k_x_cancels_the_ai_stream_and_the_stop_row_follows_the_pilot_caret() {
 
     // A stream into the active file with no pilot caret yet: the top
     // visible row wears the button.
-    app.collab_stream = Some(CollabStreamInfo {
+    app.collab.stream = Some(CollabStreamInfo {
         file: "f.txt".into(),
         name: "pilot".into(),
         site: 7,
@@ -354,7 +354,7 @@ fn cmd_k_x_cancels_the_ai_stream_and_the_stop_row_follows_the_pilot_caret() {
     assert_eq!(app.stream_stop_row(), Some(app.editor.scroll));
 
     // The pilot's ghost caret pins the row.
-    app.collab_carets.insert(
+    app.collab.carets.insert(
         7,
         CollabCaret {
             file: "f.txt".into(),
@@ -367,7 +367,7 @@ fn cmd_k_x_cancels_the_ai_stream_and_the_stop_row_follows_the_pilot_caret() {
     assert_eq!(app.stream_stop_row(), Some(5));
 
     // A stream into a file that is not active here shows no button.
-    app.collab_stream.as_mut().unwrap().file = "other.txt".into();
+    app.collab.stream.as_mut().unwrap().file = "other.txt".into();
     assert_eq!(app.stream_stop_row(), None);
 
     // The palette entry drives the same action.
@@ -410,11 +410,11 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
     let log = tmp.path().join("stdin.log");
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
-    app.pair_socket = socket.clone();
-    app.pair_host_lock_path = tmp.path().join("x.pair-host.lock");
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.socket = socket.clone();
+    app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
     let (script2, log2, socket2) = (script.clone(), log.clone(), socket.clone());
-    app.pair_spawn_override = Some(Box::new(move |cfg| {
+    app.pair.spawn_override = Some(Box::new(move |cfg| {
         let mut cmd = std::process::Command::new("python3");
         cmd.arg(&script2).arg(&log2).arg("notes");
         crate::pair_host::PairHost::spawn_cmd(&socket2, &cfg.name, cfg.task.as_deref(), cmd)
@@ -422,10 +422,10 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
 
     // No record yet: nothing seats.
     assert!(!app.maybe_seat_navigator());
-    assert!(app.pair_host.is_none());
+    assert!(app.pair.host.is_none());
 
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "navigator".into(),
@@ -436,12 +436,12 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
         },
     )
     .unwrap();
-    assert!(app.collab_config.is_none(), "plain launch precondition");
-    app.last_pair_check = None;
+    assert!(app.collab.config.is_none(), "plain launch precondition");
+    app.pair.last_check = None;
     assert!(app.maybe_seat_navigator());
-    assert!(app.pair_host.is_some(), "pilot must seat");
+    assert!(app.pair.host.is_some(), "pilot must seat");
     assert_eq!(
-        app.collab_config,
+        app.collab.config,
         Some((socket.clone(), crate::collab::CollabRole::Owner)),
         "plain launch self-appoints the owner seat"
     );
@@ -452,7 +452,7 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
     );
     // The self-appointed seat actually connects.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while app.collab.is_none() {
+    while app.collab.session.is_none() {
         assert!(Instant::now() < deadline, "owner seat never connected");
         app.poll_collab();
         std::thread::sleep(Duration::from_millis(5));
@@ -461,7 +461,8 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
     // A real parked caret: an ask turn on f.txt (served by this window's
     // owner seat) bootstraps the pilot's replica and parks its caret at the
     // asked row. The seat's identity is its site ids, never its name.
-    app.pair_host
+    app.pair
+        .host
         .as_ref()
         .unwrap()
         .send_ask_turn("f.txt", (1, 1), "", "look here", "l0\nl1\nl2")
@@ -469,8 +470,8 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let pilot_sites = loop {
         app.poll_collab();
-        let sites = app.pair_host.as_ref().unwrap().caret_sites();
-        if sites.iter().any(|s| app.collab_carets.contains_key(s)) {
+        let sites = app.pair.host.as_ref().unwrap().caret_sites();
+        if sites.iter().any(|s| app.collab.carets.contains_key(s)) {
             break sites;
         }
         assert!(
@@ -480,7 +481,7 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
         std::thread::sleep(Duration::from_millis(10));
     };
     // A human who picked the very same display name is not the navigator.
-    app.collab_carets.insert(
+    app.collab.carets.insert(
         9999,
         CollabCaret {
             file: "f.txt".into(),
@@ -493,7 +494,7 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
 
     // Disabled record: the host unseats on the next check.
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "navigator".into(),
@@ -504,17 +505,17 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
         },
     )
     .unwrap();
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     assert!(app.maybe_seat_navigator());
-    assert!(app.pair_host.is_none(), "pilot must unseat");
+    assert!(app.pair.host.is_none(), "pilot must unseat");
     assert!(
         !pilot_sites
             .iter()
-            .any(|s| app.collab_carets.contains_key(s)),
+            .any(|s| app.collab.carets.contains_key(s)),
         "the unseated navigator's caret must not linger"
     );
     assert!(
-        app.collab_carets.contains_key(&9999),
+        app.collab.carets.contains_key(&9999),
         "a human named like the navigator keeps their caret"
     );
 }
@@ -544,19 +545,19 @@ fn app_seats_local_provider_from_record() {
     let seen: std::rc::Rc<std::cell::RefCell<SeenConfig>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
-    app.pair_socket = socket.clone();
-    app.pair_host_lock_path = tmp.path().join("x.pair-host.lock");
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.socket = socket.clone();
+    app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
     // Already the owner (skip the relay bootstrap): the test exercises the
     // provider mapping, not collab connect.
-    app.collab_config = Some((socket, crate::collab::CollabRole::Owner));
+    app.collab.config = Some((socket, crate::collab::CollabRole::Owner));
     let seen2 = seen.clone();
-    app.pair_spawn_override = Some(Box::new(move |cfg| {
+    app.pair.spawn_override = Some(Box::new(move |cfg| {
         *seen2.borrow_mut() = Some((cfg.provider.clone(), cfg.model.clone()));
         anyhow::bail!("captured the config; no seat needed")
     }));
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: Some("qwen3-coder:30b".into()),
             name: "navigator".into(),
@@ -567,7 +568,7 @@ fn app_seats_local_provider_from_record() {
         },
     )
     .unwrap();
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     assert!(app.maybe_seat_navigator());
     assert_eq!(
         *seen.borrow(),
@@ -591,21 +592,21 @@ fn a_dead_navigator_is_not_respawned_until_reactivated() {
     let socket = tmp.path().join("collab.sock");
     let seats = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
-    app.pair_socket = socket.clone();
-    app.pair_host_lock_path = tmp.path().join("x.pair-host.lock");
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.socket = socket.clone();
+    app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
     // Already the owner (skip the relay bootstrap): the test exercises the
     // death latch, not collab connect.
-    app.collab_config = Some((socket, crate::collab::CollabRole::Owner));
+    app.collab.config = Some((socket, crate::collab::CollabRole::Owner));
     let seats2 = seats.clone();
-    app.pair_spawn_override = Some(Box::new(move |_cfg| {
+    app.pair.spawn_override = Some(Box::new(move |_cfg| {
         seats2.set(seats2.get() + 1);
         anyhow::bail!("scripted seat failure");
     }));
 
     let enabled = |a: &mut App| {
         crate::session::write_pair_record(
-            &a.pair_record_path,
+            &a.pair.record_path,
             &crate::session::PairRecord {
                 model: None,
                 name: "nav".into(),
@@ -616,7 +617,7 @@ fn a_dead_navigator_is_not_respawned_until_reactivated() {
             },
         )
         .unwrap();
-        a.last_pair_check = None;
+        a.pair.last_check = None;
     };
 
     // First tick: it tries once, fails, and latches down.
@@ -624,20 +625,20 @@ fn a_dead_navigator_is_not_respawned_until_reactivated() {
     app.maybe_seat_navigator();
     assert_eq!(seats.get(), 1, "one seat attempt");
     assert!(
-        app.navigator_down,
+        app.pair.navigator_down,
         "a failed seat latches the navigator down"
     );
 
     // Many more ticks with the record still enabled: NO respawn storm.
     for _ in 0..5 {
-        app.last_pair_check = None;
+        app.pair.last_check = None;
         app.maybe_seat_navigator();
     }
     assert_eq!(seats.get(), 1, "a latched navigator must not be respawned");
 
     // Deactivate, then re-enable: the latch clears and it tries again.
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "nav".into(),
@@ -648,9 +649,9 @@ fn a_dead_navigator_is_not_respawned_until_reactivated() {
         },
     )
     .unwrap();
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
-    assert!(!app.navigator_down, "deactivation clears the latch");
+    assert!(!app.pair.navigator_down, "deactivation clears the latch");
     enabled(&mut app);
     app.maybe_seat_navigator();
     assert_eq!(seats.get(), 2, "re-activation retries the seat");
@@ -664,9 +665,9 @@ fn a_dead_navigator_is_not_respawned_until_reactivated() {
 fn toggling_the_navigator_preserves_its_provider() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("pair.json");
+    app.pair.record_path = tmp.path().join("pair.json");
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: Some(String::from("qwen3-coder:30b")),
             name: String::from("navigator"),
@@ -678,14 +679,14 @@ fn toggling_the_navigator_preserves_its_provider() {
     )
     .unwrap();
     app.toggle_navigator(); // off
-    let mid = crate::session::read_pair_record(&app.pair_record_path).unwrap();
+    let mid = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert!(!mid.enabled, "the first toggle really deactivates");
     assert_eq!(mid.name, "navigator");
     assert_eq!(mid.provider.as_deref(), Some("ollama"));
     assert_eq!(mid.base_url.as_deref(), Some("http://localhost:11434"));
     assert_eq!(mid.model.as_deref(), Some("qwen3-coder:30b"));
     app.toggle_navigator(); // back on
-    let r = crate::session::read_pair_record(&app.pair_record_path).unwrap();
+    let r = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert!(r.enabled);
     assert_eq!(r.provider.as_deref(), Some("ollama"));
     assert_eq!(r.base_url.as_deref(), Some("http://localhost:11434"));
@@ -715,7 +716,7 @@ fn only_one_croft_self_appoints_the_navigator_owner() {
     }
     let enable = |a: &mut App| {
         crate::session::write_pair_record(
-            &a.pair_record_path,
+            &a.pair.record_path,
             &crate::session::PairRecord {
                 model: None,
                 name: "nav".into(),
@@ -726,36 +727,36 @@ fn only_one_croft_self_appoints_the_navigator_owner() {
             },
         )
         .unwrap();
-        a.last_pair_check = None;
+        a.pair.last_check = None;
     };
 
     // Croft A grabs the single-host lock, self-appoints, and HOSTS (a
     // local-provider seat spawns no child): the lock is only kept by a
     // window that actually holds the seat.
     let mut a = App::new(tmp.path().to_path_buf()).unwrap();
-    a.pair_record_path = tmp.path().join("a.pair.json");
-    a.pair_socket = socket.clone();
-    a.pair_host_lock_path = lock_path.clone();
-    a.pair_spawn_override = Some(Box::new(local_test_spawn));
+    a.pair.record_path = tmp.path().join("a.pair.json");
+    a.pair.socket = socket.clone();
+    a.pair.host_lock_path = lock_path.clone();
+    a.pair.spawn_override = Some(Box::new(local_test_spawn));
     enable(&mut a);
     a.maybe_seat_navigator();
-    assert!(a.pair_host.is_some(), "A must host: {}", a.status);
+    assert!(a.pair.host.is_some(), "A must host: {}", a.status);
     assert!(
-        a.pair_host_lock.is_some(),
+        a.pair.host_lock.is_some(),
         "A must hold the single-host lock"
     );
 
     // Croft B, same workspace: with a live relay, WITHOUT the lock gate it
     // would self-appoint and reach the spawn (panic). The gate must refuse it.
     let mut b = App::new(tmp.path().to_path_buf()).unwrap();
-    b.pair_record_path = tmp.path().join("b.pair.json");
-    b.pair_socket = socket.clone();
-    b.pair_host_lock_path = lock_path.clone();
-    b.pair_spawn_override = Some(Box::new(|_| panic!("a second croft must never host")));
+    b.pair.record_path = tmp.path().join("b.pair.json");
+    b.pair.socket = socket.clone();
+    b.pair.host_lock_path = lock_path.clone();
+    b.pair.spawn_override = Some(Box::new(|_| panic!("a second croft must never host")));
     enable(&mut b);
     b.maybe_seat_navigator();
-    assert!(b.pair_host.is_none(), "B must not host");
-    assert!(b.pair_host_lock.is_none(), "B must not hold the lock");
+    assert!(b.pair.host.is_none(), "B must not host");
+    assert!(b.pair.host_lock.is_none(), "B must not hold the lock");
     assert!(
         b.status.to_lowercase().contains("another croft"),
         "B must say another croft hosts it, got: {}",
@@ -766,7 +767,7 @@ fn only_one_croft_self_appoints_the_navigator_owner() {
     // but re-announcing every second clobbered its status line forever and
     // dirtied a frame at 1 Hz.
     b.status = String::from("Saved src/foo.rs");
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     let redraw = b.maybe_seat_navigator();
     assert!(!redraw, "an unchanged refusal must not dirty the frame");
     assert_eq!(
@@ -803,34 +804,257 @@ fn unseating_the_navigator_resets_the_turn_note_counters() {
         base_url: None,
     };
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
-    app.pair_socket = socket.clone();
-    app.pair_host_lock_path = tmp.path().join("x.host.lock");
-    app.pair_spawn_override = Some(Box::new(local_test_spawn));
-    crate::session::write_pair_record(&app.pair_record_path, &record).unwrap();
-    app.last_pair_check = None;
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.socket = socket.clone();
+    app.pair.host_lock_path = tmp.path().join("x.host.lock");
+    app.pair.spawn_override = Some(Box::new(local_test_spawn));
+    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
-    assert!(app.pair_host.is_some(), "seated: {}", app.status);
+    assert!(app.pair.host.is_some(), "seated: {}", app.status);
 
     // Mid-turn state: the navigator commented three times in a.rs.
-    app.pair_notes_this_turn = 3;
-    app.pair_last_noted_file = Some(String::from("a.rs"));
-    app.pair_noted_files.insert(String::from("a.rs"));
+    app.pair.notes_this_turn = 3;
+    app.pair.last_noted_file = Some(String::from("a.rs"));
+    app.pair.noted_files.insert(String::from("a.rs"));
 
     record.enabled = false;
-    crate::session::write_pair_record(&app.pair_record_path, &record).unwrap();
-    app.last_pair_check = None;
+    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
-    assert!(app.pair_host.is_none(), "unseated");
+    assert!(app.pair.host.is_none(), "unseated");
     assert_eq!(
-        app.pair_notes_this_turn, 0,
+        app.pair.notes_this_turn, 0,
         "a dead seat's note count must not leak into the next seat's TurnDone"
     );
     assert!(
-        app.pair_last_noted_file.is_none(),
+        app.pair.last_noted_file.is_none(),
         "a dead seat's noted file must not leak either"
     );
-    assert!(app.pair_noted_files.is_empty());
+    assert!(app.pair.noted_files.is_empty());
+}
+
+/// #2878: a workspace switch mid-turn tears the seat down like turning the
+/// navigator off, so it resets the turn's note counters too: they survived
+/// into the next seat's first TurnDone, which reported the old seat's notes.
+#[test]
+fn a_workspace_switch_mid_turn_resets_the_turn_note_counters() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("collab.sock");
+    {
+        let s = socket.clone();
+        std::thread::spawn(move || {
+            let _ = crate::collab::relay_serve(&s);
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crate::session::is_alive(&socket) {
+        assert!(Instant::now() < deadline, "relay never came up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let record = crate::session::PairRecord {
+        model: None,
+        name: "nav".into(),
+        enabled: true,
+        task: None,
+        provider: None,
+        base_url: None,
+    };
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.socket = socket.clone();
+    app.pair.host_lock_path = tmp.path().join("x.host.lock");
+    app.pair.spawn_override = Some(Box::new(local_test_spawn));
+    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
+    app.pair.last_check = None;
+    app.maybe_seat_navigator();
+    assert!(app.pair.host.is_some(), "seated: {}", app.status);
+
+    // Mid-turn state: the navigator commented three times in a.rs.
+    app.pair.notes_this_turn = 3;
+    app.pair.last_noted_file = Some(String::from("a.rs"));
+    app.pair.noted_files.insert(String::from("a.rs"));
+
+    app.change_workspace_root(other.path().to_path_buf());
+    assert!(app.pair.host.is_none(), "the old workspace's seat is gone");
+    assert_eq!(
+        app.pair.notes_this_turn, 0,
+        "the old seat's note count must not reach the next seat's TurnDone"
+    );
+    assert!(
+        app.pair.last_noted_file.is_none(),
+        "the old seat's noted file must not either"
+    );
+    assert!(app.pair.noted_files.is_empty());
+}
+
+/// #2879: the "hosted by another croft window" notice is said once per
+/// workspace, not once per window: after a switch into a workspace whose
+/// navigator another window hosts too, the window says so again. The
+/// latched refusal used to survive the switch and keep it silent.
+#[test]
+fn a_workspace_switch_announces_the_new_workspaces_host_refusal() {
+    let cache = tempfile::tempdir().unwrap();
+    let _cache = crate::session_state::CacheDirForThisTestThread::set(cache.path());
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let record = crate::session::PairRecord {
+        model: None,
+        name: "nav".into(),
+        enabled: true,
+        task: None,
+        provider: None,
+        base_url: None,
+    };
+    // Another croft window hosts each workspace's navigator.
+    std::fs::create_dir_all(crate::session::sessions_dir()).unwrap();
+    let _first_host = crate::session::try_acquire_pair_host_lock(
+        &crate::session::pair_host_lock_path(first.path()),
+    )
+    .unwrap();
+    let _second_host = crate::session::try_acquire_pair_host_lock(
+        &crate::session::pair_host_lock_path(second.path()),
+    )
+    .unwrap();
+    for root in [first.path(), second.path()] {
+        crate::session::write_pair_record(&crate::session::pair_record_path(root), &record)
+            .unwrap();
+    }
+
+    let mut app = App::new(first.path().to_path_buf()).unwrap();
+    app.pair.spawn_override = Some(Box::new(|_| panic!("this window must never host")));
+    app.pair.last_check = None;
+    app.maybe_seat_navigator();
+    assert!(
+        app.status.contains("another croft window"),
+        "the first workspace's refusal is said: {}",
+        app.status
+    );
+
+    app.change_workspace_root(second.path().to_path_buf());
+    app.status = String::from("Saved src/foo.rs");
+    app.pair.last_check = None;
+    app.maybe_seat_navigator();
+    assert!(app.pair.host.is_none());
+    assert!(
+        app.status.contains("another croft window"),
+        "the second workspace's refusal is said too: {}",
+        app.status
+    );
+}
+
+/// #2891: a workspace switch that drops the session this window hosted ends
+/// the AI stream it carried: the pilot's "stream ended" message can no
+/// longer arrive, and the badge stayed in the status bar for good.
+#[test]
+fn a_workspace_switch_that_drops_this_windows_session_ends_its_stream() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let locks = tempfile::tempdir().unwrap();
+    let mut app = App::new(a.path().to_path_buf()).unwrap();
+    // This window hosts the navigator, and its pilot is streaming.
+    app.pair.host_lock =
+        Some(crate::session::try_acquire_pair_host_lock(&locks.path().join("a.lock")).unwrap());
+    app.collab.stream = Some(crate::app::CollabStreamInfo {
+        file: String::from("a.rs"),
+        name: String::from("nav"),
+        site: 2,
+        undo_group: 77,
+    });
+
+    app.change_workspace_root(b.path().to_path_buf());
+
+    assert!(
+        app.collab.session.is_none(),
+        "the session this window hosted is gone"
+    );
+    assert!(
+        app.collab.config.is_none(),
+        "with the socket it was hosted on, so it does not reconnect"
+    );
+    assert!(
+        app.collab.stream.is_none(),
+        "and so is the stream it carried, badge and all"
+    );
+}
+
+/// #2062: after a workspace switch the navigator's state is a fresh one for
+/// the new root, apart from what `PairState::rebind` says it keeps. The
+/// pattern names every field, so a field added later has to say here
+/// whether a switch starts it over.
+#[test]
+fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let locks = tempfile::tempdir().unwrap();
+    let mut app = App::new(a.path().to_path_buf()).unwrap();
+    // What a workspace's navigator collects while it runs.
+    app.pair.last_check = Some(std::time::Instant::now());
+    app.pair
+        .navigator_notes
+        .insert("a.rs".into(), vec![(1, 0, "n".into())]);
+    app.pair.commentary_buf.push_str("prose so far");
+    app.pair.turn_origin = Some(("a.rs".into(), 3));
+    app.pair.notes_this_turn = 2;
+    app.pair.last_noted_file = Some("a.rs".into());
+    app.pair.noted_files.insert("a.rs".into());
+    app.pair.host_lock =
+        Some(crate::session::try_acquire_pair_host_lock(&locks.path().join("a.lock")).unwrap());
+    app.pair.navigator_down = true;
+    app.pair.last_record_raw = Some(b"{}".to_vec());
+    app.pair.lock_denied = Some(crate::app::agents_collab::PairLockDenial::Busy);
+    // What it keeps: the setting, the scan memo, the test seam.
+    let proactive = !app.pair.proactive_navigator_enabled;
+    app.pair.proactive_navigator_enabled = proactive;
+    let scanned = a.path().join("a.rs");
+    app.pair.proactive_scanned.insert(scanned.clone(), 7);
+    app.pair.spawn_override = Some(Box::new(local_test_spawn));
+
+    app.change_workspace_root(b.path().to_path_buf());
+
+    let crate::app::agents_collab::PairState {
+        host,
+        record_path,
+        socket,
+        host_lock_path,
+        last_check,
+        navigator_notes,
+        commentary_buf,
+        turn_origin,
+        notes_this_turn,
+        last_noted_file,
+        noted_files,
+        host_lock,
+        navigator_down,
+        last_record_raw,
+        lock_denied,
+        proactive_navigator_enabled,
+        proactive_scanned,
+        spawn_override,
+    } = &app.pair;
+    assert!(host.is_none());
+    assert_eq!(*record_path, crate::session::pair_record_path(b.path()));
+    assert_eq!(*socket, crate::session::collab_socket_path(b.path()));
+    assert_eq!(
+        *host_lock_path,
+        crate::session::pair_host_lock_path(b.path())
+    );
+    assert!(last_check.is_none());
+    assert!(navigator_notes.is_empty());
+    assert!(commentary_buf.is_empty());
+    assert!(turn_origin.is_none());
+    assert_eq!(*notes_this_turn, 0);
+    assert!(last_noted_file.is_none());
+    assert!(noted_files.is_empty());
+    assert!(host_lock.is_none());
+    assert!(!navigator_down);
+    assert!(last_record_raw.is_none());
+    assert!(lock_denied.is_none());
+    assert_eq!(*proactive_navigator_enabled, proactive);
+    assert_eq!(proactive_scanned.get(&scanned), Some(&7));
+    assert!(spawn_override.is_some());
 }
 
 /// Re-running `croft pair` after a failed seat must retry: the CLI promises
@@ -862,50 +1086,50 @@ fn a_record_rewrite_re_arms_a_downed_navigator() {
         base_url: None,
     };
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
-    app.pair_socket = socket.clone();
-    app.pair_host_lock_path = tmp.path().join("x.host.lock");
-    app.pair_spawn_override = Some(Box::new(|_| anyhow::bail!("claude is broken")));
-    crate::session::write_pair_record(&app.pair_record_path, &record).unwrap();
-    app.last_pair_check = None;
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.socket = socket.clone();
+    app.pair.host_lock_path = tmp.path().join("x.host.lock");
+    app.pair.spawn_override = Some(Box::new(|_| anyhow::bail!("claude is broken")));
+    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
-    assert!(app.navigator_down, "the first seat fails and latches");
+    assert!(app.pair.navigator_down, "the first seat fails and latches");
 
     // Latched: an unchanged record must NOT retry every second.
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
-    assert!(app.pair_host.is_none());
+    assert!(app.pair.host.is_none());
 
     // The user fixes the backend and re-runs `croft pair`: the rewritten
     // record re-arms seating — even when the rewrite lands within the same
     // mtime grain (coarse-timestamp filesystems): pin the mtime to the old
     // value so only the CONTENT can carry the signal (every write stamps
     // the record, so an enabled→enabled rewrite is never byte-identical).
-    let old_mtime = std::fs::metadata(&app.pair_record_path)
+    let old_mtime = std::fs::metadata(&app.pair.record_path)
         .unwrap()
         .modified()
         .unwrap();
-    crate::session::write_pair_record(&app.pair_record_path, &record).unwrap();
+    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
     let f = std::fs::File::options()
         .write(true)
-        .open(&app.pair_record_path)
+        .open(&app.pair.record_path)
         .unwrap();
     f.set_modified(old_mtime).unwrap();
-    app.pair_spawn_override = Some(Box::new(local_test_spawn));
+    app.pair.spawn_override = Some(Box::new(local_test_spawn));
     // Poll like the app's once-a-second tick: a child forked by a parallel
     // test can share the host lock's file until its exec closes it, which
     // reads as Busy for that one tick.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        app.last_pair_check = None;
+        app.pair.last_check = None;
         app.maybe_seat_navigator();
-        if app.pair_host.is_some() || Instant::now() >= deadline {
+        if app.pair.host.is_some() || Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
-        app.pair_host.is_some(),
+        app.pair.host.is_some(),
         "a rewritten record must re-arm the downed navigator: {}",
         app.status
     );
@@ -947,7 +1171,7 @@ fn ask_box_opens_from_chord_and_menus_and_sends_the_ask_turn() {
     app.open_file_at_launch(&file);
     let mut cmd = std::process::Command::new("python3");
     cmd.arg(&script).arg(&log).arg("notes");
-    app.pair_host =
+    app.pair.host =
         Some(crate::pair_host::PairHost::spawn_cmd(&socket, "navigator", None, cmd).unwrap());
 
     // Cmd+K Q on the caret line (no selection): single-line scope, 1-based
@@ -1034,44 +1258,48 @@ fn reroot_rebinds_the_navigator_activation_watch() {
     std::fs::write(b.path().join("b.txt"), "b").unwrap();
     let mut app = App::new(a.path().to_path_buf()).unwrap();
     assert_eq!(
-        app.pair_record_path,
+        app.pair.record_path,
         crate::session::pair_record_path(a.path())
     );
 
     // A seat and its boxes from root A are torn down by the move.
-    app.navigator_notes
+    app.pair
+        .navigator_notes
         .insert("a.txt".into(), vec![(1, 0, "n".into())]);
     app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
         id: 1,
         reply: String::new(),
         cursor: 0,
     });
-    app.navigator_down = true; // a dead pilot in A must not block B
-    app.last_pair_check = Some(std::time::Instant::now());
+    app.pair.navigator_down = true; // a dead pilot in A must not block B
+    app.pair.last_check = Some(std::time::Instant::now());
 
     app.change_workspace_root(b.path().to_path_buf());
 
     assert_eq!(
-        app.pair_record_path,
+        app.pair.record_path,
         crate::session::pair_record_path(b.path()),
         "the activation watch follows the root"
     );
     assert_eq!(
-        app.pair_socket,
+        app.pair.socket,
         crate::session::collab_socket_path(b.path())
     );
     assert_eq!(
-        app.pair_host_lock_path,
+        app.pair.host_lock_path,
         crate::session::pair_host_lock_path(b.path())
     );
-    assert!(app.navigator_notes.is_empty(), "old root's boxes are gone");
+    assert!(
+        app.pair.navigator_notes.is_empty(),
+        "old root's boxes are gone"
+    );
     assert!(app.editor.comment_focus.is_none());
     assert!(
-        !app.navigator_down,
+        !app.pair.navigator_down,
         "the death latch belongs to the old root"
     );
     assert!(
-        app.last_pair_check.is_none(),
+        app.pair.last_check.is_none(),
         "the new record is checked on the next tick, not in 1s"
     );
 }
@@ -1109,22 +1337,22 @@ fn a_completed_construct_plus_pause_triggers_a_proactive_look() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.open_file_at_launch(&file);
     // Own the workspace's collab session so the pilot's bootstraps answer.
-    app.collab_config = Some((socket.clone(), crate::collab::CollabRole::Owner));
-    app.last_collab_connect = None;
+    app.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    app.collab.last_connect = None;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while app.collab.is_none() {
+    while app.collab.session.is_none() {
         assert!(Instant::now() < deadline, "owner seat never connected");
         app.poll_collab();
         std::thread::sleep(Duration::from_millis(5));
     }
     let mut cmd = std::process::Command::new("python3");
     cmd.arg(&script).arg(&log).arg("notes");
-    app.pair_host = Some(crate::pair_host::PairHost::spawn_cmd(&socket, "nav", None, cmd).unwrap());
+    app.pair.host = Some(crate::pair_host::PairHost::spawn_cmd(&socket, "nav", None, cmd).unwrap());
 
     // The navigator's first look: a manual yield; wait the turn out.
     app.yield_to_navigator();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while app.pair_host.as_ref().unwrap().is_busy() {
+    while app.pair.host.as_ref().unwrap().is_busy() {
         assert!(Instant::now() < deadline, "the first look never finished");
         app.poll_collab();
         app.poll_pair();
@@ -1141,7 +1369,7 @@ fn a_completed_construct_plus_pause_triggers_a_proactive_look() {
     app.editor.lines.push("fn beta() {}".into());
     app.editor.edit_seq += 1;
     app.editor.last_edit_at = Some(Instant::now() - Duration::from_secs(3));
-    app.proactive_navigator_enabled = false;
+    app.pair.proactive_navigator_enabled = false;
     assert!(
         !app.tick_proactive_navigator(),
         "the pref must gate the look"
@@ -1151,7 +1379,7 @@ fn a_completed_construct_plus_pause_triggers_a_proactive_look() {
     // stealing the seat now would make their Enter fail against a busy
     // host and lose the typed draft. An open prompt suppresses the look
     // without consuming the scan.
-    app.proactive_navigator_enabled = true;
+    app.pair.proactive_navigator_enabled = true;
     app.open_ask_navigator((0, 0), String::new());
     assert!(app.input_prompt.is_some(), "the ask box must open");
     assert!(
@@ -1164,12 +1392,12 @@ fn a_completed_construct_plus_pause_triggers_a_proactive_look() {
     // anchored at the new function's row.
     assert!(app.tick_proactive_navigator(), "new fn + pause must fire");
     assert_eq!(
-        app.pair_turn_origin,
+        app.pair.turn_origin,
         Some((String::from("f.rs"), beta_row)),
         "the look anchors at the completed construct"
     );
     assert!(
-        app.pair_host.as_ref().unwrap().is_busy(),
+        app.pair.host.as_ref().unwrap().is_busy(),
         "the proactive look is a real turn"
     );
 
@@ -1181,7 +1409,7 @@ fn set_stream(owner: &mut App, pilot: &mut crate::collab::CollabSession, active:
     use std::time::{Duration, Instant};
     pilot.send_stream_state("f.txt", active);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while owner.collab_stream.is_some() != active {
+    while owner.collab.stream.is_some() != active {
         assert!(Instant::now() < deadline, "the stream state never arrived");
         owner.poll_collab();
         std::thread::sleep(Duration::from_millis(5));
@@ -1376,14 +1604,14 @@ fn an_agent_pane_is_badged_and_a_prompt_fires_waiting_once() {
         text.contains("1 agent \u{b7} 1 waiting"),
         "the chip counts it:\n{text}"
     );
-    assert!(app.status_agents_rect.width > 0, "and is clickable");
+    assert!(app.status_hits.agents.width > 0, "and is clickable");
 
     // Clicking the chip from the editor with the panel collapsed reveals
     // the pane, not just focuses it.
     app.show_terminal = false;
     app.focus_pane(Pane::Editor);
     term.draw(|frame| app.render(frame)).unwrap();
-    let chip = app.status_agents_rect;
+    let chip = app.status_hits.agents;
     assert!(
         chip.width > 0,
         "the chip is painted while the panel is hidden"
@@ -1571,7 +1799,7 @@ fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
             origin: None,
         }],
     );
-    app.lsp_diagnostics.insert(file.clone(), by_server);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
     assert!(app.drain_lsp_diagnostics());
     assert!(app.rebuild_problems());
     let (path, item) = {
@@ -1671,7 +1899,7 @@ fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
     // only thing standing between the row and an eternal spinner.
     app.problems.fixing = Some((file.clone(), 0));
     app.problems_fix_started = Some(std::time::Instant::now());
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
     assert!(
         app.problems.fixing.is_none(),
@@ -1725,9 +1953,10 @@ fn a_navigator_note_and_a_review_comment_on_one_line_keep_a_stable_order() {
     std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.open_file_at_launch(&file);
-    app.navigator_notes
+    app.pair
+        .navigator_notes
         .insert("a.rs".into(), vec![(1, 1, "the navigator's note".into())]);
-    app.review_boxes = Some((
+    app.review.boxes = Some((
         file.clone(),
         vec![crate::review_threads::Thread {
             id: 4_000_000_001,
@@ -2437,7 +2666,11 @@ fn closing_a_lane_refuses_while_a_tab_in_it_has_unsaved_edits_in_any_group() {
     assert!(lane_file.exists(), "the worktree stays");
     assert!(app.roots.iter().any(|r| r == lane), "and its folder");
     assert_eq!(app.terminals.len(), 2, "and its pane");
-    let tab = app.editor_layout.inactive_groups()[0]
+    let tab = app
+        .editor_layout
+        .inactive_groups()
+        .next()
+        .unwrap()
         .editors
         .iter()
         .find(|e| e.path.as_deref() == Some(lane_file.as_path()))
@@ -2494,12 +2727,12 @@ fn closing_a_lane_closes_its_saved_tabs_in_every_group() {
     app.editor.open_pinned(&lane.join("seed.txt")).unwrap();
     app.split_editor();
     app.editor.open_pinned(&main_file).unwrap();
-    assert_eq!(app.editor_layout.inactive_groups().len(), 1);
+    assert_eq!(app.editor_layout.inactive_groups().count(), 1);
     app.active_scm_root = lane.clone();
     app.close_worktree_lane();
     assert!(!lane.exists(), "the worktree is gone: {}", app.status);
     assert!(
-        app.editor_layout.inactive_groups().is_empty(),
+        app.editor_layout.inactive_groups().next().is_none(),
         "the group that showed only the lane folded away"
     );
     let open: Vec<PathBuf> = app
@@ -3175,6 +3408,7 @@ fn app_with_server_suggestions(tmp: &std::path::Path, line: &str) -> App {
     let mut app = app_with_open_file(tmp, "a.rs", &format!("{line}\n"));
     let path = app.editor.path.clone().unwrap();
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .set_inline_completion_for_test(&path);
@@ -3206,12 +3440,14 @@ fn answer_server_inline(app: &mut App, id: u64, text: &str, range: std::ops::Ran
         text: text.to_string(),
         range: Some((0, range.start, 0, range.end)),
     });
-    app.lsp.as_ref().unwrap().push_inline_completion_for_test(
-        crate::lsp::manager::InlineCompletionResult {
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .push_inline_completion_for_test(crate::lsp::manager::InlineCompletionResult {
             request_id: id,
             item,
-        },
-    );
+        });
     app.tick_inline_complete();
 }
 
@@ -3320,7 +3556,7 @@ fn a_proposals_diagnostics_show_in_the_popup_not_the_buffer() {
     let file = tmp.path().join("a.py");
     std::fs::write(&file, "x = 1\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.lsp = None;
+    app.lsp.manager = None;
     let _hook = queue_edit_proposal(&mut app, tmp.path(), &file, "1", "nope_undefined");
     app.sync_approval_check();
     assert!(
@@ -3354,7 +3590,7 @@ fn a_proposals_diagnostics_show_in_the_popup_not_the_buffer() {
         pulled: false,
     }]);
     assert!(
-        !app.lsp_diagnostics.contains_key(&file),
+        !app.lsp.diagnostics.contains_key(&file),
         "the buffer's diagnostics are the buffer's"
     );
     let screen = draw_screen(&mut app, 110, 30);
@@ -3392,7 +3628,13 @@ fn a_checked_proposal_hands_back_a_buffer_held_in_another_split_group() {
     app.split_editor_dir(editor_layout::SplitDir::Horizontal, true);
     app.editor.open(&notes).unwrap();
     app.sync_lsp();
-    let synced = |app: &App| app.lsp.as_ref().unwrap().synced_text_for_test(&file);
+    let synced = |app: &App| {
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&file)
+    };
     let _hook = queue_edit_proposal(&mut app, tmp.path(), &file, "1", "nope_undefined");
     app.sync_approval_check();
     assert_eq!(synced(&app).as_deref(), Some("x = nope_undefined\n"));
@@ -3422,7 +3664,7 @@ fn a_real_server_flags_the_proposal_before_approval() {
     let file = tmp.path().join("a.py");
     std::fs::write(&file, "x = 1\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    if app.lsp.is_none() {
+    if app.lsp.manager.is_none() {
         eprintln!("SKIPPED: no language server manager");
         return;
     }
@@ -3446,7 +3688,7 @@ fn a_real_server_flags_the_proposal_before_approval() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(!app.lsp_diagnostics.contains_key(&file));
+    assert!(!app.lsp.diagnostics.contains_key(&file));
 }
 
 /// An agent's edit proposal, end to end through the App: the hook's
@@ -3475,7 +3717,7 @@ fn an_agent_edit_proposal_opens_the_popup_and_enter_answers_the_hook() {
     };
     writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
     assert!(app.drain_hook_requests());
-    assert!(app.modal_overlay_open());
+    assert!(app.popup_open());
     // A proposal the hook has stopped waiting for leaves with the popup.
     app.approvals[0].arrived -= crate::agent_hook::ANSWER_WINDOW;
     assert!(app.drain_hook_requests());

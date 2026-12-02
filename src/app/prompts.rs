@@ -2,6 +2,7 @@
 //! `submit_input_prompt` and `confirm_list_picker`, and the small inline prompt.
 
 use super::*;
+use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
 impl Prompt {
     /// The caret, clamped into `buffer`.
@@ -79,7 +80,7 @@ impl App {
         // A `surfaces` theme: the title in the strong ink on the card (no
         // chip), the caret and the prompt mark in the accent (the field has
         // the keyboard), the value in body text and the hint muted.
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let cursor_fg = match tones {
             Some(t) => t.accent(),
             None if grad => rgb_color(GRAD_TL),
@@ -241,14 +242,14 @@ impl App {
     /// Open a single-line input modal for an SCM value (clone URL, branch
     /// rename, …).
     pub(super) fn open_input_prompt(&mut self, prompt: crate::widgets::input_prompt::InputPrompt) {
-        self.scm_menu.close();
+        self.close_scm_menus();
         self.input_prompt = Some(prompt);
-        self.overlays.input_prompt_clear.request();
+        self.overlays.popup_clear.request();
     }
 
     pub(super) fn close_input_prompt(&mut self) {
         if self.input_prompt.take().is_some() {
-            self.overlays.input_prompt_clear.request();
+            self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
             self.overlays.hero.mark_dirty();
@@ -264,13 +265,13 @@ impl App {
         picker: crate::widgets::list_picker::ListPicker,
         empty_msg: &str,
     ) {
-        self.scm_menu.close();
+        self.close_scm_menus();
         if picker.rows.is_empty() {
             self.status = empty_msg.to_string();
             return;
         }
         self.list_picker = Some(picker);
-        self.overlays.list_picker_clear.request();
+        self.overlays.popup_clear.request();
     }
 
     /// The list picker closed with no row chosen (Esc, a click outside).
@@ -284,9 +285,9 @@ impl App {
 
     pub(super) fn close_list_picker(&mut self) {
         // A server question closed without a pick is answered "no action".
-        self.lsp_question = None;
+        self.lsp.question = None;
         if self.list_picker.take().is_some() {
-            self.overlays.list_picker_clear.request();
+            self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
             self.overlays.hero.mark_dirty();
@@ -786,7 +787,7 @@ impl App {
                 // gone or gone busy while the user typed) keeps the box open
                 // with the draft intact for a retry, like a failed comment
                 // reply keeps its draft.
-                let Some(host) = &self.pair_host else {
+                let Some(host) = &self.pair.host else {
                     self.status = String::from("Navigator is not active");
                     return;
                 };
@@ -798,7 +799,7 @@ impl App {
                         self.close_input_prompt();
                         self.status = format!("Asked {name} about {file}:{}", range.0 + 1);
                         // Anchor the turn's prose commentary where it was asked.
-                        self.pair_turn_origin = Some((file, range.0));
+                        self.pair.turn_origin = Some((file, range.0));
                     }
                     Err(e) => self.status = format!("Ask Navigator failed: {e}"),
                 }
@@ -817,7 +818,7 @@ impl App {
         };
         let purpose = picker.purpose;
         let selected = picker.selected;
-        let question = self.lsp_question.take();
+        let question = self.lsp.question.take();
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
@@ -1010,7 +1011,7 @@ impl App {
                 }
             }
             ListPurpose::DebugConfigType => {
-                self.debug_config_draft = Some(crate::dap::configs::ConfigDraft::new(
+                self.debug.config_draft = Some(crate::dap::configs::ConfigDraft::new(
                     &row.id,
                     crate::dap::configs::RequestKind::Launch,
                 ));
@@ -1043,7 +1044,7 @@ impl App {
                 }
             }
             ListPurpose::DebugConfigRequest => {
-                if let Some(draft) = self.debug_config_draft.as_mut() {
+                if let Some(draft) = self.debug.config_draft.as_mut() {
                     draft.request = if row.id == "attach" {
                         crate::dap::configs::RequestKind::Attach
                     } else {
@@ -1063,7 +1064,7 @@ impl App {
                     let found = idx
                         .parse::<usize>()
                         .ok()
-                        .and_then(|i| self.debug_compounds.get(i));
+                        .and_then(|i| self.debug.compounds.get(i));
                     if let Some(compound) = found.cloned() {
                         self.selected_debug_config = None;
                         self.selected_debug_compound = Some(compound.name.clone());
@@ -1081,7 +1082,7 @@ impl App {
                     .id
                     .parse::<usize>()
                     .ok()
-                    .and_then(|i| self.debug_configs.get(i))
+                    .and_then(|i| self.debug.configs.get(i))
                     .cloned()
                 {
                     self.selected_debug_config = Some(cfg.name.clone());
@@ -1111,7 +1112,7 @@ impl App {
             }
             ListPurpose::ReviewVerdict => {
                 use crate::review_threads::ReviewEvent;
-                self.review_verdict = Some(match row.id.as_str() {
+                self.review.verdict = Some(match row.id.as_str() {
                     "APPROVE" => ReviewEvent::Approve,
                     "REQUEST_CHANGES" => ReviewEvent::RequestChanges,
                     _ => ReviewEvent::Comment,
@@ -1171,7 +1172,10 @@ impl App {
                     .strip_prefix("kb:")
                     .and_then(crate::widgets::command_palette::Command::from_id)
                 {
-                    self.recording_shortcut = Some((cmd, std::time::Instant::now()));
+                    self.shortcut_capture = Some(ShortcutCapture::Recording {
+                        cmd,
+                        since: std::time::Instant::now(),
+                    });
                     self.status = format!(
                         "Press the new shortcut for \u{201c}{}\u{201d} (a function key or a chord with Cmd/Ctrl/Alt; Esc cancels)",
                         cmd.title()
@@ -1297,14 +1301,6 @@ impl App {
         }
     }
 
-    pub fn consume_input_prompt_image_clear(&mut self) -> bool {
-        self.overlays.input_prompt_clear.consume()
-    }
-
-    pub fn consume_list_picker_image_clear(&mut self) -> bool {
-        self.overlays.list_picker_clear.consume()
-    }
-
     pub(super) fn handle_input_prompt_key(&mut self, key: KeyEvent) {
         let Some(prompt) = self.input_prompt.as_mut() else {
             return;
@@ -1408,31 +1404,10 @@ impl App {
         let Some(picker) = self.list_picker.as_mut() else {
             return;
         };
-        let inside = rect_contains(picker.last_rect, m.column, m.row);
-        match m.kind {
-            MouseEventKind::ScrollDown => {
-                for _ in 0..3 {
-                    picker.select_next();
-                }
-            }
-            MouseEventKind::ScrollUp => {
-                for _ in 0..3 {
-                    picker.select_prev();
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Down(MouseButton::Right)
-                if !inside =>
-            {
-                self.dismiss_list_picker();
-            }
-            // Click a row to select and run it, the way VS Code menus behave.
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(idx) = picker.row_index_at(m.row) {
-                    picker.selected = idx;
-                    self.confirm_list_picker();
-                }
-            }
-            _ => {}
+        match answer_mouse(picker, m) {
+            PickerMouse::Close => self.dismiss_list_picker(),
+            PickerMouse::Accept => self.confirm_list_picker(),
+            PickerMouse::Stay => {}
         }
     }
 
@@ -1674,7 +1649,7 @@ impl App {
                 // The prompt captured buffer coordinates; the server wants
                 // UTF-16, so convert here rather than casting the char column.
                 let (line, character) = self.editor.pos_to_utf16(row, col);
-                let Some(lsp) = self.lsp.as_mut() else {
+                let Some(lsp) = self.lsp.manager.as_mut() else {
                     if let Some(p) = self.prompt.as_mut() {
                         p.error = Some("No language server for this file".to_string());
                     }

@@ -201,7 +201,7 @@ fn ssh_empty_state_overlay_arms_image_clear_when_user_switches_off_remote_view()
     // Simulate the post-emit state without actually writing OSC bytes.
     app.overlays.ssh.set_displayed(true);
     app.set_sidebar_view(SidebarView::Explorer);
-    app.flush_ssh_empty_state_overlay();
+    app.flush_ssh_empty_state_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
     assert!(
         app.consume_ssh_empty_state_image_clear(),
         "leaving the Remote view after the illustration was painted must arm one terminal.clear() so iTerm2 evicts the cached image cells — otherwise the server-rack PNG ghosts onto the Explorer tree the user just clicked to"
@@ -217,7 +217,7 @@ fn ssh_empty_state_overlay_arms_image_clear_when_modal_opens_on_top() {
     app.overlays.ssh.set_displayed(true);
     app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
         .unwrap();
-    app.flush_ssh_empty_state_overlay();
+    app.flush_ssh_empty_state_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
     assert!(
         app.consume_ssh_empty_state_image_clear(),
         "F1 opening the shortcuts modal over the SSH empty state must arm an image-clear so the illustration doesn't bleed through the modal text"
@@ -504,7 +504,7 @@ fn clicking_the_ports_tab_switches_the_panel_view() {
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let r = app.ports_tab_rect;
+    let r = app.panel_hits.ports_tab;
     assert!(r.width > 0, "the PORTS tab must have a hit rect");
     left_click(&mut app, r.x, r.y);
     assert_eq!(
@@ -734,7 +734,7 @@ fn croft_loch_port_toast_is_a_raised_card() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.theme = crate::theme::Theme::from_id("loch");
-    let t = crate::widgets::surface::tones(app.theme).unwrap();
+    let t = crate::theme::tones(app.theme).unwrap();
     app.show_port_toast(3000, Some("node".into()));
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -783,15 +783,15 @@ fn losing_the_relay_reconnects_instead_of_typing_into_the_void() {
     // A hand-rolled "relay": accepts, then hangs up on command.
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab_config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
     guest.poll_collab();
-    assert!(guest.collab.is_some(), "first connect");
+    assert!(guest.collab.session.is_some(), "first connect");
     let (peer, _) = listener.accept().unwrap();
     drop(peer); // the relay dies
 
     // Detection: the dead session is dropped.
     let deadline = Instant::now() + Duration::from_secs(3);
-    while guest.collab.is_some() {
+    while guest.collab.session.is_some() {
         assert!(
             Instant::now() < deadline,
             "the dead session was never dropped"
@@ -801,7 +801,7 @@ fn losing_the_relay_reconnects_instead_of_typing_into_the_void() {
     }
     // Recovery: a fresh session connects (the listener's backlog accepts).
     let deadline = Instant::now() + Duration::from_secs(5);
-    while guest.collab.is_none() {
+    while guest.collab.session.is_none() {
         assert!(Instant::now() < deadline, "never reconnected");
         guest.poll_collab();
         std::thread::sleep(Duration::from_millis(50));
@@ -817,14 +817,14 @@ fn losing_the_relay_reconnects_instead_of_typing_into_the_void() {
 fn a_relay_failure_releases_the_host_lock() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
+    app.pair.record_path = tmp.path().join("x.pair.json");
     // A socket inside a directory that does not exist: the relay can never
     // bind it, so ensure_relay fails after its aliveness poll.
-    app.pair_socket = tmp.path().join("missing-dir").join("collab.sock");
-    app.pair_host_lock_path = tmp.path().join("x.host.lock");
-    app.pair_spawn_override = Some(Box::new(|_| panic!("must not reach the spawn")));
+    app.pair.socket = tmp.path().join("missing-dir").join("collab.sock");
+    app.pair.host_lock_path = tmp.path().join("x.host.lock");
+    app.pair.spawn_override = Some(Box::new(|_| panic!("must not reach the spawn")));
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "nav".into(),
@@ -835,16 +835,16 @@ fn a_relay_failure_releases_the_host_lock() {
         },
     )
     .unwrap();
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
-    assert!(app.pair_host.is_none());
+    assert!(app.pair.host.is_none());
     assert!(
         app.status.contains("relay failed"),
         "the failure is announced: {}",
         app.status
     );
     assert!(
-        app.pair_host_lock.is_none(),
+        app.pair.host_lock.is_none(),
         "a window without a relay cannot host; the lock must be released"
     );
 }
@@ -1400,7 +1400,7 @@ fn only_a_remote_launched_croft_polls_the_build_marker() {
         app.build_marker_checked.is_none(),
         "a local croft read the marker"
     );
-    assert!(app.lsp.is_some());
+    assert!(app.lsp.manager.is_some());
 
     app.update_watch = Some(crate::update_watch::UpdateWatch::start(
         tmp.path().to_path_buf(),

@@ -5,8 +5,9 @@
 //!
 //! Sinks come from the `notifications` block in `config.json` (user layers
 //! only: a cloned repo must not be able to make croft run a command or post
-//! to a URL, so the key is not in `WORKSPACE_ALLOWED_KEYS`). Delivery runs
-//! on a background thread with one retry and never on the render path; a
+//! to a URL, so the key is `Scope::User` in `crate::settings_table`).
+//! Delivery runs on a background thread with one retry and never on the
+//! render path; a
 //! failure is a line in the **Notifications** OUTPUT channel, never a
 //! blocked frame. A webhook's headers may carry a secret, so they belong in
 //! `config.local.json` and are never logged.
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use crate::output::{self, CHANNEL_NOTIFICATIONS, OutputLevel};
 use crate::prefs::NotificationSink;
+use crate::proc::{Keep, Kept, RunError};
 
 /// The default ntfy server when a sink names only a topic.
 pub const DEFAULT_NTFY_SERVER: &str = "https://ntfy.sh";
@@ -118,7 +120,7 @@ impl Notification {
                 let code = exit.map_or_else(|| String::from("?"), |c| c.to_string());
                 let mut s = format!(
                     "Command in {pane} finished: exit {code} in {}",
-                    crate::widgets::terminal::human_duration(*dur)
+                    crate::command_history::human_duration(*dur)
                 );
                 if !cmd.trim().is_empty() {
                     s.push_str(" \u{2014} ");
@@ -434,10 +436,7 @@ pub fn deliver(sink: &NotificationSink, n: &Notification) -> Result<(), Failure>
                         format!("CROFT_{}_LINK", a.label.to_ascii_uppercase()),
                         a.link.clone(),
                     )
-                }))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped());
+                }));
             run_bounded(cmd, &argv[0], COMMAND_TIMEOUT)
         }
         other => Err(Failure::fixed(format!("unknown sink kind {other:?}"))),
@@ -446,42 +445,55 @@ pub fn deliver(sink: &NotificationSink, n: &Notification) -> Result<(), Failure>
 
 /// Run `cmd` to completion or `timeout`, whichever is first; a child that
 /// outlives the bound is killed and reported as a (transient) failure.
+///
+/// Its error output is read while it runs (#2756), so a command that writes
+/// more than a pipe holds can finish rather than be killed at the bound as if
+/// it were slow, and only its end is kept for the message, where a command
+/// says why it failed.
 fn run_bounded(
     mut cmd: std::process::Command,
     name: &str,
     timeout: Duration,
 ) -> Result<(), Failure> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Failure::fixed(format!("{name} not runnable: {e}")))?;
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
-                }
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-                }
-                return Err(Failure::transient(format!(
-                    "{name} exited {status}: {}",
-                    stderr.trim()
-                )));
-            }
-            Ok(None) if started.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Failure::transient(format!(
-                    "{name} did not finish within {timeout:?} and was killed"
-                )));
-            }
-            Err(e) => return Err(Failure::fixed(format!("{name}: {e}"))),
-        }
+    let ran = crate::proc::Bounded {
+        stdout: Keep::Nothing,
+        stderr: Keep::Tail(ERROR_TAIL),
+        apart: crate::proc::Apart::No,
+        limit: timeout,
+        retry_busy: false,
+    }
+    .run(&mut cmd);
+    match ran {
+        Ok(ran) if ran.status.success() => Ok(()),
+        Ok(ran) => Err(Failure::transient(format!(
+            "{name} exited {}: {}",
+            ran.status,
+            error_text(&ran.stderr)
+        ))),
+        Err(RunError::Spawn(e)) => Err(Failure::fixed(format!("{name} not runnable: {e}"))),
+        Err(RunError::TimedOut) => Err(Failure::transient(format!(
+            "{name} did not finish within {timeout:?} and was killed"
+        ))),
+        Err(RunError::Wait(e) | RunError::Pipe(e)) => Err(Failure::fixed(format!("{name}: {e}"))),
+        // Only a stream kept whole is refused, and this keeps none whole.
+        Err(RunError::TooLong { stream, cap }) => Err(Failure::fixed(format!(
+            "{name} wrote more than {cap} bytes to its {stream:?}"
+        ))),
+    }
+}
+
+/// How much of a failing command's error output its message keeps: the
+/// last 16 KiB, where a command says why it failed (#2756).
+const ERROR_TAIL: usize = 16 * 1024;
+
+/// A failing command's error output for its message: trimmed, and starting
+/// `…` when its front was dropped.
+fn error_text(kept: &Kept) -> String {
+    let text = kept.text();
+    if kept.cut() {
+        format!("…{}", text.trim())
+    } else {
+        text.trim().to_string()
     }
 }
 
@@ -979,6 +991,87 @@ mod tests {
             "waited {:?}",
             started.elapsed()
         );
+    }
+
+    /// #2756: a sink that writes more than a pipe holds to its error output
+    /// and exits is reported as having exited, with what it wrote last, not
+    /// killed at the bound as if it were slow.
+    #[test]
+    fn a_command_sink_with_much_error_output_is_not_killed_as_slow() {
+        let cmd = sh_sink("head -c 200000 /dev/zero | tr '\\0' x >&2; echo last >&2; exit 3");
+        let err = run_bounded(cmd, "/bin/sh", Duration::from_secs(5)).unwrap_err();
+        let head: String = err.message.chars().take(120).collect();
+        assert!(err.message.contains("exited"), "{head}");
+        assert!(err.message.ends_with("last"), "{head}");
+    }
+
+    /// A stand-in command sink: `script` run by `/bin/sh`, its streams left
+    /// for `run_bounded` to state, as the real sink's are.
+    fn sh_sink(script: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    /// #2756: a sink that floods its error output and fails is reported with
+    /// the end of it, where it says why, and croft holds no more than that.
+    #[test]
+    fn a_failing_sink_keeps_only_the_end_of_a_flood_of_error_output() {
+        let cmd = sh_sink("head -c 4000000 /dev/zero | tr '\\0' x >&2; echo why >&2; exit 3");
+        let err = run_bounded(cmd, "/bin/sh", Duration::from_secs(20)).unwrap_err();
+        let head: String = err.message.chars().take(120).collect();
+        assert!(err.message.ends_with("why"), "{head}");
+        assert!(err.message.contains("exited exit status: 3: …x"), "{head}");
+        assert!(
+            err.message.len() < ERROR_TAIL + 200,
+            "kept {} bytes of error output: {head}",
+            err.message.len()
+        );
+    }
+
+    /// #2756: a sink that writes its errors fast is read as fast as it
+    /// writes. Read a pipeful a tick, 8 MB would take 6 s on Linux's 64 KiB
+    /// pipe and be killed at the 3 s bound.
+    #[test]
+    fn a_failing_sink_that_writes_errors_fast_is_read_as_fast_as_it_writes() {
+        let cmd = sh_sink("head -c 8000000 /dev/zero | tr '\\0' x >&2; echo done >&2; exit 3");
+        let err = run_bounded(cmd, "/bin/sh", Duration::from_secs(3)).unwrap_err();
+        let head: String = err.message.chars().take(120).collect();
+        assert!(err.message.ends_with("done"), "{head}");
+    }
+
+    /// #2756: a failing sink that left a helper running with its error pipe
+    /// open is reported as soon as it exits, not when the helper does.
+    #[test]
+    fn a_failing_sink_whose_helper_holds_the_error_pipe_is_reported_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("helper.pid");
+        let cmd = sh_sink(&format!(
+            "sleep 30 & echo $! > '{}'; echo boom >&2; exit 1",
+            pid.display()
+        ));
+        let started = std::time::Instant::now();
+        let err = run_bounded(cmd, "/bin/sh", Duration::from_secs(20)).unwrap_err();
+        let took = started.elapsed();
+        let helper = std::fs::read_to_string(&pid).ok();
+        if let Some(helper) = helper.and_then(|h| h.trim().parse::<i32>().ok()) {
+            // SAFETY: a plain signal to the helper this test started.
+            unsafe { libc::kill(helper, libc::SIGKILL) };
+        }
+        assert!(err.message.ends_with("boom"), "{}", err.message);
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+    }
+
+    /// #2756: a sink that never stops writing errors is still killed at the
+    /// bound: croft's read of the pipe stops each time, so its clock runs.
+    #[test]
+    fn a_sink_that_never_stops_writing_errors_is_killed_at_the_bound() {
+        let cmd = sh_sink("exec yes x >&2");
+        let started = std::time::Instant::now();
+        let err = run_bounded(cmd, "/bin/sh", Duration::from_millis(300)).unwrap_err();
+        let took = started.elapsed();
+        assert!(err.message.contains("was killed"), "{}", err.message);
+        assert!(took < Duration::from_secs(10), "took {took:?}");
     }
 
     /// A token in a webhook header, and the workspace and host in every

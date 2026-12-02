@@ -354,7 +354,7 @@ fn dragging_editor_horizontal_scrollbar_pans_the_buffer() {
         modifiers: KeyModifiers::NONE,
     });
     assert!(
-        !app.editor_hscrollbar_drag,
+        app.gesture != Some(Gesture::EditorHScrollbar),
         "releasing must clear the drag flag"
     );
 }
@@ -831,6 +831,53 @@ fn provenance_comes_back_after_every_same_path_swap() {
     );
 }
 
+/// A tab's history is looked at once per buffer generation (#2925): a file
+/// with no history was looked up on disk on every pass of the loop, 125
+/// times a second for every such tab. When croft finishes recording a
+/// snapshot of the file, its tabs look again and pick up who typed it.
+#[test]
+fn a_tab_with_no_history_is_looked_up_once_until_croft_records_one() {
+    use crate::provenance::Seat;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("note.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.open(&f).unwrap();
+    app.sync_provenance();
+    assert_eq!(
+        app.editor.provenance_synced_seq,
+        Some(app.editor.edit_seq),
+        "a file with no history is looked at once, not on every pass"
+    );
+    // A snapshot and its record land, as a save's worker writes them...
+    let mut seats = crate::provenance::Provenance::new();
+    seats.record(0..1, Seat::Navigator);
+    crate::history::record_with_seats_in(
+        hist.path(),
+        &f,
+        &std::fs::read(&f).unwrap(),
+        1_000,
+        &seats,
+    )
+    .unwrap();
+    app.sync_provenance();
+    assert_eq!(
+        app.editor.provenance.attributed(),
+        0,
+        "the next pass does not look again"
+    );
+    // ...and the worker says it is done.
+    app.history_done_tx.send(f.clone()).unwrap();
+    app.sync_explorer_panels();
+    app.sync_provenance();
+    assert_eq!(
+        app.editor.provenance, seats,
+        "a snapshot croft records is looked at"
+    );
+}
+
 /// Two tabs on one file are two buffers (#349 review): a split opens the
 /// same path in a fresh group, whose tab sits at the same `edit_seq` as the
 /// first one did when it was synced. The marker is per buffer, so the split
@@ -905,7 +952,7 @@ fn provenance_is_synced_onto_the_inactive_group_too() {
     app.focus_pane(Pane::Editor);
     // Split before any sync: both groups hold the file, neither knows its map.
     app.split_editor();
-    let inactive = app.editor_layout.inactive_groups();
+    let inactive = app.editor_layout.inactive_groups().collect::<Vec<_>>();
     assert_eq!(inactive.len(), 1, "staging: one inactive group");
     assert_eq!(
         inactive[0].path.as_deref(),
@@ -918,7 +965,11 @@ fn provenance_is_synced_onto_the_inactive_group_too() {
         "staging: the focused tab is synced"
     );
     assert_eq!(
-        app.editor_layout.inactive_groups()[0].provenance,
+        app.editor_layout
+            .inactive_groups()
+            .next()
+            .unwrap()
+            .provenance,
         seats,
         "the inactive group's tab is synced too"
     );
@@ -946,7 +997,7 @@ fn an_inactive_group_save_records_the_map_of_that_buffer() {
     // The inactive group's buffer: the navigator types, so it is dirty and
     // due, and its map says navigator.
     {
-        let mut groups = app.editor_layout.inactive_groups_mut();
+        let mut groups = app.editor_layout.inactive_groups_mut().collect::<Vec<_>>();
         let other: &mut crate::widgets::editor::Editor = &mut *groups[0];
         assert_eq!(
             other.path.as_deref(),
@@ -998,7 +1049,7 @@ fn a_stale_tab_is_not_credited_with_the_map_of_the_saving_tab() {
     // The inactive group types and saves; the focused tab is untouched, so
     // it stays clean, unattributed, and holding the pre-save text.
     {
-        let mut groups = app.editor_layout.inactive_groups_mut();
+        let mut groups = app.editor_layout.inactive_groups_mut().collect::<Vec<_>>();
         let other: &mut crate::widgets::editor::Editor = &mut *groups[0];
         other.cursor_row = 0;
         other.cursor_col = 0;
@@ -1249,7 +1300,6 @@ fn the_provenance_lens_reaches_every_editor_after_the_flag_sync() {
         && app
             .editor_layout
             .inactive_groups()
-            .iter()
             .flat_map(|g| g.editors.iter())
             .all(|e| e.provenance_overlay);
     assert!(
@@ -1430,7 +1480,6 @@ fn every_editor(app: &App) -> Vec<&crate::widgets::editor::Editor> {
         .chain(
             app.editor_layout
                 .inactive_groups()
-                .into_iter()
                 .flat_map(|g| g.editors.iter()),
         )
         .collect()
@@ -2036,7 +2085,7 @@ fn minimap_rebakes_for_typing_at_most_every_few_hundred_ms() {
         "a keystroke right after a bake waits"
     );
     assert!(!app.tick_minimap(), "not due yet");
-    app.minimap_baked_at = Some(std::time::Instant::now() - super::MINIMAP_EDIT_REBAKE);
+    app.minimap.baked_at = Some(std::time::Instant::now() - super::MINIMAP_EDIT_REBAKE);
     assert!(app.tick_minimap(), "the wait is over: redraw");
     assert!(
         !app.tick_minimap(),
@@ -2076,7 +2125,7 @@ fn a_syntax_pass_that_outlives_the_keystroke_lands_on_a_later_tick() {
         assert!(ed.highlight_pending(), "the keystroke did not wait");
     };
     type_into(&mut app.editor);
-    type_into(app.editor_layout.inactive_groups_mut()[0]);
+    type_into(app.editor_layout.inactive_groups_mut().next().unwrap());
     app.cell_pixel = Some((8, 16));
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     let strip = ratatui::layout::Rect {
@@ -2090,7 +2139,13 @@ fn a_syntax_pass_that_outlives_the_keystroke_lands_on_a_later_tick() {
     assert!(carried.is_some());
 
     let pending = |app: &mut App| {
-        app.editor.highlight_pending() || app.editor_layout.inactive_groups()[0].highlight_pending()
+        app.editor.highlight_pending()
+            || app
+                .editor_layout
+                .inactive_groups()
+                .next()
+                .unwrap()
+                .highlight_pending()
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut landed = false;
@@ -2111,7 +2166,7 @@ fn a_syntax_pass_that_outlives_the_keystroke_lands_on_a_later_tick() {
             crate::widgets::editor::Editor::historical(&path, &lines.join("\n"), Vec::new());
         format!("{:?}", fresh.highlights_for_test())
     };
-    let inactive = &app.editor_layout.inactive_groups()[0];
+    let inactive = &app.editor_layout.inactive_groups().next().unwrap();
     assert_eq!(
         format!("{:?}", inactive.highlights_for_test()),
         want(&inactive.lines),
@@ -2123,7 +2178,7 @@ fn a_syntax_pass_that_outlives_the_keystroke_lands_on_a_later_tick() {
         "the focused tab"
     );
 
-    app.minimap_baked_at = Some(std::time::Instant::now() - super::MINIMAP_EDIT_REBAKE);
+    app.minimap.baked_at = Some(std::time::Instant::now() - super::MINIMAP_EDIT_REBAKE);
     app.update_minimap_overlay(strip);
     assert_ne!(
         app.minimap_image_payload().map(|(o, _)| o.to_string()),
@@ -2253,7 +2308,7 @@ fn the_minimap_draws_as_braille_without_inline_images() {
     let (_tmp, mut app) = text_minimap_app();
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.minimap_img_rect;
+    let strip = app.minimap.img_rect;
     assert_eq!(strip.width, 6, "the strip is carved: {strip:?}");
     assert!(
         braille_in(&term, strip) > 0,
@@ -2276,8 +2331,8 @@ fn a_loch_tab_strip_and_header_seam_run_through_the_minimap_column() {
     let (_tmp, mut app) = text_minimap_app();
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let t = crate::widgets::surface::tones(app.theme).expect("Loch is the default");
-    let strip = app.minimap_img_rect;
+    let t = crate::theme::tones(app.theme).expect("Loch is the default");
+    let strip = app.minimap.img_rect;
     let top = app.editor.last_full_area.y;
     let seam_y = app.editor.last_body.y;
     let buf = term.backend().buffer();
@@ -2295,7 +2350,7 @@ fn a_loch_tab_strip_and_header_seam_run_through_the_minimap_column() {
 fn a_modal_quick_input_takes_the_accent_off_the_editor_seam() {
     let (_tmp, mut app) = text_minimap_app();
     app.focus_pane(Pane::Editor);
-    let t = crate::widgets::surface::tones(app.theme).expect("Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Loch is the default");
     let seam = |app: &mut App| {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
         term.draw(|f| app.render(f)).unwrap();
@@ -2335,7 +2390,7 @@ fn loch_layout_icons_rest_muted_and_lift_on_a_chip() {
     app.chrome_bake = None;
     app.overlays.activity.clear_images();
     draw(&mut app, 160, 40);
-    let t = crate::widgets::surface::tones(app.theme).expect("Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Loch is the default");
     let side = app.layout_icon_areas.toggle_side_bar;
     let cust = app.layout_icon_areas.customize;
     assert!(side.width == 2 && cust.width == 2);
@@ -2356,7 +2411,7 @@ fn loch_layout_icons_rest_muted_and_lift_on_a_chip() {
 fn a_click_on_the_text_minimap_jumps_to_that_part_of_the_file() {
     let (_tmp, mut app) = text_minimap_app();
     draw(&mut app, 160, 40);
-    let strip = app.minimap_img_rect;
+    let strip = app.minimap.img_rect;
     assert!(strip.height > 0);
     assert_eq!(app.editor.scroll, 0);
     // 300 lines at one dot row each fill 75 cell rows; the strip is shorter,
@@ -2376,7 +2431,7 @@ fn the_minimap_stays_on_the_active_group_in_a_split() {
     assert!(app.editor_layout.is_split());
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.minimap_img_rect;
+    let strip = app.minimap.img_rect;
     let active = app.editor.last_full_area;
     assert_eq!(strip.width, 6, "a split keeps the minimap: {strip:?}");
     assert!(braille_in(&term, strip) > 0, "{}", screen_text(&term));
@@ -2393,7 +2448,7 @@ fn the_minimap_off_draws_no_strip() {
     assert_eq!(app.status, "Minimap off");
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    assert_eq!(app.minimap_img_rect, Rect::default());
+    assert_eq!(app.minimap.img_rect, Rect::default());
     let screen = screen_text(&term);
     assert!(
         !screen.chars().any(|c| is_braille(&c.to_string())),
@@ -2545,8 +2600,8 @@ fn line_numbers_reach_every_split_group() {
     let mut app = app_with_open_file(tmp.path(), "a.txt", "a\nb\n");
     app.split_editor_dir(editor_layout::SplitDir::Horizontal, true);
     let modes = |app: &App| -> Vec<LineNumbers> {
-        std::iter::once(&app.editor)
-            .chain(app.editor_layout.inactive_groups())
+        app.editor_layout
+            .all_groups(&app.editor)
             .flat_map(|group| group.editors.iter().map(|e| e.line_numbers))
             .collect()
     };

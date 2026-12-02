@@ -13,11 +13,17 @@ impl SourceControlPanel {
     /// with a second action rather than two blocks, and the chevron centres
     /// in the face right of the seam. Each half lifts on its own under the
     /// pointer; the gap lifts with the caret it is painted as.
-    pub(super) fn render_soft_split_button(&self, buf: &mut Buffer, main: Rect, caret: Rect) {
+    pub(super) fn render_soft_split_button(
+        &self,
+        cx: &ViewCx,
+        buf: &mut Buffer,
+        main: Rect,
+        caret: Rect,
+    ) {
         use crate::widgets::surface::{CHEVRON_UNFOLDED, paint_soft_button};
-        let (fill, fg) = primary_button_colors(self.theme, self.focus_gradient);
+        let (fill, fg) = primary_button_colors(cx.theme, cx.theme.gradient());
         let lift = |r: Rect| {
-            if crate::widgets::hover::contains(r, self.hover_pointer) {
+            if crate::widgets::hover::contains(r, cx.pointer) {
                 lift_button(fill)
             } else {
                 fill
@@ -65,6 +71,9 @@ impl SourceControlPanel {
     }
 }
 
+/// Paint a chunky 3-row solid-bg button at `area`, with rounded corner
+/// glyphs that let the panel bg show through the four corner notches so
+/// the button reads as a rounded rectangle (matching the VS Code mockup).
 /// Shared between the Source Control commit button and the Run-and-Debug
 /// button — same style, same corner treatment.
 pub fn render_rounded_button(buf: &mut Buffer, area: Rect, label: &str, bg: Color, fg: Color) {
@@ -126,7 +135,7 @@ pub fn render_rounded_button(buf: &mut Buffer, area: Rect, label: &str, bg: Colo
 /// white on Croft Dark.
 pub fn primary_button_colors(theme: crate::theme::Theme, focus_gradient: bool) -> (Color, Color) {
     let teal = crate::gradient::rgb_color(crate::gradient::PRIMARY_BTN_BG);
-    match crate::widgets::surface::tones(theme) {
+    match crate::theme::tones(theme) {
         Some(t) => (teal, t.strong()),
         None => (
             if focus_gradient {
@@ -185,7 +194,7 @@ pub fn render_button(
     theme: crate::theme::Theme,
     hovered: bool,
 ) {
-    if crate::widgets::surface::tones(theme).is_none() {
+    if crate::theme::tones(theme).is_none() {
         render_rounded_button(buf, area, label, bg, fg);
         return;
     }

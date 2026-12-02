@@ -322,7 +322,7 @@ impl Editor {
                     // failure (#493): the file still opens as hex, but the
                     // reason rides along so the viewer can say why the
                     // browser it expected was declined.
-                    Err(e) if crate::archive::is_list_cap_refusal(&e.to_string()) => {
+                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
                         self.route_note = Some((path.to_path_buf(), e.to_string()));
                     }
                     Err(_) => {}
@@ -333,7 +333,7 @@ impl Editor {
                 // through to content routing instead of failing the open.
                 // Filesystem errors stay errors — the file may not exist.
                 match self.open_image(path) {
-                    Err(e) if e.to_string().starts_with("Could not decode image") => {}
+                    Err(e) if refusal(&e) == Some(Refusal::NotItsFormat) => {}
                     other => return other,
                 }
             }
@@ -365,9 +365,7 @@ impl Editor {
                 // cap, and rerouting it into the text path would silently
                 // bypass the guard the cap exists to enforce (#188 review).
                 match self.open_sheet(path) {
-                    Err(e)
-                        if e.to_string().starts_with("Spreadsheet open failed")
-                            && !e.to_string().contains("too large") => {}
+                    Err(e) if refusal(&e) == Some(Refusal::NotItsFormat) => {}
                     other => return other,
                 }
             }
@@ -435,7 +433,7 @@ impl Editor {
                 match self.open_archive(path, crate::archive::ArchiveKind::Zip) {
                     Ok(()) => return Ok(()),
                     // The same deliberate cap as the extension route (#493).
-                    Err(e) if crate::archive::is_list_cap_refusal(&e.to_string()) => {
+                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
                         self.route_note = Some((path.to_path_buf(), e.to_string()));
                     }
                     Err(_) => {}
@@ -464,7 +462,7 @@ impl Editor {
                 };
                 match self.open_archive(path, kind) {
                     Ok(()) => return Ok(()),
-                    Err(e) if crate::archive::is_list_cap_refusal(&e.to_string()) => {
+                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
                         self.route_note = Some((path.to_path_buf(), e.to_string()));
                     }
                     Err(_) => {}
@@ -476,7 +474,7 @@ impl Editor {
             Some(crate::magic::Magic::Tar) => {
                 match self.open_archive(path, crate::archive::ArchiveKind::Tar) {
                     Ok(()) => return Ok(()),
-                    Err(e) if crate::archive::is_list_cap_refusal(&e.to_string()) => {
+                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
                         self.route_note = Some((path.to_path_buf(), e.to_string()));
                     }
                     Err(_) => {}
@@ -947,6 +945,42 @@ impl Editor {
         }
     }
 
+    /// A PDF rebuild that landed (#2827): the tab is in step with disk, and
+    /// the sweep's report says it reloaded.
+    pub(super) fn pdf_reload_landed(&mut self) {
+        self.disk_report = None;
+        self.pdf_jobs.failed_found = None;
+        self.pdf_jobs.reload_outcome = Some(ExternalChange::Reloaded);
+    }
+
+    /// A PDF rebuild that did not render (#2827): the last good page and the
+    /// reader's place stay (#72), and the version it read is not taken, so
+    /// the sweep tries it again, quietly, as it does any failed reload
+    /// (#900). The failure is reported once per version on disk, and not at
+    /// all when the file has been written again since: a half-written
+    /// rebuild caught mid-write is not news, and the next sweep renders the
+    /// newer one.
+    pub(super) fn pdf_reload_failed(
+        &mut self,
+        before: Option<(SystemTime, u64)>,
+        found: Option<(SystemTime, u64)>,
+    ) {
+        self.disk_stamp = before;
+        self.disk_report = Some(DiskReport {
+            synced: before,
+            found,
+            deleted: false,
+        });
+        let written_since = self
+            .path
+            .as_deref()
+            .is_some_and(|path| Self::disk_stamp_of(path) != found);
+        if !written_since && self.pdf_jobs.failed_found != Some(found) {
+            self.pdf_jobs.failed_found = Some(found);
+            self.pdf_jobs.reload_outcome = Some(ExternalChange::ReloadFailed);
+        }
+    }
+
     /// Reload from disk *only if* there are no unsaved local edits. Returns
     /// `Some(Ok(()))` if a reload happened, `Some(Err(_))` if reload failed,
     /// `None` if reload was skipped because the buffer is dirty (caller
@@ -974,8 +1008,9 @@ impl Editor {
         // must not snap the reader back to page 1. `open_pdf` consumes the
         // request and comes up on that page directly — restoring it with a
         // second render after the open left a window where that render's
-        // transient failure lost the reader's place (#72).
-        self.pdf_restore_page = self.pdf_page().filter(|&p| p > 1);
+        // transient failure lost the reader's place (#72). The page asked
+        // for, which may still be rendering on a job (#2824).
+        self.pdf_restore_page = self.pdf_target_page().filter(|&p| p > 1);
         // A SARIF viewer keeps the reader's place, and the logs added to
         // it, across a rewrite of its log (#577).
         let old_sarif = self.sarif.take();
@@ -1138,6 +1173,12 @@ impl Editor {
     /// A failed reload or a deletion is reported once, then the sweep stays
     /// quiet until disk changes again (#900).
     pub fn reload_or_flag_conflict(&mut self) -> ExternalChange {
+        // A PDF rebuild still rendering is this tab's reload under way: one
+        // renders at a time, and the sweep looks again once it has landed
+        // (#2827).
+        if self.pdf_jobs.reloading() {
+            return ExternalChange::Unchanged;
+        }
         if !self.disk_changed_externally() {
             self.disk_report = None;
             return ExternalChange::Unchanged;
@@ -1163,6 +1204,8 @@ impl Editor {
             // working again with nothing on disk moving, as when a
             // permission is put back.
             return match self.reload_from_disk() {
+                // A PDF renders on a job; it reports when it lands (#2827).
+                Ok(()) if self.pdf_jobs.reloading() => ExternalChange::Unchanged,
                 Ok(()) => {
                     self.disk_report = None;
                     ExternalChange::Reloaded
@@ -1197,6 +1240,8 @@ impl Editor {
             };
         }
         match self.reload_from_disk() {
+            // A PDF renders on a job; it reports when it lands (#2827).
+            Ok(()) if self.pdf_jobs.reloading() => ExternalChange::Unchanged,
             Ok(()) => ExternalChange::Reloaded,
             Err(_) => {
                 // Keyed on the stamp as the failed open left it, which is
@@ -1729,13 +1774,4 @@ pub(super) fn is_binary(data: &[u8]) -> bool {
         .filter(|&&b| !(b >= 0x20 || matches!(b, b'\n' | b'\r' | b'\t' | 0x0c | 0x08)))
         .count();
     (nontext as f32 / sample.len() as f32) > 0.30
-}
-
-/// Fold every line-ending convention to `\n` so callers can split on it
-/// alone. Shared by the file loader and the find bar's replacement paths: a
-/// replacement carrying `\r` (VS Code's escape, or pasted CRLF text) must
-/// become a real line break, never a bare CR sitting inside a line — a CRLF
-/// buffer would then save `\r\r\n` and every line count would disagree.
-pub(crate) fn normalize_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
 }
