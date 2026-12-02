@@ -1202,10 +1202,10 @@ fn the_profile_picker_anchors_under_the_pane_that_owns_the_caret() {
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
 
-    let caret = app.terminal_profile_buttons[2];
+    let caret = app.panel_hits.profile_buttons[2];
     assert!(caret.width > 0, "the maximized pane paints a profile caret");
     assert_eq!(
-        app.terminal_profile_buttons[0],
+        app.panel_hits.profile_buttons[0],
         ratatui::layout::Rect::default(),
         "the hidden pane holds a placeholder, which is what `.first()` found"
     );
@@ -1219,9 +1219,9 @@ fn the_profile_picker_anchors_under_the_pane_that_owns_the_caret() {
     // live one would hang every pane's dropdown under the leftmost.
     app.terminal_pane_maximized = false;
     term.draw(|f| app.render(f)).unwrap();
-    let rightmost = app.terminal_profile_buttons[2];
+    let rightmost = app.panel_hits.profile_buttons[2];
     assert!(
-        rightmost.x > app.terminal_profile_buttons[0].x,
+        rightmost.x > app.panel_hits.profile_buttons[0].x,
         "the panes must really be side by side for this to prove anything"
     );
     assert_eq!(
@@ -1794,7 +1794,7 @@ fn palette_go_to_symbol_in_workspace_opens_the_picker() {
 fn typing_in_the_picker_without_a_language_server_reports_unsupported() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "a.rs", "fn main() {}");
-    app.lsp = None;
+    app.lsp.manager = None;
     app.open_workspace_symbols("");
     app.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE))
         .unwrap();
@@ -1925,7 +1925,7 @@ fn palette_carries_the_navigator_commands() {
     let file = tmp.path().join("f.txt");
     std::fs::write(&file, "a\nb").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
+    app.pair.record_path = tmp.path().join("x.pair.json");
     app.open_file_at_launch(&file);
 
     app.run_command(crate::widgets::command_palette::Command::AskNavigator);
@@ -1933,7 +1933,8 @@ fn palette_carries_the_navigator_commands() {
     app.run_command(crate::widgets::command_palette::Command::YieldToNavigator);
     assert!(app.status.to_lowercase().contains("not active"));
 
-    app.navigator_notes
+    app.pair
+        .navigator_notes
         .insert("f.txt".into(), vec![(1, 0, "n".into())]);
     app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
         id: 1,
@@ -1941,15 +1942,15 @@ fn palette_carries_the_navigator_commands() {
         cursor: 0,
     });
     app.run_command(crate::widgets::command_palette::Command::ClearNavigatorNotes);
-    assert!(app.navigator_notes.is_empty());
+    assert!(app.pair.navigator_notes.is_empty());
     assert!(app.editor.comment_focus.is_none());
 
     app.run_command(crate::widgets::command_palette::Command::ToggleNavigator);
     let record =
-        crate::session::read_pair_record(&app.pair_record_path).expect("toggle writes the record");
+        crate::session::read_pair_record(&app.pair.record_path).expect("toggle writes the record");
     assert!(record.enabled);
     app.run_command(crate::widgets::command_palette::Command::ToggleNavigator);
-    let record = crate::session::read_pair_record(&app.pair_record_path).unwrap();
+    let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert!(!record.enabled);
 }
 

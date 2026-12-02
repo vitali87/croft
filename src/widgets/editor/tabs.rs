@@ -39,7 +39,7 @@ impl EditorTabs {
             tab_strip: Box::default(),
             last_full_area: Rect::default(),
             search_highlight_term: None,
-            search_highlight_opts: crate::widgets::search::SearchOpts::default(),
+            search_highlight_opts: crate::search::SearchOpts::default(),
             hover_pointer: None,
             released_bookmarks: Vec::new(),
         }
@@ -55,11 +55,7 @@ impl EditorTabs {
     /// search mode (case / whole-word / regex) re-paints the file with
     /// the matching rule. Also persists term + opts so editors created
     /// after this call (e.g. after a close + reopen) inherit them.
-    pub fn set_search_highlight(
-        &mut self,
-        term: Option<String>,
-        opts: crate::widgets::search::SearchOpts,
-    ) {
+    pub fn set_search_highlight(&mut self, term: Option<String>, opts: crate::search::SearchOpts) {
         let normalised = term.filter(|s| !s.is_empty());
         let cleared = normalised.is_none();
         self.search_highlight_term = normalised.clone();
@@ -101,9 +97,10 @@ impl EditorTabs {
             }
             return;
         }
-        if let Some(page) = ed.pdf_page() {
+        if let Some(page) = ed.pdf_target_page() {
             // One page per wheel event, like the focused preview: the
-            // caller's notches are text lines (3 a tick), not pages.
+            // caller's notches are text lines (3 a tick), not pages. From
+            // the page asked for last, which may still be rendering (#2824).
             let target = if notches >= 0 {
                 page.saturating_add(1)
             } else {
@@ -229,6 +226,27 @@ impl EditorTabs {
                     }
                 }
                 ExternalChange::Unchanged => {}
+            }
+        }
+        report
+    }
+
+    /// The PDF rebuilds that landed since the last ask (#2827), as the
+    /// sweep would have reported them had they rendered there.
+    pub fn take_landed_reloads(&mut self) -> ExternalReloadReport {
+        let mut report = ExternalReloadReport::default();
+        for ed in &mut self.editors {
+            // The path is copied only for a tab with an outcome to report.
+            let Some(outcome) = ed.pdf_jobs.reload_outcome.take() else {
+                continue;
+            };
+            let Some(path) = ed.path.clone() else {
+                continue;
+            };
+            match outcome {
+                ExternalChange::Reloaded => report.reloaded.push(path),
+                ExternalChange::ReloadFailed => report.failed.push(path),
+                _ => {}
             }
         }
         report
@@ -852,6 +870,55 @@ impl EditorTabs {
             e.focused = i == self.active;
         }
         ed
+    }
+
+    /// How `moved`, a tab moved in from another group, lands here (#2745).
+    /// A group shows a file once, as in VS Code: when one of this group's
+    /// tabs already holds the file, the move ends on one tab, the copy that
+    /// holds unsaved work, by [`holds_unsaved_work`] alone. Each group keeps
+    /// its own buffer, so both copies can hold work of their own; then
+    /// neither can go. Equal text is no proof two copies are the same: a
+    /// hex or sheet tab keeps its edits outside `lines`, and a changed line
+    /// ending leaves them as they were.
+    pub fn landing_for(&self, moved: &Editor) -> MoveLanding {
+        let plain = |e: &Editor| e.diff.is_none() && e.symbol_view.is_none();
+        let twin = moved
+            .path
+            .as_deref()
+            .filter(|_| plain(moved))
+            .and_then(|path| self.find_tab_matching(path, plain));
+        let Some(idx) = twin else {
+            return MoveLanding::New;
+        };
+        match (
+            holds_unsaved_work(moved),
+            holds_unsaved_work(&self.editors[idx]),
+        ) {
+            (false, _) => MoveLanding::Twin(idx),
+            (true, false) => MoveLanding::Replace(idx),
+            (true, true) => MoveLanding::Clash(idx),
+        }
+    }
+
+    /// Take in `moved` from another group, as [`Self::landing_for`] says,
+    /// and make the tab it lands on active. A clash, which the caller
+    /// refuses before taking the tab out of its group, keeps both copies.
+    pub fn receive_moved(&mut self, mut moved: Editor) {
+        match self.landing_for(&moved) {
+            MoveLanding::New | MoveLanding::Clash(_) => self.push_editor(moved),
+            MoveLanding::Twin(idx) => {
+                self.select(idx);
+            }
+            MoveLanding::Replace(idx) => {
+                // The slot keeps its place, so its pin and preview state go
+                // with it: pinned tabs stay ahead, one preview per group.
+                moved.pinned = self.editors[idx].pinned;
+                moved.preview = self.editors[idx].preview;
+                moved.focused = false;
+                self.editors[idx] = moved;
+                self.select(idx);
+            }
+        }
     }
 
     /// Add `ed` (moved from another group) and make it active. A blank-initial
@@ -1497,7 +1564,7 @@ pub(super) struct SurfaceTab<'a> {
     close_x: u16,
     ed: &'a Editor,
     theme: crate::theme::Theme,
-    t: crate::widgets::surface::Tones,
+    t: crate::theme::Tones,
     /// The tab body's fill: canvas when active, the hover lift, or chrome.
     bg: Color,
     is_active: bool,
@@ -1680,7 +1747,7 @@ impl Widget for &mut EditorTabs {
         // never changes width as its file goes dirty), and only the active
         // tab of the group with the keyboard wears the accent, as an
         // underline. Every other theme keeps ` {label} {close} `.
-        let tones = crate::widgets::surface::tones(theme);
+        let tones = crate::theme::tones(theme);
         let group_focused = self.editors[active].focused;
         let has_keyboard = group_focused && !self.editors[active].overlay_has_keyboard;
         let icon_w: u16 = if tones.is_some() { 2 } else { 0 };
@@ -1897,7 +1964,7 @@ impl Widget for &mut EditorTabs {
             // separators, muted crumbs leading to the one you are in (the
             // last) in body text, the file and symbol crumbs led by their
             // icons.
-            let tones = crate::widgets::surface::tones(theme);
+            let tones = crate::theme::tones(theme);
             let last = self.breadcrumbs.len() - 1;
             for (i, crumb) in self.breadcrumbs.iter().enumerate() {
                 if i > 0 {
@@ -2002,22 +2069,27 @@ impl EditorTabs {
 /// `main.rs — beta`; deeper only when the parents collide too), and
 /// unique titles stay bare. Diff/preview tabs keep their own labels.
 pub(crate) fn disambiguated_tab_labels(editors: &[Editor]) -> Vec<String> {
-    let base: Vec<String> = editors.iter().map(tab_label).collect();
+    // Read through each tab's `TabTitle` only, so the titles are a function
+    // of those inputs and a caller may keep them while the inputs stay. Made
+    // where it is read: it borrows, so it costs nothing to make again.
+    let title = |i: usize| TabTitle::of(&editors[i]);
+    let base: Vec<String> = (0..editors.len()).map(|i| title(i).label()).collect();
     let mut out = base.clone();
     // Group by FILE NAME, not the rendered label: decorations (the dirty
     // dot) are part of the base string, and keying on it let a dirty tab
     // escape its collision group.
     let mut groups: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
-    for (i, e) in editors.iter().enumerate() {
+    for i in 0..editors.len() {
+        let t = title(i);
         // A symbol tab's label already differs from its file's tab, and the
         // two share a path, so no parent suffix could tell them apart.
         // A proposal merge's scratch copy is labelled as one, and its
         // parent is a cache token that would only add noise (#1353).
-        if e.diff.is_none()
-            && e.symbol_view.is_none()
-            && !e.merge.as_ref().is_some_and(|m| m.proposal_from.is_some())
-            && let Some(name) = e.path.as_deref().and_then(|p| p.file_name())
+        if t.diff.is_none()
+            && t.symbol.is_none()
+            && t.merge != Some(true)
+            && let Some(name) = t.path.and_then(|p| p.file_name())
         {
             groups
                 .entry(name.to_string_lossy().into_owned())
@@ -2036,7 +2108,7 @@ pub(crate) fn disambiguated_tab_labels(editors: &[Editor]) -> Vec<String> {
         // review).
         let max_depth = idxs
             .iter()
-            .filter_map(|&i| editors[i].path.as_deref())
+            .filter_map(|&i| title(i).path)
             .filter_map(|p| p.parent())
             .map(|p| p.components().count())
             .max()
@@ -2045,15 +2117,7 @@ pub(crate) fn disambiguated_tab_labels(editors: &[Editor]) -> Vec<String> {
         for depth in 1..=max_depth {
             let sufs: Vec<String> = idxs
                 .iter()
-                .map(|&i| {
-                    dir_suffix(
-                        editors[i]
-                            .path
-                            .as_deref()
-                            .unwrap_or(std::path::Path::new("")),
-                        depth,
-                    )
-                })
+                .map(|&i| dir_suffix(title(i).path.unwrap_or(std::path::Path::new("")), depth))
                 .collect();
             let mut seen = std::collections::HashSet::new();
             let all_unique = sufs.iter().all(|s| seen.insert(s.clone()));
@@ -2092,65 +2156,148 @@ pub(super) fn gone_from_disk(path: &Path) -> bool {
 }
 
 pub(super) fn tab_label(e: &Editor) -> String {
-    if let Some(diff) = e.diff.as_ref() {
-        let l = diff
-            .left_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| diff.left_path.to_string_lossy().into_owned());
-        // Synthetic single-sided diffs (deletion view, raw `git diff`
-        // text view) leave `right_path` empty / `/dev/null` so the tab
-        // label collapses to just the left label instead of trailing a
-        // misleading "↔ null".
-        let r_is_real = diff.right_path != std::path::Path::new("/dev/null")
-            && !diff.right_path.as_os_str().is_empty();
-        if r_is_real {
-            let r = diff
-                .right_path
+    TabTitle::of(e).label()
+}
+
+/// What a tab's title is made of (#2062): [`TabTitle::label`] and the
+/// disambiguation in [`disambiguated_tab_labels`] read nothing else, so two
+/// lists of tabs whose titles are made of the same things show the same
+/// titles. Borrowed from the tab, so looking costs nothing; a caller that
+/// keeps titles it built keeps a [`TabTitleInputs`] beside them and builds
+/// again only when the two differ.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabTitle<'a> {
+    pub path: Option<&'a Path>,
+    pub untitled: Option<usize>,
+    /// The two sides of a diff tab.
+    pub diff: Option<(&'a Path, &'a Path)>,
+    /// A merge editor: `Some(true)` for a proposal's scratch copy.
+    pub merge: Option<bool>,
+    /// A symbol tab's symbol (#369).
+    pub symbol: Option<&'a str>,
+    pub write_protected: bool,
+    pub deleted: bool,
+    pub dirty: bool,
+}
+
+impl<'a> TabTitle<'a> {
+    pub fn of(e: &'a Editor) -> Self {
+        Self {
+            path: e.path.as_deref(),
+            untitled: e.untitled,
+            diff: e
+                .diff
+                .as_ref()
+                .map(|d| (d.left_path.as_path(), d.right_path.as_path())),
+            merge: e.merge.as_ref().map(|m| m.proposal_from.is_some()),
+            symbol: e.symbol_view.as_ref().map(|v| v.name.as_str()),
+            write_protected: e.write_protected,
+            deleted: e.deleted_on_disk(),
+            dirty: e.dirty,
+        }
+    }
+
+    /// The tab's own title, before any parent folder tells it apart from a
+    /// tab of a same-named file.
+    pub fn label(&self) -> String {
+        if let Some((left, right)) = self.diff {
+            let l = left
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| diff.right_path.to_string_lossy().into_owned());
-            return format!("{l} \u{2194} {r}");
+                .unwrap_or_else(|| left.to_string_lossy().into_owned());
+            // Synthetic single-sided diffs (deletion view, raw `git diff`
+            // text view) leave `right_path` empty / `/dev/null` so the tab
+            // label collapses to just the left label instead of trailing a
+            // misleading "↔ null".
+            let r_is_real =
+                right != std::path::Path::new("/dev/null") && !right.as_os_str().is_empty();
+            if r_is_real {
+                let r = right
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| right.to_string_lossy().into_owned());
+                return format!("{l} \u{2194} {r}");
+            }
+            return l;
         }
-        return l;
+        let name = match self.path {
+            Some(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| String::from("untitled")),
+            None => match self.untitled {
+                Some(n) => format!("Untitled-{n}"),
+                None => String::from("untitled"),
+            },
+        };
+        // The merge editor is text underneath (dirty dot still applies), but
+        // the tab says which flavour of the file it is showing.
+        let name = match (self.merge, self.symbol) {
+            (Some(true), _) => format!("{name} (proposal merge)"),
+            (Some(false), _) => format!("{name} (merge)"),
+            // A symbol tab (#369) leads with its symbol; the file says where.
+            (None, Some(symbol)) => format!("{symbol} \u{b7} {name}"),
+            (None, None) => name,
+        };
+        // The lock VS Code shows on a file the user can't write (#1379).
+        let name = if self.write_protected {
+            format!("{name} \u{f023}")
+        } else {
+            name
+        };
+        // VS Code's mark on a tab whose file is gone from disk (#900).
+        let name = if self.deleted {
+            format!("{name} (deleted)")
+        } else {
+            name
+        };
+        if self.dirty {
+            format!("\u{25cf} {name}")
+        } else {
+            name
+        }
     }
-    let name = match &e.path {
-        Some(p) => p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| String::from("untitled")),
-        None => match e.untitled {
-            Some(n) => format!("Untitled-{n}"),
-            None => String::from("untitled"),
-        },
-    };
-    // The merge editor is text underneath (dirty dot still applies), but
-    // the tab says which flavour of the file it is showing.
-    let name = if e.merge.as_ref().is_some_and(|m| m.proposal_from.is_some()) {
-        format!("{name} (proposal merge)")
-    } else if e.merge.is_some() {
-        format!("{name} (merge)")
-    } else if let Some(view) = e.symbol_view.as_ref() {
-        // A symbol tab (#369) leads with its symbol; the file says where.
-        format!("{} \u{b7} {name}", view.name)
-    } else {
-        name
-    };
-    // The lock VS Code shows on a file the user can't write (#1379).
-    let name = if e.write_protected {
-        format!("{name} \u{f023}")
-    } else {
-        name
-    };
-    // VS Code's mark on a tab whose file is gone from disk (#900).
-    let name = if e.deleted_on_disk() {
-        format!("{name} (deleted)")
-    } else {
-        name
-    };
-    if e.dirty {
-        format!("\u{25cf} {name}")
-    } else {
-        name
+}
+
+/// The owned copy of a tab's [`TabTitle`], kept beside titles built from it
+/// and compared with the live tab, field by field, to tell whether they are
+/// still current.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabTitleInputs {
+    path: Option<PathBuf>,
+    untitled: Option<usize>,
+    diff: Option<(PathBuf, PathBuf)>,
+    merge: Option<bool>,
+    symbol: Option<String>,
+    write_protected: bool,
+    deleted: bool,
+    dirty: bool,
+}
+
+impl From<TabTitle<'_>> for TabTitleInputs {
+    fn from(t: TabTitle<'_>) -> Self {
+        Self {
+            path: t.path.map(Path::to_path_buf),
+            untitled: t.untitled,
+            diff: t.diff.map(|(l, r)| (l.to_path_buf(), r.to_path_buf())),
+            merge: t.merge,
+            symbol: t.symbol.map(str::to_string),
+            write_protected: t.write_protected,
+            deleted: t.deleted,
+            dirty: t.dirty,
+        }
+    }
+}
+
+impl PartialEq<TabTitle<'_>> for TabTitleInputs {
+    fn eq(&self, t: &TabTitle<'_>) -> bool {
+        self.path.as_deref() == t.path
+            && self.untitled == t.untitled
+            && self.diff.as_ref().map(|(l, r)| (l.as_path(), r.as_path())) == t.diff
+            && self.merge == t.merge
+            && self.symbol.as_deref() == t.symbol
+            && self.write_protected == t.write_protected
+            && self.deleted == t.deleted
+            && self.dirty == t.dirty
     }
 }

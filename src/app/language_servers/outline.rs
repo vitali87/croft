@@ -10,6 +10,25 @@ impl App {
     /// loaded-empty outline for files no language server tracks, and advance
     /// follow-cursor. Returns whether the highlight moved (for redraw).
     pub fn sync_outline(&mut self) -> bool {
+        // The usual pass: no scrubber, the same file at the edit seq the
+        // outline was last synced for. Compared in place, so a pass with
+        // nothing new copies nothing (#2062); the parse and the caret
+        // follow below run as on every other pass.
+        if self.scrub.scrubber.is_none()
+            && self.scrub.outline_key.is_none()
+            && let Some(path) = self.editor.path.as_ref()
+        {
+            let seq = self.lsp.last_seen.get(path).copied();
+            if self
+                .outline_synced
+                .as_ref()
+                .is_some_and(|(synced, synced_seq)| synced == path && *synced_seq == seq)
+            {
+                let landed = self.drain_outline_parse();
+                self.start_outline_parse();
+                return self.outline.follow_caret(self.editor.cursor_row as u32) | landed;
+            }
+        }
         let Some(path) = self.editor.path.clone() else {
             // Back on the welcome screen: drop any stale outline.
             if self.outline.path.is_some() {
@@ -21,7 +40,7 @@ impl App {
         // A tab switch while scrubbing is noticed by render, which runs
         // after this: rebuild here first, or the new file's key would be
         // paired with the previous file's historical text.
-        if self.scrubber.is_some() && self.scrub_for.as_ref() != Some(&path) {
+        if self.scrub.scrubber.is_some() && self.scrub.view_for.as_ref() != Some(&path) {
             self.rebuild_scrub_view();
         }
         // Scrubbing (#371): the outline is the file as it was at the commit
@@ -31,42 +50,44 @@ impl App {
         // view, and until that lands the previous outline stays. Leaving
         // drops the key, so the live outline is recomputed.
         let commit = self
+            .scrub
             .scrubber
             .as_ref()
             .and_then(|s| s.commit())
             .map(|c| c.hash.clone());
-        if let (Some(row), Some(commit)) = (self.scrub_view.as_ref().map(|v| v.cursor_row), commit)
+        if let (Some(row), Some(commit)) = (self.scrub.view.as_ref().map(|v| v.cursor_row), commit)
         {
             let key = (path.clone(), commit.clone());
-            if self.outline_scrub_key.as_ref() != Some(&key) {
+            if self.scrub.outline_key.as_ref() != Some(&key) {
                 let rel = path
                     .strip_prefix(self.workspace_root())
                     .map(|p| p.to_string_lossy().into_owned());
                 let symbols = rel.ok().and_then(|rel| {
-                    self.scrub_outlines
+                    self.scrub
+                        .outlines
                         .get(&crate::scrubber::ViewKey { hash: commit, rel })
                         .cloned()
                 });
                 if let Some(symbols) = symbols {
                     self.outline.set_syntax_symbols(path, symbols, false);
-                    self.outline_scrub_key = Some(key);
+                    self.scrub.outline_key = Some(key);
                     self.outline_synced = None;
                 } else if self.outline.path.as_ref() != Some(&path) {
                     // Another file's outline must never stand in for this
                     // one's: empty until its own lands.
                     self.outline.set_syntax_symbols(path, Vec::new(), false);
-                    self.outline_scrub_key = None;
+                    self.scrub.outline_key = None;
                     self.outline_synced = None;
                 }
             }
             return self.outline.follow_caret(row as u32);
         }
-        if self.outline_scrub_key.take().is_some() {
+        if self.scrub.outline_key.take().is_some() {
             self.outline_synced = None;
         }
         // `lsp_last_seen` carries the edit seq the manager last saw for an open
         // doc; absent means no language server tracks this file.
-        let seq = self.lsp_last_seen.get(&path).copied();
+        let seq = self.lsp.last_seen.get(&path).copied();
         let key = (path.clone(), seq);
         if self.outline_synced.as_ref() != Some(&key) {
             self.outline_synced = Some(key);
@@ -89,7 +110,7 @@ impl App {
                 // parse's key unchanged and left it on "Loading" (#2586).
                 self.outline_parsed_for = None;
             }
-            if lsp_pending && let (Some(lsp), Some(seq)) = (self.lsp.as_ref(), seq) {
+            if lsp_pending && let (Some(lsp), Some(seq)) = (self.lsp.manager.as_ref(), seq) {
                 lsp.request_document_symbols(path, seq);
             }
         }
@@ -232,7 +253,7 @@ impl App {
     /// that knows which request is outstanding.
     pub fn drain_lsp_document_symbols(&mut self) -> bool {
         let mut replies = Vec::new();
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             while let Some(r) = lsp.drain_document_symbols() {
                 replies.push((r.path, r.seq, r.symbols));
             }
@@ -275,15 +296,10 @@ impl App {
         };
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        self.outline.theme = self.theme;
-        self.outline.focus_gradient = self.theme.gradient();
-        self.outline.hover_pointer = self.pointer_cell;
-        // The bar never takes focus, so its Outline draws unfocused. The flag
-        // is the Explorer's OUTLINE section's too, drawn after this, so it
-        // goes back to what focus says (#2068).
-        let explorer_focused = std::mem::replace(&mut self.outline.focused, false);
-        self.with_secondary_outline(|outline| frame.render_widget(outline, inner));
-        self.outline.focused = explorer_focused;
+        // The bar never takes focus, so its Outline draws unfocused, while the
+        // Explorer's OUTLINE section draws with the Explorer's focus (#2068).
+        let cx = self.view_cx(false);
+        self.with_secondary_outline(|outline| outline.draw(&cx, inner, frame.buffer_mut()));
     }
 
     /// Run `f` on the Outline as the secondary side bar shows it: that bar's
@@ -315,7 +331,9 @@ impl App {
                 (false, o.row_at(y).and_then(|idx| o.jump_target(idx)))
             }
         });
-        self.secondary_outline_scrollbar_drag = on_bar;
+        if on_bar {
+            self.gesture = Some(Gesture::Scrollbar(Bar::SecondaryOutline));
+        }
         if let Some((path, line, col)) = target
             && !self.jump_in_scrub_view(line)
         {

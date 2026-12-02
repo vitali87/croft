@@ -1921,7 +1921,6 @@ fn the_steps_before_the_first_frame_are_exactly_the_known_ones_in_order() {
         "settings watcher set up",
         "snippets loaded",
         "refused remote hosts read",
-        "extension consents read",
         "language server manager built",
         "command history read",
         "triggers loaded",

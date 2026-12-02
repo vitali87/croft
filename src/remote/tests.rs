@@ -172,7 +172,7 @@ fn a_read_still_keeps_ssh_off_the_terminal() {
     let mut cmd = ssh_socket_read(&bin.path().join("ctl"), "box", "cat && echo done >&2");
     assert!(cmd.get_args().any(|a| a == "-n"));
     // Started as croft starts its reads, waiting out "Text file busy" (#2560).
-    let out = crate::review_ops::spawn_retrying_busy(&mut cmd)
+    let out = crate::proc::spawn_retrying_busy(&mut cmd)
         .and_then(std::process::Child::wait_with_output)
         .unwrap();
     assert!(out.stdout.is_empty());
@@ -1061,7 +1061,7 @@ fn cross_tool_lookup_finds_home_cargo_bin_outside_inherited_path() {
         cross_tool_search_dirs_from(Some(launchd_path.as_os_str()), Some(tmp.path().as_os_str()));
 
     assert_eq!(
-        find_executable_in_dirs("cargo-zigbuild", &dirs),
+        crate::proc::find::first_in("cargo-zigbuild", &dirs),
         Some(tool),
         "the remote fast path must work when Croft.app starts with launchd's stripped PATH"
     );
@@ -1397,6 +1397,53 @@ fn parse_relay_request_clipboard_requires_id_only() {
         Some(super::RelayRequest::Clipboard { id }) => assert_eq!(id, "clip-7"),
         _ => panic!("expected Clipboard variant"),
     }
+}
+
+/// A remote croft's copy is brought home: its payload lands on this
+/// machine's clipboard and its file is removed from the remote inbox.
+#[cfg(unix)]
+#[test]
+fn a_relay_copy_lands_on_this_clipboard_and_leaves_no_file() {
+    let bin = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fake_ssh(bin.path(), home.path());
+    let inbox = home.path().join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    let file = inbox.join("copy-1-1.txt");
+    std::fs::write(&file, "copied text").unwrap();
+    super::handle_copy_request(
+        "box",
+        &bin.path().join("ctl"),
+        inbox.to_str().unwrap(),
+        "copy-1-1",
+    );
+    assert_eq!(
+        crate::clipboard::read_string().as_deref(),
+        Some("copied text")
+    );
+    assert!(!file.exists(), "the payload's file is removed");
+}
+
+/// A payload past the cap is dropped whole, never pasted half-formed, and
+/// its file is still removed.
+#[cfg(unix)]
+#[test]
+fn a_relay_copy_past_the_cap_is_dropped() {
+    let bin = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fake_ssh(bin.path(), home.path());
+    let inbox = home.path().join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    let file = inbox.join("copy-1-2.txt");
+    std::fs::write(&file, "x".repeat(super::MAX_COPY_PAYLOAD_BYTES + 1)).unwrap();
+    super::handle_copy_request(
+        "box",
+        &bin.path().join("ctl"),
+        inbox.to_str().unwrap(),
+        "copy-1-2",
+    );
+    assert_eq!(crate::clipboard::read_string(), None);
+    assert!(!file.exists(), "the payload's file is removed");
 }
 
 #[test]
@@ -2654,5 +2701,181 @@ fn remote_launch_carries_whether_underline_colours_are_read() {
     assert!(
         launch.contains("export CROFT_SESSION_PERSISTENT=1 CROFT_UNDERLINE_COLORS=0; exec dtach"),
         "{launch}"
+    );
+}
+
+/// #2795: a `tar` that prints more warnings than a pipe holds before its
+/// archive no longer hangs the pull, and with it every relay request after.
+#[cfg(unix)]
+#[test]
+fn a_pull_finishes_when_tar_prints_more_than_a_pipe_holds() {
+    // Not under a hidden folder, which a pull refuses before tar runs.
+    let dir = tempfile::Builder::new()
+        .prefix("croft-pull")
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("notes.txt");
+    std::fs::write(&src, "hello").unwrap();
+    let bin = tempfile::Builder::new()
+        .prefix("croft-bin")
+        .tempdir()
+        .unwrap();
+    let bin_path = bin.path().to_path_buf();
+    let log = bin.path().join("ssh-args");
+    let src = src.display().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let log_for_ssh = log.clone();
+    std::thread::spawn(move || {
+        crate::proc::stand_in_script(
+            &bin_path,
+            "tar",
+            "head -c 1048576 /dev/zero >&2\necho archive\n",
+        );
+        crate::proc::stand_in_script(
+            &bin_path,
+            "ssh",
+            &format!(
+                "echo \"$*\" >> '{}'\ncat >/dev/null\n",
+                log_for_ssh.display()
+            ),
+        );
+        super::handle_pull_request(
+            "host",
+            std::path::Path::new("/nonexistent/ctl"),
+            "/tmp/inbox",
+            "req1",
+            &src,
+        );
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok(),
+        "the pull hung on tar's warnings"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(calls.contains("tar -x"), "the archive was sent: {calls}");
+}
+
+/// #2792: an install inside croft places the prebuilt binary without
+/// touching the terminal, which belongs to croft's screen or the remote
+/// session: the remote steps and the copy get an empty stdin and their
+/// output goes into the install log.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_install_inside_croft_places_the_prebuilt_off_the_terminal() {
+    let bin = tempfile::tempdir().unwrap();
+    let ssh_runs = crate::proc::record_runs(bin.path(), "ssh");
+    let rsync_runs = crate::proc::record_runs(bin.path(), "rsync");
+    let binary = bin.path().join("croft");
+    std::fs::write(&binary, "binary").unwrap();
+    let ssh = SshControl {
+        host: String::from("box"),
+        socket_dir: bin.path().to_path_buf(),
+        socket_path: bin.path().join("ctl"),
+    };
+    let lane = crate::remote_bulk::BulkLane::new(crate::remote_bulk::LaneMode::SharedMux, 0);
+    // Each stand-in also says it ran: that line must reach the install log,
+    // not croft's terminal.
+    for name in ["ssh", "rsync"] {
+        let recorder = std::fs::read_to_string(bin.path().join(name)).unwrap();
+        let body: String = recorder.lines().skip(2).map(|l| format!("{l}\n")).collect();
+        crate::proc::stand_in_script(bin.path(), name, &format!("{body}echo {name} step ran\n"));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    place_prebuilt(
+        &ssh,
+        &binary,
+        "stamp",
+        &mut |b| ship_prebuilt_logged(&lane, &ssh, b, &tx),
+        &mut |step| run_command_streaming(step, &tx),
+    )
+    .unwrap();
+    let ssh_lines = ssh_runs.lines();
+    let rsync_lines = rsync_runs.lines();
+    assert_eq!(ssh_lines.len(), 2, "mkdir and activate: {ssh_lines:?}");
+    assert_eq!(rsync_lines.len(), 1, "one copy: {rsync_lines:?}");
+    for run in ssh_lines.iter().chain(&rsync_lines) {
+        assert!(
+            run.ends_with("| stdin /dev/null | stdout pipe | stderr pipe"),
+            "{run}"
+        );
+    }
+    drop(tx);
+    let logged: Vec<String> = rx.iter().collect();
+    assert_eq!(
+        logged,
+        ["ssh step ran", "rsync step ran", "ssh step ran"],
+        "each step's output went into the install log"
+    );
+}
+
+/// #2795: a `tar` that fails after more warnings than one command-line
+/// argument holds still has its failure reach the remote. The reason went
+/// on ssh's command line, which the system refuses past 128 KiB, so no
+/// `.err` was written and the remote waited out its 120 s instead.
+#[cfg(unix)]
+#[test]
+fn a_noisy_tar_failure_reaches_the_remote() {
+    let dir = tempfile::Builder::new()
+        .prefix("croft-pull")
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("notes.txt");
+    std::fs::write(&src, "hello").unwrap();
+    let bin = tempfile::Builder::new()
+        .prefix("croft-bin")
+        .tempdir()
+        .unwrap();
+    let bin_path = bin.path().to_path_buf();
+    let calls = bin.path().join("ssh-args");
+    let fed = bin.path().join("ssh-stdin");
+    let src = src.display().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (calls_for_ssh, fed_for_ssh) = (calls.clone(), fed.clone());
+    std::thread::spawn(move || {
+        crate::proc::stand_in_script(
+            &bin_path,
+            "tar",
+            "yes 'tar: notes.txt: Cannot open: Permission denied' | head -c 524288 >&2\n\
+             echo 'tar: Exiting with failure status due to previous errors' >&2\n\
+             exit 2\n",
+        );
+        crate::proc::stand_in_script(
+            &bin_path,
+            "ssh",
+            &format!(
+                "echo \"$*\" >> '{}'\ncat >> '{}'\n",
+                calls_for_ssh.display(),
+                fed_for_ssh.display()
+            ),
+        );
+        super::handle_pull_request(
+            "host",
+            std::path::Path::new("/nonexistent/ctl"),
+            "/tmp/inbox",
+            "req1",
+            &src,
+        );
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok(),
+        "the pull hung on tar's warnings"
+    );
+    let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        calls.contains("/tmp/inbox/req1/.err"),
+        "the failure was written back: {}",
+        calls
+            .lines()
+            .map(|l| &l[..l.len().min(200)])
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let fed = std::fs::read_to_string(&fed).unwrap_or_default();
+    assert!(
+        fed.contains("tar: Exiting with failure status due to previous errors"),
+        "the failure says why: {} bytes fed",
+        fed.len()
     );
 }

@@ -2157,7 +2157,7 @@ fn a_surfaces_gutter_numbers_in_the_themes_inks() {
     let mut e = ten_lines();
     e.cursor_row = 4;
     let (_, styles) = gutter_column(&mut e, 10);
-    let t = crate::widgets::surface::tones(e.theme).expect("Loch is the default");
+    let t = crate::theme::tones(e.theme).expect("Loch is the default");
     assert_eq!(styles[3].fg, Some(t.faint()));
     assert_eq!(styles[4].fg, Some(t.text()));
     let mut e = ten_lines();
@@ -2577,6 +2577,7 @@ fn the_svg_header_shows_the_drawings_size_not_the_rasters() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     render_image_placeholder(
         img,
+        false,
         Some(&p),
         area,
         &mut buf,
@@ -3487,6 +3488,14 @@ fn extensionless_pdf_and_plain_zip_never_dead_end() {
         e.image.as_ref().is_some_and(|i| i.pdf.is_some()) || e.hex.is_some(),
         "a sniffed PDF opens in the reader or falls to hex, never errors"
     );
+    // Its first page renders on a job (#2827): one that will not render
+    // lands in hex then, saying why.
+    settle_pdf_jobs(&mut e);
+    assert!(
+        e.pdf_page_shown() || e.hex.is_some(),
+        "a sniffed PDF that would not render falls to hex; status: {}",
+        e.status
+    );
 
     // A zip that is NOT a workbook: the xlsx attempt fails, the hex
     // fallback catches it.
@@ -3506,6 +3515,68 @@ fn extensionless_pdf_and_plain_zip_never_dead_end() {
         "a non-workbook zip lands in the archive browser (#179)"
     );
     assert!(e.sheet.is_none() && e.hex.is_none());
+}
+
+/// A file sniffed as a PDF whose first page will not render goes to the hex
+/// viewer saying why (#2827): the render is on a job now, and its failure
+/// lands where the open's used to.
+#[test]
+fn a_sniffed_pdf_that_will_not_render_lands_in_hex_saying_why() {
+    if crate::pdf::detect_backend().is_none() {
+        eprintln!("skipping: no PDF rasteriser installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf = tmp.path().join("notes");
+    std::fs::write(&pdf, b"%PDF-1.4\nnot really a pdf\n\x00\x01").unwrap();
+    let mut e = Editor::new();
+    e.open(&pdf).unwrap();
+    settle_pdf_jobs(&mut e);
+    assert!(e.hex.is_some(), "status: {}", e.status);
+    assert!(
+        e.hex_routed_because()
+            .is_some_and(|why| why.contains("PDF viewer could not render")),
+        "{:?}",
+        e.hex_routed_because()
+    );
+}
+
+/// A render that ran to its end but left nothing readable is a failed
+/// render, as the open that waited for it said, not a page that shows
+/// nothing for good (#2829 review).
+#[test]
+fn a_render_that_left_nothing_readable_is_a_failed_render() {
+    assert!(super::viewers::readable_page(Vec::new()).is_err());
+    assert!(super::viewers::readable_page(b"not a picture".to_vec()).is_err());
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(super::viewers::readable_page(png.clone()), Ok(png));
+}
+
+/// A `.pdf` whose first page will not render keeps its tab, which says the
+/// page is not rendered, and asking for a page asks again (#2827).
+#[test]
+fn a_pdf_whose_first_page_will_not_render_keeps_its_tab_and_asks_again() {
+    if crate::pdf::detect_backend().is_none() {
+        eprintln!("skipping: no PDF rasteriser installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf = tmp.path().join("half-written.pdf");
+    std::fs::write(&pdf, b"%PDF-1.4\nnot really a pdf\n").unwrap();
+    let mut e = Editor::new();
+    e.open(&pdf).unwrap();
+    settle_pdf_jobs(&mut e);
+    assert!(e.image.as_ref().is_some_and(|i| i.pdf.is_some()));
+    assert!(!e.pdf_page_shown());
+    assert!(e.status.contains("failed"), "{}", e.status);
+    e.set_pdf_page(1);
+    assert!(
+        e.pdf_jobs.rendering(),
+        "page 1 is asked for again, though it is the current page"
+    );
 }
 
 fn gzip_to(path: &Path, data: &[u8]) {
@@ -6255,183 +6326,6 @@ fn collapse_carets_drops_secondary_cursors() {
     assert!(e.carets.is_empty());
 }
 
-#[test]
-fn apply_span_edits_applies_bottom_to_top() {
-    let mut lines = vec!["foo bar foo".to_string()];
-    let edits = vec![
-        TextSpanEdit {
-            start: (0, 0),
-            end: (0, 3),
-            new_text: "baz".to_string(),
-            utf16: false,
-        },
-        TextSpanEdit {
-            start: (0, 8),
-            end: (0, 11),
-            new_text: "baz".to_string(),
-            utf16: false,
-        },
-    ];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 2);
-    assert_eq!(lines, vec!["baz bar baz".to_string()]);
-}
-
-/// An insert of `text` at `(row, col)`, in UTF-16 columns as a
-/// language server sends it.
-fn lsp_insert(row: usize, col: usize, text: &str) -> TextSpanEdit {
-    TextSpanEdit {
-        start: (row, col),
-        end: (row, col),
-        new_text: text.to_string(),
-        utf16: true,
-    }
-}
-
-/// vtsls 0.3.0's Format Document reply for
-/// `export function f(a: number) {if(a>1){return  0;}`, captured with a
-/// minimal LSP client (#1633). The first two edits share a position.
-fn vtsls_format_reply() -> Vec<TextSpanEdit> {
-    let mut edits = vec![
-        lsp_insert(0, 30, "\n"),
-        lsp_insert(0, 30, "  "),
-        lsp_insert(0, 32, " "),
-        lsp_insert(0, 34, " "),
-        lsp_insert(0, 35, " "),
-        lsp_insert(0, 37, " "),
-        lsp_insert(0, 38, " "),
-    ];
-    edits.push(TextSpanEdit {
-        start: (0, 44),
-        end: (0, 46),
-        new_text: " ".to_string(),
-        utf16: true,
-    });
-    edits.push(lsp_insert(0, 48, " "));
-    edits
-}
-
-/// #1633: edits that start at one position land in the order the server
-/// sent them, as the LSP spec says.
-#[test]
-fn inserts_at_one_position_land_in_the_order_sent() {
-    let mut lines = vec!["ab".to_string()];
-    let edits = vec![lsp_insert(0, 1, "\n"), lsp_insert(0, 1, "  ")];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 2);
-    assert_eq!(lines, vec!["a".to_string(), "  b".to_string()]);
-    // An insert sent before a replacement of the text after it.
-    let mut lines = vec!["foobar".to_string()];
-    let edits = vec![
-        lsp_insert(0, 0, "X"),
-        TextSpanEdit {
-            start: (0, 0),
-            end: (0, 3),
-            new_text: String::new(),
-            utf16: true,
-        },
-    ];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 2);
-    assert_eq!(lines, vec!["Xbar".to_string()]);
-}
-
-/// #1633: the issue's TypeScript sample formats to an indented line with
-/// no trailing spaces.
-#[test]
-fn a_vtsls_format_reply_indents_the_line_it_breaks() {
-    let mut lines: Vec<String> = [
-        "export function f(a: number) {if(a>1){return  0;}",
-        "  return a;",
-        "}",
-    ]
-    .map(String::from)
-    .to_vec();
-    assert_eq!(
-        apply_span_edits_to_lines(&mut lines, &vtsls_format_reply()),
-        9
-    );
-    assert_eq!(
-        lines,
-        [
-            "export function f(a: number) {",
-            "  if (a > 1) { return 0; }",
-            "  return a;",
-            "}"
-        ]
-        .map(String::from)
-        .to_vec()
-    );
-}
-
-/// #1633 negative: edits at different positions, and a replacement sent
-/// before an insert at its start, keep their meaning.
-#[test]
-fn edits_at_different_positions_keep_their_places() {
-    let mut lines = vec!["a b c".to_string()];
-    let edits = vec![
-        lsp_insert(0, 4, "Z"),
-        lsp_insert(0, 0, "X"),
-        lsp_insert(0, 2, "Y"),
-    ];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 3);
-    assert_eq!(lines, vec!["Xa Yb Zc".to_string()]);
-    let mut lines = vec!["foobar".to_string()];
-    let edits = vec![
-        TextSpanEdit {
-            start: (0, 0),
-            end: (0, 3),
-            new_text: String::new(),
-            utf16: true,
-        },
-        lsp_insert(0, 0, "X"),
-    ];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 2);
-    assert_eq!(lines, vec!["Xbar".to_string()]);
-}
-
-#[test]
-fn apply_span_edits_splits_multiline_new_text_into_separate_lines() {
-    // Ruff's "Organize Imports" returns ONE edit whose new_text spans several
-    // lines. The result must become several Vec entries, not one line with
-    // embedded '\n' (the bug that mashed the imports onto a single line).
-    let mut lines = vec![
-        "import typing".to_string(),
-        "import pandas".to_string(),
-        "import logging".to_string(),
-        "import re".to_string(),
-    ];
-    let edits = vec![TextSpanEdit {
-        start: (0, 0),
-        end: (3, 9),
-        new_text: "import logging\nimport re\nimport typing\n\nimport pandas".to_string(),
-        utf16: false,
-    }];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 1);
-    assert_eq!(
-        lines,
-        vec![
-            "import logging".to_string(),
-            "import re".to_string(),
-            "import typing".to_string(),
-            String::new(),
-            "import pandas".to_string(),
-        ]
-    );
-}
-
-#[test]
-fn apply_span_edits_single_line_range_with_multiline_new_text() {
-    // A same-line range whose new_text introduces a newline must split the
-    // line in two, keeping the untouched prefix and suffix.
-    let mut lines = vec!["abXYef".to_string()];
-    let edits = vec![TextSpanEdit {
-        start: (0, 2),
-        end: (0, 4),
-        new_text: "C\nD".to_string(),
-        utf16: false,
-    }];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 1);
-    assert_eq!(lines, vec!["abC".to_string(), "Def".to_string()]);
-}
-
 /// An insert of `text` at the end of row 0, as a remote span.
 fn append_span(e: &Editor, text: &str) -> TextSpanEdit {
     let col = e.lines[0].chars().count();
@@ -8705,18 +8599,6 @@ fn kill_to_bol_at_col_zero_is_noop() {
     assert_eq!(e.lines, vec!["hello", "next"]);
 }
 
-/// #1577: the columns of each row a find in a range highlights.
-#[test]
-fn find_window_covers_the_range_rows_only() {
-    let range = Some(((2, 4), (4, 3)));
-    assert_eq!(find_window(None, 9), None, "no range: the whole line");
-    assert_eq!(find_window(range, 1), Some((0, 0)), "above");
-    assert_eq!(find_window(range, 2), Some((4, usize::MAX)));
-    assert_eq!(find_window(range, 3), Some((0, usize::MAX)));
-    assert_eq!(find_window(range, 4), Some((0, 3)));
-    assert_eq!(find_window(range, 5), Some((0, 0)), "below");
-}
-
 #[test]
 fn open_line_below_inserts_empty_line_after_current() {
     let mut e = editor_with("alpha\nbeta");
@@ -10238,22 +10120,6 @@ fn an_edit_made_while_a_save_was_elsewhere_stays_dirty() {
 }
 
 #[test]
-fn a_language_servers_utf16_columns_land_after_an_emoji() {
-    let mut lines = vec![String::from("let s = \"😀\"; x + 1")];
-    let n = apply_span_edits_to_lines(
-        &mut lines,
-        &[TextSpanEdit {
-            start: (0, 14),
-            end: (0, 15),
-            new_text: String::from("renamed"),
-            utf16: true,
-        }],
-    );
-    assert_eq!(n, 1);
-    assert_eq!(lines[0], "let s = \"😀\"; renamed + 1");
-}
-
-#[test]
 fn save_round_trips_content() {
     let tmp = NamedTempFile::new().unwrap();
     let mut e = Editor::new();
@@ -11325,6 +11191,7 @@ fn open_pdf_tab_keeps_last_good_page_through_a_mid_write_sweep() {
     std::fs::write(&path, one_page_pdf).unwrap();
     let mut tabs = EditorTabs::new();
     tabs.open_pinned(&path).unwrap();
+    settle_pdf_jobs(&mut tabs);
     let good_bytes = {
         let tab = tabs.iter_tabs().next().unwrap();
         tab.image
@@ -11345,6 +11212,19 @@ fn open_pdf_tab_keeps_last_good_page_through_a_mid_write_sweep() {
         report.conflicts.is_empty(),
         "a clean tab is never a conflict"
     );
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(
+        tabs.take_landed_reloads().failed,
+        vec![path.clone()],
+        "the failed rebuild is said once it lands (#2827)"
+    );
+    // A sweep with nothing new on disk tries again, quietly.
+    tabs.reload_externally_changed_tabs(&|_| false);
+    settle_pdf_jobs(&mut tabs);
+    assert!(
+        tabs.take_landed_reloads().is_empty(),
+        "the same failed version is said only once"
+    );
     let tab = tabs.iter_tabs().next().unwrap();
     assert_eq!(
         tab.image
@@ -11357,10 +11237,73 @@ fn open_pdf_tab_keeps_last_good_page_through_a_mid_write_sweep() {
     // The write completes; the next sweep picks it up.
     std::fs::write(&path, one_page_pdf).unwrap();
     bump_mtime(&path, 4);
-    let report = tabs.reload_externally_changed_tabs(&|_| false);
-    assert_eq!(report.reloaded, vec![path.clone()]);
+    tabs.reload_externally_changed_tabs(&|_| false);
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
     let tab = tabs.iter_tabs().next().unwrap();
     assert!(tab.image.is_some(), "completed write renders again");
+}
+
+/// Let a PDF tab's work that runs off the UI thread land (#2824).
+fn settle_pdf_jobs(ed: &mut Editor) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while ed.pdf_jobs.busy() {
+        ed.poll_pdf_jobs();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the PDF work must land; status: {}",
+            ed.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A page that lands after its tab moved on to another file is dropped
+/// (#2824): it must never replace the picture now on screen.
+#[test]
+fn a_pdf_page_landing_after_the_tab_moved_on_is_dropped() {
+    if crate::pdf::detect_backend().is_none() {
+        eprintln!("skipping: no PDF rasteriser installed");
+        return;
+    }
+    let two_page_pdf = concat!(
+        "%PDF-1.4\n",
+        "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n",
+        "2 0 obj<</Type/Pages/Kids[3 0 R 5 0 R]/Count 2>>endobj\n",
+        "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R>>endobj\n",
+        "4 0 obj<</Length 27>>stream\n0 0 1 rg 10 10 100 100 re f\nendstream endobj\n",
+        "5 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 6 0 R>>endobj\n",
+        "6 0 obj<</Length 27>>stream\n1 0 0 rg 10 10 100 100 re f\nendstream endobj\n",
+        "trailer<</Root 1 0 R/Size 7>>\n%%EOF\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("deck.pdf");
+    std::fs::write(&pdf, two_page_pdf).unwrap();
+    let png = dir.path().join("shot.png");
+    let mut bytes = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    std::fs::write(&png, &bytes).unwrap();
+    let mut e = Editor::new();
+    e.open(&pdf).unwrap();
+    settle_pdf_jobs(&mut e);
+    e.change_pdf_page(1);
+    assert!(e.pdf_jobs.busy(), "page 2 renders on a job");
+    e.open(&png).unwrap();
+    let shown = e.image.as_ref().unwrap().bytes.clone();
+    // Whatever is still running lands now (none is, once the view is
+    // cleared).
+    settle_pdf_jobs(&mut e);
+    assert!(
+        e.image
+            .as_ref()
+            .is_some_and(|i| i.pdf.is_none() && i.bytes == shown),
+        "the picture now on screen must stay"
+    );
 }
 
 /// Reading page 2 of a deck while pdflatex rebuilds the file: the
@@ -11387,7 +11330,9 @@ fn pdf_reload_keeps_the_current_page() {
     std::fs::write(&path, two_page_pdf).unwrap();
     let mut tabs = EditorTabs::new();
     tabs.open_pinned(&path).unwrap();
-    assert!(tabs.change_pdf_page(1), "two pages, so page 2 renders");
+    settle_pdf_jobs(&mut tabs);
+    tabs.change_pdf_page(1);
+    settle_pdf_jobs(&mut tabs);
     assert_eq!(tabs.pdf_page(), Some(2));
     // pdflatex rewrites the file (same content is enough; only the
     // disk stamp needs to move).
@@ -11399,14 +11344,112 @@ fn pdf_reload_keeps_the_current_page() {
         .unwrap()
         .set_modified(newer)
         .unwrap();
+    let shown = tabs
+        .iter_tabs()
+        .next()
+        .unwrap()
+        .image
+        .as_ref()
+        .unwrap()
+        .generation;
     let report = tabs.reload_externally_changed_tabs(&|_| false);
-    assert_eq!(report.reloaded, vec![path.clone()]);
+    // The rebuild renders on a job (#2827): the sweep returns at once, with
+    // the page on screen as it was, and the reload is said when it lands.
+    assert!(
+        report.reloaded.is_empty(),
+        "the sweep must not wait for the render"
+    );
+    assert_eq!(
+        tabs.iter_tabs()
+            .next()
+            .unwrap()
+            .image
+            .as_ref()
+            .unwrap()
+            .generation,
+        shown,
+        "the page on screen stays until the rebuild lands"
+    );
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
+    assert_ne!(
+        tabs.iter_tabs()
+            .next()
+            .unwrap()
+            .image
+            .as_ref()
+            .unwrap()
+            .generation,
+        shown,
+        "the rebuild is shown once it lands"
+    );
     assert_eq!(
         tabs.pdf_page(),
         Some(2),
         "an external rebuild must not move the reader back to page 1; status: {:?}",
         tabs.iter_tabs().next().unwrap().status
     );
+}
+
+/// A PDF rebuilt again while its last rebuild still renders waits for it
+/// (#2827): one reload renders at a time, and the sweep after it lands
+/// renders the newer file, instead of a renderer per write piling up. A
+/// rebuild that fails after the file has moved on is not said: the newer
+/// one renders next.
+#[test]
+fn a_pdf_rebuilt_again_mid_reload_waits_for_the_reload_rendering() {
+    if crate::pdf::detect_backend().is_none() {
+        eprintln!("skipping: no PDF rasteriser installed");
+        return;
+    }
+    let one_page_pdf = concat!(
+        "%PDF-1.4\n",
+        "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n",
+        "2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n",
+        "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R>>endobj\n",
+        "4 0 obj<</Length 27>>stream\n0 0 1 rg 10 10 100 100 re f\nendstream endobj\n",
+        "trailer<</Root 1 0 R/Size 5>>\n%%EOF\n",
+    );
+    let rewrite = |path: &Path, secs: u64| {
+        std::fs::write(path, one_page_pdf).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(secs))
+            .unwrap();
+        Editor::disk_stamp_of(path)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deck.pdf");
+    std::fs::write(&path, one_page_pdf).unwrap();
+    let mut tabs = EditorTabs::new();
+    tabs.open_pinned(&path).unwrap();
+    settle_pdf_jobs(&mut tabs);
+    let first = rewrite(&path, 2);
+    *crate::pdf::FAIL_RASTERIZE_ONCE_FOR_TEST.lock().unwrap() = Some((path.clone(), 1));
+    tabs.reload_externally_changed_tabs(&|_| false);
+    assert!(tabs.pdf_jobs.reloading());
+    let second = rewrite(&path, 4);
+    assert_ne!(first, second);
+    tabs.reload_externally_changed_tabs(&|_| false);
+    assert_eq!(
+        tabs.disk_stamp, first,
+        "the second rebuild waits: the reload rendering is still the first"
+    );
+    settle_pdf_jobs(&mut tabs);
+    assert!(
+        tabs.take_landed_reloads().is_empty(),
+        "a rebuild that failed after the file moved on is not said"
+    );
+    tabs.reload_externally_changed_tabs(&|_| false);
+    assert!(
+        tabs.pdf_jobs.reloading(),
+        "the sweep after it lands renders the newer file"
+    );
+    assert_eq!(tabs.disk_stamp, second);
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
 }
 
 /// The transient arm of the rebuild race (#72): the reader is on page 2,
@@ -11444,7 +11487,8 @@ fn a_transient_page_render_failure_during_reload_keeps_the_readers_place() {
     std::fs::write(&path, two_page_pdf).unwrap();
     let mut tabs = EditorTabs::new();
     tabs.open_pinned(&path).unwrap();
-    assert!(tabs.change_pdf_page(1), "two pages, so page 2 renders");
+    tabs.change_pdf_page(1);
+    settle_pdf_jobs(&mut tabs);
     let good_bytes = tabs
         .iter_tabs()
         .next()
@@ -11458,10 +11502,13 @@ fn a_transient_page_render_failure_during_reload_keeps_the_readers_place() {
     bump_mtime(&path, 2);
     *crate::pdf::FAIL_RASTERIZE_ONCE_FOR_TEST.lock().unwrap() = Some((path.clone(), 2));
     let report = tabs.reload_externally_changed_tabs(&|_| false);
+    assert!(report.reloaded.is_empty());
+    settle_pdf_jobs(&mut tabs);
+    let landed = tabs.take_landed_reloads();
     assert!(
-        report.reloaded.is_empty(),
+        landed.reloaded.is_empty() && landed.failed == vec![path.clone()],
         "a reload that cannot restore the reader's page is a failed \
-             reload, not a successful one that lost their place"
+             reload, not a successful one that lost their place: {landed:?}"
     );
     assert_eq!(
         tabs.pdf_page(),
@@ -11483,8 +11530,9 @@ fn a_transient_page_render_failure_during_reload_keeps_the_readers_place() {
     // The failure was transient: the next sweep reloads and the reader
     // is still on their page.
     bump_mtime(&path, 4);
-    let report = tabs.reload_externally_changed_tabs(&|_| false);
-    assert_eq!(report.reloaded, vec![path.clone()]);
+    tabs.reload_externally_changed_tabs(&|_| false);
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
     assert_eq!(
         tabs.pdf_page(),
         Some(2),
@@ -12722,7 +12770,7 @@ fn croft_loch_tints_find_matches_amber_and_the_current_one_stronger() {
     use crate::widgets::surface;
     use ratatui::buffer::Buffer;
     let mut e = editor_with("alpha needle bravo needle zulu");
-    let t = surface::tones(e.theme).expect("the default theme is Croft Loch");
+    let t = crate::theme::tones(e.theme).expect("the default theme is Croft Loch");
     e.set_search_highlight(Some(String::from("needle")));
     e.active_search_match = Some((0, 19, 6));
     e.focused = true;
@@ -13411,7 +13459,7 @@ fn render_diff_in(
 #[test]
 fn croft_loch_diff_header_sits_on_chrome() {
     let theme = crate::theme::Theme::LOCH;
-    let t = crate::widgets::surface::tones(theme).unwrap();
+    let t = crate::theme::tones(theme).unwrap();
     let (buf, inner, (prev, next)) = render_diff_in(theme, None);
     for x in inner.x..inner.right() {
         assert_eq!(buf[(x, inner.y)].bg, t.chrome(), "({x}) header on chrome");
@@ -13447,7 +13495,7 @@ fn croft_loch_diff_header_sits_on_chrome() {
 #[test]
 fn croft_loch_diff_rows_are_soft_tints() {
     let theme = crate::theme::Theme::LOCH;
-    let t = crate::widgets::surface::tones(theme).unwrap();
+    let t = crate::theme::tones(theme).unwrap();
     let inks = diff_inks(theme);
     let tint = |c: Color, k: f32| {
         let Color::Rgb(r, g, b) = c else {
@@ -13517,7 +13565,7 @@ fn croft_loch_diff_tints_are_plain_at_a_glance() {
         other => panic!("an RGB colour, not {other:?}"),
     };
     let theme = crate::theme::Theme::LOCH;
-    let t = crate::widgets::surface::tones(theme).unwrap();
+    let t = crate::theme::tones(theme).unwrap();
     let inks = diff_inks(theme);
     for (side, row, change) in [
         ("removed", inks.removed_bg, inks.intraline_removed),
@@ -13577,7 +13625,7 @@ fn croft_loch_diff_lifts_code_that_would_not_read_on_a_tint() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     ratatui::widgets::Widget::render(&mut t.editors[idx], area, &mut buf);
     let ed = &t.editors[idx];
-    let tones = crate::widgets::surface::tones(ed.theme).unwrap();
+    let tones = crate::theme::tones(ed.theme).unwrap();
     let inner = ed.last_inner;
     let seam_x = inner.x + inner.width / 2;
     let r_text_x = seam_x + 1 + 2 + 2;
@@ -13649,7 +13697,7 @@ fn a_boxed_diff_keeps_its_bands_and_saturated_rows() {
 #[test]
 fn croft_loch_deleted_file_diff_is_calm() {
     let theme = crate::theme::Theme::LOCH;
-    let t = crate::widgets::surface::tones(theme).unwrap();
+    let t = crate::theme::tones(theme).unwrap();
     let inks = diff_inks(theme);
     let mut diff = crate::widgets::diff::DiffData::build_unified_deletion(
         std::path::PathBuf::from("gone.txt"),
@@ -13782,7 +13830,7 @@ fn editor_tabs_search_highlight_survives_close_then_open_via_preview() {
     t.open_pinned(f1.path()).unwrap();
     t.set_search_highlight(
         Some(String::from("needle")),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     // Close the first (and only non-blank) tab — leaves the blank
     // initial tab.
@@ -13820,7 +13868,7 @@ fn editor_tabs_search_highlight_survives_open_pinned_after_close() {
     t.open_pinned(f2.path()).unwrap();
     t.set_search_highlight(
         Some(String::from("needle")),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     // Close f1; both should still be highlighted, and now a fresh open
     // of a third file should inherit too.
@@ -13852,12 +13900,12 @@ fn editor_tabs_set_search_highlight_propagates_to_every_tab() {
     t.open_pinned(f2.path()).unwrap();
     t.set_search_highlight(
         Some(String::from("term")),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     for ed in &t.editors {
         assert_eq!(ed.search_highlight.as_deref(), Some("term"));
     }
-    t.set_search_highlight(None, crate::widgets::search::SearchOpts::default());
+    t.set_search_highlight(None, crate::search::SearchOpts::default());
     for ed in &t.editors {
         assert!(ed.search_highlight.is_none());
     }
@@ -14123,6 +14171,7 @@ fn non_iterm2_canvases_paint_the_theme_background_not_reset() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     render_image_placeholder(
         e.image.as_ref().unwrap(),
+        false,
         None,
         area,
         &mut buf,
@@ -14190,6 +14239,7 @@ fn the_kitty_image_canvas_keeps_the_default_bg_so_the_deep_z_preview_shows() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     render_image_placeholder(
         &image,
+        false,
         None,
         area,
         &mut buf,
@@ -14638,7 +14688,7 @@ fn hovering_the_close_cross_paints_a_pill_on_that_cell() {
     );
     // Croft Loch inks the glyph on its neutral pill in the strong grey,
     // not bold white.
-    let t = crate::widgets::surface::tones(theme).expect("Loch is the default");
+    let t = crate::theme::tones(theme).expect("Loch is the default");
     assert_eq!(buf[(cx, area.y)].fg, t.strong());
     assert!(!buf[(cx, area.y)].modifier.contains(Modifier::BOLD));
     assert_eq!(
@@ -14839,7 +14889,7 @@ fn loch_tab_pair(focused: bool) -> (EditorTabs, Buffer) {
 #[test]
 fn a_loch_tab_leads_with_its_icon_and_marks_the_focused_active_tab() {
     let (t, buf) = loch_tab_pair(true);
-    let s = crate::widgets::surface::tones(crate::theme::Theme::default()).unwrap();
+    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
     let (x0, w0) = t.tab_screen_x(0).unwrap();
     let (x1, _) = t.tab_screen_x(1).unwrap();
     assert_eq!(w0, 6 + 6, "pad, icon, gap, label, gap, close, pad");
@@ -14868,7 +14918,7 @@ fn a_loch_tab_leads_with_its_icon_and_marks_the_focused_active_tab() {
 /// group takes the underline but leaves the tab its strong ink.
 #[test]
 fn a_loch_tab_wears_the_accent_only_while_its_group_has_the_keyboard() {
-    let s = crate::widgets::surface::tones(crate::theme::Theme::default()).unwrap();
+    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
     let (t, buf) = loch_tab_pair(false);
     let label = &buf[(t.tab_screen_x(1).unwrap().0 + 3, 0)];
     assert_eq!(label.fg, s.text());
@@ -14950,7 +15000,7 @@ fn a_loch_dirty_pinned_tab_keeps_its_dot_beside_the_pin() {
 #[test]
 fn a_loch_hover_is_a_neutral_lift() {
     let theme = crate::theme::Theme::default();
-    let s = crate::widgets::surface::tones(theme).unwrap();
+    let s = crate::theme::tones(theme).unwrap();
     assert_eq!(theme.tab_hover_bg(), s.hover_on(s.chrome));
     assert_ne!(theme.tab_close_pill_bg(), theme.tab_hover_bg());
     assert_ne!(theme.tab_close_pill_bg(), theme.tab_active_bg());
@@ -14974,7 +15024,7 @@ fn a_loch_hover_is_a_neutral_lift() {
 /// its label without joining the label's hit range.
 #[test]
 fn loch_breadcrumbs_lead_to_the_last_crumb_with_icons_outside_the_hit_range() {
-    let s = crate::widgets::surface::tones(crate::theme::Theme::default()).unwrap();
+    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
     let mut tabs = EditorTabs::new();
     tabs.breadcrumbs = vec![
         Crumb {
@@ -15037,7 +15087,7 @@ fn loch_breadcrumbs_lead_to_the_last_crumb_with_icons_outside_the_hit_range() {
 #[test]
 fn a_loch_editor_always_draws_its_top_seam_and_lights_it_with_the_keyboard() {
     let theme = crate::theme::Theme::default();
-    let s = crate::widgets::surface::tones(theme).unwrap();
+    let s = crate::theme::tones(theme).unwrap();
     let area = Rect::new(0, 0, 30, 6);
     let top = |e: &mut Editor| {
         let mut buf = Buffer::empty(area);
@@ -15059,7 +15109,7 @@ fn a_loch_editor_always_draws_its_top_seam_and_lights_it_with_the_keyboard() {
 /// collapsed fold's chevron always shows, in the muted ink.
 #[test]
 fn loch_fold_chevrons_wait_for_the_caret_or_the_pointer() {
-    let s = crate::widgets::surface::tones(crate::theme::Theme::default()).unwrap();
+    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
     let mut e = editor_with("fn a() {\n    x\n}\nfn b() {\n    y\n}");
     e.cursor_row = 1;
     let area = Rect::new(0, 0, 30, 10);

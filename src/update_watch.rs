@@ -237,14 +237,11 @@ fn git_in(dir: &str, args: &[&str]) -> Option<String> {
     // (without a worktree) makes git treat `-C`'s dir as the toplevel, which
     // would satisfy the guard in `probe_drift` by construction while HEAD
     // answers from the foreign repo — guaranteed false drift.
-    let out = crate::proc::command("git")
-        .arg("-C")
-        .arg(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
+    let out = crate::git::Git::new()
+        .at(dir)
+        .outside_inherited_repo()
         .args(args)
+        .into_command()
         .output()
         .ok()?;
     if !out.status.success() {
@@ -352,7 +349,7 @@ fn prune_old_install_logs(dir: &std::path::Path, keep: &std::path::Path) {
 /// `PATH`, where spawning a bare `cargo` fails with "No such file or
 /// directory" even though a terminal launch finds it.
 fn self_install_command(manifest_dir: &str) -> std::process::Command {
-    self_install_command_with(crate::widgets::dependencies::cargo_binary(), manifest_dir)
+    self_install_command_with(crate::dependencies::cargo_binary(), manifest_dir)
 }
 
 /// Split from [`self_install_command`] so tests can inject a deterministic
@@ -611,7 +608,7 @@ mod tests {
         let cmd = self_install_command("/some/repo");
         assert_eq!(
             PathBuf::from(cmd.get_program()),
-            crate::widgets::dependencies::cargo_binary(),
+            crate::dependencies::cargo_binary(),
         );
     }
 

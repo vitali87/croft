@@ -458,7 +458,15 @@ impl Widget for &mut Editor {
                 crate::iterm2_inline::detect_inline_image_protocol(),
                 self.theme,
             );
-            render_image_placeholder(image, self.path.as_deref(), inner, buf, ibg, self.theme);
+            render_image_placeholder(
+                image,
+                self.pdf_jobs.rendering(),
+                self.path.as_deref(),
+                inner,
+                buf,
+                ibg,
+                self.theme,
+            );
             if self.cell_images {
                 let area = Rect {
                     y: inner.y + 1,
@@ -1261,7 +1269,7 @@ impl Editor {
         if first_row && self.is_foldable(line_idx) {
             let collapsed = self.folded.contains(&line_idx);
             let glyph = if collapsed {
-                let ink = crate::widgets::surface::tones(self.theme)
+                let ink = crate::theme::tones(self.theme)
                     .map_or_else(|| self.theme.ui(Color::Gray), |t| t.muted());
                 Some(("▸", ink))
             } else if !frame.surfaces || frame.gutter_hovered || self.is_caret_line(line_idx) {
@@ -2395,7 +2403,7 @@ pub(super) fn paint_search_highlight(
     text_width: u16,
     raw_line: &str,
     needle: &str,
-    opts: crate::widgets::search::SearchOpts,
+    opts: crate::search::SearchOpts,
     row: &RowCells,
     active_match_on_line: Option<(usize, usize)>,
     cells: Option<&crate::cell_map::CellMap>,
@@ -2409,7 +2417,7 @@ pub(super) fn paint_search_highlight(
     // Croft Loch tints each matched cell's own background amber and keeps
     // its syntax ink where it stays legible ([`surface::match_style`]); a
     // boxed theme stamps the solid find style over it.
-    let tones = crate::widgets::surface::tones(theme);
+    let tones = crate::theme::tones(theme);
     let restyle = |active: bool| {
         move |s: Style| match tones {
             Some(t) => crate::widgets::surface::match_style(s, t, theme, active),
@@ -2417,7 +2425,7 @@ pub(super) fn paint_search_highlight(
             None => inactive_style,
         }
     };
-    let segments = crate::widgets::search::split_for_highlight(raw_line, needle, opts);
+    let segments = crate::search::split_for_highlight(raw_line, needle, opts);
     // `abs_col` tracks the absolute character index in the original line.
     // Columns before the row's start are scrolled out; the rest map
     // through the row's geometry and are painted inside `text_width`.
@@ -2510,7 +2518,7 @@ pub(super) fn paint_block_cursor(
     let cell = &mut buf[(text_x + col as u16, y)];
     // The glyph under the block takes the canvas on a `surfaces` theme
     // rather than the host palette's named black.
-    let fg = crate::widgets::surface::tones(theme).map_or(Color::Black, |t| t.canvas());
+    let fg = crate::theme::tones(theme).map_or(Color::Black, |t| t.canvas());
     cell.set_style(
         Style::default()
             .fg(fg)

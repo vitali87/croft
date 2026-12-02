@@ -140,25 +140,31 @@ pub fn reload_with_user_sources(user: &[&str]) {
 
 /// The language a file extension maps to, or `None` if no extension claims it.
 pub fn from_extension(ext: &str) -> Option<Language> {
-    table().by_ext.get(&ext.to_ascii_lowercase()).copied()
+    // The table's keys are lower case; most extensions already are, so the
+    // copy is made only for one that is not (#2062).
+    let by_ext = &table().by_ext;
+    if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        by_ext.get(&ext.to_ascii_lowercase()).copied()
+    } else {
+        by_ext.get(ext).copied()
+    }
 }
 
 /// The language a file maps to: a file-name pattern first, then its
 /// extension.
 pub fn from_path(path: &Path) -> Option<Language> {
-    let names: Vec<&str> = path
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect();
+    // The path's names, last first, walked in place rather than gathered.
+    let names = || path.components().filter_map(|c| c.as_os_str().to_str());
+    let count = names().count();
     table()
         .by_name
         .iter()
         .find(|(parts, _)| {
-            parts.len() <= names.len()
+            parts.len() <= count
                 && parts
                     .iter()
                     .rev()
-                    .zip(names.iter().rev())
+                    .zip(names().rev())
                     .all(|(pattern, name)| wildcard_match(pattern, name))
         })
         .map(|(_, lang)| *lang)
