@@ -69,8 +69,8 @@ impl App {
         let in_va = self.codeql.selected_section() == Some(Section::VariantAnalysis);
         let in_db = self.codeql.selected_section() == Some(Section::Databases);
         match key.code {
-            KeyCode::Esc if !self.codeql_run_queue.is_empty() => self.cancel_codeql_queue(),
-            KeyCode::Esc if self.codeql_run.is_some() => self.cancel_codeql_run(),
+            KeyCode::Esc if !self.codeql_jobs.run_queue.is_empty() => self.cancel_codeql_queue(),
+            KeyCode::Esc if self.codeql_jobs.run.is_some() => self.cancel_codeql_run(),
             KeyCode::Esc => self.set_sidebar_view(SidebarView::Explorer),
             KeyCode::Up => self.codeql.move_selection(false),
             KeyCode::Down => self.codeql.move_selection(true),
@@ -204,7 +204,8 @@ impl App {
     /// run targets (a list already selected folds instead); the actions
     /// still to come in #578 say so rather than do nothing.
     pub(in crate::app) fn activate_codeql(&mut self, hit: crate::widgets::codeql::Hit) {
-        use crate::widgets::codeql::{Action, Hit, LANGUAGES};
+        use crate::codeql_db::LANGUAGES;
+        use crate::widgets::codeql::{Action, Hit};
         match hit {
             Hit::Header(section) => self.codeql.toggle(section),
             Hit::Action(Action::SelectLanguage(i)) => {

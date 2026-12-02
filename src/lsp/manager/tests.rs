@@ -1676,7 +1676,7 @@ esac
     std::os::unix::fs::symlink("rustup", &proxy).unwrap();
     // Wait out "Text file busy" once: a test forking while the script
     // was open for writing holds it until that child execs.
-    crate::review_ops::output_retrying_busy(std::process::Command::new(&rustup).arg("-V"))
+    crate::proc::output_retrying_busy(std::process::Command::new(&rustup).arg("-V"))
         .expect("the stand-in rustup runs");
     (rustup, proxy)
 }
@@ -2396,10 +2396,7 @@ fn drain_completion_blocking(manager: &LspManager, timeout: Duration) -> Option<
 
 /// The `python3` the stub server runs under, if there is one.
 fn python_for_stub_server() -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|entry| entry.join("python3"))
-        .find(|candidate| is_executable_file(candidate))
+    crate::proc::find::on_path("python3")
 }
 
 fn any_python_completion_server_on_path() -> bool {

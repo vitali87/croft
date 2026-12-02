@@ -45,17 +45,24 @@ mod typing;
 mod undo;
 mod viewers;
 mod wrap;
+use crate::ansi_text::ansi_color_to_tui;
+use crate::text_edit::{
+    apply_char_span_edits, char_byte, char_span_edits, map_through_span_edits,
+    position_after_span_edits, view_top_after_span_edits,
+};
+use crate::text_edit::{normalize_newlines, utf16_to_char_col};
 use brackets::*;
 use comments::*;
 pub use diff_view::diff_hit_test;
 use diff_view::*;
+pub use disk::ExternalReloadReport;
 pub use disk::LineEnding;
 pub use disk::SCRATCH_SAVE_REFUSAL;
 pub use disk::SaveCleanup;
 pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
-pub(crate) use disk::normalize_newlines;
+pub use disk::read_text_for_listing;
 use disk::*;
 pub use gutter::GitMark;
 pub use gutter::LineBlame;
@@ -81,16 +88,13 @@ use on_enter::*;
 use render::*;
 pub use selection::EditorSelection;
 use selection::*;
-pub use span_edits::apply_span_edits_to_lines;
-use span_edits::*;
-pub use tabs::Crumb;
 use tabs::*;
+pub use tabs::{Crumb, TabTitle, TabTitleInputs};
 pub use transforms::CaseTransform;
 #[cfg(test)]
 use transforms::*;
 use typing::*;
 use undo::*;
-pub(crate) use viewers::ansi_color_to_tui;
 pub use viewers::delete_own_gunzip_copies;
 pub(crate) use viewers::format_bytes_human;
 pub use viewers::sqlite_wal_path;
@@ -162,7 +166,7 @@ struct DiffInks {
     /// lifted toward when it would fall under 4.5:1 on the row's tint or
     /// on its changed characters' ([`crate::widgets::surface::legible_ink`]).
     /// `None` on a boxed theme, whose inks are drawn exactly as they were.
-    legible: Option<crate::widgets::surface::Tones>,
+    legible: Option<crate::theme::Tones>,
 }
 
 /// Coarse classification of the most recent edit, used so consecutive
@@ -380,7 +384,7 @@ pub struct Editor {
     /// `(edit_seq, needle, options)`. The ruler renders every frame, and
     /// re-running the search (a regex compile included) over the whole buffer
     /// per frame is input lag on a large file.
-    ruler_search_cache: Option<(u64, String, crate::widgets::search::SearchOpts, Vec<usize>)>,
+    ruler_search_cache: Option<(u64, String, crate::search::SearchOpts, Vec<usize>)>,
     /// Overview ruler: each line's first visual row in wrap mode, text rows
     /// only, keyed by `(edit_seq, wrap width)`. Comment-box rows are few and
     /// change without an edit, so they are added at mapping time instead.
@@ -511,6 +515,22 @@ pub struct Editor {
     /// each line at this column and `move_right`/`move_left` keep the
     /// cursor visible.
     pub scroll_col: usize,
+    /// Whether the current horizontal scroll was set by the caret
+    /// (`ensure_cursor_col_visible`) rather than manual wheel/scrollbar input.
+    /// While true, the render's horizontal clamp recomputes the allowance
+    /// needed to keep the caret's end-of-line cell on screen for the current
+    /// viewport width; the wheel and the bar clear it so manual scrolling
+    /// stops at the text's extent.
+    pub(super) caret_scroll_allowed: bool,
+    /// The column Up/Down are carrying across lines too short to hold it
+    /// (Vim's `curswant`): `(row, col, goal)` as the last vertical move left
+    /// the caret. It counts only while the caret is still on that `(row,
+    /// col)`; anything that moved it since starts the goal afresh.
+    pub(super) vertical_goal: Option<(usize, usize, usize)>,
+    /// Per-caret vertical goals for multi-cursor vertical moves, parallel to
+    /// `caret_selections()`, so one caret crossing a short line never leaks
+    /// its carried column to another caret.
+    pub(super) multi_vertical_goals: Vec<Option<(usize, usize, usize)>>,
     /// Cursor column as a CHARACTER index (not bytes), for the current line.
     pub cursor_row: usize,
     pub cursor_col: usize,
@@ -906,6 +926,20 @@ pub struct Editor {
     /// the buffer after each edit. `semantic_path` records which file the
     /// batch is for, so a stale batch is ignored after a tab switch.
     semantic_data: Vec<u32>,
+    /// The lines the overlay was decoded against. An edit carries the overlay
+    /// through the change like the syntax spans (`carry_highlights`), never
+    /// re-decodes the old batch against the new text: its positions are the
+    /// old text's, and until the server answers (a big file can take long, or
+    /// never) they would colour the wrong characters.
+    semantic_base: PackedLines,
+    semantic_carry_brackets: BracketColors,
+    /// The batch was decoded during a launch's first frame, which does not
+    /// get the copy of the text that carrying needs: `Some(edit_seq)` it was
+    /// decoded at, until [`Self::settle_semantic_carry`] builds it.
+    semantic_carry_pending: Option<u64>,
+    /// No edit has moved the overlay since it was decoded, so the raw batch
+    /// still fits the text and a theme switch can decode it again.
+    semantic_exact: bool,
     semantic_legend: Option<std::sync::Arc<Vec<String>>>,
     semantic_path: Option<PathBuf>,
     /// Whether the retained batch covers the WHOLE document (a
@@ -976,7 +1010,7 @@ pub struct Editor {
     /// sensitivity, whole-word boundaries, regex. Mirrors `SearchPanel.opts`
     /// so the editor's yellow highlight stays consistent with what the
     /// search panel claims is a match.
-    pub search_highlight_opts: crate::widgets::search::SearchOpts,
+    pub search_highlight_opts: crate::search::SearchOpts,
     /// When the inline editor Find overlay (Cmd+F) is open and the cursor
     /// has landed on a match, this records (row, col_chars, len_chars) so
     /// the renderer can paint the active match in a stronger orange while
@@ -986,7 +1020,7 @@ pub struct Editor {
     pub active_search_match: Option<(usize, usize, usize)>,
     /// Find in Selection (#1577): while the find bar is limited to a range,
     /// only matches inside it are highlighted.
-    pub find_range: Option<crate::widgets::editor_find::FindRange>,
+    pub find_range: Option<crate::find::FindRange>,
     /// Some when this tab is a read-only image preview rather than a text
     /// buffer. The text fields (`lines`, undo, highlights, …) are left in
     /// their default empty state and the renderer paints metadata only;
@@ -1007,6 +1041,9 @@ pub struct Editor {
     /// reader back to page 1 (#72). Set by `reload_from_disk`, consumed
     /// (or cleared) by the `open` it wraps.
     pdf_restore_page: Option<u32>,
+    /// The PDF preview's work running off the UI thread (#2824): a page
+    /// being rendered, the page count, a page's links for a waiting click.
+    pub pdf_jobs: PdfJobs,
     /// Read-only spreadsheet preview for `.csv` / `.tsv` / `.xlsx` / etc.
     /// Mutually exclusive with `image` and the text path; none of the
     /// editor's text fields are populated when this is `Some`.
@@ -1174,6 +1211,9 @@ impl Editor {
             scroll_sub: 0,
             wrap_total_cache: Vec::new(),
             scroll_col: 0,
+            caret_scroll_allowed: false,
+            vertical_goal: None,
+            multi_vertical_goals: Vec::new(),
             cursor_row: 0,
             cursor_col: 0,
             focused: false,
@@ -1268,6 +1308,10 @@ impl Editor {
             highlight_generation: 0,
             semantic_overlay: Vec::new(),
             semantic_data: Vec::new(),
+            semantic_base: PackedLines::default(),
+            semantic_carry_brackets: Vec::new(),
+            semantic_carry_pending: None,
+            semantic_exact: false,
             semantic_legend: None,
             semantic_path: None,
             semantic_is_full: false,
@@ -1289,13 +1333,14 @@ impl Editor {
             registry: LangRegistry::new(),
             overview_ruler: true,
             search_highlight: None,
-            search_highlight_opts: crate::widgets::search::SearchOpts::default(),
+            search_highlight_opts: crate::search::SearchOpts::default(),
             active_search_match: None,
             find_range: None,
             markdown_preview: None,
             md_outputs: crate::markdown::BlockOutputs::new(),
             image: None,
             pdf_restore_page: None,
+            pdf_jobs: PdfJobs::default(),
             sheet: None,
             diff: None,
             hex: None,
@@ -1448,28 +1493,13 @@ fn byte_index_of_char(line: &str, chars_in: usize) -> usize {
         .unwrap_or(line.len())
 }
 
-/// Character column for the LSP UTF-16 offset `u16_off` within `line`. LSP
-/// positions count UTF-16 code units; the editor lays out by character, so a
-/// line containing astral-plane characters (which take two UTF-16 units) needs
-/// this conversion. An offset past the line clamps to the line's char length.
-pub(crate) fn utf16_to_char_col(line: &str, u16_off: u32) -> usize {
-    let mut units: u32 = 0;
-    for (char_idx, ch) in line.chars().enumerate() {
-        if units >= u16_off {
-            return char_idx;
-        }
-        units += ch.len_utf16() as u32;
-    }
-    line.chars().count()
-}
-
 thread_local! {
     /// Cells one `\t` is drawn as: the buffer's "Tab Size" (status bar), set
     /// by [`Editor::sync_tab_cells`] before anything measures or paints text.
     static TAB_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
 }
 
-use crate::widgets::editor_find::find_window;
+use crate::find::find_window;
 
 /// A merge-conflict accept button (#1169): its label, the shorter one a row
 /// too narrow for every full label gets, and its fill.
@@ -1477,6 +1507,22 @@ struct AcceptChip {
     label: String,
     short: String,
     fill: Color,
+}
+
+/// Where a tab moved in from another group lands
+/// ([`EditorTabs::landing_for`], #2745).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveLanding {
+    /// The group has no tab of the file: the tab joins it.
+    New,
+    /// The moved copy holds no unsaved work: the move ends on the group's
+    /// tab at this index.
+    Twin(usize),
+    /// The moved copy holds unsaved work and the group's tab at this index
+    /// none: the moved copy takes that tab's place.
+    Replace(usize),
+    /// Both copies hold unsaved work: the move is refused.
+    Clash(usize),
 }
 
 pub struct EditorTabs {
@@ -1520,7 +1566,7 @@ pub struct EditorTabs {
     search_highlight_term: Option<String>,
     /// Toggle state matching `search_highlight_term`. Same propagation
     /// strategy: every newly-created editor inherits these.
-    search_highlight_opts: crate::widgets::search::SearchOpts,
+    search_highlight_opts: crate::search::SearchOpts,
     /// Last pointer cell, fed in by `App` before each render so the tab
     /// strip can paint a hover lift on the tab body under the pointer and a
     /// pill behind the close `\u{2715}` cell when the pointer rests on it.

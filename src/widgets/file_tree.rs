@@ -1,5 +1,7 @@
 use crate::icons;
+use crate::widgets::drawn_rows::DrawnRows;
 use crate::widgets::scrollbar;
+use crate::widgets::view_cx::ViewCx;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -102,15 +104,6 @@ pub struct FileTree {
     pub nodes: Vec<Node>,
     pub selected: usize,
     pub scroll: usize,
-    pub focused: bool,
-    /// True under the Black theme. Draws the orange→green gradient border
-    /// (when focused) instead of the solid blue one, and fills the selected
-    /// row with the brand's dark-teal instead of the legacy blue. Set by the
-    /// app's focus/theme sync.
-    pub focus_gradient: bool,
-    /// Active color theme. Drives the scrollbar track/thumb colors (which
-    /// pre-blend against the theme background). Set by the app's theme sync.
-    pub theme: crate::theme::Theme,
     /// Git-ignored paths (absolute; fully-ignored dirs collapsed to one
     /// entry), fed from the git worker's status refresh. Rows whose path is
     /// in the set — or under a dir in the set — render their name in the
@@ -145,7 +138,7 @@ pub struct FileTree {
     pub agent_touched: Arc<HashSet<PathBuf>>,
     /// The project's `files_exclude` globs (#1345): matching entries are
     /// not listed, like VS Code's `files.exclude`.
-    pub exclude: crate::widgets::search::PathFilter,
+    pub exclude: crate::search::PathFilter,
     /// Fold a folder whose only entry is a folder into one row with it
     /// (#1486). On by default; the `disable_compact_folders` setting clears
     /// it through [`Self::set_compact_folders`].
@@ -159,12 +152,17 @@ pub struct FileTree {
     /// the name.
     pub note_counts: Arc<HashMap<PathBuf, usize>>,
     pub last_inner: Rect,
+    /// The rows the last frame drew, by path (#2751). A click is matched
+    /// against them: the screen shows them until the next frame, while a
+    /// wheel step, or a key or click that opened or closed a folder, read in
+    /// the same burst has already moved the rows under it.
+    drawn: DrawnRows<PathBuf>,
     pub last_area: Rect,
     pub last_scrollbar: Rect,
-    /// The sticky band painted this frame: `(screen y, node index)` per
-    /// pinned ancestor row. Cleared at render start so the hit test always
-    /// describes the painted frame (#103's invariant).
-    sticky_rows: Vec<(u16, usize)>,
+    /// The sticky band painted this frame, one pinned ancestor per line from
+    /// the top, by path like the rows below it. Cleared at render start so
+    /// the hit test always describes the painted frame (#103's invariant).
+    sticky: DrawnRows<PathBuf>,
     pub anchor: usize,
     pub marked: BTreeSet<PathBuf>,
     /// While the user is mid-drag, the index of the directory row currently
@@ -172,10 +170,6 @@ pub struct FileTree {
     /// a highlighted bg so the drop target is unambiguous. Cleared on drop
     /// or cancel.
     pub drag_target: Option<usize>,
-    /// Render-time pointer cell, fed from `App::pointer_cell` each frame so a
-    /// row under the cursor can lift to the hover background. `None` when the
-    /// pointer is outside the panel.
-    pub hover_pointer: Option<(u16, u16)>,
     /// Hit-test rects for the Explorer header toolbar buttons, captured each
     /// render on the panel's top border row: VS Code's New File / New Folder /
     /// Refresh / Collapse Folders affordances. `Rect::default()` (zero width)
@@ -206,9 +200,6 @@ impl FileTree {
             }],
             selected: 0,
             scroll: 0,
-            focused: true,
-            focus_gradient: false,
-            theme: crate::theme::Theme::default(),
             ignored: Arc::default(),
             git_decorations: Arc::default(),
             scrub_tree: None,
@@ -218,13 +209,13 @@ impl FileTree {
             note_counts: Arc::default(),
             root_badges: Arc::default(),
             last_inner: Rect::default(),
+            drawn: DrawnRows::default(),
             last_area: Rect::default(),
             last_scrollbar: Rect::default(),
-            sticky_rows: Vec::new(),
+            sticky: DrawnRows::default(),
             anchor: 0,
             marked: BTreeSet::new(),
             drag_target: None,
-            hover_pointer: None,
             header_new_file_btn: Rect::default(),
             header_new_folder_btn: Rect::default(),
             header_refresh_btn: Rect::default(),

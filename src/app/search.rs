@@ -83,7 +83,7 @@ impl App {
             query: self.search.query.clone(),
             opts: self.search.opts,
         });
-        let term = if crate::widgets::search::as_typed(&self.search.query).is_empty() {
+        let term = if crate::search::as_typed(&self.search.query).is_empty() {
             None
         } else {
             Some(self.search.query.clone())
@@ -97,7 +97,7 @@ impl App {
     /// and `Crashed` say how far the run got. Returns true iff the panel
     /// changed, so the main loop knows to redraw.
     pub fn drain_search_results(&mut self) -> bool {
-        use crate::widgets::search::SearchEvent;
+        use crate::search::SearchEvent;
         let mut applied = false;
         // Every batch waiting is merged in one pass (#1340).
         let mut arrived = Vec::new();
@@ -148,6 +148,33 @@ impl App {
         if self.search.progress == SearchProgress::Cancelled {
             self.submit_search_query();
         }
+    }
+
+    /// A workspace switch's part for Search: the worker and the panel's
+    /// display root move to `root`, so the next search covers it and its
+    /// subfolders, not the root the worker was started with. The old root's
+    /// hits go, so nothing stale lingers in the panel.
+    pub(super) fn rebind_search(&mut self, root: &Path) {
+        let _ = self
+            .search_query_tx
+            .send(SearchRequest::SetRoot(root.to_path_buf()));
+        self.search_roots_changed();
+        self.search.root = root.to_path_buf();
+        self.search.roots = vec![root.to_path_buf()];
+        self.search.hits.clear();
+        self.search.selected = 0;
+        self.search.scroll = 0;
+    }
+
+    /// A workspace switch's part for Quick Open's file index: a walk still
+    /// in flight for the old root is let go, so its result is discarded
+    /// when it tries to send, and a fresh walk of the new root starts. The
+    /// index keeps the old entries until then, so a Cmd+P press during the
+    /// rebuild shows stale but immediate results instead of freezing.
+    pub(super) fn restart_file_index(&mut self) {
+        self.file_finder_index_job = None;
+        self.file_finder_index_dirty = false;
+        self.kick_file_finder_index_rebuild();
     }
 
     /// The workspace's folders changed under the panel: anything a run
@@ -379,7 +406,7 @@ impl App {
             self.status = String::from("Replace All is owner-only in a shared session");
             return;
         }
-        if crate::widgets::search::as_typed(&self.search.query).is_empty() {
+        if crate::search::as_typed(&self.search.query).is_empty() {
             self.status = String::from("Replace All: enter a search term first");
             return;
         }
@@ -478,7 +505,7 @@ impl App {
         self.status = String::from("Replace All cancelled");
     }
 
-    pub(super) fn open_search_hit(&mut self, hit: &crate::widgets::search::SearchHit) {
+    pub(super) fn open_search_hit(&mut self, hit: &crate::search::SearchHit) {
         match self.editor.open_preview(&hit.path) {
             Ok(()) => {
                 self.sync_open_file_poll_mtime();
@@ -491,7 +518,7 @@ impl App {
                 // horizontally and the user lands on the match instead of the
                 // line's leftmost cell - which on a 200k-char line means
                 // never seeing the match without manual scrolling.
-                let needle = crate::widgets::search::as_typed(&self.search.query);
+                let needle = crate::search::as_typed(&self.search.query);
                 let opts = self.search.opts;
                 let line = self.editor.lines.get(row).cloned().unwrap_or_default();
                 // Locate the first match on the line: its start column and
@@ -505,8 +532,7 @@ impl App {
                 } else {
                     let mut col = 0usize;
                     let mut found = None;
-                    for (chunk, is_match) in
-                        crate::widgets::search::split_for_highlight(&line, needle, opts)
+                    for (chunk, is_match) in crate::search::split_for_highlight(&line, needle, opts)
                     {
                         if is_match {
                             found = Some((col, chunk.chars().count()));
@@ -659,7 +685,7 @@ impl App {
         self.file_finder_index_dirty = false;
         let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         let job = crate::jobs::Job::spawn(FILE_INDEX_THREAD, crate::jobs::Start::Now, move || {
-            crate::widgets::file_finder::build_multi_file_index(&roots)
+            crate::file_index::build_multi_file_index(&roots)
         });
         match job {
             Ok(job) => self.file_finder_index_job = Some(job),
@@ -706,7 +732,7 @@ impl App {
         // anywhere-in-the-workspace fallback is not answered from nothing.
         if found.is_none() && self.file_finder_index.is_none() {
             let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
-            let entries = crate::widgets::file_finder::build_multi_file_index(&roots);
+            let entries = crate::file_index::build_multi_file_index(&roots);
             self.file_finder_index = Some(std::sync::Arc::new(entries));
             self.file_finder_index_job = None;
             found = crate::header_source::counterpart(&path, &root, &index_paths(self), &is_file);
@@ -740,7 +766,7 @@ impl App {
         // Cmd+P is pressed within the first few hundred ms of launch.
         if self.file_finder_index.is_none() {
             let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
-            let entries = crate::widgets::file_finder::build_multi_file_index(&roots);
+            let entries = crate::file_index::build_multi_file_index(&roots);
             self.file_finder_index = Some(std::sync::Arc::new(entries));
             self.file_finder_index_job = None;
         }
@@ -1039,7 +1065,7 @@ impl App {
         state.query_selected = !initial.is_empty();
         if !initial.is_empty() {
             state.set_match_count(
-                crate::widgets::editor_find::count_matches(&self.editor.lines, &initial, opts),
+                crate::find::count_matches(&self.editor.lines, &initial, opts),
                 false,
             );
             self.editor
@@ -1219,7 +1245,7 @@ impl App {
         state.query = new_query;
         let opts = state.opts;
         state.set_match_count(
-            crate::widgets::editor_find::count_matches_in(scope, &state.query, opts, window),
+            crate::find::count_matches_in(scope, &state.query, opts, window),
             false,
         );
         if state.query.is_empty() {
@@ -1412,7 +1438,7 @@ impl App {
         }
     }
 
-    pub(super) fn jump_editor_to_match(&mut self, m: crate::widgets::editor_find::MatchPos) {
+    pub(super) fn jump_editor_to_match(&mut self, m: crate::find::MatchPos) {
         self.editor.cursor_row = m.row;
         self.editor.cursor_col = m.col_chars;
         self.editor.active_search_match = Some((m.row, m.col_chars, m.len_chars));
@@ -1433,18 +1459,18 @@ impl App {
         &self,
         forward: bool,
         needle: &str,
-        opts: crate::widgets::search::SearchOpts,
+        opts: crate::search::SearchOpts,
         row: usize,
         col: usize,
         skip_current: bool,
-    ) -> Option<crate::widgets::editor_find::MatchPos> {
+    ) -> Option<crate::find::MatchPos> {
         let range = self.editor_find_range();
         let (scope, first, window) = editor_find_lines(&self.editor, range);
         let (row, col) = editor_find_scope_pos(scope, first, window, (row, col))?;
         let step = if forward {
-            crate::widgets::editor_find::find_next_match_in
+            crate::find::find_next_match_in
         } else {
-            crate::widgets::editor_find::find_prev_match_in
+            crate::find::find_prev_match_in
         };
         let mut m = step(scope, needle, opts, window, row, col, skip_current)?;
         m.row += first;
@@ -1463,20 +1489,13 @@ impl App {
         };
         let opts = state.opts;
         state.match_index = at.filter(|_| !outside).and_then(|(row, col)| {
-            crate::widgets::editor_find::match_index_at_in(
-                scope,
-                &state.query,
-                opts,
-                window,
-                row,
-                col,
-            )
+            crate::find::match_index_at_in(scope, &state.query, opts, window, row, col)
         });
     }
 
     /// The range Find in Selection limits the open find bar to: the active
     /// tab's own (#1577), so another tab never searches by its coordinates.
-    pub(super) fn editor_find_range(&self) -> Option<crate::widgets::editor_find::FindRange> {
+    pub(super) fn editor_find_range(&self) -> Option<crate::find::FindRange> {
         self.editor_find.as_ref()?;
         self.editor.find_range
     }
@@ -1535,7 +1554,7 @@ impl App {
         };
         let (needle, opts) = (state.query.clone(), state.opts);
         state.set_match_count(
-            crate::widgets::editor_find::count_matches_in(scope, &needle, opts, window),
+            crate::find::count_matches_in(scope, &needle, opts, window),
             false,
         );
         self.editor.active_search_match = None;
@@ -1815,14 +1834,9 @@ impl App {
         let Some(line) = self.editor.lines.get(row) else {
             return;
         };
-        let Some(text) = crate::widgets::editor_find::expand_replacement(
-            line,
-            col,
-            len,
-            &needle,
-            &replacement,
-            opts,
-        ) else {
+        let Some(text) =
+            crate::find::expand_replacement(line, col, len, &needle, &replacement, opts)
+        else {
             // Stale match position (buffer changed underneath): resync
             // instead of splicing blindly.
             self.editor_find_jump_next();
@@ -1835,7 +1849,7 @@ impl App {
             && let Some((start, end)) = self.editor.find_range.as_mut()
         {
             // As `replace_find_match` put it in: a `\r` is a line break too.
-            let text = crate::widgets::editor::normalize_newlines(&text);
+            let text = crate::text_edit::normalize_newlines(&text);
             let breaks = text.matches('\n').count();
             if row == end.0 {
                 let after = end.1.saturating_sub(col + len);
@@ -1856,7 +1870,7 @@ impl App {
         let (scope, _, window) = editor_find_lines(&self.editor, range);
         if let Some(s) = self.editor_find.as_mut() {
             s.set_match_count(
-                crate::widgets::editor_find::count_matches_in(scope, &needle, opts, window),
+                crate::find::count_matches_in(scope, &needle, opts, window),
                 false,
             );
         }
@@ -1891,13 +1905,9 @@ impl App {
         let range = self.editor_find_range();
         let (scope, first, window) = editor_find_lines(&self.editor, range);
         let scope_end = first + scope.len();
-        let Some((replaced, n)) = crate::widgets::editor_find::replace_all_in_lines_in(
-            scope,
-            &needle,
-            &replacement,
-            opts,
-            window,
-        ) else {
+        let Some((replaced, n)) =
+            crate::find::replace_all_in_lines_in(scope, &needle, &replacement, opts, window)
+        else {
             return;
         };
         if n == 0 {
@@ -1936,7 +1946,7 @@ impl App {
             // matches, and a hard zero would read "No results" over a body
             // still painted full of highlights.
             s.set_match_count(
-                crate::widgets::editor_find::count_matches_in(scope, &needle, opts, window),
+                crate::find::count_matches_in(scope, &needle, opts, window),
                 false,
             );
             s.match_index = None;
@@ -2007,12 +2017,12 @@ impl App {
         let query = header.query.clone();
         let header_query = query.clone();
         let opts = header.opts;
-        let filter = crate::widgets::search::PathFilter::new(&header.include, &header.exclude);
+        let filter = crate::search::PathFilter::new(&header.include, &header.exclude);
         std::thread::spawn(move || {
             let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let sink = hits.clone();
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            crate::widgets::search::search_workspace_streaming_filtered(
+            crate::search::search_workspace_streaming_filtered(
                 &root,
                 &query,
                 opts,
@@ -2090,7 +2100,7 @@ impl App {
         } else {
             "Search: project exclusions off, searching every folder"
         });
-        if !crate::widgets::search::as_typed(&self.search.query).is_empty() {
+        if !crate::search::as_typed(&self.search.query).is_empty() {
             self.submit_search_query();
         }
     }
@@ -2099,12 +2109,12 @@ impl App {
     /// (#1345): VS Code's file search honours both exclude settings.
     pub(super) fn without_project_excludes(
         &self,
-        entries: std::sync::Arc<Vec<crate::widgets::file_finder::FileEntry>>,
-    ) -> std::sync::Arc<Vec<crate::widgets::file_finder::FileEntry>> {
+        entries: std::sync::Arc<Vec<crate::file_index::FileEntry>>,
+    ) -> std::sync::Arc<Vec<crate::file_index::FileEntry>> {
         if self.search.project_exclude.is_empty() {
             return entries;
         }
-        let filter = crate::widgets::search::PathFilter::excluding(&self.search.project_exclude);
+        let filter = crate::search::PathFilter::excluding(&self.search.project_exclude);
         let kept = entries
             .iter()
             .filter(|e| {
@@ -2128,14 +2138,10 @@ impl App {
 /// tab's symbol (#369) or the whole buffer.
 pub(super) fn editor_find_lines(
     editor: &crate::widgets::editor::Editor,
-    range: Option<crate::widgets::editor_find::FindRange>,
-) -> (
-    &[String],
-    usize,
-    Option<crate::widgets::editor_find::FindRange>,
-) {
+    range: Option<crate::find::FindRange>,
+) -> (&[String], usize, Option<crate::find::FindRange>) {
     if let Some(range) = range {
-        let ((r0, c0), (r1, c1)) = crate::widgets::editor_find::clamp_range(&editor.lines, range);
+        let ((r0, c0), (r1, c1)) = crate::find::clamp_range(&editor.lines, range);
         let lines = editor.lines.get(r0..=r1).unwrap_or(&[]);
         return (lines, r0, Some(((0, c0), (r1 - r0, c1))));
     }
@@ -2150,7 +2156,7 @@ pub(super) fn editor_find_lines(
 pub(super) fn editor_find_scope_pos(
     scope: &[String],
     first: usize,
-    window: Option<crate::widgets::editor_find::FindRange>,
+    window: Option<crate::find::FindRange>,
     (row, col): (usize, usize),
 ) -> Option<(usize, usize)> {
     let last = scope.len().checked_sub(1)?;

@@ -5,12 +5,30 @@
 //! program's place for its own thread with [`stand_in`]. In a release build
 //! the name passes straight through, so croft runs exactly the program it
 //! named.
+//!
+//! A program croft waits for runs through [`Bounded`], which states what
+//! is kept of each output, whether it runs apart from croft's terminal and
+//! how long it may take. A key press, click, paste, command or frame is a
+//! [`UiTurn`], which in a test may not wait on one. A program croft looks for, on `PATH` or in a list
+//! of folders, is found through [`find`], by one rule for what can run.
+//!
+//! [`info`] reads what the operating system says about a process that is
+//! already running.
 
 use std::ffi::OsString;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+mod bounded;
+pub(crate) mod find;
+pub mod info;
 #[cfg(test)]
 pub(crate) mod record;
+#[cfg(test)]
+mod starts;
+mod ui_turn;
+
+pub(crate) use bounded::{Apart, Bounded, Keep, Kept, RunError};
+pub(crate) use ui_turn::{UiTurn, about_to_wait};
 
 /// The program croft starts for `name`: `name` itself, or in a test the
 /// stand-in this thread put in its place.
@@ -25,6 +43,134 @@ pub fn program(name: &str) -> OsString {
 /// A [`Command`] for [`program`]`(name)`.
 pub fn command(name: &str) -> Command {
     Command::new(program(name))
+}
+
+/// Spawn `cmd`, trying again for a moment while its program is "Text file
+/// busy" (ETXTBSY). A file just written is busy while any process forked
+/// meanwhile still holds the write descriptor, until that child execs,
+/// which takes microseconds. A freshly installed or updated `gh` can hit it,
+/// and a test's stand-in script hits it whenever another test forks.
+pub(crate) fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    retry_while_busy(|| cmd.spawn(), |r| r.as_ref().is_err_and(text_file_busy))
+}
+
+/// [`Command::output`] through [`spawn_retrying_busy`]: stdin closed, stdout
+/// and stderr captured, waiting out a moment of "Text file busy".
+#[track_caller]
+pub(crate) fn output_retrying_busy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    about_to_wait(cmd.get_program());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_retrying_busy(cmd)?.wait_with_output()
+}
+
+/// Whether a spawn failed because its program is "Text file busy" (ETXTBSY).
+pub(crate) fn text_file_busy(e: &std::io::Error) -> bool {
+    const ETXTBSY: i32 = 26;
+    e.raw_os_error() == Some(ETXTBSY)
+}
+
+/// Call `attempt` again, 10 ms apart and at most 50 more times, while `busy`
+/// says its result is a moment of "Text file busy". Nothing `attempt` takes
+/// is held across the pause, so a caller that spawns under a lock lets
+/// others in between tries.
+pub(crate) fn retry_while_busy<R>(mut attempt: impl FnMut() -> R, busy: impl Fn(&R) -> bool) -> R {
+    let mut tries = 0;
+    loop {
+        let result = attempt();
+        if tries >= 50 || !busy(&result) {
+            return result;
+        }
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// `O_NONBLOCK` onto one descriptor, reporting whether it is set now.
+///
+/// This is the whole of `set_nonblocking`'s unix arm, which does nothing but
+/// hand it a descriptor. It exists as a seam because provoking the fcntl
+/// failure through a live `ChildStderr` means closing the fd under the
+/// handle, which trips Rust's IO-safety check and aborts the process instead
+/// of failing an assertion - so the test drives the failure path here and the
+/// success path through `set_nonblocking`, and between them every line of
+/// both is executed.
+#[cfg(unix)]
+fn set_nonblocking_on(fd: std::os::fd::RawFd) -> bool {
+    // `EINTR` is a signal arriving mid-call, not a verdict about the
+    // descriptor: retrying is the documented response, and treating it as
+    // permanent would disable the in-loop drain over a transient the next
+    // call resolves - reintroducing the pipe-full stall this change removes.
+    // Bounded rather than unbounded, so a pathological signal storm cannot
+    // spin here instead of getting on with the render.
+    fn retry_on_eintr(mut call: impl FnMut() -> libc::c_int) -> libc::c_int {
+        for _ in 0..4 {
+            let rc = call();
+            if rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return rc;
+            }
+        }
+        -1
+    }
+
+    // SAFETY: both calls only read and set the status flags of `fd`, and
+    // neither takes ownership of it. An invalid `fd` is reported as EBADF
+    // rather than being undefined.
+    unsafe {
+        let flags = retry_on_eintr(|| libc::fcntl(fd, libc::F_GETFL));
+        if flags < 0 {
+            return false;
+        }
+        retry_on_eintr(|| libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK)) >= 0
+    }
+}
+
+/// Put the pipe in non-blocking mode so a read returns what is there rather
+/// than waiting for more (#553).
+///
+/// Reports whether the pipe is actually non-blocking now, because the answer
+/// decides whether the caller may read BEFORE the child is reaped. A blocking
+/// read there waits on a program that is still running, and the time limit
+/// and the kill path both sit after it - so a failed `fcntl` would reinstate
+/// the hang a read while it runs exists to remove. Callers must not drain a
+/// pipe this returned `false` for until the child has exited.
+///
+/// With no pipe at all the answer is `true`: there is nothing to block on,
+/// and every drain returns at once on `None`.
+///
+/// Off unix the fd type does not exist, so no pipe is ever made non-blocking
+/// and a real pipe always answers `false` - the caller then keeps to the
+/// single after-exit read.
+pub(crate) fn set_nonblocking(pipe: Option<&std::process::ChildStderr>) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(pipe) = pipe else {
+            // No pipe is vacuously safe to drain: a drain returns at once on
+            // `None`, so it can never block.
+            return true;
+        };
+        use std::os::fd::AsRawFd;
+        set_nonblocking_on(pipe.as_raw_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        // No fd type, so nothing is made non-blocking and a real pipe must
+        // answer `false`. The caller then skips the in-loop drain, which
+        // trades one hazard for a smaller one: a program writing more than a
+        // pipeful before exiting can stall on a full buffer, where the unix
+        // path would have drained it. The alternative is worse - a blocking
+        // read BEFORE `try_wait` waits on a live program and takes the time
+        // limit and the kill path down with it, so the stall would be
+        // unbounded rather than bounded by the limit.
+        //
+        // Reachable only on a non-unix target, and croft has none: there is
+        // no Windows job in ci.yml and no windows dependency in Cargo.toml,
+        // and croft documents WSL2 - itself unix - as the Windows story.
+        // Worth fixing with an overlapped/thread reader if that ever changes;
+        // not worth a reader thread on every platform today.
+        pipe.is_none()
+    }
 }
 
 #[cfg(test)]
@@ -49,7 +195,6 @@ pub(crate) fn stand_in(name: &str, path: std::path::PathBuf) {
 #[cfg(all(test, unix))]
 pub(crate) fn stand_in_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Stdio;
     let path = dir.join(name);
     std::fs::write(
         &path,
@@ -57,7 +202,7 @@ pub(crate) fn stand_in_script(dir: &std::path::Path, name: &str, body: &str) -> 
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let ready = crate::review_ops::retry_while_busy(
+    let ready = retry_while_busy(
         || {
             Command::new(&path)
                 .arg("--stand-in-ready")
@@ -66,7 +211,7 @@ pub(crate) fn stand_in_script(dir: &std::path::Path, name: &str, body: &str) -> 
                 .stderr(Stdio::null())
                 .status()
         },
-        |r| r.as_ref().is_err_and(crate::review_ops::text_file_busy),
+        |r| r.as_ref().is_err_and(text_file_busy),
     );
     assert!(
         ready.as_ref().is_ok_and(|s| s.success()),
@@ -170,5 +315,47 @@ mod tests {
                 "two | stdin /dev/null | stdout pipe | stderr pipe",
             ]
         );
+    }
+
+    /// `set_nonblocking` must REPORT the outcome, because the caller reads
+    /// the pipe before reaping the child and only a non-blocking pipe makes
+    /// that read safe. A bare `true` would pass the live-pipe case, so the
+    /// bad-descriptor case is what gives the assertion teeth: the two
+    /// together pin a return value that actually tracks the fcntl.
+    ///
+    /// The failure is provoked on a RAW fd rather than a real pipe, because
+    /// closing one out from under a `ChildStderr` aborts the process under
+    /// Rust's IO-safety checks - which would "detect" a regression by
+    /// crashing rather than failing, and abort a passing run just as readily.
+    #[cfg(unix)]
+    #[test]
+    fn set_nonblocking_reports_whether_the_pipe_is_now_non_blocking() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let pipe = child.stderr.take().expect("piped stderr");
+
+        // A live pipe: the fcntl pair succeeds and the answer is yes.
+        assert!(
+            set_nonblocking(Some(&pipe)),
+            "a live pipe must report non-blocking"
+        );
+
+        // -1 is never a valid descriptor, so F_GETFL fails with EBADF - the
+        // same branch a real fcntl failure takes. `set_nonblocking`'s unix
+        // arm is a call to this and nothing else, so this IS its failure
+        // path, reached without closing an fd under a live handle.
+        assert!(
+            !set_nonblocking_on(-1),
+            "a bad descriptor must report failure, not be ignored"
+        );
+
+        // And the no-pipe case the doc promises, so the contract is pinned on
+        // every input shape rather than only the one with a pipe.
+        assert!(set_nonblocking(None), "no pipe means nothing to block on");
+
+        let _ = child.wait();
     }
 }

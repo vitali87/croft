@@ -507,8 +507,8 @@ pub struct Prefs {
     /// run executes arbitrary text on every host in the set, so a group is a
     /// list of machines to run commands on. A repo-controlled layer naming
     /// one could add a production box to a group the user then broadcasts
-    /// to. `WORKSPACE_ALLOWED_KEYS` refuses it, and the refusal is visible
-    /// rather than silent.
+    /// to. Its `Scope::User` row in `crate::settings_table` refuses it, and
+    /// the refusal is visible rather than silent.
     ///
     /// Ordered, so the hosts a group names come back in the same order on
     /// every run: a HashMap would shuffle them, and a fleet comparison is
@@ -530,7 +530,7 @@ pub struct Prefs {
     /// The colour depth croft draws for (#1433): "truecolor", "256" or
     /// "16". Unset, it is read from the terminal's environment; set it for
     /// a terminal that draws 24-bit colour without saying so (often over
-    /// SSH, where `COLORTERM` is not passed on). Read at startup.
+    /// SSH, where `COLORTERM` is not passed on). Applies when changed (#2907).
     #[serde(default)]
     pub color_depth: Option<String>,
     /// Scrollback lines kept per terminal pane (VS Code's
@@ -580,9 +580,9 @@ pub struct Prefs {
     /// `LC_ALL` / `LC_MESSAGES` / `LANG`.
     #[serde(default)]
     pub locale: Option<String>,
-    /// Notification sinks; see [`NotificationSink`]. User layers only: not
-    /// in `WORKSPACE_ALLOWED_KEYS`, so a cloned repo cannot make croft run
-    /// a command or post to a URL.
+    /// Notification sinks; see [`NotificationSink`]. User layers only
+    /// (`Scope::User` in `crate::settings_table`), so a cloned repo cannot
+    /// make croft run a command or post to a URL.
     #[serde(default)]
     pub notifications: Vec<NotificationSink>,
     /// The file as it was read, kept so a save rewrites only what changed.
@@ -1229,14 +1229,67 @@ pub fn save_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
 }
 
 /// Forget a recorded first-run consent under an explicit config dir; see
-/// [`save_mcp_consent_in`] for why the dir is a parameter.
+/// [`save_mcp_consent_in`] for why the dir is a parameter. Every user
+/// settings file that grants it forgets it (#2920 review): `config.json`,
+/// where croft records consents, `config.local.json` beside it, whose list
+/// adds to that one, any file either `extends`, and the platform blocks in
+/// each, so an uninstalled extension asks again when it is added back.
+/// Each file is edited in place, so its other keys and comments stay; the
+/// first file that cannot be written is the error, after the rest are
+/// done.
 pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
-    let path = prefs_file_in(config_dir);
-    let mut prefs = Prefs::load_for_update(&path)?;
-    if !prefs.mcp_consented.remove(ext_id) {
-        return Ok(());
+    let prefs_path = prefs_file_in(config_dir);
+    let user_dir = prefs_path.parent().unwrap_or(config_dir);
+    let merged = crate::config_layers::load_merged_with(
+        user_dir,
+        config_dir,
+        None,
+        crate::config_layers::current_platform(),
+    );
+    let mut files: Vec<&PathBuf> = Vec::new();
+    for path in &merged.chain {
+        if !files.contains(&path) {
+            files.push(path);
+        }
     }
-    prefs.save(&path)
+    let mut first_error = None;
+    for path in files {
+        if let Err(e) = forget_mcp_consent_at(path, ext_id) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Take `ext_id` out of the `mcp_consented` lists of the settings file at
+/// `path` (the top level and each platform block), editing the file in
+/// place; nothing is written when it does not list it or does not exist.
+///
+/// Read as the settings loader reads a layer: a file it refused (a named
+/// pipe or a device such as `/dev/zero` named by an `extends`, or one past
+/// its size limit) gave no consent to forget, and reading it here would hang
+/// or never end (#2920 review).
+fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
+    let Some(text) = crate::config_layers::read_layer_file(path, &mut Vec::new()) else {
+        return Ok(());
+    };
+    let Some(edited) = crate::settings_editor::remove_from_list(&text, "mcp_consented", ext_id)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("editing {}", path.display()))?
+    else {
+        return Ok(());
+    };
+    let tmp = path.with_extension(format!(
+        "json.{}.{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    write_keeping_mode(&tmp, path, edited.as_bytes())
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("replacing {}", path.display())
+    })
 }
 
 /// Trust-on-first-use check of the tool a command calls, under an explicit

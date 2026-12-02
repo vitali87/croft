@@ -182,12 +182,15 @@ impl PtyTerminal {
         });
 
         let term_size = TermSize::new(cols as usize, rows as usize);
+        // Taken per spawn from what the settings say now, every user layer
+        // merged (#2905), so a settings edit applies to the next pane
+        // without a relaunch, wherever it was made.
+        let settings = pane_settings();
         let cfg = Config {
-            // The user's `terminal_scrollback` (config.json) when set,
-            // else the built-in default. Read per spawn so a settings edit
-            // applies to the next pane without a relaunch.
+            // The user's `terminal_scrollback` when set, else the built-in
+            // default.
             scrolling_history: crate::prefs::terminal_scrollback_lines(
-                crate::prefs::Prefs::load_or_default().terminal_scrollback,
+                settings.scrollback,
                 SCROLLBACK_LINES,
             ),
             ..Config::default()
@@ -267,7 +270,7 @@ impl PtyTerminal {
         // it re-splits the budget over the panes already open; registering
         // then trims them to the smaller share before this pane records.
         let rewind_budget = crate::rewind::budget();
-        let rewind_mb = crate::prefs::Prefs::load_or_default().terminal_rewind_mb;
+        let rewind_mb = settings.rewind_mb;
         // Off by default until it can be replayed (#1342), but the recorder's
         // own tests drive it through real panes, and every spawn sets the one
         // shared total: test panes all record under the same explicit figure
@@ -684,6 +687,12 @@ impl PtyTerminal {
                             let mut lt = line_times_for_thread.lock().unwrap();
                             stamp_chunk(&mut t, &mut clock, &mut lt, &mut prev_stamp_id, now_ms);
                         }
+                        // Done with the screen. What follows reads only this
+                        // read's own lines, so painting and typing go on
+                        // while the problem matchers run.
+                        drop(t);
+                        #[cfg(test)]
+                        super::lock_probe::after_screen_work(&term_for_thread);
                         // Matcher ownership changed since the last chunk
                         // (matchers.json reload, task (re)assignment):
                         // drop any half-open window, or its next `ends`
@@ -730,7 +739,6 @@ impl PtyTerminal {
                         for h in trigger_hits.drain(..) {
                             let _ = trigger_tx.send(h);
                         }
-                        drop(t);
                         pty_pending_bytes_for_thread.fetch_add(n, Ordering::Relaxed);
                         last_output_ms_for_thread.store(
                             std::time::SystemTime::now()
@@ -797,7 +805,7 @@ impl PtyTerminal {
             manual_name: None,
             auto_label: String::new(),
             search_needle: None,
-            search_opts: crate::widgets::search::SearchOpts::default(),
+            search_opts: crate::search::SearchOpts::default(),
             current_match: None,
             bell,
             clipboard_store,
@@ -855,6 +863,58 @@ impl PtyTerminal {
 /// `terminal_persistent_panes` setting, on Linux and macOS, where a hosted
 /// pane can still read its foreground process group.
 pub(super) fn persistent_panes_enabled() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
-        && crate::prefs::Prefs::load_or_default().terminal_persistent_panes
+    cfg!(any(target_os = "linux", target_os = "macos")) && pane_settings().persistent
+}
+
+/// The settings a new pane starts with. All three are user-only (#2905), so
+/// the App's merged view holds the user layers' values for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneSettings {
+    pub scrollback: usize,
+    pub rewind_mb: Option<usize>,
+    pub persistent: bool,
+}
+
+impl PaneSettings {
+    fn from_prefs(p: &crate::prefs::Prefs) -> Self {
+        Self {
+            scrollback: p.terminal_scrollback,
+            rewind_mb: p.terminal_rewind_mb,
+            persistent: p.terminal_persistent_panes,
+        }
+    }
+}
+
+// Per thread under test, as the suite's apps run side by side and each
+// publishes its own settings.
+#[cfg(not(test))]
+static PUBLISHED: std::sync::RwLock<Option<PaneSettings>> = std::sync::RwLock::new(None);
+#[cfg(test)]
+thread_local! {
+    static PUBLISHED: std::cell::Cell<Option<PaneSettings>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hand new panes the settings the App has merged: at start and on every
+/// reload. A pane then reads no settings file of its own, so the first one,
+/// opened before the first frame, adds nothing to the reads the App has
+/// already made (#2905 review).
+pub fn publish_pane_settings(p: &crate::prefs::Prefs) {
+    let settings = PaneSettings::from_prefs(p);
+    #[cfg(not(test))]
+    if let Ok(mut published) = PUBLISHED.write() {
+        *published = Some(settings);
+    }
+    #[cfg(test)]
+    PUBLISHED.set(Some(settings));
+}
+
+/// What a new pane starts with: the settings the App published, or, in a
+/// process with no App (a pane opened by a subcommand), the user layers read
+/// now.
+fn pane_settings() -> PaneSettings {
+    #[cfg(not(test))]
+    let published = PUBLISHED.read().ok().and_then(|p| *p);
+    #[cfg(test)]
+    let published = PUBLISHED.get();
+    published.unwrap_or_else(|| PaneSettings::from_prefs(&crate::config_layers::user_prefs()))
 }

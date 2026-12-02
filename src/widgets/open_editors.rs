@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 
+use crate::widgets::editor::{Editor, TabTitle, TabTitleInputs};
+
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -15,8 +17,8 @@ use ratatui::{
     widgets::{Borders, Paragraph, Widget},
 };
 
-use crate::theme::Theme;
 use crate::widgets::scrollbar;
+use crate::widgets::view_cx::ViewCx;
 
 const COLOR_DIM: Color = Color::Rgb(0x60, 0x68, 0x78);
 const COLOR_NAME: Color = Color::Rgb(0xCC, 0xCC, 0xCC);
@@ -43,10 +45,6 @@ pub struct OpenEditorsPanel {
     pub collapsed: bool,
     items: Vec<OpenEditorItem>,
     scroll: usize,
-    pub focus_gradient: bool,
-    pub theme: Theme,
-    pub focused: bool,
-    pub hover_pointer: Option<(u16, u16)>,
 
     pub last_area: Rect,
     pub last_scrollbar: Rect,
@@ -59,7 +57,15 @@ pub struct OpenEditorsPanel {
     last_header_w: u16,
     first_row_y: u16,
     visible_rows: u16,
+    /// The scroll those rows were drawn with (#2751). A click is matched
+    /// against it: the screen shows it until the next frame, while a key or
+    /// wheel step read in the same burst has already moved `scroll`.
+    last_scroll: usize,
     viewport_rows: u16,
+    /// The active tab and each tab's title inputs the rows were built from
+    /// (#2062): the rows are a function of them, so a pass that finds them
+    /// unchanged has nothing to rebuild.
+    built_from: Option<(usize, Vec<TabTitleInputs>)>,
 }
 
 impl OpenEditorsPanel {
@@ -70,10 +76,6 @@ impl OpenEditorsPanel {
             collapsed: true,
             items: Vec::new(),
             scroll: 0,
-            focus_gradient: false,
-            theme: Theme::default(),
-            focused: false,
-            hover_pointer: None,
             last_area: Rect::default(),
             last_scrollbar: Rect::default(),
             save_all_btn: Rect::default(),
@@ -82,8 +84,40 @@ impl OpenEditorsPanel {
             last_header_w: 0,
             first_row_y: 0,
             visible_rows: 0,
+            last_scroll: 0,
             viewport_rows: 0,
+            built_from: None,
         }
+    }
+
+    /// Whether the rows were built from these tabs with `active` focused,
+    /// compared in place so a pass that finds nothing changed allocates
+    /// nothing (#2062).
+    pub fn built_from(&self, active: usize, tabs: &[Editor]) -> bool {
+        self.built_from
+            .as_ref()
+            .is_some_and(|(was_active, inputs)| {
+                *was_active == active
+                    && inputs.len() == tabs.len()
+                    && inputs.iter().zip(tabs).all(|(i, t)| *i == TabTitle::of(t))
+            })
+    }
+
+    /// Replace the rows with `items`, built from `tabs` with `active`
+    /// focused, returning whether anything changed (see [`Self::set_items`]).
+    pub fn set_items_from(
+        &mut self,
+        items: Vec<OpenEditorItem>,
+        active: usize,
+        tabs: &[Editor],
+    ) -> bool {
+        self.built_from = Some((
+            active,
+            tabs.iter()
+                .map(|t| TabTitleInputs::from(TabTitle::of(t)))
+                .collect(),
+        ));
+        self.set_items(items)
     }
 
     /// Replace the row set with the current tabs, returning whether anything
@@ -100,10 +134,6 @@ impl OpenEditorsPanel {
 
     pub fn toggle_collapse(&mut self) {
         self.collapsed = !self.collapsed;
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
     }
 
     pub fn scroll_down(&mut self, n: usize) {
@@ -175,7 +205,7 @@ impl OpenEditorsPanel {
         if offset >= self.visible_rows as usize {
             return None;
         }
-        let idx = self.scroll + offset;
+        let idx = self.last_scroll + offset;
         (idx < self.items.len()).then_some(idx)
     }
 
@@ -191,12 +221,13 @@ impl Default for OpenEditorsPanel {
     }
 }
 
-impl Widget for &mut OpenEditorsPanel {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl OpenEditorsPanel {
+    /// Draw the section into `area` with this frame's [`ViewCx`].
+    pub fn draw(&mut self, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let block = crate::widgets::surface::section_block(
-            self.theme,
+            cx.theme,
             Borders::BOTTOM,
-            Style::default().fg(self.theme.ui(COLOR_DIM)),
+            Style::default().fg(cx.theme.ui(COLOR_DIM)),
         );
         let inner = block.inner(area);
         block.render(area, buf);
@@ -216,7 +247,7 @@ impl Widget for &mut OpenEditorsPanel {
         let header_y = inner.y;
         let chevron = format!(
             "{} ",
-            crate::widgets::surface::chevron(self.theme, !self.collapsed)
+            crate::widgets::surface::chevron(cx.theme, !self.collapsed)
         );
         const TITLE: &str = "OPEN EDITORS";
         // The header's own text, measured in cells, so the Save All action
@@ -234,11 +265,11 @@ impl Widget for &mut OpenEditorsPanel {
         crate::widgets::surface::paint_section_header(
             buf,
             header_row,
-            self.theme,
+            cx.theme,
             !self.collapsed,
             TITLE,
             Vec::new(),
-            crate::widgets::hover::contains(header_row, self.hover_pointer),
+            crate::widgets::hover::contains(header_row, cx.pointer),
         );
         self.last_header_row = header_y;
         self.last_header_x = inner.x;
@@ -258,13 +289,13 @@ impl Widget for &mut OpenEditorsPanel {
                 width: 1 + PAD,
                 height: 1,
             };
-            let hovered = crate::widgets::hover::contains(rect, self.hover_pointer);
+            let hovered = crate::widgets::hover::contains(rect, cx.pointer);
             crate::widgets::header_pill::render(
                 buf,
                 x,
                 header_y,
                 crate::widgets::header_pill::SAVE_ALL_GLYPH,
-                self.theme,
+                cx.theme,
                 hovered,
             );
             self.save_all_btn = rect;
@@ -282,7 +313,7 @@ impl Widget for &mut OpenEditorsPanel {
         if self.items.is_empty() {
             Paragraph::new(Line::from(Span::styled(
                 "No open editors",
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             )))
             .render(
                 Rect {
@@ -314,11 +345,12 @@ impl Widget for &mut OpenEditorsPanel {
 
         let visible = (body_h as usize).min(self.items.len().saturating_sub(self.scroll));
         self.visible_rows = visible as u16;
-        let brand = self.focus_gradient;
+        self.last_scroll = self.scroll;
+        let brand = cx.theme.gradient();
         let sel_bg = if brand {
             crate::gradient::rgb_color(crate::gradient::POPUP_SEL_BG)
         } else {
-            self.theme.ui(Color::Rgb(0x09, 0x4d, 0x77))
+            cx.theme.ui(Color::Rgb(0x09, 0x4d, 0x77))
         };
 
         for row in 0..visible {
@@ -335,16 +367,16 @@ impl Widget for &mut OpenEditorsPanel {
             // Dirty tabs lead with a filled dot in the dirty colour; clean tabs
             // pad the same column so the names stay aligned.
             let (marker, marker_color) = if item.dirty {
-                ("● ", self.theme.ui(COLOR_DIRTY))
+                ("● ", cx.theme.ui(COLOR_DIRTY))
             } else {
-                ("  ", self.theme.ui(COLOR_DIM))
+                ("  ", cx.theme.ui(COLOR_DIM))
             };
             let name_style = if item.active {
                 Style::default()
-                    .fg(self.theme.ui(Color::White))
+                    .fg(cx.theme.ui(Color::White))
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(self.theme.ui(COLOR_NAME))
+                Style::default().fg(cx.theme.ui(COLOR_NAME))
             };
             let spans = vec![
                 Span::styled(marker, Style::default().fg(marker_color)),
@@ -354,7 +386,7 @@ impl Widget for &mut OpenEditorsPanel {
             let style = if item.active {
                 Style::default().bg(sel_bg)
             } else if let Some(bg) =
-                crate::widgets::hover::row_hover_bg(row_rect, self.hover_pointer, self.theme)
+                crate::widgets::hover::row_hover_bg(row_rect, cx.pointer, cx.theme)
             {
                 Style::default().bg(bg)
             } else {
@@ -366,7 +398,7 @@ impl Widget for &mut OpenEditorsPanel {
 
         if let Some(metrics) = bar {
             self.last_scrollbar = metrics.area;
-            scrollbar::render_vertical_on_chrome(buf, metrics, self.focused, self.theme);
+            scrollbar::render_vertical_on_chrome(buf, metrics, cx.focused, cx.theme);
         }
     }
 }
@@ -382,6 +414,36 @@ mod tests {
             dirty,
             active,
         }
+    }
+
+    /// #2062: the rows are kept while what they are made of stays, and a
+    /// change to any of it (the file, the dirty dot, the focused tab, a
+    /// tab more) says they must be built again, so keeping them never
+    /// hides a change.
+    #[test]
+    fn rows_are_rebuilt_only_when_what_they_are_made_of_changes() {
+        let mut a = Editor::new();
+        a.path = Some(PathBuf::from("/repo/a.rs"));
+        let mut b = Editor::new();
+        b.path = Some(PathBuf::from("/repo/b.rs"));
+        let mut tabs = vec![a, b];
+        let mut p = OpenEditorsPanel::new();
+        assert!(!p.built_from(0, &tabs), "nothing is built at first");
+        p.set_items_from(vec![item("a.rs", false, true)], 0, &tabs);
+        assert!(p.built_from(0, &tabs), "the same tabs need no rebuild");
+        assert!(!p.built_from(1, &tabs), "another focused tab does");
+        tabs[1].dirty = true;
+        assert!(!p.built_from(0, &tabs), "a dirty dot does");
+        tabs[1].dirty = false;
+        assert!(p.built_from(0, &tabs));
+        tabs[0].path = Some(PathBuf::from("/repo/c.rs"));
+        assert!(!p.built_from(0, &tabs), "another file does");
+        tabs[0].path = Some(PathBuf::from("/repo/a.rs"));
+        tabs[1].write_protected = true;
+        assert!(!p.built_from(0, &tabs), "a read-only mark does");
+        tabs[1].write_protected = false;
+        tabs.push(Editor::new());
+        assert!(!p.built_from(0, &tabs), "a tab more does");
     }
 
     #[test]
@@ -405,6 +467,34 @@ mod tests {
         );
     }
 
+    /// #2751: a wheel step and a click read in the same burst: the click
+    /// meets the rows the last frame drew, not the ones the wheel has moved
+    /// there before the next frame.
+    #[test]
+    fn a_click_after_a_wheel_step_meets_the_drawn_rows() {
+        let mut p = OpenEditorsPanel::new();
+        p.collapsed = false;
+        p.set_items(
+            (0..20)
+                .map(|i| item(&format!("f{i:02}.rs"), false, i == 0))
+                .collect(),
+        );
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 30,
+            height: 6,
+        };
+        let mut buf = Buffer::empty(area);
+        p.draw(&ViewCx::default(), area, &mut buf);
+        let drawn = p.row_at(2);
+        assert!(drawn.is_some(), "a row is drawn there");
+        let before = p.scroll;
+        p.scroll_down(3);
+        assert!(p.scroll > before, "the wheel scrolled the rows");
+        assert_eq!(p.row_at(2), drawn, "the row drawn there");
+    }
+
     #[test]
     fn row_at_maps_clicks_to_items() {
         let mut p = OpenEditorsPanel::new();
@@ -417,7 +507,7 @@ mod tests {
             height: 6,
         };
         let mut buf = Buffer::empty(area);
-        (&mut p).render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
         assert_eq!(p.row_at(0), None, "header row is not an item");
         assert_eq!(p.row_at(1), Some(0));
         assert_eq!(p.row_at(2), Some(1));
@@ -433,7 +523,7 @@ mod tests {
             height,
         };
         let mut buf = Buffer::empty(area);
-        p.render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
         let mut out = String::new();
         for y in 0..height {
             for x in 0..width {

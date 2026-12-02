@@ -552,7 +552,7 @@ pub(super) fn activity_sponsor_block(bar: Rect, codeql_shown: bool) -> Rect {
 /// pointer), and the hue lifted toward the foreground for the label, so a
 /// count badge reads in its own colour without a hard block of it.
 pub(super) fn chip_tint(
-    t: crate::widgets::surface::Tones,
+    t: crate::theme::Tones,
     hue: (u8, u8, u8),
     hovered: bool,
 ) -> (Color, Color) {
@@ -571,6 +571,47 @@ pub(super) enum SplitterDrag {
     /// snapshot taken at mouse-down (stable for the drag's duration), so the
     /// drag adjusts exactly that boundary in a grid of any depth.
     EditorSeam(editor_layout::Seam),
+}
+
+/// The drag a left press started, live until its release. One value, so two
+/// drags cannot be under way at once: a new press replaces it (#2859), and a
+/// new kind of drag is a new variant the drag handler must cover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Gesture {
+    /// A splitter between parts of the window.
+    Splitter(SplitterDrag),
+    /// The minimap's picture: the editor follows the pointer.
+    Minimap,
+    /// A view's vertical scrollbar: the thumb follows the pointer.
+    Scrollbar(Bar),
+    /// The editor's horizontal scrollbar.
+    EditorHScrollbar,
+    /// A press in the editor's breakpoint lane toggled a breakpoint (#1544),
+    /// so the rest of the gesture is the lane's: its drags are dropped.
+    /// Without it the first drag (some terminals send one at the press cell)
+    /// would anchor a selection at the caret and walk the caret to the
+    /// clicked line, undoing the caret-preserving click.
+    BreakpointLane,
+}
+
+/// Which view's vertical scrollbar a [`Gesture::Scrollbar`] drags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Bar {
+    Editor,
+    Explorer,
+    OpenEditors,
+    Outline,
+    /// The secondary side bar's own Outline (#1326).
+    SecondaryOutline,
+    Timeline,
+    Dependencies,
+    Remote,
+    Search,
+    SourceControl,
+    Testing,
+    CommitGraph,
+    Problems,
+    Output,
 }
 
 /// Minimum width in cells of either editor column while split, so a drag
@@ -812,7 +853,7 @@ impl App {
                 MenuAction::ToggleStatusBar,
             ),
             MenuEntry::item(
-                format!("{}Minimap", check(self.minimap_visible)),
+                format!("{}Minimap", check(self.minimap.visible)),
                 MenuAction::ToggleMinimap,
             ),
             MenuEntry::item(
@@ -883,7 +924,7 @@ impl App {
             ),
             MenuEntry::Separator,
             MenuEntry::item(
-                format!("{}Zen Mode", check(self.zen_mode)),
+                format!("{}Zen Mode", check(self.zen_mode())),
                 MenuAction::ToggleZenMode,
             ),
             MenuEntry::item(
@@ -916,6 +957,8 @@ impl App {
             crumb: None,
             scroll: Default::default(),
             submenu_scroll: Default::default(),
+            look: MenuLook::Panel,
+            keyed: true,
             origin,
             items: self.customize_layout_items(),
             selected,
@@ -941,7 +984,7 @@ impl App {
         let saved = crate::prefs::save_layout(crate::prefs::LayoutPrefs {
             activity_bar: self.activity_bar_visible,
             status_bar: self.status_bar_visible,
-            minimap: self.minimap_visible,
+            minimap: self.minimap.visible,
             side_bar_position: self.side_bar_position,
             secondary_side_bar: self.secondary_side_bar_visible,
             panel_alignment: self.panel_alignment,
@@ -1084,8 +1127,10 @@ impl App {
         // "sits unconsumed and silently eats a later collapse" case this line
         // already guards against for `!sidebar_auto_hide` — same bug, same
         // answer: refuse to bank it rather than hold it indefinitely.
-        self.sidebar_pinned_open =
-            self.show_tree && self.sidebar_auto_hide && self.activity_bar_visible && !self.zen_mode;
+        self.sidebar_pinned_open = self.show_tree
+            && self.sidebar_auto_hide
+            && self.activity_bar_visible
+            && !self.zen_mode();
         // A deliberate toggle supersedes any pending automatic collapse: the
         // dwell was armed against a sidebar state the user has since changed by
         // hand. Leaving it armed lets a later idle tick fire against the NEW
@@ -1118,6 +1163,11 @@ impl App {
         self.persist_layout();
     }
 
+    /// Whether Zen Mode is on: it is while the chrome it hid is kept.
+    pub(super) fn zen_mode(&self) -> bool {
+        self.pre_zen.is_some()
+    }
+
     /// Toggle Zen Mode: hide the activity bar, both side bars, the panel, and
     /// the status bar; toggling off restores the pre-Zen snapshot. Mirrors VS
     /// Code's ⌘K Z.
@@ -1128,7 +1178,6 @@ impl App {
             self.show_tree = prev.side_bar;
             self.secondary_side_bar_visible = prev.secondary_side_bar;
             self.show_terminal = prev.panel;
-            self.zen_mode = false;
             self.zen_esc_at = None;
             self.zen_hint_until = None;
             self.status = String::from("Zen Mode off");
@@ -1159,7 +1208,6 @@ impl App {
             self.sidebar_pinned_open = false;
             self.secondary_side_bar_visible = false;
             self.show_terminal = false;
-            self.zen_mode = true;
             self.zen_centered = self.zen_center_layout;
             self.zen_esc_at = None;
             self.zen_hint_until = Some(std::time::Instant::now() + ZEN_HINT_FOR);
@@ -1171,7 +1219,7 @@ impl App {
     /// Whether the editor is centred this frame (#1585): Toggle Centered
     /// Layout, or a Zen session that started centred.
     pub(super) fn centered_layout_active(&self) -> bool {
-        self.centered_layout || (self.zen_mode && self.zen_centered)
+        self.centered_layout || (self.zen_mode() && self.zen_centered)
     }
 
     /// View: Toggle Centered Layout (#1585). Off turns off both the setting
@@ -1211,12 +1259,12 @@ impl App {
         (
             (
                 self.focus,
-                self.zen_mode,
+                self.zen_mode(),
                 self.open_popups(),
                 self.context_menu.is_some(),
                 self.peek_popup.is_some(),
-                self.hover_popup.is_some(),
-                self.completion_popup.is_some(),
+                self.hover.popup.is_some(),
+                self.completion.popup.is_some(),
                 self.signature_help_popup.is_some(),
             ),
             (
@@ -1279,7 +1327,7 @@ impl App {
             return;
         }
         let mut area = main_area;
-        if self.zen_mode
+        if self.zen_mode()
             && self
                 .zen_hint_until
                 .is_some_and(|until| std::time::Instant::now() < until)
@@ -1458,7 +1506,7 @@ impl App {
         let inactive_color = self.theme.activity_icon_inactive();
         // Codicons have no bold weight; on Croft Loch bold would only set
         // off some terminals' bold-as-bright, so its glyphs stay regular.
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let glyph_mods = if tones.is_some() {
             Modifier::empty()
         } else {
@@ -1471,25 +1519,11 @@ impl App {
                             is_active: bool,
                             is_hovered: bool| {
             let mid = block.y + block.height.saturating_sub(1) / 2;
+            let buf = frame.buffer_mut();
             if is_active {
-                let pill = Rect {
-                    x: block.x,
-                    y: mid,
-                    width: 1,
-                    height: 1,
-                };
-                frame.render_widget(
-                    ratatui::widgets::Paragraph::new("▎")
-                        .style(Style::default().fg(active_bar).bg(bg_color)),
-                    pill,
-                );
+                let pill = Style::default().fg(active_bar).bg(bg_color);
+                crate::widgets::surface::paint_glyph(buf, block.x, mid, '▎', pill);
             }
-            let cell = Rect {
-                x: glyph_x,
-                y: mid,
-                width: 1,
-                height: 1,
-            };
             // Selected wins over hover; hover is its own step (body text on
             // Croft Loch, the active ink elsewhere).
             let color = if is_active {
@@ -1499,15 +1533,11 @@ impl App {
             } else {
                 inactive_color
             };
-            frame.render_widget(
-                ratatui::widgets::Paragraph::new(glyph.to_string()).style(
-                    Style::default()
-                        .fg(color)
-                        .bg(bg_color)
-                        .add_modifier(glyph_mods),
-                ),
-                cell,
-            );
+            let style = Style::default()
+                .fg(color)
+                .bg(bg_color)
+                .add_modifier(glyph_mods);
+            crate::widgets::surface::paint_glyph(buf, glyph_x, mid, glyph, style);
         };
         // Text analogue of the baked count badge for image-less terminals: an
         // accent cell with the count at the icon's bottom-right corner. Croft
@@ -1528,21 +1558,15 @@ impl App {
             if count == 0 {
                 return;
             }
-            let label = if count > 9 {
-                String::from("9+")
-            } else {
-                count.to_string()
-            };
+            const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            let label = DIGITS.get(count).copied().unwrap_or("9+");
             let w = label.chars().count() as u16;
-            frame.render_widget(
-                ratatui::widgets::Paragraph::new(label).style(badge_style),
-                Rect {
-                    x: block.x + block.width.saturating_sub(w),
-                    y: block.y + block.height.saturating_sub(1),
-                    width: w,
-                    height: 1,
-                },
-            );
+            let x = block.x + block.width.saturating_sub(w);
+            let y = block.y + block.height.saturating_sub(1);
+            let buf = frame.buffer_mut();
+            for (i, ch) in (0u16..).zip(label.chars()) {
+                crate::widgets::surface::paint_glyph(buf, x + i, y, ch, badge_style);
+            }
         };
 
         if !self.overlays.activity.has_images() {
@@ -1562,19 +1586,17 @@ impl App {
                     } else {
                         self.theme.activity_sponsor()
                     };
-                    frame.render_widget(
-                        ratatui::widgets::Paragraph::new(icon.glyph().to_string()).style(
-                            Style::default()
-                                .fg(color)
-                                .bg(bg_color)
-                                .add_modifier(glyph_mods),
-                        ),
-                        Rect {
-                            x: glyph_x,
-                            y: block.y + block.height.saturating_sub(1) / 2,
-                            width: 1,
-                            height: 1,
-                        },
+                    let style = Style::default()
+                        .fg(color)
+                        .bg(bg_color)
+                        .add_modifier(glyph_mods);
+                    let y = block.y + block.height.saturating_sub(1) / 2;
+                    crate::widgets::surface::paint_glyph(
+                        frame.buffer_mut(),
+                        glyph_x,
+                        y,
+                        icon.glyph(),
+                        style,
                     );
                     continue;
                 }
@@ -1630,10 +1652,9 @@ impl App {
             {
                 self.overlays.hero.request_clear_if_displayed();
             }
-            // The Source Control commit dropdown is anchored to that view;
-            // close it on any view change so it can't linger over the next
-            // sidebar.
-            self.commit_menu_open = false;
+            // Source Control's menus are anchored to that view; close them
+            // on any view change so they can't linger over the next sidebar.
+            self.close_scm_menus();
         }
         self.sidebar_view = view;
         if self.sidebar_view == SidebarView::Remote && self.remote.refresh_if_config_changed() {
@@ -1654,7 +1675,7 @@ impl App {
                 self.refresh_source_control();
                 // Opening the view lands in the message box, so typing a
                 // message never stages or discards from the list (#871).
-                self.source_control.list_focused = false;
+                self.source_control.keys = crate::widgets::source_control::KeyStop::Message;
                 self.focus_pane(Pane::Tree);
             }
             SidebarView::Remote => self.focus_pane(Pane::Tree),
@@ -1667,10 +1688,7 @@ impl App {
                 self.focus_pane(Pane::Tree);
             }
             SidebarView::Testing => self.focus_pane(Pane::Tree),
-            SidebarView::CodeQL => {
-                self.codeql.theme = self.theme;
-                self.focus_pane(Pane::Tree);
-            }
+            SidebarView::CodeQL => self.focus_pane(Pane::Tree),
         }
     }
 
@@ -1737,7 +1755,7 @@ impl App {
     /// an hour ago. Cancelling at the ARM site instead would make the retry
     /// unreachable, which is the recovery path for the transient case.
     pub(super) fn sidebar_structurally_suppressed(&self) -> bool {
-        !self.activity_bar_visible || self.zen_mode
+        !self.activity_bar_visible || self.zen_mode()
     }
 
     /// Whether auto-hide may collapse the sidebar RIGHT NOW. Every reason to
@@ -1761,7 +1779,7 @@ impl App {
         // Mid-drag on the sidebar seam: the pointer is over the editor by
         // definition, and collapsing under the cursor is the flapping the
         // issue calls out.
-        if self.splitter_drag.is_some() {
+        if matches!(self.gesture, Some(Gesture::Splitter(_))) {
             return false;
         }
         // Any pop-up may be anchored over sidebar space, and many ask about
@@ -1771,7 +1789,7 @@ impl App {
             return false;
         }
         // An Explorer drag is a drag over the sidebar the user is dragging
-        // FROM; `splitter_drag` does not cover it.
+        // FROM; a splitter gesture does not cover it.
         if self.tree_drag.is_some() {
             return false;
         }
@@ -1782,7 +1800,7 @@ impl App {
             return false;
         }
         // Zen Mode already owns chrome visibility; it wins, as it does today.
-        if self.zen_mode {
+        if self.zen_mode() {
             return false;
         }
         true
@@ -1792,7 +1810,29 @@ impl App {
     /// Customize Layout row) funnel here so they cannot drift in what they
     /// set, what they report, or whether the choice survives a restart.
     pub(super) fn toggle_sidebar_auto_hide(&mut self) {
-        self.sidebar_auto_hide = !self.sidebar_auto_hide;
+        self.set_sidebar_auto_hide(!self.sidebar_auto_hide);
+        self.status = format!(
+            "Auto-hide side bar {}",
+            if self.sidebar_auto_hide { "on" } else { "off" }
+        );
+        // A read-only config must not break the in-session toggle; a failed
+        // write is only said. Skipped under test, mirroring the write-skip
+        // in `apply_theme` — `save_*` resolves the developer's real
+        // ~/.config/croft/config.json, and a test has no business rewriting
+        // it (nor leaving the next test to read what it wrote).
+        let on = self.sidebar_auto_hide;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_sidebar_auto_hide(on)
+        };
+        self.note_saved_setting(saved, |s| s.sidebar_auto_hide = on);
+    }
+
+    /// Turn the auto-hide side bar on or off: the toggle, and a settings
+    /// reload that changed it (#2907).
+    pub(super) fn set_sidebar_auto_hide(&mut self, on: bool) {
+        self.sidebar_auto_hide = on;
         // Turning it ON with the sidebar open takes effect at the next focus
         // move rather than retroactively yanking it away here — which means
         // dropping any collapse already pending. A dwell armed before the
@@ -1810,20 +1850,6 @@ impl App {
         // boundary to say so.
         self.sidebar_dwell.disarm();
         self.sidebar_pinned_open = false;
-        self.status = format!(
-            "Auto-hide side bar {}",
-            if self.sidebar_auto_hide { "on" } else { "off" }
-        );
-        // A read-only config must not break the in-session toggle; a failed
-        // write is only said. Skipped under test, mirroring the write-skip
-        // in `apply_theme` — `save_*` resolves the developer's real
-        // ~/.config/croft/config.json, and a test has no business rewriting
-        // it (nor leaving the next test to read what it wrote).
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_sidebar_auto_hide(
-                self.sidebar_auto_hide,
-            ));
-        }
     }
 
     /// Arm the grace delay before collapsing. Called on focus moves INTO the
@@ -1957,7 +1983,7 @@ impl App {
     /// Zen Mode hides the status bar, so for a few seconds after entering
     /// it a box at the bottom says how to leave (#1585).
     pub(super) fn render_zen_hint(&self, frame: &mut ratatui::Frame) {
-        if !self.zen_mode
+        if !self.zen_mode()
             || !self
                 .zen_hint_until
                 .is_some_and(|until| std::time::Instant::now() < until)
@@ -1981,7 +2007,7 @@ impl App {
         // A `surfaces` theme floats the hint as a raised card in body text,
         // the accent only on its edge, rather than accent text in an accent
         // box on the canvas.
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let (bg, fg) = match tones {
             Some(t) => (t.raised(), t.text()),
             None => (self.theme.editor_bg(), accent),
