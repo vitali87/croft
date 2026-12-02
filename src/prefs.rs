@@ -1222,14 +1222,67 @@ pub fn save_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
 }
 
 /// Forget a recorded first-run consent under an explicit config dir; see
-/// [`save_mcp_consent_in`] for why the dir is a parameter.
+/// [`save_mcp_consent_in`] for why the dir is a parameter. Every user
+/// settings file that grants it forgets it (#2920 review): `config.json`,
+/// where croft records consents, `config.local.json` beside it, whose list
+/// adds to that one, any file either `extends`, and the platform blocks in
+/// each, so an uninstalled extension asks again when it is added back.
+/// Each file is edited in place, so its other keys and comments stay; the
+/// first file that cannot be written is the error, after the rest are
+/// done.
 pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
-    let path = prefs_file_in(config_dir);
-    let mut prefs = Prefs::load_for_update(&path)?;
-    if !prefs.mcp_consented.remove(ext_id) {
-        return Ok(());
+    let prefs_path = prefs_file_in(config_dir);
+    let user_dir = prefs_path.parent().unwrap_or(config_dir);
+    let merged = crate::config_layers::load_merged_with(
+        user_dir,
+        config_dir,
+        None,
+        crate::config_layers::current_platform(),
+    );
+    let mut files: Vec<&PathBuf> = Vec::new();
+    for path in &merged.chain {
+        if !files.contains(&path) {
+            files.push(path);
+        }
     }
-    prefs.save(&path)
+    let mut first_error = None;
+    for path in files {
+        if let Err(e) = forget_mcp_consent_at(path, ext_id) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Take `ext_id` out of the `mcp_consented` lists of the settings file at
+/// `path` (the top level and each platform block), editing the file in
+/// place; nothing is written when it does not list it or does not exist.
+///
+/// Read as the settings loader reads a layer: a file it refused (a named
+/// pipe or a device such as `/dev/zero` named by an `extends`, or one past
+/// its size limit) gave no consent to forget, and reading it here would hang
+/// or never end (#2920 review).
+fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
+    let Some(text) = crate::config_layers::read_layer_file(path, &mut Vec::new()) else {
+        return Ok(());
+    };
+    let Some(edited) = crate::settings_editor::remove_from_list(&text, "mcp_consented", ext_id)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("editing {}", path.display()))?
+    else {
+        return Ok(());
+    };
+    let tmp = path.with_extension(format!(
+        "json.{}.{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    write_keeping_mode(&tmp, path, edited.as_bytes())
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("replacing {}", path.display())
+    })
 }
 
 /// Trust-on-first-use check of the tool a command calls, under an explicit

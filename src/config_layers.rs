@@ -231,7 +231,7 @@ pub fn current_platform() -> &'static str {
     }
 }
 
-const PLATFORM_KEYS: &[&str] = &["macos", "linux", "android"];
+pub(crate) const PLATFORM_KEYS: &[&str] = &["macos", "linux", "android"];
 
 /// Testable core: explicit user config dir and platform, with the
 /// machine-local layer in the same dir, as when no profile is active.
@@ -323,7 +323,7 @@ const LAYER_FILE_MAX: u64 = 1024 * 1024;
 /// Read a layer file's text, refusing non-regular files (a FIFO would block
 /// startup, a device file would read forever) and oversized ones, both with
 /// a warning. A missing file stays silent — absent layers are normal.
-fn read_layer_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+pub(crate) fn read_layer_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(e)
@@ -512,8 +512,13 @@ fn resolve_extends_path(target: &str, extending_file: &Path) -> PathBuf {
 
 /// Settings whose lists combine across layers instead of replacing (#1494):
 /// in VS Code, `files.exclude` and `search.exclude` from user and workspace
-/// settings merge, so a repo's exclusions add to yours.
-const UNION_KEYS: &[&str] = &["files_exclude", "search_exclude"];
+/// settings merge, so a repo's exclusions add to yours. The extensions'
+/// first-run consents combine too (#2920 review): croft records a consent in
+/// `config.json`, and a `mcp_consented` list in `config.local.json` replaced
+/// that list, so a consent just given was dropped on the next reload and
+/// asked for again at the next start. Only the user's own layers may hold
+/// consents; the synced and workspace layers are refused them.
+const UNION_KEYS: &[&str] = &["files_exclude", "search_exclude", "mcp_consented"];
 
 /// Merge one setting of a layer into the accumulated map: the exclusion
 /// lists combine, everything else deep-merges.
@@ -1369,6 +1374,31 @@ mod tests {
         // Without a workspace only the three user layers are in play.
         let m = load_merged_from(&user, None, "macos");
         assert_eq!(m.chain.len(), 3);
+    }
+
+    /// The extensions' consents in `config.json` and `config.local.json` add
+    /// up (#2920 review): croft records a consent in `config.json`, and a
+    /// list in `config.local.json` replaced it, so a consent just given was
+    /// dropped on the next reload.
+    #[test]
+    fn extension_consents_add_up_across_the_user_layers() {
+        let (_tmp, user, _root) = setup();
+        std::fs::write(
+            user.join("config.json"),
+            r#"{ "mcp_consented": ["saved"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user.join("config.local.json"),
+            r#"{ "mcp_consented": ["this-box"] }"#,
+        )
+        .unwrap();
+        let m = load_merged_from(&user, None, "linux");
+        assert!(
+            m.prefs.mcp_consented.contains("saved") && m.prefs.mcp_consented.contains("this-box"),
+            "both layers' consents count: {:?}",
+            m.prefs.mcp_consented
+        );
     }
 
     /// #262: the synced layer carries the connecting machine's appearance to

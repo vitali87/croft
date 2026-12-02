@@ -1550,6 +1550,16 @@ impl App {
         if old.disable_secret_redaction != p.disable_secret_redaction {
             self.set_secret_redaction(!p.disable_secret_redaction);
         }
+        // An extension's first-run consent (#2920): one taken out of the
+        // file asks again at the next viewer open or command, one put in
+        // (another window, a hand edit) is honoured. A grant whose save
+        // failed was never in the file, so it holds for the session.
+        for revoked in old.mcp_consented.difference(&p.mcp_consented) {
+            self.consented_extensions.remove(revoked);
+        }
+        for granted in p.mcp_consented.difference(&old.mcp_consented) {
+            self.consented_extensions.insert(granted.clone());
+        }
     }
 }
 
