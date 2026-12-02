@@ -22791,3 +22791,37 @@ fn the_caret_after_the_last_character_of_the_longest_line_is_on_screen() {
         "the wheel cannot go past the text"
     );
 }
+
+#[test]
+fn widening_the_pane_recomputes_the_caret_scroll_allowance() {
+    let mut e = editor_with(&"a".repeat(100));
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    render_at(&mut e, 30, 6);
+    let narrow_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - narrow_w + 1,
+        "narrow pane keeps one extra column for the end-of-line caret"
+    );
+
+    // Widen past the line length: the whole line and caret fit, so scroll_col
+    // must clamp back to 0 instead of keeping the stale narrow offset.
+    render_at(&mut e, 140, 6);
+    assert_eq!(
+        e.scroll_col, 0,
+        "widening the pane must drop the stale caret scroll offset"
+    );
+
+    // Negative check: widening partially recomputes the allowance for the new width.
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    render_at(&mut e, 30, 6);
+    render_at(&mut e, 70, 6);
+    let mid_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - mid_w + 1,
+        "partial widen recomputes the end-of-line caret allowance for the new width"
+    );
+}

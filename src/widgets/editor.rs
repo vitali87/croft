@@ -512,12 +512,13 @@ pub struct Editor {
     /// each line at this column and `move_right`/`move_left` keep the
     /// cursor visible.
     pub scroll_col: usize,
-    /// The scroll the caret itself asked for (`ensure_cursor_col_visible`),
-    /// when it is past what the text's extent allows: the caret's cell after
-    /// the last character of the longest line needs one more column. The
-    /// render's clamp of `scroll_col` honours it; the wheel and the bar
-    /// clear it, so manual scrolling stops at the content.
-    pub(super) caret_scroll_col: Option<usize>,
+    /// Whether the current horizontal scroll was set by the caret
+    /// (`ensure_cursor_col_visible`) rather than manual wheel/scrollbar input.
+    /// While true, the render's horizontal clamp recomputes the allowance
+    /// needed to keep the caret's end-of-line cell on screen for the current
+    /// viewport width; the wheel and the bar clear it so manual scrolling
+    /// stops at the text's extent.
+    pub(super) caret_scroll_allowed: bool,
     /// Cursor column as a CHARACTER index (not bytes), for the current line.
     pub cursor_row: usize,
     pub cursor_col: usize,
@@ -1184,7 +1185,7 @@ impl Editor {
             scroll_sub: 0,
             wrap_total_cache: Vec::new(),
             scroll_col: 0,
-            caret_scroll_col: None,
+            caret_scroll_allowed: false,
             cursor_row: 0,
             cursor_col: 0,
             focused: false,
