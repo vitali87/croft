@@ -61,6 +61,7 @@ pub use disk::SaveCleanup;
 pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
+pub use disk::read_text_for_listing;
 use disk::*;
 pub use gutter::GitMark;
 pub use gutter::LineBlame;
