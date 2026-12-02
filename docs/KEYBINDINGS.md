@@ -1129,6 +1129,7 @@ Disabling takes effect immediately: a disabled PDF/CSV viewer opens that file ty
 
 | Keys | Action |
 |------|--------|
+| `Alt`+`X` | Send Selection/Line to Terminal: run the editor's selection in the active terminal pane, then Enter: a block goes as one paste (bracketed when the program asked for it), so a `python3`, `psql` or `node` REPL gets it whole. With no selection it runs the caret's line and moves the caret to the next non-blank line, so repeated runs step through a script. With several carets every selection runs, in buffer order and one per line. Focus stays in the editor. Also Command Palette: `Send Selection/Line to Terminal`, and `run_selected_text` in keybindings.json |
 | Any key croft does not bind | Forwarded to the shell (arrows, most `Ctrl+letter`, `Alt+x`, function keys) |
 | A chord croft binds | **Claimed by croft, whatever pane has focus**; the shell never sees it. Everything else is forwarded. The claimed chords are listed below the table |
 | Command Palette: `Terminal: Clear` / `Rename` / `Kill the Active Terminal Instance` / `Split Terminal` / `Create New Terminal (With Profile)` / `Quick Select` / `Enter Copy Mode` / `Show Command History` / `Open Scrollback in Editor` | The terminal's actions as commands, acting on the active pane. A chord bound to one in `keybindings.json` is taken before the shell sees it. Command ids are below the table |

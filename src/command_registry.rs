@@ -2088,10 +2088,12 @@ commands! {
     }
     /// Terminal: Run Selected Text in Active Terminal (#1292): the
     /// editor's selection, or the caret's line, run in the active pane.
+    /// Send Selection/Line to Terminal (#1292, #2340): the editor's selection,
+    /// or the caret's line, run in the active pane; Alt+X.
     RunSelectedText {
         id: "run_selected_text",
-        title: "Terminal: Run Selected Text in Active Terminal",
-        hint: "",
+        title: "Send Selection/Line to Terminal",
+        hint: "Alt+X",
         group: Terminal,
     }
     /// Terminal: Focus Next / Previous Terminal (#843): Cmd+] / Cmd+[, which
@@ -3052,7 +3054,7 @@ mod tests {
     /// How many palette commands show no chord on this platform: the ratchet
     /// below holds it there or lower. Kill to End of Line has one on macOS
     /// only, which is the difference between the two.
-    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 272 } else { 273 };
+    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 271 } else { 272 };
 
     /// Everything has a shortcut (TENETS.md): every row of the table must
     /// state its hint, and the number with none may only fall. A new command
