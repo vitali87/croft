@@ -1156,6 +1156,127 @@ fn change_workspace_root_into_a_git_subdir_flips_source_control_into_repo_state(
     assert_eq!(app.source_control.status.branch.as_deref(), Some("main"));
 }
 
+/// #2901: the line under the commit box describes the repository the
+/// panel shows, so a workspace switch empties it: kept, it showed the last
+/// push or commit of the repository left behind.
+#[test]
+fn a_workspace_switch_empties_the_line_under_the_commit_box() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let mut app = App::new(a).unwrap();
+    app.finish_push(Err(String::from("rejected")));
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("push failed: rejected")
+    );
+    assert!(app.source_control.commit_feedback_is_error);
+
+    app.change_workspace_root(b);
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901: a push started in the workspace left behind still says how it
+/// went in the status bar when it lands after the switch, but not under
+/// the new workspace's commit box.
+#[test]
+fn a_push_that_lands_after_a_workspace_switch_leaves_the_commit_box_line_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let mut app = App::new(a).unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    app.spawn_git_net("push", move || {
+        let _ = wait.recv();
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    assert!(app.git_net_job.is_some(), "the push is in flight");
+
+    app.change_workspace_root(b);
+    go.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901 negative: a push that lands in the workspace it started in says
+/// how it went under the commit box, as before.
+#[test]
+fn a_push_that_lands_where_it_started_reports_under_the_commit_box() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.spawn_git_net("push", || {
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("pushed")
+    );
+}
+
+/// #2901 review: in a workspace of two folders, showing the other folder's
+/// repository empties the line under the commit box, which describes the
+/// repository shown: kept, the first repository's push result sat under
+/// the second's commit box.
+#[test]
+fn showing_another_repository_empties_the_line_under_the_commit_box() {
+    let (_tmp, mut app, _a, b) = scm_with_two_repositories();
+    app.finish_push(Err(String::from("rejected")));
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("push failed: rejected")
+    );
+    app.pin_scm_repository(b);
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901 review: a push started for one folder's repository that lands
+/// after Source Control moved to the other folder's says how it went in the
+/// status bar, but not under the other repository's commit box.
+#[test]
+fn a_push_that_lands_after_source_control_shows_another_repository_leaves_its_line_alone() {
+    let (_tmp, mut app, _a, b) = scm_with_two_repositories();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    app.spawn_git_net("push", move || {
+        let _ = wait.recv();
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    app.pin_scm_repository(b);
+    go.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
 #[test]
 fn stage_source_control_entry_runs_git_add_and_flips_kind_to_staged() {
     let tmp = make_committed_repo();

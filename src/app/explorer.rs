@@ -1427,13 +1427,13 @@ impl App {
     /// a server like ty watches nothing itself, so a `git checkout` or an
     /// agent's edit to a file no tab holds stayed stale in it.
     pub(super) fn forward_disk_changes_to_lsp(&mut self, drain: &fs_watch::FsDrain) {
-        if self.lsp.is_none() {
+        if self.lsp.manager.is_none() {
             return;
         }
         let known = self.file_finder_index.clone();
         let known = known.as_deref().map_or(&[][..], Vec::as_slice);
         let changes = fs_watch::watched_file_changes(drain, known);
-        if let Some(lsp) = self.lsp.as_mut().filter(|_| !changes.is_empty()) {
+        if let Some(lsp) = self.lsp.manager.as_mut().filter(|_| !changes.is_empty()) {
             lsp.did_change_watched_files(changes);
         }
     }
@@ -2020,7 +2020,7 @@ impl App {
             .send(SearchRequest::SetRoots(roots.clone()));
         self.search_roots_changed();
         self.search.roots = roots.clone();
-        if let Some(lsp) = &self.lsp {
+        if let Some(lsp) = &self.lsp.manager {
             lsp.set_extra_roots(roots.into_iter().skip(1).collect());
         }
     }
@@ -2201,48 +2201,34 @@ impl App {
         // into a child repo left rust-analyzer running `cargo metadata` against
         // the parent, which has no Cargo.toml, so every opened .rs came back as
         // an `unlinked-file` with no hover / completion / semantic tokens.
-        // Spawn a fresh manager rooted at new_root. The old one's Drop shuts
-        // its servers down and waits up to 3 s for them, so it is dropped
-        // off the UI thread, as the build pause does (#737). Clearing
-        // lsp_last_seen makes the next sync_lsp() re-open every live editor tab
-        // against the new servers; the stale diagnostics / progress from the
-        // old root are dropped with it.
-        //
-        // Not while a source build of croft has the servers stopped (#694):
-        // starting them now would put rust-analyzer back beside the compile.
-        // The manager drops either way, and the end of the build starts one
-        // at the new root, since the resume reads `workspace_root()`.
-        if let Some(old) = self.lsp.take() {
-            fs_watch::offload_drop(old);
+        // `LspState::rebind` drops the old manager off the UI thread (#737)
+        // and starts one at the new root, unless a source build of croft has
+        // the servers stopped (#694). What the old servers were sent and
+        // reported goes with them: the next sync_lsp() re-opens every live
+        // tab against the new servers, and their questions, whose answers
+        // would go back to a server that is gone, are dropped (#2880).
+        if let Some(msg) = self.lsp.rebind(&new_root) {
+            // Not stderr: the TUI owns the screen here, and text written
+            // around ratatui stays on it (#537's class of leak).
+            crate::output::push("Language Servers", crate::output::OutputLevel::Error, &msg);
+            self.status = msg;
         }
-        self.lsp = match self.lsp_paused_for_build {
-            true => None,
-            false => match crate::lsp::LspManager::new(new_root.clone()) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    // Not stderr: the TUI owns the screen here, and text written
-                    // around ratatui stays on it (#537's class of leak).
-                    let msg = format!("Language servers could not restart: {e}");
-                    crate::output::push(
-                        "Language Servers",
-                        crate::output::OutputLevel::Error,
-                        &msg,
-                    );
-                    self.status = msg;
-                    None
-                }
-            },
-        };
-        self.lsp_last_seen.clear();
-        self.lsp_diagnostics.clear();
-        self.lsp_progress.clear();
-        // A new manager numbers semantic replies from 0 again (see the
-        // build resume, which hits the same thing).
-        self.semantic_generation_seen.clear();
+        if self
+            .list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ServerQuestion)
+        {
+            self.close_list_picker();
+        }
         // Build diagnostics describe the OLD workspace's files; a re-root
         // that kept them showed the previous project's errors forever.
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        // Both stores PROBLEMS is built from are empty now: the list and its
+        // badge follow at once, as after Restart Language Servers, instead of
+        // keeping the old workspace's rows until a new server reports (#2896).
+        self.rebuild_problems();
+        self.refresh_problems_badge();
         // Refresh the window/icon title: it was emitted once at startup from
         // the launch dir and never updated, so after a re-root it kept showing
         // the parent (e.g. "Documents") instead of the repo. OSC 0 is
@@ -2283,6 +2269,10 @@ impl App {
         // Until the new root's status lands, the card the old one may have
         // left does not take the keys (#871).
         self.source_control.status_known = false;
+        // The line under the commit box told the old repository's last
+        // commit, push or pull (#2901).
+        self.source_control.commit_feedback = None;
+        self.source_control.commit_feedback_is_error = false;
         self.refresh_git_status_debounced();
         // Drop the old repo's graph before the refresh (inside
         // refresh_source_control) refetches for the new root; a reply still
@@ -2302,6 +2292,11 @@ impl App {
         self.active_test_root = new_root.clone();
         self.test_worker.set_root(new_root.clone());
         self.testing.reset();
+        // As in the folder follow's rebind: the old root's run will never
+        // report its end (#856), and the last run's names belong to the old
+        // project, so Rerun Last Run must not repeat them here (#2900).
+        self.test_run_status = None;
+        self.last_test_run = None;
         // Drop any in-flight `cargo test --no-run`: the drain would refuse
         // its root-mismatched binary anyway, but the occupied slot kept
         // refusing NEW debug builds until the stale compile finished.
@@ -2335,44 +2330,35 @@ impl App {
         self.file_finder_index_dirty = false;
         self.kick_file_finder_index_rebuild();
         // Rebind the resident navigator: the activation record, relay
-        // socket, and single-host lock are all keyed by workspace root
-        // (captured at App::new), so without this a `croft pair` run in the
-        // NEW root writes a record this window never reads and the
-        // navigator can never seat again after a re-root. Any seat from the
-        // old root is torn down with its comment boxes; if this window had
-        // self-appointed the old root's collab owner, that session goes too
-        // (a fresh activation self-appoints against the new root).
-        if let Some(host) = self.pair.host.take() {
-            let sites = host.caret_sites();
-            self.collab_carets.retain(|s, _| !sites.contains(s));
+        // socket, and single-host lock are all keyed by workspace root, so
+        // without this a `croft pair` run in the NEW root writes a record
+        // this window never reads and the navigator can never seat again
+        // after a re-root. Everything else the navigator keeps starts over
+        // with it (`PairState::rebind`): the old root's comment boxes, turn,
+        // death latch and refusal already said (#2878, #2879). Its seat is
+        // torn down here; if this window had self-appointed the old root's
+        // collab owner, that session goes too (a fresh activation
+        // self-appoints against the new root).
+        let (host, host_lock) = self.pair.rebind(&new_root);
+        if let Some(_host) = host {
             self.status = String::from("Navigator unseated (workspace changed)");
         }
-        self.pair.navigator_notes.clear();
-        self.pair.commentary_buf.clear();
-        self.pair.turn_origin = None;
-        // The turn counters die with the seat, as on turning it off: kept,
-        // the next seat's first TurnDone reported this one's notes (#2878).
-        self.pair.notes_this_turn = 0;
-        self.pair.last_noted_file = None;
-        self.pair.noted_files.clear();
         self.clear_problem_fix();
         self.editor.comment_focus = None;
-        if self.pair.host_lock.take().is_some() {
-            self.collab = None;
-            self.collab_config = None;
+        // The multiplayer session starts over with the navigator: one this
+        // window hosted ends with the host lock, and old-root merge bases
+        // and peer carets go (`CollabState::rebind`). A stream that ended
+        // with the session closes its undo step here (#2891).
+        if let Some(stream) = self.collab.rebind(host_lock.is_some()) {
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+            {
+                ed.end_remote_undo_group(stream.undo_group);
+            }
         }
-        // Old-root merge bases are keyed by root-relative file, like the
-        // carets below: never let them merge into a same-named file here.
-        self.collab_offline_base.clear();
-        self.pair.record_path = crate::session::pair_record_path(&new_root);
-        self.pair.socket = crate::session::collab_socket_path(&new_root);
-        self.pair.host_lock_path = crate::session::pair_host_lock_path(&new_root);
-        self.pair.navigator_down = false; // the death latch belonged to the old root
-        self.pair.last_check = None; // read the new record this tick, not in 1s
-        // Old-workspace carets are keyed by root-relative file, so a
-        // same-named file under the new root would wear a departed peer's
-        // caret. The live session repopulates its own on the next poll.
-        self.collab_carets.clear();
+        drop(host_lock);
         // The new primary's saved folder set comes back with it (#153),
         // the same way its terminal layout does: re-rooting into a
         // workspace restores that workspace's arrangement.
@@ -2834,11 +2820,12 @@ impl App {
         }
         let Some(lsp) = self
             .lsp
+            .manager
             .as_mut()
             .filter(|l| l.any_server_wants_file_renames())
         else {
             if self.run_file_move(op)
-                && let Some(lsp) = self.lsp.as_mut()
+                && let Some(lsp) = self.lsp.manager.as_mut()
             {
                 lsp.did_rename_files(renames);
             }
@@ -2863,7 +2850,7 @@ impl App {
             return false;
         };
         let mut answer = None;
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             while let Some(result) = lsp.drain_will_rename_files() {
                 if result.request_id == pending.request_id {
                     answer = Some(result.edits);
@@ -2920,7 +2907,7 @@ impl App {
                 }
             }
         }
-        if let Some(lsp) = self.lsp.as_mut() {
+        if let Some(lsp) = self.lsp.manager.as_mut() {
             lsp.did_rename_files(pending.renames);
         }
     }
