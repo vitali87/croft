@@ -131,7 +131,7 @@ impl App {
     /// or `y` answers it.
     fn paste_into_popup(&mut self, s: &str) -> bool {
         let text: String = s.chars().filter(|c| !c.is_control()).collect();
-        if self.pending_terminal_warning {
+        if self.pending_terminal_warning || self.message_card.is_some() {
             return true;
         }
         if let Some(ui) = self.approval_ui.as_mut() {

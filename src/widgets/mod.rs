@@ -25,6 +25,7 @@ pub mod hover_popup;
 pub mod input_prompt;
 pub mod line_edit;
 pub mod list_picker;
+pub mod message_card;
 pub mod open_editors;
 pub mod osk;
 pub mod outline;

@@ -728,8 +728,13 @@ impl App {
         {
             self.dismiss_ssh_offer();
         }
-        let capture =
-            self.macro_recording.is_some() && !self.macro_replaying && self.focus == Pane::Editor;
+        // A message card owns every key while it is up, the one that closes
+        // it included, so none of them belongs in a macro: replayed without
+        // the card they would type into the document.
+        let capture = self.macro_recording.is_some()
+            && !self.macro_replaying
+            && self.focus == Pane::Editor
+            && self.message_card.is_none();
         let palette_before = self.command_palette.is_some();
         // Esc Esc leaves Zen Mode (#1585), counting only Escapes in the
         // editor that closed or cleared nothing: one that dismisses a popup
@@ -781,6 +786,14 @@ impl App {
     }
 
     pub(super) fn handle_key_inner(&mut self, key: KeyEvent) -> Result<()> {
+        // A message card owns every key while open, even over a peek popup,
+        // an armed shortcut capture/conflict prompt, or a Cmd+K leader.
+        if self.message_card.is_some() {
+            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                self.handle_message_card_key(key);
+            }
+            return Ok(());
+        }
         // Peek Definition popup: Enter converts to the real jump, Esc
         // closes, and any other key closes it and keeps its normal
         // meaning — the popup is a glance, never a mode (#115). Gated on
