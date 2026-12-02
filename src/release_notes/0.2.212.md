@@ -1,0 +1,1 @@
+feature: Long errors, such as a failed Navigator turn, appear in full in a card in the middle of the screen instead of being cut to fit the status line. Esc closes it, C copies the text, and the arrow keys scroll a long one.

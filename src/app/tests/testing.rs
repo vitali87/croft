@@ -134,6 +134,37 @@ fn changing_workspace_root_resets_the_testing_panel() {
     );
 }
 
+/// #2900: Rerun Last Run after a workspace switch reruns nothing of the
+/// workspace before. The last run's names belong to the old project
+/// (#1535), and the "Running …" status of a run the switch abandons waits
+/// for an end that never comes (#856), as when Testing follows a newly
+/// focused package. Each project has a runner at its root, so the rerun's
+/// own follow lands on the new root and rebinds nothing.
+#[test]
+fn rerun_last_run_after_a_workspace_switch_runs_nothing_of_the_old_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (a, b) = (root.join("a"), root.join("b"));
+    for dir in [&a, &b] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("jest.config.js"), "export default {};\n").unwrap();
+        std::fs::write(dir.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
+    }
+    let mut app = App::new(a.clone()).unwrap();
+    app.last_test_run = Some(LastTestRun::One(String::from("adds")));
+    app.await_test_run_outcome(String::from("adds"));
+    assert!(app.test_run_status.is_some());
+
+    app.change_workspace_root(b.clone());
+    assert_eq!(app.active_test_root, b);
+    assert_eq!(app.last_test_run, None, "the old project's last run");
+    assert!(app.test_run_status.is_none(), "the abandoned run's status");
+
+    app.rerun_last_test_run();
+    assert_eq!(app.active_test_root, b);
+    assert_eq!(app.status, "Rerun Last Run: no test has run yet");
+}
+
 /// #843 on the path the issue took: on desktop Linux, `Ctrl`+`K` `B` with the
 /// caret in the editor opens Testing and leaves the line alone. Before the
 /// fix `Ctrl`+`K` killed the rest of the line and `b` was typed in its place.
@@ -227,7 +258,7 @@ fn a_test_binary_that_finishes_after_a_workspace_change_is_discarded() {
         "the drain consumed the result"
     );
     assert!(
-        app.debug_sessions.is_empty(),
+        app.debug.sessions.is_empty(),
         "no debugger may launch for a foreign workspace's binary"
     );
     assert!(
@@ -864,11 +895,14 @@ fn debug_test_in_a_maturin_crate_follows_the_files_language() {
         .open_pinned(&root.join("tests/test_api.py"))
         .unwrap();
     assert_eq!(
-        app.test_runner_for_focused_file(&root),
+        app.test_runner_for_file(&root, app.editor.path.as_deref()),
         Some(Runner::Pytest)
     );
     app.editor.open_pinned(&root.join("src/lib.rs")).unwrap();
-    assert_eq!(app.test_runner_for_focused_file(&root), Some(Runner::Cargo));
+    assert_eq!(
+        app.test_runner_for_file(&root, app.editor.path.as_deref()),
+        Some(Runner::Cargo)
+    );
 }
 
 /// #1408, negative: a one-language folder keeps its one runner whatever
@@ -883,7 +917,7 @@ fn a_one_language_folder_keeps_its_runner_for_any_file() {
     let mut app = App::new(root.clone()).unwrap();
     app.editor.open_pinned(&root.join("notes.rs")).unwrap();
     assert_eq!(
-        app.test_runner_for_focused_file(&root),
+        app.test_runner_for_file(&root, app.editor.path.as_deref()),
         Some(Runner::Pytest)
     );
 }
@@ -1871,9 +1905,6 @@ fn testing_view_follows_the_theme_and_shows_focus() {
         app.set_sidebar_view(SidebarView::Search);
         let search = draw_buffer(&mut app, 100, 30);
         app.set_sidebar_view(SidebarView::Testing);
-        assert_eq!(app.testing.theme, theme);
-        assert_eq!(app.testing.focus_gradient, theme.gradient());
-        assert!(app.testing.focused, "opening Testing focuses it");
         let testing = draw_buffer(&mut app, 100, 30);
         let area = app.testing.last_area;
         assert!(area.width > 2 && area.height > 2, "Testing drawn: {area:?}");
@@ -1891,7 +1922,19 @@ fn testing_view_follows_the_theme_and_shows_focus() {
                 "{theme:?}: the Testing view's frame at ({x}, {y}) matches the Search view's"
             );
         }
+        // Without focus too, the frame is the Search view's.
         app.focus_pane(Pane::Editor);
-        assert!(!app.testing.focused, "focus left the side bar");
+        let testing = draw_buffer(&mut app, 100, 30);
+        app.set_sidebar_view(SidebarView::Search);
+        app.focus_pane(Pane::Editor);
+        let search = draw_buffer(&mut app, 100, 30);
+        for (x, y) in [(area.x, area.y), (right, area.y)] {
+            let (t, s) = (&testing[(x, y)], &search[(x, y)]);
+            assert_eq!(
+                (t.symbol(), t.fg, t.bg),
+                (s.symbol(), s.fg, s.bg),
+                "{theme:?}: unfocused, the Testing view's frame at ({x}, {y}) matches the Search view's"
+            );
+        }
     }
 }

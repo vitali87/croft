@@ -189,7 +189,8 @@ fn hovering_a_diagnostic_on_punctuation_shows_its_message_synchronously() {
     // text_x = x(0) + gutter(2) + 1 = 3, so cell col 4 is char 1 (the `.`).
     app.hover_at_cell(4, 0);
     let popup = app
-        .hover_popup
+        .hover
+        .popup
         .as_ref()
         .expect("hovering a squiggle must surface a popup even without an LSP reply");
     assert_eq!(
@@ -218,6 +219,7 @@ fn caret_hover_app(col: usize) -> (App, tempfile::TempDir) {
 
 fn answer_hover(app: &App, request_id: u64, text: &str) {
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_hover_for_test(crate::lsp::manager::HoverResult {
@@ -268,19 +270,20 @@ fn show_hover_asks_about_the_caret_and_opens_the_popup_there() {
         .expect("the caret is on screen");
     app.run_command(crate::widgets::command_palette::Command::ShowHover);
     let id = app
-        .hover_request_id
+        .hover
+        .request_id
         .expect("a word at the caret asks the server");
-    assert_eq!(app.hover_word, Some((0, 8, 15)), "about `compute`");
+    assert_eq!(app.hover.word, Some((0, 8, 15)), "about `compute`");
     // The worker's own empty answer first, so the pushed one is the last.
     await_hover_reply(&mut app);
     answer_hover(&app, id, "fn compute(x: i32) -> i32");
     assert!(app.drain_lsp_hover());
-    let popup = app.hover_popup.as_ref().expect("the reply opens the popup");
+    let popup = app.hover.popup.as_ref().expect("the reply opens the popup");
     assert_eq!(popup.lines, vec![String::from("fn compute(x: i32) -> i32")]);
     assert_eq!(popup.anchor, caret);
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.hover_popup.is_none(), "the next key closes it");
+    assert!(app.hover.popup.is_none(), "the next key closes it");
 }
 
 #[test]
@@ -289,15 +292,15 @@ fn show_hover_in_a_file_no_server_has_shows_a_problem_or_says_there_is_none() {
     // command waited forever: no popup for the problem, no status (#1518).
     let (mut app, _tmp) = caret_hover_app(10);
     app.run_command(crate::widgets::command_palette::Command::ShowHover);
-    assert!(app.hover_request_id.is_some(), "a word still asks");
+    assert!(app.hover.request_id.is_some(), "a word still asks");
     await_hover_reply(&mut app);
-    assert!(app.hover_popup.is_none());
+    assert!(app.hover.popup.is_none());
     assert_eq!(app.status, "No hover information at the caret");
 
     diagnose_compute(&mut app);
     app.run_command(crate::widgets::command_palette::Command::ShowHover);
     await_hover_reply(&mut app);
-    let popup = app.hover_popup.as_ref().expect("the problem shows");
+    let popup = app.hover.popup.as_ref().expect("the problem shows");
     assert_eq!(popup.lines, vec![String::from(COMPUTE_PROBLEM)]);
 }
 
@@ -309,11 +312,11 @@ fn a_pointer_hover_in_a_file_no_server_has_shows_the_problem_on_a_word() {
     diagnose_compute(&mut app);
     // text_x = gutter(2) + 1, so cell col 12 is char 9, inside `compute`.
     let past = std::time::Instant::now() - HOVER_DELAY * 2;
-    app.hover.on_move(past, 12, 0);
+    app.hover.dwell.on_move(past, 12, 0);
     app.poll_hover();
-    assert!(app.hover_request_id.is_some());
+    assert!(app.hover.request_id.is_some());
     await_hover_reply(&mut app);
-    let popup = app.hover_popup.as_ref().expect("the problem shows");
+    let popup = app.hover.popup.as_ref().expect("the problem shows");
     assert_eq!(popup.lines, vec![String::from(COMPUTE_PROBLEM)]);
 }
 
@@ -323,14 +326,14 @@ fn show_hover_is_not_taken_over_by_a_pointer_dwell_already_running() {
     // fire next frame and put its own hover in place of the caret's.
     let (mut app, _tmp) = caret_hover_app(10);
     let past = std::time::Instant::now() - HOVER_DELAY * 2;
-    app.hover.on_move(past, 3, 0);
+    app.hover.dwell.on_move(past, 3, 0);
     app.run_command(crate::widgets::command_palette::Command::ShowHover);
-    let id = app.hover_request_id;
-    let anchor = app.hover_anchor;
+    let id = app.hover.request_id;
+    let anchor = app.hover.anchor;
     app.poll_hover();
-    assert_eq!(app.hover_request_id, id, "still the caret's request");
-    assert_eq!(app.hover_anchor, anchor);
-    assert_eq!(app.hover_word, Some((0, 8, 15)), "still about `compute`");
+    assert_eq!(app.hover.request_id, id, "still the caret's request");
+    assert_eq!(app.hover.anchor, anchor);
+    assert_eq!(app.hover.word, Some((0, 8, 15)), "still about `compute`");
 }
 
 #[test]
@@ -340,7 +343,7 @@ fn a_hover_reply_after_a_paste_over_the_word_is_dropped() {
     // reply describes text that is gone.
     let (mut app, _tmp) = caret_hover_app(10);
     app.run_command(crate::widgets::command_palette::Command::ShowHover);
-    let id = app.hover_request_id.expect("a request");
+    let id = app.hover.request_id.expect("a request");
     await_hover_reply(&mut app);
     app.editor.selection = Some(crate::widgets::editor::EditorSelection {
         anchor: (0, 8),
@@ -348,10 +351,10 @@ fn a_hover_reply_after_a_paste_over_the_word_is_dropped() {
     });
     app.handle_paste("average");
     assert_eq!(app.editor.lines[0], "let n = average(1);");
-    assert_eq!(app.hover_request_id, Some(id), "still pending");
+    assert_eq!(app.hover.request_id, Some(id), "still pending");
     answer_hover(&app, id, "fn compute(x: i32) -> i32");
     assert!(!app.drain_lsp_hover(), "the stale reply is dropped");
-    assert!(app.hover_popup.is_none());
+    assert!(app.hover.popup.is_none());
 }
 
 #[test]
@@ -368,13 +371,13 @@ fn show_hover_reads_the_word_the_caret_ends_and_says_when_there_is_none() {
     // As in VS Code: just past `compute` (on its `(`) is still on it.
     let (mut app, _tmp) = caret_hover_app(15);
     app.run_command(crate::widgets::command_palette::Command::ShowHover);
-    assert!(app.hover_request_id.is_some());
-    assert_eq!(app.hover_word, Some((0, 8, 15)));
+    assert!(app.hover.request_id.is_some());
+    assert_eq!(app.hover.word, Some((0, 8, 15)));
     // On `=`, after a space: nothing to describe, and the command says so.
     app.editor.cursor_col = 6;
     app.run_command(crate::widgets::command_palette::Command::ShowHover);
-    assert_eq!(app.hover_request_id, None);
-    assert!(app.hover_popup.is_none());
+    assert_eq!(app.hover.request_id, None);
+    assert!(app.hover.popup.is_none());
     assert_eq!(app.status, "No hover information at the caret");
 }
 
@@ -390,7 +393,7 @@ fn ctrl_k_ctrl_i_in_the_editor_shows_the_hover_and_ctrl_k_i_still_broadcasts() {
     };
     assert!(app.handle_cmd_k_chord(key(KeyCode::Char('i'), cmd)));
     assert!(
-        app.hover_request_id.is_some(),
+        app.hover.request_id.is_some(),
         "the chord asks for the hover"
     );
     assert!(!app.pending_broadcast_enable);
@@ -417,7 +420,7 @@ fn the_swallowed_prefix_click_dismisses_the_hover_and_tab_tooltip() {
     let (mut app, _tmp) = tree_app_with_keymap(
         r#"[{"key": "ctrl+double_click", "command": "quick_open", "when": "editor"}]"#,
     );
-    app.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+    app.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
         String::from("stale hover"),
         (1, 1),
     ));
@@ -444,7 +447,7 @@ fn the_swallowed_prefix_click_dismisses_the_hover_and_tab_tooltip() {
          did, this exercises the matched branch and not the swallow"
     );
     assert!(
-        app.hover_popup.is_none(),
+        app.hover.popup.is_none(),
         "a swallowed prefix click must dismiss the hover it painted over, \
          exactly as the matched branch does: it re-focuses the pane underneath"
     );
@@ -457,19 +460,20 @@ fn tap_in_the_editor_arms_the_hover_dwell_and_release_keeps_it_armed() {
     let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     assert_eq!(
-        app.hover.cell(),
+        app.hover.dwell.cell(),
         Some((col, row)),
         "a tap is the touch equivalent of the pointer arriving: it must arm \
          the dwell at the tapped cell (a touchscreen never emits Moved events)"
     );
     assert!(
         app.hover
+            .dwell
             .due(std::time::Instant::now() + HOVER_DELAY, HOVER_DELAY),
         "the tap-armed dwell must come due HOVER_DELAY after the press"
     );
     app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), col, row));
     assert_eq!(
-        app.hover.cell(),
+        app.hover.dwell.cell(),
         Some((col, row)),
         "lifting the finger must not cancel the pending dwell, or a quick \
          tap could never fire"
@@ -483,14 +487,14 @@ fn drag_and_scroll_cancel_a_tap_armed_hover_dwell() {
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), col + 3, row));
     assert_eq!(
-        app.hover.cell(),
+        app.hover.dwell.cell(),
         None,
         "a drag is a selection, not a rest: it must cancel the pending dwell"
     );
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     app.handle_mouse(mouse(MouseEventKind::ScrollDown, col, row));
     assert_eq!(
-        app.hover.cell(),
+        app.hover.dwell.cell(),
         None,
         "scrolling moves the text under the tapped cell; the dwell must cancel"
     );
@@ -502,18 +506,18 @@ fn press_and_hold_hover_popup_survives_the_finger_release() {
     let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     // The dwell fired while the finger was still down (press-and-hold).
-    app.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+    app.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
         String::from("int"),
         (col, row),
     ));
     app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), col, row));
     assert!(
-        app.hover_popup.is_some(),
+        app.hover.popup.is_some(),
         "releasing the press must not dismiss the popup it just summoned"
     );
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     assert!(
-        app.hover_popup.is_none(),
+        app.hover.popup.is_none(),
         "the next tap is a new gesture and dismisses the previous popup"
     );
 }
@@ -677,17 +681,17 @@ fn changing_workspace_root_rebinds_the_lsp_manager_to_the_new_root() {
     // Pretend a file from the old root is already open with the LSP so we can
     // prove the seen-map is reset (otherwise sync_lsp would never re-open it
     // against the new server).
-    app.lsp_last_seen.insert(tmp.path().join("stale.rs"), 7);
+    app.lsp.last_seen.insert(tmp.path().join("stale.rs"), 7);
 
     app.change_workspace_root(inner.clone());
 
     assert_eq!(
-        app.lsp.as_ref().unwrap().workspace_root(),
+        app.lsp.manager.as_ref().unwrap().workspace_root(),
         inner,
         "rust-analyzer's workspace folder must follow the Explorer root; left at the launch dir (e.g. ~/Documents, which has no Cargo.toml) every opened .rs comes back as an unlinked-file with no IDE services"
     );
     assert!(
-        app.lsp_last_seen.is_empty(),
+        app.lsp.last_seen.is_empty(),
         "the LSP seen-map must be cleared on re-root so the next sync_lsp re-opens every live editor tab against the freshly-rooted server"
     );
 }
@@ -740,7 +744,7 @@ fn a_completion_accept_tracks_the_caret_and_is_one_generated_undo_step() {
     app.editor.lines = vec![String::from("ab)")];
     app.editor.cursor_row = 0;
     app.editor.cursor_col = 2;
-    app.completion_origin = Some((0, 3));
+    app.completion.origin = Some((0, 3));
     let item = crate::lsp::CompletionItem {
         label: String::from("abcdef"),
         text_edit: Some(TextSpanEdit {
@@ -759,7 +763,7 @@ fn a_completion_accept_tracks_the_caret_and_is_one_generated_undo_step() {
     app.editor.lines = vec![String::from("x = fo; y"), String::from("z")];
     app.editor.provenance = crate::provenance::Provenance::new();
     app.editor.cursor_col = 6;
-    app.completion_origin = Some((0, 6));
+    app.completion.origin = Some((0, 6));
     let before = app.editor.lines.clone();
     let item = crate::lsp::CompletionItem {
         label: String::from("foobar"),
@@ -812,8 +816,8 @@ fn a_late_completion_reply_opens_only_while_the_caret_is_in_its_word() {
     let ask_at = |app: &mut App, id, col| {
         app.editor.cursor_row = 0;
         app.editor.cursor_col = col;
-        app.completion_request_id = Some(id);
-        app.completion_origin = Some((0, col));
+        app.completion.request_id = Some(id);
+        app.completion.origin = Some((0, col));
     };
     let press = |app: &mut App, code| app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
 
@@ -822,7 +826,7 @@ fn a_late_completion_reply_opens_only_while_the_caret_is_in_its_word() {
     press(&mut app, KeyCode::Enter);
     draw(&mut app, 100, 30);
     assert!(!app.apply_completion_result(reply(1)));
-    assert!(app.completion_popup.is_none(), "no popup on the next line");
+    assert!(app.completion.popup.is_none(), "no popup on the next line");
     press(&mut app, KeyCode::Enter);
     assert_eq!(
         app.editor.lines,
@@ -837,7 +841,7 @@ fn a_late_completion_reply_opens_only_while_the_caret_is_in_its_word() {
     draw(&mut app, 100, 30);
     assert!(app.apply_completion_result(reply(2)));
     assert_eq!(
-        app.completion_popup.take().map(|p| p.prefix),
+        app.completion.popup.take().map(|p| p.prefix),
         Some(String::from("loa"))
     );
 
@@ -851,7 +855,7 @@ fn a_late_completion_reply_opens_only_while_the_caret_is_in_its_word() {
     press(&mut app, KeyCode::Char(' '));
     draw(&mut app, 100, 30);
     assert!(!app.apply_completion_result(reply(4)));
-    assert!(app.completion_popup.is_none());
+    assert!(app.completion.popup.is_none());
 
     // A reply for another buffer never opens in this one.
     ask_at(&mut app, 5, 9);
@@ -859,7 +863,7 @@ fn a_late_completion_reply_opens_only_while_the_caret_is_in_its_word() {
         path: tmp.path().join("other.txt"),
         ..reply(5)
     }));
-    assert!(app.completion_popup.is_none());
+    assert!(app.completion.popup.is_none());
 }
 
 /// TypeScript on a possibly-undefined object: vtsls's member items replace
@@ -877,8 +881,8 @@ fn optional_members_survive_the_first_typed_letter() {
     app.focus_pane(Pane::Editor);
     app.editor.cursor_row = 0;
     app.editor.cursor_col = 6;
-    app.completion_request_id = Some(1);
-    app.completion_origin = Some((0, 6));
+    app.completion.request_id = Some(1);
+    app.completion.origin = Some((0, 6));
     draw(&mut app, 100, 30);
     let member = |name: &str| crate::lsp::CompletionItem {
         label: name.to_string(),
@@ -897,7 +901,7 @@ fn optional_members_survive_the_first_typed_letter() {
         path: path.clone(),
         items: vec![member("email"), member("name")],
     }));
-    let popup = app.completion_popup.as_ref().expect("the popup opens");
+    let popup = app.completion.popup.as_ref().expect("the popup opens");
     assert_eq!(
         popup.selected_item().map(|i| i.label.as_str()),
         Some("name"),
@@ -908,7 +912,8 @@ fn optional_members_survive_the_first_typed_letter() {
     app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
         .unwrap();
     let popup = app
-        .completion_popup
+        .completion
+        .popup
         .as_ref()
         .expect("still open after `na`");
     assert_eq!(popup.visible_indices().len(), 1);
@@ -916,7 +921,7 @@ fn optional_members_survive_the_first_typed_letter() {
         .unwrap();
     app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
         .unwrap();
-    let popup = app.completion_popup.as_ref().expect("still open after `.`");
+    let popup = app.completion.popup.as_ref().expect("still open after `.`");
     assert_eq!(popup.visible_indices().len(), 2);
     // Enter takes the server's edit: the `.` becomes `?.`.
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE))
@@ -945,6 +950,7 @@ fn completion_reply_app() -> (
     app.editor.cursor_col = 9;
     let tx = app
         .lsp
+        .manager
         .as_mut()
         .expect("a test-built App runs a manager")
         .completion_reply_sender_for_test();
@@ -970,23 +976,24 @@ fn incomplete_reply(
 fn typing_into_an_incomplete_list_asks_the_server_again() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let first = app.completion_request_id.expect("the ask went out");
+    let first = app.completion.request_id.expect("the ask went out");
     draw(&mut app, 100, 30);
     tx.send(incomplete_reply(first, &path, &["load"])).unwrap();
     assert!(app.drain_lsp_completion());
-    assert!(app.completion_popup.is_some());
+    assert!(app.completion.popup.is_some());
     app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
         .unwrap();
     sync_then_reask(&mut app);
     let again = app
-        .completion_request_id
+        .completion
+        .request_id
         .expect("an incomplete list keeps a request in flight");
     assert_ne!(again, first, "typing into an incomplete list re-asks");
     draw(&mut app, 100, 30);
     tx.send(incomplete_reply(again, &path, &["loxodrome"]))
         .unwrap();
     assert!(app.drain_lsp_completion());
-    let popup = app.completion_popup.as_ref().expect("the new list opens");
+    let popup = app.completion.popup.as_ref().expect("the new list opens");
     assert_eq!(popup.prefix, "lox");
     let labels: Vec<&str> = popup
         .visible_indices()
@@ -1002,7 +1009,7 @@ fn typing_into_an_incomplete_list_asks_the_server_again() {
 fn an_incomplete_list_keeps_its_matches_until_the_new_reply_lands() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let first = app.completion_request_id.unwrap();
+    let first = app.completion.request_id.unwrap();
     draw(&mut app, 100, 30);
     tx.send(incomplete_reply(first, &path, &["load", "local"]))
         .unwrap();
@@ -1010,7 +1017,8 @@ fn an_incomplete_list_keeps_its_matches_until_the_new_reply_lands() {
     app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE))
         .unwrap();
     let popup = app
-        .completion_popup
+        .completion
+        .popup
         .as_ref()
         .expect("`local` still matches");
     assert_eq!(popup.visible_indices().len(), 1);
@@ -1018,7 +1026,7 @@ fn an_incomplete_list_keeps_its_matches_until_the_new_reply_lands() {
     // The first ask answering late is dropped by id.
     tx.send(incomplete_reply(first, &path, &["stale"])).unwrap();
     assert!(!app.drain_lsp_completion());
-    let again = app.completion_request_id.unwrap();
+    let again = app.completion.request_id.unwrap();
     assert_ne!(again, first);
 }
 
@@ -1028,7 +1036,7 @@ fn an_incomplete_list_keeps_its_matches_until_the_new_reply_lands() {
 fn typing_into_a_complete_list_only_filters_it() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let first = app.completion_request_id.unwrap();
+    let first = app.completion.request_id.unwrap();
     draw(&mut app, 100, 30);
     tx.send(completion_reply(first, &path, &["load", "local"]))
         .unwrap();
@@ -1036,12 +1044,12 @@ fn typing_into_a_complete_list_only_filters_it() {
     app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
         .unwrap();
     sync_then_reask(&mut app);
-    assert_eq!(app.completion_request_id, Some(first), "no re-ask");
-    assert!(app.completion_popup.is_some());
+    assert_eq!(app.completion.request_id, Some(first), "no re-ask");
+    assert!(app.completion.popup.is_some());
     app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
         .unwrap();
-    assert!(app.completion_popup.is_none(), "nothing matches `loax`");
-    assert_eq!(app.completion_request_id, None);
+    assert!(app.completion.popup.is_none(), "nothing matches `loax`");
+    assert_eq!(app.completion.request_id, None);
 }
 
 /// #1529 negative: leaving the word (a space) ends an incomplete list's
@@ -1050,15 +1058,15 @@ fn typing_into_a_complete_list_only_filters_it() {
 fn leaving_the_word_ends_an_incomplete_list() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let first = app.completion_request_id.unwrap();
+    let first = app.completion.request_id.unwrap();
     draw(&mut app, 100, 30);
     tx.send(incomplete_reply(first, &path, &["load"])).unwrap();
     app.drain_lsp_completion();
     app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE))
         .unwrap();
     sync_then_reask(&mut app);
-    assert!(app.completion_popup.is_none());
-    assert_eq!(app.completion_request_id, None);
+    assert!(app.completion.popup.is_none());
+    assert_eq!(app.completion.request_id, None);
 }
 
 /// One event-loop tick's LSP steps: the edit's `didChange`, then the re-ask
@@ -1075,27 +1083,27 @@ fn sync_then_reask(app: &mut App) {
 fn an_emptied_incomplete_list_still_re_asks_on_the_next_keystroke() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let first = app.completion_request_id.unwrap();
+    let first = app.completion.request_id.unwrap();
     draw(&mut app, 100, 30);
     tx.send(incomplete_reply(first, &path, &["load", "local"]))
         .unwrap();
     app.drain_lsp_completion();
     app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
         .unwrap();
-    assert!(app.completion_popup.is_none(), "nothing matches `lox`");
+    assert!(app.completion.popup.is_none(), "nothing matches `lox`");
     sync_then_reask(&mut app);
-    let second = app.completion_request_id.expect("re-asked for `lox`");
+    let second = app.completion.request_id.expect("re-asked for `lox`");
     assert_ne!(second, first);
     app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE))
         .unwrap();
     sync_then_reask(&mut app);
-    let third = app.completion_request_id.expect("re-asked for `loxo`");
+    let third = app.completion.request_id.expect("re-asked for `loxo`");
     assert_ne!(third, second, "a keystroke with no popup still re-asks");
     draw(&mut app, 100, 30);
     tx.send(incomplete_reply(third, &path, &["loxodrome"]))
         .unwrap();
     assert!(app.drain_lsp_completion());
-    let popup = app.completion_popup.as_ref().expect("the new list opens");
+    let popup = app.completion.popup.as_ref().expect("the new list opens");
     assert_eq!(popup.prefix, "loxo");
 }
 
@@ -1105,7 +1113,7 @@ fn an_emptied_incomplete_list_still_re_asks_on_the_next_keystroke() {
 fn an_incomplete_re_ask_waits_until_the_edit_is_synced() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let first = app.completion_request_id.unwrap();
+    let first = app.completion.request_id.unwrap();
     draw(&mut app, 100, 30);
     tx.send(incomplete_reply(first, &path, &["load"])).unwrap();
     app.drain_lsp_completion();
@@ -1114,16 +1122,16 @@ fn an_incomplete_re_ask_waits_until_the_edit_is_synced() {
     app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(
-        app.completion_request_id,
+        app.completion.request_id,
         Some(first),
         "no request goes out from the key handler"
     );
     app.send_due_completion_reask();
-    let again = app.completion_request_id.unwrap();
+    let again = app.completion.request_id.unwrap();
     assert_ne!(again, first, "one re-ask covers both keystrokes");
     app.send_due_completion_reask();
     assert_eq!(
-        app.completion_request_id,
+        app.completion.request_id,
         Some(again),
         "nothing more is due"
     );
@@ -1134,14 +1142,18 @@ fn an_incomplete_re_ask_waits_until_the_edit_is_synced() {
 fn typing_completion_app(text: &str, triggers: &str) -> (tempfile::TempDir, App) {
     let (tmp, app) = word_completion_app(&[("demo.py", text)]);
     let path = app.editor.path.clone().expect("demo.py is open");
-    let lsp = app.lsp.as_ref().expect("a test-built App runs a manager");
+    let lsp = app
+        .lsp
+        .manager
+        .as_ref()
+        .expect("a test-built App runs a manager");
     lsp.set_completion_triggers_for_test(&path, triggers);
     (tmp, app)
 }
 
 /// What a typed key left due to ask, if anything (#929).
 fn due_ask(app: &App) -> Option<CompletionTrigger> {
-    app.completion_ask_due.as_ref().map(|(trigger, _)| *trigger)
+    app.completion.ask_due.as_ref().map(|(trigger, _)| *trigger)
 }
 
 /// #929: the first letter of a word asks for completions, as VS Code's
@@ -1154,10 +1166,10 @@ fn a_word_begun_in_code_opens_completion_as_it_is_typed() {
     let path = app.editor.path.clone().unwrap();
     type_keys(&mut app, "p");
     assert_eq!(due_ask(&app), Some(CompletionTrigger::Invoked));
-    assert_eq!(app.completion_request_id, None, "asked after the sync");
+    assert_eq!(app.completion.request_id, None, "asked after the sync");
     type_keys(&mut app, "ri");
     app.send_due_completion_ask();
-    let id = app.completion_request_id.expect("one ask for the word");
+    let id = app.completion.request_id.expect("one ask for the word");
     app.apply_completion_result(completion_reply(id, &path, &["print", "property"]));
     assert_eq!(popup_labels(&app), ["print"]);
     type_keys(&mut app, "n");
@@ -1166,7 +1178,7 @@ fn a_word_begun_in_code_opens_completion_as_it_is_typed() {
         .unwrap();
     type_keys(&mut app, "t");
     assert_eq!(
-        (due_ask(&app), app.completion_popup.is_none()),
+        (due_ask(&app), app.completion.popup.is_none()),
         (None, true)
     );
 }
@@ -1203,15 +1215,15 @@ fn the_server_s_trigger_characters_open_completion() {
     let (_tmp, mut app) = typing_completion_app("import os", ".");
     let path = app.editor.path.clone().unwrap();
     app.trigger_completion();
-    let id = app.completion_request_id.unwrap();
+    let id = app.completion.request_id.unwrap();
     app.apply_completion_result(completion_reply(id, &path, &["os"]));
     type_keys(&mut app, ".");
     assert_eq!(due_ask(&app), Some(CompletionTrigger::Character('.')));
     app.send_due_completion_ask();
-    let id = app.completion_request_id.expect("the trigger asked");
+    let id = app.completion.request_id.expect("the trigger asked");
     type_keys(&mut app, "zz");
     app.apply_completion_result(completion_reply(id, &path, &["path"]));
-    assert!(app.completion_popup.is_none());
+    assert!(app.completion.popup.is_none());
     assert!(
         !app.status.contains("No completions match"),
         "{}",
@@ -1221,7 +1233,7 @@ fn the_server_s_trigger_characters_open_completion() {
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     app.send_due_completion_ask();
-    assert_eq!(app.completion_request_id, None, "the caret left the line");
+    assert_eq!(app.completion.request_id, None, "the caret left the line");
 
     let (_tmp, mut app) = typing_completion_app("x = os", "/");
     type_keys(&mut app, ".");
@@ -1270,7 +1282,7 @@ fn word_completion_app(files: &[(&str, &str)]) -> (tempfile::TempDir, App) {
 }
 
 fn popup_labels(app: &App) -> Vec<String> {
-    app.completion_popup.as_ref().map_or_else(Vec::new, |p| {
+    app.completion.popup.as_ref().map_or_else(Vec::new, |p| {
         p.visible_indices()
             .into_iter()
             .map(|i| p.items[i].label.clone())
@@ -1348,7 +1360,7 @@ fn word_suggestions_draw_on_the_open_documents_the_setting_names() {
     ]);
     let mut offered = |mode| {
         app.word_suggestions = mode;
-        app.completion_popup = None;
+        app.completion.popup = None;
         app.trigger_completion();
         popup_labels(&app)
     };
@@ -1394,7 +1406,7 @@ fn with_word_suggestions_off_ctrl_space_offers_nothing() {
     let (_tmp, mut app) = word_completion_app(&[("notes.txt", "configuration loader\nconfigu")]);
     app.word_suggestions = crate::word_suggest::WordSuggestions::Off;
     app.trigger_completion();
-    assert!(app.completion_popup.is_none());
+    assert!(app.completion.popup.is_none());
     assert_ne!(app.status, "No suggestions");
 }
 
@@ -1402,7 +1414,7 @@ fn with_word_suggestions_off_ctrl_space_offers_nothing() {
 fn ctrl_space_with_no_word_to_offer_says_so() {
     let (_tmp, mut app) = word_completion_app(&[("notes.txt", "alpha\nzz")]);
     app.trigger_completion();
-    assert!(app.completion_popup.is_none());
+    assert!(app.completion.popup.is_none());
     assert_eq!(app.status, "No suggestions");
 }
 
@@ -1413,7 +1425,7 @@ fn a_typed_full_stop_does_not_open_the_word_list() {
     let (_tmp, mut app) = word_completion_app(&[("notes.txt", "configuration\nconfig")]);
     app.handle_key(key(KeyCode::Char('.'), KeyModifiers::NONE))
         .unwrap();
-    assert!(app.completion_popup.is_none());
+    assert!(app.completion.popup.is_none());
     assert_eq!(app.editor.lines[1], "config.");
 }
 
@@ -1421,15 +1433,15 @@ fn a_typed_full_stop_does_not_open_the_word_list() {
 fn a_server_s_own_items_are_not_mixed_with_words() {
     let (_tmp, mut app) = word_completion_app(&[("notes.txt", "load_words\nlo")]);
     let path = app.editor.path.clone().unwrap();
-    let lsp = app.lsp.as_mut().unwrap();
+    let lsp = app.lsp.manager.as_mut().unwrap();
     let tx = lsp.completion_reply_sender_for_test();
     lsp.set_document_servers_for_test(&path, &["srv"]);
     app.trigger_completion();
     assert!(
-        app.completion_popup.is_none(),
+        app.completion.popup.is_none(),
         "a file a server has waits for the server's answer"
     );
-    let id = app.completion_request_id.expect("the server was asked");
+    let id = app.completion.request_id.expect("the server was asked");
     tx.send(completion_reply(id, &path, &["load_from_server"]))
         .unwrap();
     assert!(app.drain_lsp_completion());
@@ -1440,11 +1452,11 @@ fn a_server_s_own_items_are_not_mixed_with_words() {
 fn a_server_with_nothing_to_offer_leaves_the_words() {
     let (_tmp, mut app) = word_completion_app(&[("notes.txt", "load_words\nlo")]);
     let path = app.editor.path.clone().unwrap();
-    let lsp = app.lsp.as_mut().unwrap();
+    let lsp = app.lsp.manager.as_mut().unwrap();
     let tx = lsp.completion_reply_sender_for_test();
     lsp.set_document_servers_for_test(&path, &["srv"]);
     app.trigger_completion();
-    let id = app.completion_request_id.unwrap();
+    let id = app.completion.request_id.unwrap();
     tx.send(completion_reply(id, &path, &[])).unwrap();
     assert!(app.drain_lsp_completion());
     assert_eq!(popup_labels(&app), ["load_words"]);
@@ -1457,15 +1469,20 @@ fn a_late_server_list_replaces_the_words_and_an_empty_one_keeps_them() {
     // user's place in them; a real list replaces them.
     let (_tmp, mut app) = word_completion_app(&[("notes.txt", "load_a load_b\nlo")]);
     let path = app.editor.path.clone().unwrap();
-    let tx = app.lsp.as_mut().unwrap().completion_reply_sender_for_test();
+    let tx = app
+        .lsp
+        .manager
+        .as_mut()
+        .unwrap()
+        .completion_reply_sender_for_test();
     app.trigger_completion();
     assert_eq!(popup_labels(&app), ["load_a", "load_b"]);
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
         .unwrap();
-    let id = app.completion_request_id.unwrap();
+    let id = app.completion.request_id.unwrap();
     tx.send(completion_reply(id, &path, &[])).unwrap();
     app.drain_lsp_completion();
-    assert_eq!(app.completion_popup.as_ref().unwrap().selected, 1);
+    assert_eq!(app.completion.popup.as_ref().unwrap().selected, 1);
     tx.send(completion_reply(id, &path, &["load_server"]))
         .unwrap();
     assert!(app.drain_lsp_completion());
@@ -1480,14 +1497,14 @@ fn a_late_server_list_replaces_the_words_and_an_empty_one_keeps_them() {
 fn a_completion_reply_landing_after_enter_leaves_the_next_enter_to_break_the_line() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let id = app.completion_request_id.expect("the ask went out");
+    let id = app.completion.request_id.expect("the ask went out");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     draw(&mut app, 100, 30);
     tx.send(completion_reply(id, &path, &["load"])).unwrap();
     app.drain_lsp_completion();
     assert!(
-        app.completion_popup.is_none(),
+        app.completion.popup.is_none(),
         "a reply for the word left behind opened on the next line"
     );
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
@@ -1506,12 +1523,12 @@ fn a_completion_reply_landing_after_enter_leaves_the_next_enter_to_break_the_lin
 fn a_completion_reply_with_the_caret_where_it_was_asked_still_opens() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let id = app.completion_request_id.expect("the ask went out");
+    let id = app.completion.request_id.expect("the ask went out");
     draw(&mut app, 100, 30);
     tx.send(completion_reply(id, &path, &["load"])).unwrap();
     assert!(app.drain_lsp_completion());
     assert_eq!(
-        app.completion_popup.as_ref().map(|p| p.prefix.as_str()),
+        app.completion.popup.as_ref().map(|p| p.prefix.as_str()),
         Some("lo")
     );
 }
@@ -1523,7 +1540,7 @@ fn a_completion_reply_with_the_caret_where_it_was_asked_still_opens() {
 fn a_completion_reply_still_opens_after_non_ascii_word_chars_typed_since() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let id = app.completion_request_id.expect("the ask went out");
+    let id = app.completion.request_id.expect("the ask went out");
     for c in ['ö', '_'] {
         app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
             .unwrap();
@@ -1533,7 +1550,7 @@ fn a_completion_reply_still_opens_after_non_ascii_word_chars_typed_since() {
         .unwrap();
     assert!(app.drain_lsp_completion());
     assert_eq!(
-        app.completion_popup.as_ref().map(|p| p.prefix.as_str()),
+        app.completion.popup.as_ref().map(|p| p.prefix.as_str()),
         Some("loö_")
     );
 }
@@ -1546,16 +1563,17 @@ fn a_completion_reply_still_opens_after_non_ascii_word_chars_typed_since() {
 fn a_stale_completion_reply_does_not_cancel_the_pending_one() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let stale = app.completion_request_id.expect("the first ask went out");
+    let stale = app.completion.request_id.expect("the first ask went out");
     app.trigger_completion();
-    let fresh = app.completion_request_id.expect("the second ask went out");
+    let fresh = app.completion.request_id.expect("the second ask went out");
     assert_ne!(stale, fresh);
     draw(&mut app, 100, 30);
     tx.send(completion_reply(stale, &path, &["lost"])).unwrap();
     tx.send(completion_reply(fresh, &path, &["load"])).unwrap();
     assert!(app.drain_lsp_completion());
     let popup = app
-        .completion_popup
+        .completion
+        .popup
         .as_ref()
         .expect("the fresh reply opens");
     assert_eq!(popup.request_id, fresh);
@@ -1692,17 +1710,17 @@ fn an_accepted_completion_resolves_its_auto_import() {
     let accept = || {
         let (tmp, path, mut app, tx) = completion_reply_app();
         app.trigger_completion();
-        let request_id = app.completion_request_id.unwrap();
+        let request_id = app.completion.request_id.unwrap();
         draw(&mut app, 100, 30);
         tx.send(completion_reply(request_id, &path, &["load"]))
             .unwrap();
         app.drain_lsp_completion();
-        let popup = app.completion_popup.as_mut().expect("the list opens");
+        let popup = app.completion.popup.as_mut().expect("the list opens");
         popup.items[0].resolve = Some(std::sync::Arc::default());
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         assert_eq!(app.editor.lines, ["import load"]);
-        let pending = app.completion_resolve.as_ref().expect("a resolve went out");
+        let pending = app.completion.resolve.as_ref().expect("a resolve went out");
         let mut reply = completion_reply(pending.request_id, &path, &["load"]);
         reply.items[0].additional_edits = vec![crate::widgets::editor::TextSpanEdit {
             start: (0, 0),
@@ -1750,17 +1768,17 @@ fn a_completion_accepted_in_a_vim_change_undoes_with_it() {
         app.vim.enabled = true;
         type_char(&mut app, 'A');
         app.trigger_completion();
-        let request_id = app.completion_request_id.unwrap();
+        let request_id = app.completion.request_id.unwrap();
         draw(&mut app, 100, 30);
         tx.send(completion_reply(request_id, &path, &["load"]))
             .unwrap();
         app.drain_lsp_completion();
-        let popup = app.completion_popup.as_mut().expect("the list opens");
+        let popup = app.completion.popup.as_mut().expect("the list opens");
         popup.items[0].resolve = Some(std::sync::Arc::default());
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         type_char(&mut app, ';');
-        let pending = app.completion_resolve.as_ref().expect("a resolve went out");
+        let pending = app.completion.resolve.as_ref().expect("a resolve went out");
         let mut reply = completion_reply(pending.request_id, &path, &["load"]);
         reply.items[0].additional_edits = vec![crate::widgets::editor::TextSpanEdit {
             start: (0, 0),
@@ -1821,12 +1839,12 @@ fn a_completion_accepted_in_a_vim_change_undoes_with_it() {
 fn a_resolved_import_moves_a_live_snippet_and_undoes_with_it() {
     let (_tmp, path, mut app, tx) = completion_reply_app();
     app.trigger_completion();
-    let request_id = app.completion_request_id.unwrap();
+    let request_id = app.completion.request_id.unwrap();
     draw(&mut app, 100, 30);
     tx.send(completion_reply(request_id, &path, &["load"]))
         .unwrap();
     app.drain_lsp_completion();
-    let popup = app.completion_popup.as_mut().expect("the list opens");
+    let popup = app.completion.popup.as_mut().expect("the list opens");
     let item = &mut popup.items[0];
     item.resolve = Some(std::sync::Arc::default());
     item.is_snippet = true;
@@ -1839,7 +1857,7 @@ fn a_resolved_import_moves_a_live_snippet_and_undoes_with_it() {
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.lines, ["import load(a, b)"]);
-    let pending = app.completion_resolve.as_ref().expect("a resolve went out");
+    let pending = app.completion.resolve.as_ref().expect("a resolve went out");
     let mut reply = completion_reply(pending.request_id, &path, &["load"]);
     let import = "from shelf import load";
     reply.items[0].additional_edits = vec![crate::widgets::editor::TextSpanEdit {
@@ -2010,7 +2028,8 @@ fn outline_text(app: &mut App) -> String {
     app.outline.collapsed = false;
     let area = ratatui::layout::Rect::new(0, 0, 40, 6);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut app.outline, area, &mut buf);
+    let cx = app.view_cx(app.focus == Pane::Tree && app.sidebar_view == SidebarView::Explorer);
+    app.outline.draw(&cx, area, &mut buf);
     (0..area.height)
         .map(|y| {
             (0..area.width)
@@ -2132,7 +2151,7 @@ fn diagnostics_store_applies_to_the_active_editor_on_drain() {
         String::from("vtsls"),
         vec![diag(6, 7, DiagnosticSeverity::Error)],
     );
-    app.lsp_diagnostics.insert(file.clone(), by_server);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
     // Nothing arrives on the channel, but the active file's diagnostics are
     // unapplied (a "tab switch"), so the drain must push the stored set in.
     let changed = app.drain_lsp_diagnostics();
@@ -2162,7 +2181,7 @@ fn merged_diagnostics_layers_every_server_for_a_file() {
         String::from("ruff"),
         vec![diag(2, 3, DiagnosticSeverity::Warning)],
     );
-    app.lsp_diagnostics.insert(file.clone(), by_server);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
     let merged = app.merged_diagnostics(&file);
     assert_eq!(
         merged.len(),
@@ -2426,7 +2445,7 @@ fn accepting_a_snippet_completion_expands_it_with_tab_stops() {
         body: "console.log($1)".into(),
         scope: vec![],
     });
-    app.completion_popup = Some(crate::widgets::completion_popup::CompletionPopup::new(
+    app.completion.popup = Some(crate::widgets::completion_popup::CompletionPopup::new(
         vec![item],
         "log".into(),
         (0, 0),
@@ -3634,6 +3653,7 @@ fn rust_analyzer_commands_are_offered_where_it_serves_the_file() {
     let mut app = app_with_open_file(tmp.path(), "main.rs", "fn main() {}\n");
     let path = app.editor.path.clone().unwrap();
     app.lsp
+        .manager
         .as_ref()
         .expect("a test App has an LSP manager")
         .set_document_clients_for_test(&path, &["rust-analyzer"]);
@@ -3657,6 +3677,7 @@ fn rust_analyzer_commands_are_hidden_where_it_does_not_serve_the_file() {
     let mut app = app_with_open_file(tmp.path(), "m.py", "x = 1\n");
     let path = app.editor.path.clone().unwrap();
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .set_document_clients_for_test(&path, &["basedpyright"]);
@@ -3673,7 +3694,7 @@ fn rust_analyzer_commands_stay_offered_after_it_stops_reporting_diagnostics() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "main.rs", "fn main() {}\n");
     let path = app.editor.path.clone().unwrap();
-    let lsp = app.lsp.as_ref().unwrap();
+    let lsp = app.lsp.manager.as_ref().unwrap();
     lsp.set_document_clients_for_test(&path, &["rust-analyzer"]);
     lsp.set_document_servers_for_test(&path, &[]);
     assert_eq!(rust_palette_rows(&mut app).len(), 5);
@@ -3694,6 +3715,7 @@ fn app_awaiting_rust_analyzer(
     );
     let path = app.editor.path.clone().unwrap();
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .set_document_clients_for_test(&path, &["rust-analyzer"]);
@@ -3823,10 +3845,16 @@ fn a_rust_command_without_rust_analyzer_says_so_and_sends_nothing() {
 fn a_source_build_pauses_the_language_servers_and_its_end_restarts_them() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert!(app.lsp.is_some(), "precondition: a manager is running");
+    assert!(
+        app.lsp.manager.is_some(),
+        "precondition: a manager is running"
+    );
 
     assert!(app.apply_source_build_state(true));
-    assert!(app.lsp.is_none(), "the servers must stop for the build");
+    assert!(
+        app.lsp.manager.is_none(),
+        "the servers must stop for the build"
+    );
     assert!(
         !app.apply_source_build_state(true),
         "a build still running changes nothing"
@@ -3834,17 +3862,17 @@ fn a_source_build_pauses_the_language_servers_and_its_end_restarts_them() {
 
     assert!(app.apply_source_build_state(false));
     assert!(
-        app.lsp.is_some(),
+        app.lsp.manager.is_some(),
         "the servers must come back once the build ends"
     );
     assert!(!app.apply_source_build_state(false));
 
     // Nothing running is nothing to pause, and nothing to start later: a
     // manager that failed to start is not brought up by an unrelated build.
-    app.lsp = None;
+    app.lsp.manager = None;
     assert!(!app.apply_source_build_state(true));
     assert!(!app.apply_source_build_state(false));
-    assert!(app.lsp.is_none());
+    assert!(app.lsp.manager.is_none());
 }
 
 /// #694: re-rooting while a build has the language servers stopped must not
@@ -3856,17 +3884,18 @@ fn a_reroot_during_a_source_build_leaves_the_servers_stopped() {
     let other = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     assert!(app.apply_source_build_state(true));
-    assert!(app.lsp.is_none());
+    assert!(app.lsp.manager.is_none());
 
     app.change_workspace_root(other.path().to_path_buf());
     assert!(
-        app.lsp.is_none(),
+        app.lsp.manager.is_none(),
         "a re-root started the servers while the build still runs"
     );
 
     assert!(app.apply_source_build_state(false));
     let lsp = app
         .lsp
+        .manager
         .as_ref()
         .expect("the build's end restarts the servers");
     assert_eq!(
@@ -3887,19 +3916,22 @@ fn restart_all_language_servers_starts_fresh_servers() {
     std::fs::write(&file, "x = 1\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&file).unwrap();
-    assert!(app.lsp.is_some());
+    assert!(app.lsp.manager.is_some());
     let mut by_server = std::collections::HashMap::new();
     by_server.insert(
         String::from("ty"),
         vec![diag(0, 1, DiagnosticSeverity::Error)],
     );
-    app.lsp_diagnostics.insert(file.clone(), by_server);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
     app.rebuild_problems();
-    app.lsp_last_seen.insert(file.clone(), 7);
+    app.lsp.last_seen.insert(file.clone(), 7);
     app.run_command(crate::widgets::command_palette::Command::RestartLanguageServers);
-    assert!(app.lsp.is_some(), "a new manager serves the workspace");
-    assert!(app.lsp_last_seen.is_empty(), "every tab is re-opened");
-    assert!(app.lsp_diagnostics.is_empty(), "stale diagnostics are gone");
+    assert!(
+        app.lsp.manager.is_some(),
+        "a new manager serves the workspace"
+    );
+    assert!(app.lsp.last_seen.is_empty(), "every tab is re-opened");
+    assert!(app.lsp.diagnostics.is_empty(), "stale diagnostics are gone");
     assert_eq!(app.status, "Restarted all language servers");
     let logged = crate::output::snapshot("Language Servers").unwrap_or_default();
     assert!(
@@ -3946,12 +3978,12 @@ fn the_restarts_refuse_without_a_file_or_during_a_build() {
         app.status,
         "Restart for This File needs a file open in the editor"
     );
-    app.lsp_last_seen.insert(tmp.path().join("kept.py"), 3);
-    app.lsp = None;
-    app.lsp_paused_for_build = true;
+    app.lsp.last_seen.insert(tmp.path().join("kept.py"), 3);
+    app.lsp.manager = None;
+    app.lsp.paused_for_build = true;
     app.run_command(crate::widgets::command_palette::Command::RestartLanguageServers);
-    assert!(app.lsp.is_none(), "nothing starts beside the build");
-    assert_eq!(app.lsp_last_seen.len(), 1);
+    assert!(app.lsp.manager.is_none(), "nothing starts beside the build");
+    assert_eq!(app.lsp.last_seen.len(), 1);
     assert!(app.status.contains("builds its update"), "{}", app.status);
 }
 
@@ -3963,11 +3995,11 @@ fn resuming_after_a_build_forgets_the_old_semantic_generations() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let p = tmp.path().join("a.rs");
-    app.semantic_generation_seen.insert(p.clone(), 500);
+    app.lsp.semantic_generation_seen.insert(p.clone(), 500);
     assert!(app.apply_source_build_state(true));
     assert!(app.apply_source_build_state(false));
     assert!(
-        semantic_reply_is_current(app.semantic_generation_seen.get(&p).copied(), 0),
+        semantic_reply_is_current(app.lsp.semantic_generation_seen.get(&p).copied(), 0),
         "the restarted server's first reply must be accepted"
     );
 }
@@ -3980,17 +4012,18 @@ fn resuming_after_a_build_drops_diagnostics_no_open_tab_owns() {
     let mut app = app_with_open_file(tmp.path(), "open.rs", "fn main() {}");
     let open = app.editor.path.clone().unwrap();
     let closed = tmp.path().join("closed.rs");
-    app.lsp_diagnostics.insert(open.clone(), Default::default());
-    app.lsp_diagnostics
+    app.lsp.diagnostics.insert(open.clone(), Default::default());
+    app.lsp
+        .diagnostics
         .insert(closed.clone(), Default::default());
     assert!(app.apply_source_build_state(true));
     assert!(app.apply_source_build_state(false));
     assert!(
-        !app.lsp_diagnostics.contains_key(&closed),
+        !app.lsp.diagnostics.contains_key(&closed),
         "a tab closed during the build kept its diagnostics"
     );
     assert!(
-        app.lsp_diagnostics.contains_key(&open),
+        app.lsp.diagnostics.contains_key(&open),
         "an open tab's diagnostics stay until the new servers publish"
     );
 }
@@ -4124,7 +4157,13 @@ fn the_language_servers_get_the_files_final_newline() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "shop.py", SHOP_PY);
     let file = app.editor.path.clone().unwrap();
-    let synced = |app: &App| app.lsp.as_ref().unwrap().synced_text_for_test(&file);
+    let synced = |app: &App| {
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&file)
+    };
     app.sync_lsp();
     assert_eq!(synced(&app).as_deref(), Some(SHOP_PY));
     insert_at_line_end(&mut app, 1, "  # all");
@@ -4133,6 +4172,50 @@ fn the_language_servers_get_the_files_final_newline() {
         synced(&app).as_deref(),
         Some("def total(prices):\n    return sum(prices)  # all\n")
     );
+}
+
+/// #2062: a sync with nothing moved since the last is skipped without
+/// copying anything, and each thing the sync works from, once moved, runs
+/// it again: an edit, a forgotten or stray `last_seen` entry, a tab opened.
+#[test]
+fn a_sync_runs_again_only_once_something_it_works_from_has_moved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "shop.py", SHOP_PY);
+    let file = app.editor.path.clone().unwrap();
+    assert!(app.lsp_sync_has_work(), "nothing has been sent yet");
+    app.sync_lsp();
+    assert!(!app.lsp_sync_has_work(), "everything was just sent");
+
+    insert_at_line_end(&mut app, 1, "  # all");
+    assert!(app.lsp_sync_has_work(), "an edit is news");
+    app.sync_lsp();
+    assert!(!app.lsp_sync_has_work());
+
+    // Whatever drops a file's entry (a server restart, a check ending) has
+    // it sent again.
+    app.lsp.last_seen.remove(&file);
+    assert!(app.lsp_sync_has_work(), "a dropped entry is news");
+    app.sync_lsp();
+    assert!(app.lsp.last_seen.contains_key(&file));
+    assert!(!app.lsp_sync_has_work());
+
+    // An entry for a file no tab holds is closed on the servers.
+    let gone = tmp.path().join("gone.py");
+    app.lsp.last_seen.insert(gone.clone(), 1);
+    assert!(app.lsp_sync_has_work(), "a stray entry is news");
+    app.sync_lsp();
+    assert!(!app.lsp.last_seen.contains_key(&gone));
+    assert!(!app.lsp_sync_has_work());
+
+    // A tab of a file no server reads changes no document, but it does
+    // change which files are open for PROBLEMS.
+    let notes = tmp.path().join("notes.txt");
+    std::fs::write(&notes, "milk\n").unwrap();
+    app.editor.open_pinned(&notes).unwrap();
+    assert!(app.lsp_sync_has_work(), "a tab opened is news");
+    app.sync_lsp();
+    assert!(app.problems_open_set.contains(&notes));
+    assert!(!app.lsp_sync_has_work());
 }
 
 /// #911: a formatter that rewrites the whole file replaces up to the start
@@ -4214,12 +4297,12 @@ fn a_live_build_marker_pauses_the_servers_and_its_removal_resumes_them() {
             std::fs::write(sidecar, boot).unwrap();
         }
         assert!(app.poll_source_build_marker());
-        assert!(app.lsp.is_none() && app.lsp_paused_for_build);
+        assert!(app.lsp.manager.is_none() && app.lsp.paused_for_build);
 
         std::fs::remove_file(&marker).unwrap();
         app.build_marker_checked = None; // past the once-a-second gate
         assert!(app.poll_source_build_marker());
-        assert!(app.lsp.is_some() && !app.lsp_paused_for_build);
+        assert!(app.lsp.manager.is_some() && !app.lsp.paused_for_build);
     });
 }
 
@@ -4316,6 +4399,108 @@ fn a_server_question_is_answered_with_the_picked_action() {
     let picked = answer.try_recv().expect("answered").expect("an action");
     assert_eq!(picked.title, "Ignore");
     assert_eq!(app.status, "gopls: Ignore");
+}
+
+/// #2062: after a workspace switch the language servers' state is a fresh
+/// one with a manager at the new root, apart from what `LspState::rebind`
+/// keeps. The pattern names every field, so a field added later has to say
+/// here whether a switch starts it over.
+#[test]
+fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let mut app = App::new(a.path().to_path_buf()).unwrap();
+    let file = a.path().join("a.rs");
+    // What the old servers were sent and reported.
+    app.lsp.last_seen.insert(file.clone(), 3);
+    app.sync_lsp();
+    assert!(app.lsp.synced.is_some());
+    app.lsp.last_seen.insert(file.clone(), 3);
+    app.lsp.semantic_generation_seen.insert(file.clone(), 2);
+    app.lsp.diagnostics.insert(file.clone(), Default::default());
+    app.lsp
+        .progress
+        .insert(String::from("rust-analyzer"), String::from("Indexing 1/2"));
+    let _answer = go_mod_question(&mut app);
+
+    app.change_workspace_root(b.path().to_path_buf());
+
+    let crate::app::language_servers::LspState {
+        manager,
+        last_seen,
+        synced,
+        semantic_generation_seen,
+        diagnostics,
+        progress,
+        questions,
+        question,
+        paused_for_build,
+    } = &app.lsp;
+    assert_eq!(
+        manager.as_ref().map(|m| m.workspace_root().to_path_buf()),
+        Some(b.path().to_path_buf()),
+        "a manager runs at the new root"
+    );
+    assert!(last_seen.is_empty());
+    assert!(synced.is_none(), "the new servers have been sent nothing");
+    assert!(semantic_generation_seen.is_empty());
+    assert!(diagnostics.is_empty());
+    assert!(progress.is_empty());
+    assert!(questions.is_empty());
+    assert!(question.is_none());
+    assert!(!paused_for_build);
+}
+
+/// #2062: while a croft build has the servers stopped, a workspace switch
+/// starts none, and keeps the pause, so the end of the build starts them at
+/// the new root.
+#[test]
+fn a_workspace_switch_during_a_build_pause_keeps_the_servers_stopped() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let mut app = App::new(a.path().to_path_buf()).unwrap();
+    app.lsp.paused_for_build = true;
+    app.change_workspace_root(b.path().to_path_buf());
+    assert!(app.lsp.manager.is_none(), "no servers beside the build");
+    assert!(app.lsp.paused_for_build, "the end of the build starts them");
+}
+
+/// #2880: a workspace switch drops the questions the old workspace's
+/// servers asked, and closes the picker showing one: those servers are shut
+/// down with the workspace, so an answer picked afterwards went nowhere while
+/// the status bar said it was sent.
+#[test]
+fn a_workspace_switch_drops_the_old_servers_questions() {
+    use tokio::sync::oneshot::error::TryRecvError;
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut shown = go_mod_question(&mut app);
+    let mut queued = go_mod_question(&mut app);
+    app.drain_lsp_progress();
+    assert!(
+        app.list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ServerQuestion),
+        "the first question is asked"
+    );
+
+    app.change_workspace_root(other.path().to_path_buf());
+
+    assert!(
+        app.list_picker
+            .as_ref()
+            .is_none_or(|p| p.purpose != crate::widgets::list_picker::ListPurpose::ServerQuestion),
+        "the old server's question is no longer asked"
+    );
+    assert!(app.lsp.question.is_none());
+    assert!(app.lsp.questions.is_empty(), "nor waits to be");
+    for answer in [&mut shown, &mut queued] {
+        assert!(
+            matches!(answer.try_recv(), Err(TryRecvError::Closed)),
+            "each is answered with no action"
+        );
+    }
 }
 
 #[test]
@@ -4551,13 +4736,13 @@ fn a_reroot_forgets_the_old_semantic_generations() {
     let other = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let p = tmp.path().join("a.rs");
-    app.semantic_generation_seen.insert(p.clone(), 500);
+    app.lsp.semantic_generation_seen.insert(p.clone(), 500);
     app.change_workspace_root(other.path().to_path_buf());
     assert!(
-        semantic_reply_is_current(app.semantic_generation_seen.get(&p).copied(), 0),
+        semantic_reply_is_current(app.lsp.semantic_generation_seen.get(&p).copied(), 0),
         "the new server's first reply must be accepted"
     );
-    assert!(app.lsp.is_some(), "the new root's servers started");
+    assert!(app.lsp.manager.is_some(), "the new root's servers started");
 }
 
 /// #694: an "all clear" from the last server reporting on a path drops the
@@ -4612,7 +4797,7 @@ fn a_pull_answer_keeps_what_the_same_server_pushed() {
     // The file opens and rust-analyzer's pull finds nothing of its own.
     app.apply_diagnostics_updates(vec![update(true, Vec::new())]);
     app.rebuild_problems();
-    assert_eq!(app.problems.error_count(), 1, "{:?}", app.lsp_diagnostics);
+    assert_eq!(app.problems.error_count(), 1, "{:?}", app.lsp.diagnostics);
     assert_eq!(app.merged_diagnostics(&path), vec![moved.clone()]);
     assert_eq!(app.problems.groups()[0].items[0].source, "rust-analyzer");
     // A save: cargo check pushes again, then the pull finds a warning.
@@ -4988,6 +5173,7 @@ fn an_empty_format_reply_from_another_server_does_not_blame_shfmt() {
 /// would.
 fn register_bash_servers(app: &mut App, names: &[&'static str]) {
     app.lsp
+        .manager
         .as_mut()
         .expect("a test App has an LSP manager")
         .set_registered_servers_for_test(crate::lsp::Language::BASH, names);
@@ -5141,7 +5327,7 @@ fn app_with_long_hover() -> (
         .map(|i| format!("doc line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    app.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+    app.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
         doc,
         (col, row),
     ));
@@ -5153,30 +5339,31 @@ fn app_with_long_hover() -> (
 fn the_wheel_over_a_hover_popup_scrolls_it_instead_of_closing_it() {
     use crossterm::event::MouseEventKind;
     let (mut app, _tmp, mut term) = app_with_long_hover();
-    let area = app.hover_popup.as_ref().unwrap().last_area;
+    let area = app.hover.popup.as_ref().unwrap().last_area;
     assert!(area.height > 2, "the popup painted");
     let (x, y) = (area.x + 3, area.y + 2);
     app.handle_mouse(mouse(MouseEventKind::ScrollDown, x, y));
     let popup = app
-        .hover_popup
+        .hover
+        .popup
         .as_ref()
         .expect("the wheel keeps the popup open");
     assert!(popup.scroll > 0, "and scrolls it");
     let after_down = popup.scroll;
     app.handle_mouse(mouse(MouseEventKind::ScrollUp, x, y));
-    assert!(app.hover_popup.as_ref().unwrap().scroll < after_down);
+    assert!(app.hover.popup.as_ref().unwrap().scroll < after_down);
     term.draw(|frame| app.render(frame)).unwrap();
-    assert!(app.hover_popup.is_some());
+    assert!(app.hover.popup.is_some());
 }
 
 #[test]
 fn moving_the_pointer_onto_the_hover_popup_keeps_it_open() {
     use crossterm::event::MouseEventKind;
     let (mut app, _tmp, _term) = app_with_long_hover();
-    let area = app.hover_popup.as_ref().unwrap().last_area;
+    let area = app.hover.popup.as_ref().unwrap().last_area;
     app.handle_mouse(mouse(MouseEventKind::Moved, area.x + 3, area.y + 2));
     assert!(
-        app.hover_popup.is_some(),
+        app.hover.popup.is_some(),
         "the pointer has to cross onto the popup to scroll it"
     );
 }
@@ -5185,7 +5372,7 @@ fn moving_the_pointer_onto_the_hover_popup_keeps_it_open() {
 fn the_wheel_away_from_the_hover_popup_still_closes_it() {
     use crossterm::event::MouseEventKind;
     let (mut app, _tmp, _term) = app_with_long_hover();
-    let area = app.hover_popup.as_ref().unwrap().last_area;
+    let area = app.hover.popup.as_ref().unwrap().last_area;
     let x = if area.x > 2 {
         area.x - 2
     } else {
@@ -5193,7 +5380,7 @@ fn the_wheel_away_from_the_hover_popup_still_closes_it() {
     };
     app.handle_mouse(mouse(MouseEventKind::ScrollDown, x, area.y + 1));
     assert!(
-        app.hover_popup.is_none(),
+        app.hover.popup.is_none(),
         "scrolling the editor dismisses the hover"
     );
 }
@@ -5593,9 +5780,9 @@ fn accepting_a_reasked_completion_does_not_swallow_what_follows_the_word() {
     // The session began at `f(P|`; the last re-ask went out at `f(PRE|`.
     app.editor.cursor_row = 0;
     app.editor.cursor_col = 5;
-    app.completion_origin = Some((0, 3));
-    app.completion_ask_pos = Some((0, 5));
-    app.completion_request_id = Some(7);
+    app.completion.origin = Some((0, 3));
+    app.completion.ask_pos = Some((0, 5));
+    app.completion.request_id = Some(7);
     let item = crate::lsp::CompletionItem {
         label: String::from("PRESS"),
         text_edit: Some(TextSpanEdit {
@@ -5635,10 +5822,10 @@ fn an_older_reply_shown_during_a_reask_still_shifts_from_its_own_request() {
     // and a re-ask for the word as it is now is still in flight.
     app.editor.cursor_row = 0;
     app.editor.cursor_col = 4;
-    app.completion_origin = Some((0, 3));
-    app.completion_ask_pos = Some((0, 4));
-    app.completion_request_id = Some(3);
-    app.completion_items_pos = Some((0, 4));
+    app.completion.origin = Some((0, 3));
+    app.completion.ask_pos = Some((0, 4));
+    app.completion.request_id = Some(3);
+    app.completion.items_pos = Some((0, 4));
     let item = crate::lsp::CompletionItem {
         label: String::from("PRESS"),
         text_edit: Some(TextSpanEdit {
@@ -5681,9 +5868,9 @@ fn a_reask_reply_that_installs_no_popup_keeps_the_shown_items_request_point() {
     // The shown reply was for `f(PR|`.
     app.editor.cursor_row = 0;
     app.editor.cursor_col = 4;
-    app.completion_origin = Some((0, 3));
-    app.completion_ask_pos = Some((0, 4));
-    app.completion_request_id = Some(3);
+    app.completion.origin = Some((0, 3));
+    app.completion.ask_pos = Some((0, 4));
+    app.completion.request_id = Some(3);
     let item = crate::lsp::CompletionItem {
         label: String::from("PRESS"),
         text_edit: Some(TextSpanEdit {
@@ -5703,8 +5890,8 @@ fn a_reask_reply_that_installs_no_popup_keeps_the_shown_items_request_point() {
     // A Backspace, and the re-ask it sent from `f(P|`.
     app.editor.lines[0] = String::from("f(P) {");
     app.editor.cursor_col = 3;
-    app.completion_ask_pos = Some((0, 3));
-    app.completion_request_id = Some(4);
+    app.completion.ask_pos = Some((0, 3));
+    app.completion.request_id = Some(4);
     // Its reply lands while the caret is out of view: no new popup.
     app.editor.scroll = 5;
     let newer = crate::lsp::CompletionItem {
@@ -5718,7 +5905,7 @@ fn a_reask_reply_that_installs_no_popup_keeps_the_shown_items_request_point() {
         items: vec![newer],
     }));
     app.editor.scroll = 0;
-    assert!(app.completion_popup.is_some(), "the older items stay open");
+    assert!(app.completion.popup.is_some(), "the older items stay open");
     app.handle_completion_popup_key(key(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.editor.lines[0], "f(PRESS) {", "the `)` stays");
 }

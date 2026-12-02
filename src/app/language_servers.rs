@@ -44,6 +44,126 @@ use sync::*;
 pub(super) use typing::is_signature_help_trigger;
 pub(super) use typing::snippet_completion_item;
 
+/// The language servers' own state on croft's side: the manager that runs
+/// them, what each open buffer last sent them, the diagnostics and
+/// progress they reported, the questions they asked, and whether a croft
+/// build has them stopped.
+pub(super) struct LspState {
+    /// Optional LSP orchestrator. None when LspManager::new failed at
+    /// startup (e.g. the background tokio runtime couldn't spawn); the
+    /// rest of the editor stays fully functional without it.
+    pub(super) manager: Option<crate::lsp::LspManager>,
+    /// Per-path snapshot of the last edit_seq we forwarded to the LSP
+    /// manager. sync_lsp diffs every tick against the current tabs to
+    /// emit did_open / did_change / did_close.
+    pub(super) last_seen: std::collections::HashMap<PathBuf, u64>,
+    /// What the last full `sync_lsp` worked from and left behind (#2062):
+    /// while none of it has moved, a pass has nothing to send, close or
+    /// rebuild, and finds that out without copying anything.
+    pub(super) synced: Option<LspSynced>,
+    /// Newest semantic-token request generation already applied per path.
+    /// `seq` alone is not enough: two full requests can be in flight at the
+    /// same seq (`sync_lsp` plus a server-driven refresh), and the request
+    /// retry loop emits an EMPTY batch once its backoff is exhausted, so a
+    /// late empty loser would otherwise blank a good overlay and be written
+    /// to the content-keyed disk cache.
+    pub(super) semantic_generation_seen: std::collections::HashMap<PathBuf, u64>,
+    /// Diagnostics store: per file, the latest set from each server. Servers
+    /// push complete sets via `textDocument/publishDiagnostics`, so the inner
+    /// map is keyed by server name (ty + ruff can both publish for one file)
+    /// and a server's entry is replaced wholesale on each batch (an empty
+    /// batch removes it). The merged value for the visible file is handed to
+    /// the editor; the store outlives tab switches so re-focusing a file shows
+    /// its squiggles again without waiting for the next server push.
+    pub(super) diagnostics: std::collections::HashMap<
+        PathBuf,
+        std::collections::HashMap<String, Vec<crate::lsp::manager::Diagnostic>>,
+    >,
+    /// Live LSP work-done progress, keyed by server name (e.g. "rust-analyzer"
+    /// -> "Indexing 112/340 33%"). An entry exists only while that server has
+    /// an active task; the status bar surfaces it so a busy-priming server is
+    /// never mistaken for a dead one. Cleared on the server's `End`.
+    pub(super) progress: std::collections::HashMap<String, String>,
+    /// Language-server questions (`window/showMessageRequest`, #1599)
+    /// waiting for the list picker, oldest first, and the one it shows.
+    /// Dropping one answers the server "no action".
+    pub(super) questions: std::collections::VecDeque<LspQuestion>,
+    pub(super) question: Option<LspQuestion>,
+    /// True while this croft has stopped its language servers because a
+    /// source build of croft is compiling on the same host (#694), so the
+    /// servers are restarted once it ends. Only a remote-launched croft
+    /// ever sets it.
+    pub(super) paused_for_build: bool,
+}
+
+/// The inputs of the last full [`App::sync_lsp`] and the `last_seen` it
+/// left: the sync reads nothing else, so while every one of them still
+/// matches, running it again would do nothing.
+pub(super) struct LspSynced {
+    /// Each tab whose text the servers are sent, in order: its file, its
+    /// edit seq, and whether it spoke for the file (the first tab holding
+    /// it, and not held back for a proposal check), so that the file's
+    /// `last_seen` entry is that seq.
+    pub(super) docs: Vec<(PathBuf, u64, bool)>,
+    /// The file a proposal check held back (#347), and its `last_seen`
+    /// entry then.
+    pub(super) held: Option<(PathBuf, Option<u64>)>,
+    /// How many files `last_seen` held: with the entries above, it was
+    /// exactly those.
+    pub(super) seen: usize,
+    /// Every tab's file, in order, which PROBLEMS' open set is built from.
+    pub(super) buffers: Vec<PathBuf>,
+}
+
+impl LspState {
+    /// With `manager` (`None` when it could not start), and nothing synced or
+    /// reported yet.
+    pub(super) fn new(manager: Option<crate::lsp::LspManager>) -> Self {
+        Self {
+            manager,
+            last_seen: std::collections::HashMap::new(),
+            synced: None,
+            semantic_generation_seen: std::collections::HashMap::new(),
+            diagnostics: std::collections::HashMap::new(),
+            progress: std::collections::HashMap::new(),
+            questions: std::collections::VecDeque::new(),
+            question: None,
+            paused_for_build: false,
+        }
+    }
+
+    /// Start over for the workspace at `root` (#2062): the old manager goes
+    /// (dropped off the UI thread, since its servers take up to 3 s to stop,
+    /// #737) and a new one starts at `root`, and everything the old servers
+    /// were sent or reported is built afresh by [`Self::new`], so a field
+    /// added later is reset by a switch without anyone listing it. Kept:
+    /// whether a croft build has the servers stopped (#694); while it does,
+    /// no manager starts, and the end of the build starts one at the new
+    /// root. Returns why the new manager could not start, if it could not.
+    pub(super) fn rebind(&mut self, root: &Path) -> Option<String> {
+        if let Some(old) = self.manager.take() {
+            fs_watch::offload_drop(old);
+        }
+        let paused_for_build = self.paused_for_build;
+        let (manager, error) = if paused_for_build {
+            (None, None)
+        } else {
+            match crate::lsp::LspManager::new(root.to_path_buf()) {
+                Ok(m) => (Some(m), None),
+                Err(e) => (
+                    None,
+                    Some(format!("Language servers could not restart: {e}")),
+                ),
+            }
+        };
+        *self = Self {
+            paused_for_build,
+            ..Self::new(manager)
+        };
+        error
+    }
+}
+
 /// Where the caret rests in which buffer (#2062): the file, the caret's row
 /// and column, and the buffer's edit seq.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +172,27 @@ pub(super) struct CaretSpot {
     pub(super) row: usize,
     pub(super) col: usize,
     pub(super) seq: u64,
+}
+
+impl CaretSpot {
+    /// Where the caret rests in `ed` now, as a spot.
+    pub(super) fn of(ed: &crate::widgets::editor::Editor) -> Option<Self> {
+        Some(Self {
+            path: ed.path.clone()?,
+            row: ed.cursor_row,
+            col: ed.cursor_col,
+            seq: ed.edit_seq,
+        })
+    }
+
+    /// Whether the caret still rests here in `ed`, compared in place so a
+    /// pass that finds it unmoved copies nothing (#2062).
+    pub(super) fn is_caret_of(&self, ed: &crate::widgets::editor::Editor) -> bool {
+        ed.path.as_deref() == Some(self.path.as_path())
+            && ed.cursor_row == self.row
+            && ed.cursor_col == self.col
+            && ed.edit_seq == self.seq
+    }
 }
 
 /// A language-server request still waited on, with the file and the edit

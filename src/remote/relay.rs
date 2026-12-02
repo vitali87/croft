@@ -89,16 +89,13 @@ impl DropPump {
         if inbox_dir.is_empty() || requests_log.is_empty() {
             anyhow::bail!("remote relay setup returned blank paths");
         }
-        let mut tail = crate::proc::command("ssh")
-            .arg("-S")
-            .arg(&ssh.socket_path)
-            .arg("-o")
-            .arg("ControlMaster=no")
+        let mut tail = Ssh::bare_client(&ssh.socket_path)
             .arg(&ssh.host)
             .arg(format!(
                 "exec tail -F -n 0 {} 2>/dev/null",
                 shell_quote(&requests_log)
             ))
+            .into_command()
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .stdin(Stdio::null())
@@ -319,6 +316,10 @@ pub(super) fn claim_command(inbox_dir: &str, id: &str) -> String {
     )
 }
 
+/// Answer request `request_id` with `message` in its `.err`. The message
+/// goes on ssh's stdin, not its command line: a reason as long as a noisy
+/// tar's warnings is past what one argument may hold, and refused there it
+/// left no `.err`, so the remote waited out its whole timeout (#2795).
 pub(super) fn write_relay_err(
     host: &str,
     socket: &Path,
@@ -329,22 +330,26 @@ pub(super) fn write_relay_err(
     let dest_dir = format!("{inbox_dir}/{request_id}");
     let err_path = format!("{dest_dir}/.err");
     let cmd = format!(
-        "mkdir -p {dir} && printf %s {msg} > {err}",
+        "mkdir -p {dir} && cat > {err}",
         dir = shell_quote(&dest_dir),
-        msg = shell_quote(message),
         err = shell_quote(&err_path),
     );
-    let _ = crate::proc::command("ssh")
-        .arg("-S")
-        .arg(socket)
-        .arg("-o")
-        .arg("ControlMaster=no")
+    let Ok(mut ssh) = Ssh::bare_client(socket)
         .arg(host)
         .arg(&cmd)
-        .stdin(Stdio::null())
+        .into_command()
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = ssh.stdin.take() {
+        // A remote that stops reading only ends this write early.
+        let _ = std::io::Write::write_all(&mut stdin, message.as_bytes());
+    }
+    let _ = ssh.wait();
 }
 
 /// Stable id for the drop-relay directory, keyed on the launch arg — the exact

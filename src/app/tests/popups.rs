@@ -40,6 +40,7 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
         }
         Popup::DiscardConfirm => {
             app.pending_discard = Some(PendingDiscard {
+                root: std::path::PathBuf::new(),
                 rel_path: String::from("a.rs"),
                 untracked: false,
                 staged: false,
@@ -178,6 +179,7 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
             return Some(hook);
         }
         Popup::TerminalWarning => app.pending_terminal_warning = true,
+        Popup::MessageCard => app.show_error_card("Error", "it broke"),
     }
     None
 }
@@ -216,6 +218,7 @@ pub(super) fn close(app: &mut App, p: Popup) {
             app.approvals.clear();
         }
         Popup::TerminalWarning => app.pending_terminal_warning = false,
+        Popup::MessageCard => app.message_card = None,
     }
 }
 
@@ -403,22 +406,21 @@ fn painter(p: Popup) -> &'static str {
         Popup::ConnectDialog => "render_connect_dialog",
         Popup::Approval => "render_approval_popup",
         Popup::TerminalWarning => "render_terminal_warning",
+        Popup::MessageCard => "render_message_card",
     }
 }
 
 /// The painters the frame calls for things that open next to what they
 /// belong to. Pictures yield to these only where they overlap, so they are
 /// not pop-ups in this sense.
-const BESIDE_THEIR_OWNER: [&str; 9] = [
+const BESIDE_THEIR_OWNER: [&str; 7] = [
     "render_port_toast",
     "render_update_toast",
     "render_zen_hint",
     "render_context_menu",
-    "render_commit_dropdown",
     "render_editor_find",
     "render_terminal_find",
     "render_tour_caption",
-    "render_scm_menu",
 ];
 
 /// Every painter the frame calls in its overlay pass draws a listed pop-up
@@ -510,6 +512,41 @@ fn a_terminal_picture_waits_for_the_find_bar_drawn_over_it() {
     );
 }
 
+/// A PDF opened in the tab of a picture shows nothing until its first page
+/// lands, never the picture it replaced under the PDF's name (#2829
+/// review): the bake had nothing to draw and kept the old one.
+#[test]
+fn a_pdf_opened_over_a_picture_never_shows_the_old_picture() {
+    require_pdf_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = picture_app(tmp.path());
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 45)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        app.editor_image_payload(0).is_some(),
+        "staging: the picture bakes"
+    );
+    let pdf = tmp.path().join("doc.pdf");
+    write_three_page_pdf(&pdf);
+    app.editor.open(&pdf).unwrap();
+    assert!(
+        !app.editor.pdf_page_shown(),
+        "staging: page 1 is still rendering"
+    );
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        app.editor_image_payload(0).is_none(),
+        "the old picture must not be sent for the PDF"
+    );
+    settle_pdf(&mut app);
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        app.editor_image_payload(0)
+            .is_some_and(|(_, l)| l.path == pdf),
+        "page 1 is sent once it lands"
+    );
+}
+
 /// #2663: a tooltip under the editor's title-bar buttons lands on an image
 /// open in the editor; the picture waits. One elsewhere leaves it alone.
 #[test]
@@ -596,7 +633,7 @@ fn only_a_picture_whose_cells_changed_counts_as_covered() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
-    app.minimap_img_rect = Rect::new(30, 0, 4, 10);
+    app.minimap.img_rect = Rect::new(30, 0, 4, 10);
     app.source_control.last_hero_area = Rect::new(2, 2, 10, 4);
     app.note_pictures_before_popups(&buf);
     buf[(31, 3)].set_symbol("x");
@@ -885,7 +922,7 @@ fn a_drag_a_popup_cuts_short_drops_nothing_later() {
         std::fs::create_dir(tmp.path().join("dest")).unwrap();
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         app.tree.last_area = Rect::new(0, 0, 40, 8);
-        app.tree.last_inner = Rect::new(1, 1, 38, 6);
+        app.tree.pretend_drawn(Rect::new(1, 1, 38, 6));
         let row_of = |app: &App, name: &str| {
             let i = app.tree.nodes.iter().position(|n| n.path.ends_with(name));
             app.tree.last_inner.y + i.expect("the tree lists it") as u16
@@ -1133,7 +1170,7 @@ fn closing_a_popup_with_esc_is_not_half_of_zen_esc_esc() {
         app.editor.open(&file).unwrap();
         app.focus_pane(Pane::Editor);
         app.toggle_zen_mode();
-        assert!(app.zen_mode, "setup: Zen Mode is on");
+        assert!(app.zen_mode(), "setup: Zen Mode is on");
         let _hook = open(&mut app, p);
         app.focus = Pane::Editor;
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
@@ -1144,7 +1181,7 @@ fn closing_a_popup_with_esc_is_not_half_of_zen_esc_esc() {
         }
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
-        if !app.zen_mode {
+        if !app.zen_mode() {
             left.push(format!("{p:?}"));
         }
     }
@@ -1257,12 +1294,12 @@ fn the_scrubber_never_seeks_under_a_popup() {
         app.editor.open(&repo.path().join("a.txt")).unwrap();
         app.scrub_history();
         draw(&mut app, 120, 30);
-        let track = app.scrub_slider;
+        let track = app.scrub.slider;
         assert!(track.width > 10, "setup: the slider lays out");
-        let before = app.scrub_view.as_ref().map(|v| v.lines.clone());
+        let before = app.scrub.view.as_ref().map(|v| v.lines.clone());
         let _hook = open(&mut app, p);
         left_click(&mut app, track.x, track.y);
-        if app.scrub_view.as_ref().map(|v| v.lines.clone()) != before {
+        if app.scrub.view.as_ref().map(|v| v.lines.clone()) != before {
             sought.push(format!("{p:?}"));
         }
     }
@@ -1271,4 +1308,109 @@ fn the_scrubber_never_seeks_under_a_popup() {
         "a click on the slider moved the scrubber under these pop-ups: {}",
         sought.join(", ")
     );
+}
+
+#[test]
+fn the_message_card_keeps_the_whole_text_and_closes_on_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    let text = "x".repeat(300);
+    app.show_error_card("Boom", &text);
+    assert_eq!(app.message_card.as_ref().unwrap().text, text);
+    // Typing goes nowhere; scroll keys keep it open; Escape closes it.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.message_card.is_some());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.message_card.is_none());
+}
+
+#[test]
+fn keys_that_go_to_the_message_card_are_not_recorded_in_a_macro() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.focus = Pane::Editor;
+    app.start_macro_recording(None);
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+        .unwrap();
+    app.show_error_card("Boom", &"x".repeat(300));
+    for c in ['j', 'j', 'c', 'q'] {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert!(app.message_card.is_none(), "q closed the card");
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    let rec = app.macro_recording.as_ref().expect("still recording");
+    let codes: Vec<_> = rec.recorded.key_events().iter().map(|k| k.code).collect();
+    assert_eq!(codes, vec![KeyCode::Char('a'), KeyCode::Char('b')]);
+}
+
+#[test]
+fn message_card_owns_keys_over_armed_shortcut_capture() {
+    use crate::widgets::command_palette::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.keybindings_file = dir.path().join("keybindings.json");
+    let chord = key(
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    app.shortcut_capture = Some(ShortcutCapture::Confirming {
+        cmd: Command::TransformUpper,
+        chord,
+        owners: vec![Command::ToggleLineComment],
+    });
+    app.show_error_card("Error", "something failed");
+
+    // Enter must close the card, not confirm the armed shortcut reassignment.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.message_card.is_none(), "Enter closes the message card");
+    assert!(
+        matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { .. })
+        ),
+        "the shortcut conflict prompt stays armed while the card owns keys"
+    );
+    assert!(
+        !app.keybindings_file.exists(),
+        "closing the card must not write keybindings.json"
+    );
+
+    // Negative check: once the card is closed, a later Enter reaches the prompt.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.shortcut_capture.is_none());
+    assert!(app.keybindings_file.exists());
+
+    // Recording mode is also protected while a message card is open.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut app2 = App::new(dir2.path().to_path_buf()).unwrap();
+    app2.keybindings_file = dir2.path().join("keybindings.json");
+    app2.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd: Command::TransformUpper,
+        since: std::time::Instant::now(),
+    });
+    app2.show_error_card("Error", "something failed");
+    app2.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app2.message_card.is_some());
+    assert!(matches!(
+        app2.shortcut_capture,
+        Some(ShortcutCapture::Recording { .. })
+    ));
+    app2.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app2.message_card.is_none());
+    assert!(matches!(
+        app2.shortcut_capture,
+        Some(ShortcutCapture::Recording { .. })
+    ));
+    assert!(!app2.keybindings_file.exists());
 }

@@ -164,18 +164,12 @@ impl App {
                     // ALT_SCREEN guard of its own, so the check lives here.
                     Vec::new()
                 } else {
-                    let (lines, wraps, _) = t.grid_lines_wrapped();
-                    let end = lines
-                        .iter()
-                        .rposition(|l| !l.trim().is_empty())
-                        .map_or(0, |i| i + 1);
-                    // Masked before the cut, over wrapped rows joined, so a
-                    // secret straddling a wrap (or the cut) is still masked.
-                    // Persisted to disk and replayed next launch: every
-                    // redact rule applies (#360), as for the dump.
-                    let masked = crate::triggers::mask_rows(&lines[..end], &wraps, &triggers);
-                    let start = end.saturating_sub(crate::terminal_session::TRANSCRIPT_LINES);
-                    masked[start..end].to_vec()
+                    // Masked over wrapped rows joined, so a secret straddling
+                    // a wrap (or the cut) is still masked. Persisted to disk
+                    // and replayed next launch: every redact rule applies
+                    // (#360), as for the dump. Only the rows kept are read,
+                    // not the whole scrollback on every split and close.
+                    t.masked_transcript(crate::terminal_session::TRANSCRIPT_LINES, &triggers)
                 },
                 host: t.host_socket().map(|s| s.display().to_string()),
             })
@@ -307,8 +301,12 @@ impl App {
         self.close_terminal_copy_mode();
         self.close_terminal_find();
         self.close_terminal_quick_select();
-        self.closed_terminals.clear();
-        self.terminals = terms;
+        for parked in std::mem::take(&mut self.closed_terminals) {
+            self.end_terminal(parked.term);
+        }
+        for outgoing in std::mem::replace(&mut self.terminals, terms) {
+            self.end_terminal(outgoing);
+        }
         self.active_terminal = active.min(self.terminals.len() - 1);
         self.sync_focus_flags();
         self.status = format!("Restored terminal session ({} panes)", self.terminals.len());
@@ -354,7 +352,8 @@ impl App {
     /// pane's dropdown would hang under the leftmost one. Falls back to the
     /// toolbar's top-right corner before the caret has been painted.
     pub(super) fn terminal_caret_origin(&self, pane: usize) -> (u16, u16) {
-        self.terminal_profile_buttons
+        self.panel_hits
+            .profile_buttons
             .get(pane)
             .filter(|c| c.width > 0)
             .map(|c| (c.x, c.y.saturating_add(1)))
@@ -387,6 +386,8 @@ impl App {
             crumb: None,
             scroll: Default::default(),
             submenu_scroll: Default::default(),
+            look: MenuLook::Panel,
+            keyed: true,
             origin,
             items,
             selected: 0,
@@ -464,11 +465,7 @@ impl App {
                 let lines = find_texts(self.terminals[idx].find_lines());
                 if let Some(state) = self.terminal_find.as_mut() {
                     state.set_match_count(
-                        crate::widgets::editor_find::count_matches(
-                            &lines,
-                            &state.query,
-                            state.opts,
-                        ),
+                        crate::find::count_matches(&lines, &state.query, state.opts),
                         false,
                     );
                     state.match_index = None;
@@ -814,24 +811,28 @@ impl App {
         self.terminals[idx].collapsed = false;
     }
 
-    /// Drop the rail's hit rects and its column. Both must go together: a
-    /// stale area would keep swallowing the wheel after the rail left screen.
-    pub(super) fn clear_terminal_rail(&mut self) {
-        self.terminal_rail_rects.clear();
-        self.terminal_rail_area = Rect::default();
+    /// Forget where every terminal pane was drawn, for a frame that does not
+    /// draw them (the panel hidden, or another of its views showing). A
+    /// pane's area must not outlive its cells, or `terminal_at_pos` would
+    /// match clicks meant for whatever now occupies them.
+    pub(super) fn hide_terminal_panes(&mut self) {
+        for t in self.terminals.iter_mut() {
+            t.last_area = Rect::default();
+            t.redacted_on_screen = 0;
+        }
     }
 
     /// Paint the maximize-mode rail: one row per terminal down the panel's
     /// right edge — the active one highlighted, the rest hover-lit — so the
     /// user can shuffle between maximized terminals. Records one hit rect
-    /// per row in `terminal_rail_rects`, index-aligned with `terminals`.
+    /// per row in `panel_hits.rail_rows`, index-aligned with `terminals`.
     pub(super) fn paint_terminal_rail(&mut self, frame: &mut ratatui::Frame, rail: Rect) {
-        self.terminal_rail_area = rail;
+        self.panel_hits.rail = rail;
         if rail.width == 0 || rail.height == 0 {
             return;
         }
         let brand = self.theme.gradient();
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         // Same selected-row treatment as the OPEN EDITORS list, so the rail
         // reads as the same family of chrome in both themes.
         let sel_bg = if brand {
@@ -862,7 +863,7 @@ impl App {
             // position in the vec keeps naming its terminal. `rect_contains`
             // rejects empty rects, so they can never phantom-match a click.
             if i < scroll || i >= scroll + rows {
-                self.terminal_rail_rects.push(Rect::default());
+                self.panel_hits.rail_rows.push(Rect::default());
                 continue;
             }
             let y = rail.y + (i - scroll) as u16;
@@ -917,7 +918,7 @@ impl App {
                     self.focus == Pane::Terminal,
                 );
             }
-            self.terminal_rail_rects.push(row);
+            self.panel_hits.rail_rows.push(row);
         }
     }
 
@@ -1031,9 +1032,11 @@ impl App {
             self.status = format!("Could not start a new shell: {e}");
             return;
         }
-        if self.close_terminal_at(idx) {
+        if self.close_terminal_at(idx)
+            && let Some(parked) = self.closed_terminals.pop()
+        {
             // Not parked for undo-close: there is no shell to bring back.
-            self.closed_terminals.pop();
+            self.end_terminal(parked.term);
         }
         self.terminal_status(if last {
             String::from("Started a new shell")
@@ -1074,11 +1077,54 @@ impl App {
         self.terminal_status(msg);
     }
 
-    /// Drop parked closed panes whose grace window lapsed (their Drop kills
-    /// the child). Called from the drain tick.
+    /// End parked closed panes whose grace window lapsed, and let go of
+    /// the ones whose ending has finished. Called from the drain tick.
     pub(super) fn reap_closed_terminals(&mut self) {
-        self.closed_terminals
-            .retain(|p| p.closed_at.elapsed() <= UNDO_CLOSE_GRACE);
+        let expired: Vec<ClosedTerminal> = self
+            .closed_terminals
+            .extract_if(.., |p| p.closed_at.elapsed() > UNDO_CLOSE_GRACE)
+            .collect();
+        for parked in expired {
+            self.end_terminal(parked.term);
+        }
+        self.ending_terminals
+            .retain(|job| matches!(job.poll(), crate::jobs::Poll::Pending));
+    }
+
+    /// End `term` on a background job: kill and reap its shell and wait for
+    /// its reader, which takes 50 ms for a shell that leaves on hang-up and
+    /// over 200 ms for one that ignores it, so the UI never waits for it.
+    /// With no thread to spare it ends here, as every pane once did.
+    pub(super) fn end_terminal(&mut self, term: PtyTerminal) {
+        // A failed spawn drops the closure, and the pane with it, here.
+        if let Ok(job) =
+            crate::jobs::Job::spawn("pane-end", crate::jobs::Start::Now, move || drop(term))
+        {
+            self.ending_terminals.push(job);
+        }
+    }
+
+    /// End every pane at once and wait until all have ended: at quit, one
+    /// hang-up grace for the lot instead of one per pane, and no shell left
+    /// running after croft.
+    pub(super) fn end_all_terminals(&mut self) {
+        for parked in std::mem::take(&mut self.closed_terminals) {
+            self.end_terminal(parked.term);
+        }
+        for term in std::mem::take(&mut self.terminals) {
+            self.end_terminal(term);
+        }
+        self.wait_for_ending_terminals();
+    }
+
+    /// Wait for the panes already ending on jobs, and leave the live ones
+    /// alone: for a way out of croft that skips dropping the app (an exit,
+    /// or replacing the process), which would cut those jobs off and leave a
+    /// shell that ignores hang-up running after croft.
+    pub(super) fn wait_for_ending_terminals(&mut self) {
+        for job in self.ending_terminals.drain(..) {
+            let _ = job.wait();
+        }
     }
 
     /// Swap the per-host accent rules (config.json reload, and tests).
@@ -1644,7 +1690,7 @@ impl App {
                     format!(
                         "Command in {} finished: exit {code} in {}",
                         t.label(),
-                        crate::widgets::terminal::human_duration(f.dur)
+                        crate::command_history::human_duration(f.dur)
                     ),
                 ));
             }
@@ -1819,9 +1865,11 @@ impl App {
             if let Some(c) = code.filter(|&c| c != 0) {
                 exited.push_str(&format!(" with code {c}"));
             }
-            if self.close_terminal_at(idx) {
+            if self.close_terminal_at(idx)
+                && let Some(parked) = self.closed_terminals.pop()
+            {
                 // Not parked for undo-close: there is no shell to bring back.
-                self.closed_terminals.pop();
+                self.end_terminal(parked.term);
                 self.terminal_status(exited);
             } else {
                 self.status = format!("{exited}; press a key in it to start a new shell");
@@ -1910,7 +1958,7 @@ impl App {
                         let named: Vec<(i32, i32, String)> = targets
                             .into_iter()
                             .filter_map(|(sp, fg)| {
-                                crate::widgets::terminal::process_name(fg).map(|n| (sp, fg, n))
+                                crate::proc::info::process_name(fg).map(|n| (sp, fg, n))
                             })
                             .collect();
                         // The ssh-pane offer (#364) rides this thread: only a
@@ -1923,7 +1971,7 @@ impl App {
                             crate::remote::ssh_pane_samples(
                                 &named,
                                 crate::remote::discover_ssh_targets,
-                                crate::widgets::terminal::process_cmdline,
+                                crate::proc::info::process_cmdline,
                             )
                         });
                         // Only a script runtime pays the argv read (#1380): its
@@ -1932,7 +1980,7 @@ impl App {
                             .into_iter()
                             .map(|(sp, fg, n)| {
                                 let script = crate::agents::is_script_runtime(&n)
-                                    .then(|| crate::widgets::terminal::process_cmdline(fg))
+                                    .then(|| crate::proc::info::process_cmdline(fg))
                                     .flatten()
                                     .and_then(|argv| crate::agents::script_name(&argv));
                                 (sp, n, script)
@@ -2331,4 +2379,13 @@ pub(super) fn pasted_lines(payload: &[u8]) -> Vec<Vec<u8>> {
         lines.pop();
     }
     lines
+}
+
+impl Drop for App {
+    /// The panes end together, each on its own job, and croft waits for
+    /// them: dropped one after another, quitting with eight panes stopped
+    /// for eight hang-up graces in a row.
+    fn drop(&mut self) {
+        self.end_all_terminals();
+    }
 }

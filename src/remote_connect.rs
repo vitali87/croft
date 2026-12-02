@@ -58,16 +58,9 @@ impl SshAuth {
             .context("openpty for ssh auth")?;
 
         let mut cmd = CommandBuilder::new(crate::proc::program("ssh"));
-        cmd.arg("-M");
-        cmd.arg("-S");
-        cmd.arg(&socket_path);
-        cmd.arg("-N");
-        cmd.arg("-T");
-        cmd.arg("-o");
-        cmd.arg("BatchMode=no");
-        cmd.arg("-o");
-        cmd.arg("ServerAliveInterval=15");
-        cmd.arg(host);
+        // An unreachable host fails in 10 s, as `croft remote` does, instead
+        // of waiting out the system's TCP timeout (#2796).
+        cmd.args(crate::remote::dialog_master_args(&socket_path, host));
         cmd.env("TERM", "dumb");
         cmd.env_remove("SSH_ASKPASS");
         cmd.env_remove("SSH_ASKPASS_REQUIRE");
@@ -172,12 +165,9 @@ impl SshAuth {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if self.socket_path.exists() {
-            let _ = crate::proc::command("ssh")
-                .arg("-S")
-                .arg(&self.socket_path)
-                .arg("-O")
-                .arg("exit")
+            let _ = crate::remote::Ssh::control(&self.socket_path, "exit")
                 .arg(&self.host)
+                .into_command()
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
@@ -212,12 +202,9 @@ impl Drop for SshAuth {
             let _ = self.child.wait();
         }
         if !self.handed_off && self.socket_path.exists() {
-            let _ = crate::proc::command("ssh")
-                .arg("-S")
-                .arg(&self.socket_path)
-                .arg("-O")
-                .arg("exit")
+            let _ = crate::remote::Ssh::control(&self.socket_path, "exit")
                 .arg(&self.host)
+                .into_command()
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
@@ -365,6 +352,30 @@ pub fn classify_prompt(line: &str) -> Option<PromptKind> {
 
 #[cfg(test)]
 mod tests {
+
+    /// #2796: the dialog's connection gives up on an unreachable host after
+    /// 10 s, as the terminal's does, rather than the system's TCP timeout.
+    #[cfg(unix)]
+    #[test]
+    fn the_dialog_connection_has_a_connect_timeout() {
+        let bin = tempfile::tempdir().unwrap();
+        let log = bin.path().join("ssh-args");
+        crate::proc::stand_in_script(
+            bin.path(),
+            "ssh",
+            &format!("echo \"$*\" > '{}'\nsleep 5\n", log.display()),
+        );
+        let mut auth = SshAuth::start("example-host").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !log.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let args = std::fs::read_to_string(&log).unwrap_or_default();
+        auth.cancel();
+        assert!(args.contains("-o ConnectTimeout=10"), "{args}");
+        assert!(args.trim_end().ends_with("example-host"), "{args}");
+    }
     use super::*;
 
     #[test]

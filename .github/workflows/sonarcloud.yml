@@ -21,6 +21,15 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request makes the run on its previous head redundant: only
+# the run on the current head decides whether it can merge, and the runners are
+# shared, so each replaced commit's run used to wait its turn and hold a runner
+# the current heads were waiting for (#2870). Pushes to main group by commit, so
+# none of them is cancelled. macos.yml does the same.
+concurrency:
+  group: sonarcloud-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   sonarcloud:
     name: SonarQube Cloud analysis
@@ -63,4 +72,4 @@ jobs:
         # Pinned to a commit, not the v8 tag: this step can read SONAR_TOKEN,
         # and a tag can be moved to different code. .github/dependabot.yml
         # keeps the pin current.
-        uses: SonarSource/sonarqube-scan-action@59202af334b4ba7b5db01b701b8e79f8b3bef0f4 # v8.5.0
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1

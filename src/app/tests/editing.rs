@@ -50,6 +50,23 @@ fn ctrl_c_is_editor_copy_key() {
 }
 
 #[test]
+fn ctrl_insert_is_editor_copy_key() {
+    assert!(is_editor_copy_key(key(
+        KeyCode::Insert,
+        KeyModifiers::CONTROL
+    )));
+    // Plain Insert toggles overwrite; none of the other combinations copy.
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+    ] {
+        assert!(!is_editor_copy_key(key(KeyCode::Insert, mods)), "{mods:?}");
+    }
+}
+
+#[test]
 fn cmd_c_is_editor_copy_key() {
     assert!(is_editor_copy_key(key(
         KeyCode::Char('c'),
@@ -977,6 +994,27 @@ fn cmd_v_is_recognised_as_editor_paste_key() {
     )));
 }
 
+#[test]
+fn shift_insert_is_a_paste_key_and_only_shift_insert() {
+    assert!(is_editor_paste_key(key(
+        KeyCode::Insert,
+        KeyModifiers::SHIFT
+    )));
+    assert!(is_search_paste_key(key(
+        KeyCode::Insert,
+        KeyModifiers::SHIFT
+    )));
+    // Plain Insert toggles overwrite and Ctrl+Insert copies.
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::CONTROL,
+        KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+        KeyModifiers::SHIFT | KeyModifiers::ALT,
+    ] {
+        assert!(!is_editor_paste_key(key(KeyCode::Insert, mods)), "{mods:?}");
+    }
+}
+
 /// #933: where the host clipboard can't be read (Linux with no wl-paste,
 /// xclip or xsel, as over SSH), Ctrl+V pastes what croft itself last
 /// copied. Before, a copy went out by OSC 52 only and Ctrl+V found nothing.
@@ -1728,6 +1766,38 @@ fn without_multi_cursor_persist_a_move_still_collapses_to_one_caret() {
         .unwrap();
     assert!(!app.editor.has_multi_cursor());
     assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 0));
+}
+
+/// Cmd+K Shift+K toggles multi-cursor persistence in both shifted-char and
+/// CSI-u lowercase+SHIFT forms, while plain Cmd+K K still clears the terminal.
+#[test]
+fn cmd_k_shift_k_toggles_multi_cursor_persist_without_taking_cmd_k_k() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.py", "aaa\nbbb\n");
+    assert!(!app.multi_cursor_persist);
+
+    // Classic terminal encoding: uppercase 'K' + SHIFT.
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('K'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(app.multi_cursor_persist, "{}", app.status);
+    assert_eq!(app.status, "Multi-Cursor Persistence: on");
+
+    // CSI-u encoding: lowercase 'k' + SHIFT.
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(!app.multi_cursor_persist, "{}", app.status);
+    assert_eq!(app.status, "Multi-Cursor Persistence: off");
+
+    // Negative: plain Cmd+K K keeps clearing the terminal and leaves the toggle alone.
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.multi_cursor_persist, "plain Cmd+K K must not toggle");
 }
 
 #[test]
@@ -2945,7 +3015,7 @@ fn once_the_paste_is_answered_clicks_and_pastes_work_again() {
         .unwrap();
     app.handle_paste("echo again");
     assert_eq!(pasted(&app), "echo again");
-    let other = app.terminal_rail_rects[1];
+    let other = app.panel_hits.rail_rows[1];
     left_click(&mut app, other.x + 1, other.y);
     assert_eq!(app.active_terminal, 1, "the rail row switches panes again");
 }
@@ -3123,5 +3193,49 @@ fn tab_expands_each_word_of_an_array_prefix() {
     assert_eq!(
         expand_with_array_prefix_snippets("main"),
         "if __name__ == '__main__':"
+    );
+}
+
+#[test]
+fn vim_j_and_k_carry_the_column_across_short_lines_and_l_clears_it() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    let mut app = editor_app_with_lines(&[long, "abc", long]);
+    app.vim.enabled = true;
+    app.editor.cursor_col = 20;
+
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (2, 20),
+        "Vim j must keep the carried column across a short line"
+    );
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (0, 20),
+        "Vim k must keep the carried column across a short line"
+    );
+
+    // Negative check: a horizontal Vim motion clears the carried column even at
+    // the end of a short line where cursor_col does not change.
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (2, 3),
+        "horizontal Vim motion must drop the carried column"
     );
 }

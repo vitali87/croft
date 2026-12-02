@@ -131,7 +131,7 @@ impl App {
     /// or `y` answers it.
     fn paste_into_popup(&mut self, s: &str) -> bool {
         let text: String = s.chars().filter(|c| !c.is_control()).collect();
-        if self.pending_terminal_warning {
+        if self.pending_terminal_warning || self.message_card.is_some() {
             return true;
         }
         if let Some(ui) = self.approval_ui.as_mut() {
@@ -146,7 +146,12 @@ impl App {
             text.chars().for_each(|c| dialog.push_input_char(c));
             return true;
         }
-        if self.shortcuts_modal.is_some() {
+        if let Some(modal) = self.shortcuts_modal.as_mut() {
+            if modal.editing {
+                let mut f = modal.filter.clone();
+                f.push_str(&text);
+                modal.set_filter(f);
+            }
             return true;
         }
         if self.input_prompt.is_none()
@@ -256,7 +261,7 @@ impl App {
             self.status = String::from("vim mode on");
         } else {
             self.editor
-                .set_search_highlight(None, crate::widgets::search::SearchOpts::default());
+                .set_search_highlight(None, crate::search::SearchOpts::default());
             self.status = String::from("vim mode off");
         }
         // Saved as the mode the next launch starts in (#1286). Under test
@@ -285,7 +290,7 @@ impl App {
             self.end_vim_undo_groups();
             if !on {
                 self.editor
-                    .set_search_highlight(None, crate::widgets::search::SearchOpts::default());
+                    .set_search_highlight(None, crate::search::SearchOpts::default());
             }
         }
     }
@@ -1330,14 +1335,27 @@ impl App {
         }
     }
 
+    /// Close any open vim undo group while keeping the active editor's carried
+    /// vertical column when no group was open (for vertical Vim motions).
+    fn end_vim_undo_groups_keeping_goal(&mut self) {
+        self.editor.end_undo_group_keeping_goal();
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            group.end_open_undo_groups();
+        }
+    }
+
     /// Apply one resolved vim intent to the editor. The vim state machine has
     /// already advanced its own mode; this only mutates the buffer/cursor.
     pub(super) fn apply_vim_action(&mut self, action: crate::vim::VimAction) {
-        use crate::vim::{Op, Target, VimAction};
+        use crate::vim::{Motion, Op, Target, VimAction};
         // A change runs from the command that enters Insert to the next vim
         // command, the `Esc` that leaves it: the operator's delete, the line
         // `o` opens and the typed text undo as one step, as in Vim (#934).
-        self.end_vim_undo_groups();
+        if matches!(action, VimAction::Move(Motion::Up | Motion::Down, _)) {
+            self.end_vim_undo_groups_keeping_goal();
+        } else {
+            self.end_vim_undo_groups();
+        }
         if matches!(
             action,
             VimAction::Insert(_)
@@ -1982,10 +2000,8 @@ impl App {
     }
 
     pub(super) fn vim_search(&mut self, dir: crate::vim::SearchDir, term: &str) {
-        self.editor.set_search_highlight(
-            Some(term.to_string()),
-            crate::widgets::search::SearchOpts::default(),
-        );
+        self.editor
+            .set_search_highlight(Some(term.to_string()), crate::search::SearchOpts::default());
         match self.vim_find_match(dir, term) {
             Some((row, col)) => {
                 self.editor.cursor_row = row;
@@ -2387,6 +2403,7 @@ impl App {
     /// replaying, and only when the editor had focus before and after and
     /// the text went into it (#1464). Before, the replay silently left the pasted text out.
     pub(super) fn handle_paste(&mut self, s: &str) {
+        let _turn = crate::proc::UiTurn::enter();
         if self.screencast.is_on() {
             self.screencast.pasted(std::time::Instant::now());
         }

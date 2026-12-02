@@ -46,6 +46,7 @@ mod key_input;
 mod language_servers;
 mod memory_report;
 mod menus;
+mod message_card;
 mod mouse_input;
 mod nav;
 mod overlay;
@@ -54,6 +55,7 @@ mod popups;
 mod prompts;
 mod remote_sessions;
 mod review;
+mod right_click;
 mod runners;
 mod save_restore;
 mod scm;
@@ -123,18 +125,20 @@ use workbench::*;
 use crate::lsp::manager::CompletionTrigger;
 use crate::lsp::manager::{diagnostics_by_source, diagnostics_source, diagnostics_store_key};
 use crate::paths::croft_cache_dir;
+use crate::proc::info::cwd_of_pid;
 use crate::theme::BRAND_ORANGE;
-use crate::widgets::terminal::cwd_of_pid;
 
+use crate::dependencies::{Dependency, Ecosystem};
+use crate::search::SearchRequest;
 use crate::widgets::{
-    dependencies::{DependenciesPanel, Dependency, Ecosystem},
+    dependencies::DependenciesPanel,
     editor::{Editor, EditorTabs},
     file_tree::FileTree,
     open_editors::{OpenEditorItem, OpenEditorsPanel},
     outline::OutlinePanel,
     remote::RemotePanel,
     run_debug::RunDebugPanel,
-    search::{SearchPanel, SearchProgress, SearchRequest},
+    search::{SearchPanel, SearchProgress},
     source_control::SourceControlPanel,
     terminal::{MouseAction, MouseButtonKind, MouseMods, PtyTerminal},
     timeline::TimelinePanel,
@@ -187,9 +191,30 @@ struct BookmarkTarget {
     line: usize,
 }
 
+/// Recording a new shortcut in the Keyboard Shortcuts editor (#612): one
+/// value for both phases, so the second replaces the first and the two can
+/// never be pending at once.
+#[derive(Clone, Debug)]
+enum ShortcutCapture {
+    /// The next keystroke is `cmd`'s new chord, if it comes within
+    /// [`SHORTCUT_RECORD_WINDOW`] of `since`.
+    Recording {
+        cmd: crate::widgets::command_palette::Command,
+        since: std::time::Instant,
+    },
+    /// The recorded chord is taken (#1482): Enter gives it to `cmd`, taking
+    /// it from every command in `owners` (a built-in chord can be shared by
+    /// several); any other key keeps both shortcuts as they were.
+    Confirming {
+        cmd: crate::widgets::command_palette::Command,
+        chord: KeyEvent,
+        owners: Vec<crate::widgets::command_palette::Command>,
+    },
+}
+
 /// Pre-Zen visibility snapshot, restored verbatim when Zen Mode is toggled
 /// off so the workspace returns to exactly the chrome it had before.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct PreZenLayout {
     activity_bar: bool,
     status_bar: bool,
@@ -207,6 +232,132 @@ struct LayoutIconAreas {
     toggle_side_bar: Rect,
     toggle_panel: Rect,
     customize: Rect,
+}
+
+/// Where each clickable item of the status bar was drawn this frame. Empty
+/// when the bar is hidden or the item does not fit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct StatusHitAreas {
+    /// The status message's own cells; a click opens the Messages output
+    /// channel, where every message is kept in full (#1609).
+    message: Rect,
+    /// The problem counts; a click opens PROBLEMS.
+    diagnostics: Rect,
+    /// The running CodeQL query's chip; a click cancels it (#578).
+    codeql: Rect,
+    /// The croft update pills ("Update ready", the drift rebuild hint); a
+    /// click does what the updater chord does (#865).
+    update: Rect,
+    /// The "Update Available" pill under the update card; a click opens or
+    /// folds the card.
+    offer: Rect,
+    /// The `Ln X, Col Y` readout. A click opens the Go to Line prompt: a
+    /// readout becomes a control, as in VS Code.
+    position: Rect,
+    /// The indentation, encoding, line-ending and language items; a click
+    /// opens the picker that changes each.
+    indent: Rect,
+    encoding: Rect,
+    eol: Rect,
+    language: Rect,
+    /// The agents chip; empty when no agent is seated.
+    agents: Rect,
+}
+
+/// Where each tab and button of the panel was drawn this frame. The lists are
+/// in lock-step with `terminals`: a pane that is hidden or has no such button
+/// holds an empty rect, so a button's position names its terminal.
+#[derive(Debug, Default, PartialEq)]
+struct PanelHitAreas {
+    /// The "PROBLEMS", "OUTPUT", "PORTS", "CAPTURES" and "TERMINAL" tabs.
+    problems_tab: Rect,
+    output_tab: Rect,
+    ports_tab: Rect,
+    captures_tab: Rect,
+    terminal_tab: Rect,
+    /// The panel's maximize / restore button (#1980), the click form of
+    /// `Ctrl+Shift+J`: grow the panel over the editor, or give the editor its
+    /// rows back. Rightmost on the panel's tab row, on every tab, since it
+    /// sizes the whole panel.
+    maximize_button: Rect,
+    /// The focus-mode (`⛶`) button at the right of the panel's tab row
+    /// (#1980): it maximizes the ACTIVE terminal across the panel, or restores
+    /// the split. One button for the panel rather than one per pane, because
+    /// the mode rearranges every pane at once. Empty with fewer than two
+    /// terminals or off the TERMINAL tab.
+    focus_button: Rect,
+    /// The "[+]" buttons. Empty when every pane is too narrow for the label.
+    add_buttons: Vec<Rect>,
+    /// The profile-caret (`⌄`) buttons. Clicking one opens the profile picker.
+    profile_buttons: Vec<Rect>,
+    /// The "[-]" buttons. Empty when only one terminal is open: closing the
+    /// last one would leave the pane empty, which croft forbids.
+    close_buttons: Vec<Rect>,
+    /// The pane name pills at each pane's top-left. A press on one starts a
+    /// drag-reorder. Empty with one terminal.
+    pane_labels: Vec<Rect>,
+    /// The collapse (`‹`) buttons (#313). A pane that is already collapsed,
+    /// too narrow for the glyph, or maximized holds an empty rect.
+    collapse_buttons: Vec<Rect>,
+    /// The one-column strips collapsed panes leave behind (#313). Clicking
+    /// anywhere down a strip gives that pane its width back; expanded panes
+    /// hold an empty rect. The WHOLE strip is the target, not just the
+    /// chevron: one column is already a small thing to hit without also
+    /// demanding the right row.
+    collapsed_strips: Vec<Rect>,
+    /// The maximize-mode rail's rows down the panel's right edge. Clicking one
+    /// hands that terminal the maximized pane. Empty outside maximize mode.
+    rail_rows: Vec<Rect>,
+    /// The maximize rail's own column, so the wheel can scroll it.
+    rail: Rect,
+}
+
+impl PanelHitAreas {
+    /// Empty every area, keeping the lists' room so a frame allocates
+    /// nothing. The fields are named without `..`, so a new one is a compile
+    /// error here until it is reset too.
+    fn reset(&mut self) {
+        let Self {
+            problems_tab,
+            output_tab,
+            ports_tab,
+            captures_tab,
+            terminal_tab,
+            maximize_button,
+            focus_button,
+            add_buttons,
+            profile_buttons,
+            close_buttons,
+            pane_labels,
+            collapse_buttons,
+            collapsed_strips,
+            rail_rows,
+            rail,
+        } = self;
+        for area in [
+            problems_tab,
+            output_tab,
+            ports_tab,
+            captures_tab,
+            terminal_tab,
+            maximize_button,
+            focus_button,
+            rail,
+        ] {
+            *area = Rect::default();
+        }
+        for list in [
+            add_buttons,
+            profile_buttons,
+            close_buttons,
+            pane_labels,
+            collapse_buttons,
+            collapsed_strips,
+            rail_rows,
+        ] {
+            list.clear();
+        }
+    }
 }
 
 /// Result of [`compute_chrome_layout`]: the rectangles for each workspace
@@ -510,7 +661,13 @@ struct PendingCapture {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum MenuAction {
+    /// A row of Source Control's `⋯` actions menu (#871).
+    Scm(crate::widgets::scm_menu::ScmAction),
+    /// A row of the Commit button's `▾` dropdown (#871).
+    Commit(crate::widgets::source_control::CommitMenuItem),
     Create(CreateKind),
+    /// Run a palette command: a row of the user's menu (`menu.json`).
+    RunCommand(crate::widgets::command_palette::Command),
     /// Move every path in `paths` to the OS trash (recoverable). One entry
     /// for a single right-click, more when a multi-selection is active.
     Delete {
@@ -1035,6 +1192,30 @@ struct ContextMenu {
     /// wheel (`wheel_active`) and kept in range by
     /// render_context_menu.
     submenu_scroll: std::cell::Cell<usize>,
+    /// How the menu is drawn and where it opens.
+    look: MenuLook,
+    /// The keyboard (or the wheel) has moved the highlight, so a look that
+    /// otherwise shows none draws it. A [`MenuLook::Panel`] menu always
+    /// shows its highlight; Source Control's menus show it only once the
+    /// keyboard drives them, so one opened with a click looks as it did.
+    keyed: bool,
+}
+
+/// How a [`ContextMenu`] is drawn and placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuLook {
+    /// croft's menus: a bordered panel at the menu's origin (a card in a
+    /// `surfaces` theme), with each row's shortcut on its right.
+    Panel,
+    /// Source Control's `⋯` actions menu (#871): rows with a coloured
+    /// glyph and no border, opened under the header's `⋯` pill, each
+    /// fly-out beside its row. A click on a fly-out's row toggles it. `op`
+    /// is the operation the repository was in when it opened, whose rows
+    /// lead the menu (#1356); the rows are drawn from it.
+    ScmActions { op: Option<crate::git::RepoOp> },
+    /// The Commit button's `▾` dropdown (#871): the same rows, under the
+    /// `▾`. A click outside it closes it and goes on to what it lands on.
+    CommitActions,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1149,6 +1330,8 @@ struct PendingStashDrop {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingDiscard {
+    /// The repository the discard was asked in, which it acts in.
+    root: PathBuf,
     rel_path: String,
     untracked: bool,
     staged: bool,
@@ -1400,6 +1583,11 @@ pub struct App {
     /// Which layer set each top-level settings key, for the hub's
     /// provenance suffix ("· workspace").
     settings_provenance: std::collections::BTreeMap<String, crate::config_layers::LayerKind>,
+    /// The merged settings last applied, at start or by a reload: what a
+    /// reload compares against, so a setting read once at start applies
+    /// when its value changes and leaves a session toggle alone otherwise
+    /// (#2907).
+    applied_settings: crate::prefs::Prefs,
     /// Extension ids the user has disabled in the Extensions panel. Loaded once
     /// from prefs at startup and persisted on every toggle, mirroring how
     /// `explorer_views` is held in memory rather than re-read each access. The
@@ -1515,13 +1703,9 @@ pub struct App {
     /// the file it describes. Starting another drops it, so an older list can
     /// never replace a newer one (#2575).
     timeline_fetch: Option<crate::jobs::Job<(PathBuf, Vec<crate::git::FileHistoryEntry>)>>,
-    /// Background folder-size scans for the CodeQL database card (#578): a
-    /// large database is many files, so the walk stays off the input path.
-    codeql_size_rx: std::sync::mpsc::Receiver<(PathBuf, Option<u64>)>,
-    codeql_size_tx: std::sync::mpsc::Sender<(PathBuf, Option<u64>)>,
-    /// Databases whose size scan is in flight, so a refresh does not start
-    /// a second walk of the same folder.
-    codeql_size_pending: std::collections::HashSet<PathBuf>,
+    /// CodeQL's CLI, its running jobs and queue, and what they last reported
+    /// (see [`codeql::CodeqlJobs`]); the view is [`Self::codeql`].
+    codeql_jobs: codeql::CodeqlJobs,
     /// The file the TIMELINE has been fetched (or is being fetched) for, so the
     /// fetch fires exactly once per active-file change.
     timeline_fetched: Option<PathBuf>,
@@ -1541,12 +1725,21 @@ pub struct App {
     /// so the card stays while the pointer moves along the annotation.
     blame_hover: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
     /// The network git operation in flight (push, pull, fetch, clone...),
-    /// named for the status line, and where its finisher arrives.
-    git_net_job: Option<(String, std::sync::mpsc::Receiver<GitNetDone>)>,
+    /// named for the status line, the folder whose repository Source
+    /// Control showed when it started, and where its finisher arrives. One
+    /// that lands once another repository is shown (a workspace switch, or
+    /// another folder's) leaves the line under the commit box alone (#2901).
+    git_net_job: Option<(String, PathBuf, std::sync::mpsc::Receiver<GitNetDone>)>,
     /// A read-only git view being computed off the UI thread (a TIMELINE
     /// commit diff, a COMMITS patch): a large repo's `git show` or rename
     /// walk froze the editor when run inline. A newer click replaces it.
     git_view_job: Option<std::sync::mpsc::Receiver<GitNetDone>>,
+    /// A *Git: … Changes* command waiting on its read of the repository's
+    /// changes (#871). A newer one replaces it.
+    git_file_lookup: Option<scm::GitFileLookup>,
+    /// *Git: … Changes* commands run while one was reading, each with its
+    /// open file and folder, waiting their turn in order (#871).
+    git_file_queue: std::collections::VecDeque<(scm::GitFileCommand, PathBuf, PathBuf)>,
     /// The `vim_mode` pref as last applied (#1286). A settings reload
     /// changes the live mode only when the pref itself changed, so an
     /// unrelated edit to config.json does not reset the mode in use.
@@ -1726,9 +1919,6 @@ pub struct App {
     /// Layout: where the quick input (command palette / Go to File) anchors.
     /// Persisted.
     quick_input_position: QuickInputPosition,
-    /// Layout: Zen Mode hides the activity bar, both side bars, the panel,
-    /// and the status bar; toggling off restores `pre_zen`.
-    zen_mode: bool,
     /// View: Toggle Centered Layout (#1585), persisted: the editor keeps
     /// `centered_layout_width` columns in the middle of its column.
     centered_layout: bool,
@@ -1765,7 +1955,10 @@ pub struct App {
     /// it (#302), so a click passing through the panel does not take it away
     /// under the pointer.
     sidebar_dwell: SidebarDwell,
-    /// Pre-Zen visibility snapshot; `None` whenever not in Zen Mode.
+    /// Zen Mode (hides the activity bar, both side bars, the panel and the
+    /// status bar): the chrome it hid, to restore when it ends. Zen is on
+    /// exactly while this is `Some` (`zen_mode()`), so the two cannot
+    /// disagree.
     pre_zen: Option<PreZenLayout>,
     /// Hit-test rects for the top-right layout-control icons.
     layout_icon_areas: LayoutIconAreas,
@@ -1813,7 +2006,7 @@ pub struct App {
     /// The last `followed_test_root` answer and the workspace folder and
     /// focused file it was for (#1520).
     test_root_follow: Option<((PathBuf, Option<PathBuf>), PathBuf)>,
-    /// The folder and focused file a `poll_followed_test_root` thread is
+    /// The folder and focused file a `poll_test_root_rebind` thread is
     /// resolving the Testing folder for, and where its answer arrives. With
     /// the CodeQL runner added, the answer walks the workspace four folders
     /// deep, seconds in a home folder (#1973), so it never runs on the UI
@@ -1852,143 +2045,23 @@ pub struct App {
     /// scrollback. `None` whenever the pointer is inside the pane or the
     /// button is released.
     terminal_select_autoscroll: Option<TerminalSelectAutoScroll>,
-    /// Pane whose scrollbar is currently being dragged with the left mouse button.
-    scrollbar_drag: Option<Pane>,
-    /// True while the editor's horizontal scrollbar thumb is being dragged.
-    /// Only the editor has a horizontal bar, so a bool suffices.
-    editor_hscrollbar_drag: bool,
-    /// A left press in the editor's breakpoint lane toggled a breakpoint
-    /// (#1544), so the rest of that gesture belongs to the lane: drags are
-    /// dropped until the release. Without it the first drag (some terminals
-    /// send one at the press cell) would anchor a selection at the caret and
-    /// walk the caret to the clicked line, undoing the caret-preserving
-    /// click. Cleared on the release and on the next press.
-    breakpoint_lane_press: bool,
+    /// The drag a left press started on a splitter, a scrollbar, the
+    /// minimap or the breakpoint lane, until its release. One value, so two
+    /// cannot be under way at once; a new press replaces it (#2859).
+    gesture: Option<Gesture>,
     /// The line a triple-click or a line-number press selected (#1570): a
     /// drag from it selects whole lines, from this one to the line under
     /// the pointer. Cleared on the release and on the next press.
     editor_line_drag: Option<usize>,
-    /// A left-drag is moving the OUTLINE panel's scrollbar thumb. The outline
-    /// is not a focusable `Pane`, so it gets its own drag latch rather than
-    /// riding `scrollbar_drag`.
-    outline_scrollbar_drag: bool,
     /// The secondary side bar's own view of the Outline (scroll and hit
     /// rects), swapped into `outline` around that bar's render and mouse
     /// handling so the two hosts scroll and click independently (#1326).
     secondary_outline: crate::widgets::outline::OutlineView,
-    /// The secondary Outline's scrollbar thumb is being dragged.
-    secondary_outline_scrollbar_drag: bool,
-    /// Scrollbar-thumb drag latches for the other stacked Explorer sub-views,
-    /// matching `outline_scrollbar_drag` (none is a focusable `Pane`).
-    open_editors_scrollbar_drag: bool,
-    timeline_scrollbar_drag: bool,
-    deps_scrollbar_drag: bool,
-    testing_scrollbar_drag: bool,
-    graph_scrollbar_drag: bool,
     welcome: WelcomeState,
     /// One-shot background refresh of the remote extension index. Polled in the
     /// main loop; rebuilds the Extensions panel once if the verified cache
     /// changed. `None` once consumed (or on a disarmed build, immediately).
     ext_index_refresh: Option<std::sync::mpsc::Receiver<bool>>,
-    /// The `codeql` executable; tests point it at a stand-in (#578).
-    codeql_program: PathBuf,
-    /// The query run in flight: its outcome arrives here, and when it
-    /// started (#578).
-    codeql_run: Option<(
-        std::sync::mpsc::Receiver<crate::codeql_query::RunStatus>,
-        std::time::Instant,
-    )>,
-    /// Raised to stop the query run in flight: its `codeql` is killed and
-    /// the run recorded as cancelled (#578).
-    codeql_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The file name of the query in flight, for its status-bar chip.
-    codeql_run_name: String,
-    /// Queries "Run Queries in Pack" has yet to start, in order (#578).
-    codeql_run_queue: std::collections::VecDeque<crate::codeql_query::QueuedRun>,
-    /// "Run Query on Multiple Databases" being set up (#578): the query,
-    /// its text, and the databases checked so far.
-    codeql_multi_db: Option<(PathBuf, String, Vec<PathBuf>)>,
-    /// How many queries the pack run holds and how many have failed so
-    /// far, for the status line; the total is 0 when no pack run is on.
-    codeql_batch: (usize, usize),
-    /// The database upgrade or cache cleanup in flight (#578).
-    codeql_upgrade: Option<CodeqlUpgrade>,
-    /// The `codeql version` call behind "CodeQL: Copy Version Information"
-    /// (#578): its bare version number, or why it could not be read.
-    codeql_version: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
-    /// The evaluator log summary being generated (#578): where the outcome
-    /// arrives, and the summary file to open once it lands.
-    codeql_log_summary: Option<(std::sync::mpsc::Receiver<Result<(), String>>, PathBuf)>,
-    /// The evaluator log viewer being prepared (#578): where the rendered
-    /// tree (or why there is none) arrives, and the tab label to show it in.
-    codeql_log_viewer: Option<CodeqlLogViewerJob>,
-    /// The Model Editor's endpoints being read (#578): the endpoints or why
-    /// not, and the database and language they are for.
-    codeql_model_job: Option<CodeqlModelJob>,
-    /// The performance comparison being prepared (#578): where the rendered
-    /// table (or why there is none) arrives, and the tab label to show it in.
-    codeql_perf_compare: Option<(std::sync::mpsc::Receiver<Result<String, String>>, String)>,
-    /// The query help being rendered (#578): where the outcome arrives,
-    /// the Markdown file to preview once it lands, and the query's name.
-    codeql_query_help: Option<CodeqlQueryHelp>,
-    /// The pack install or download in flight (#578): where its outcome
-    /// arrives, and the status lines for success and failure.
-    codeql_pack_job: Option<CodeqlPackJob>,
-    /// A database being downloaded or extracted (#1155): what is being
-    /// added, for the status line, and where its folder arrives.
-    codeql_db_job: Option<(String, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
-    /// A CodeQL document being made (#578: View CFG, the alert and result
-    /// views): the file it writes or why not, and the status lines for
-    /// each.
-    codeql_doc_job: Option<CodeqlDocJob>,
-    /// The CodeQL results table last walked (#578), so the walk goes on
-    /// once the code it opened has the focus.
-    codeql_results_walk: Option<PathBuf>,
-    /// The AST being read for the AST Viewer (#578): the tree or why not,
-    /// and the view it fills in.
-    codeql_ast_job: Option<(
-        std::sync::mpsc::Receiver<Result<crate::codeql_ast::AstTree, String>>,
-        crate::codeql_ast::AstView,
-    )>,
-    /// `codeql_cli_path` from settings (#578), kept to notice a reload
-    /// changing it.
-    codeql_cli_setting: Option<String>,
-    /// Where [`Self::codeql_program`] came from (#578).
-    codeql_cli_source: crate::codeql_cli::Source,
-    /// The newest CLI release "CodeQL: Check for CLI Updates" found, which
-    /// "CodeQL: Download CLI" then installs (#578).
-    codeql_cli_latest: Option<String>,
-    /// The CLI download in flight (#578).
-    codeql_cli_download: Option<std::sync::mpsc::Receiver<crate::codeql_cli::JobUpdate>>,
-    /// The CLI update check in flight (#578): the latest release and the
-    /// version in use, if it could be read.
-    codeql_cli_check: Option<std::sync::mpsc::Receiver<CodeqlCliCheck>>,
-    /// The network calls behind those two, replaced in tests.
-    codeql_cli_net: crate::codeql_cli::Net,
-    /// The GitHub Code Search in flight: the list its repositories go
-    /// into, and its outcome (#578).
-    codeql_code_search: Option<CodeqlCodeSearch>,
-    /// The variant analysis being bundled and submitted (#578).
-    codeql_variant_submit:
-        Option<std::sync::mpsc::Receiver<Result<crate::codeql_submit::Submitted, String>>>,
-    /// The read of unfinished variant analyses' progress in flight, and
-    /// when the last one started (#578).
-    codeql_variant_poll: Option<std::sync::mpsc::Receiver<Vec<CodeqlRunPoll>>>,
-    codeql_variant_polled: Option<std::time::Instant>,
-    /// The fetch of a variant analysis's results in flight (#578).
-    codeql_variant_results: Option<std::sync::mpsc::Receiver<VariantResults>>,
-    /// The export of a variant analysis's results in flight (#578): where
-    /// it went (a folder's summary file or a gist's URL), how many
-    /// repositories it holds, and those whose results failed.
-    codeql_variant_export: Option<std::sync::mpsc::Receiver<Result<VariantExport, String>>>,
-    /// The walk for the workspace's queries in flight (#840): opening the
-    /// CodeQL view starts it off the UI thread and the packs land here. It is
-    /// tagged with the root it walks, so a root the workspace has left since
-    /// never lists its queries.
-    codeql_queries_job: Option<(
-        PathBuf,
-        std::sync::mpsc::Receiver<Vec<crate::codeql_query::QueryPack>>,
-    )>,
     /// True when the in-flight refresh was triggered by the user (the ⟳ button),
     /// so its completion reports a status line; the silent startup refresh
     /// doesn't, to avoid clobbering more useful startup messages.
@@ -1996,11 +2069,11 @@ pub struct App {
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
-    search_query_tx: std::sync::mpsc::Sender<crate::widgets::search::SearchRequest>,
+    search_query_tx: std::sync::mpsc::Sender<crate::search::SearchRequest>,
     /// Results coming back from the search worker: `(query, hits)`. The
     /// query is echoed so we can drop stale results when the user has
     /// typed past the query that produced them.
-    search_results_rx: std::sync::mpsc::Receiver<crate::widgets::search::SearchEvent>,
+    search_results_rx: std::sync::mpsc::Receiver<crate::search::SearchEvent>,
     /// Pixel size of one terminal cell, captured in `init_graphics`.
     /// Required to bake OSC-1337 images at exact viewport pixel size so
     /// iTerm draws them with no stretching or letterboxing.
@@ -2057,43 +2130,17 @@ pub struct App {
     /// painted, so the diff alone emits nothing; the Kitty path skips the
     /// image-eviction wipe (the typing-blink fix), so resize owns its own.
     resize_repaint_needed: bool,
-    /// VS Code-style editor minimap (rasterized document preview in a right/left
-    /// strip). On by default; toggled and re-sided from the strip's right-click
-    /// menu.
-    minimap_visible: bool,
-    minimap_side: MinimapSide,
-    /// Cached whole-file raster; recomposited (not rebaked) on scroll.
-    minimap_base: Option<MinimapBase>,
-    /// Hit-test rect of the on-screen minimap image (text-aligned rows), for
-    /// click-to-scroll and the right-click menu. Empty when the minimap is off.
-    minimap_img_rect: Rect,
+    /// The editor minimap's side, raster, text strip and hit rect
+    /// (see [`inline_images::MinimapState`]).
+    minimap: inline_images::MinimapState,
     /// Which pictures a pop-up was drawn over this frame (#2663).
     picture_cover: popups::PictureCover,
-    /// Pixel height the lines are mapped into within the image (top-aligned;
-    /// `<=` the image's pixel height for short files). Click mapping divides by
-    /// this, not the full strip height, so clicks land on the right line.
-    minimap_content_h: u32,
-    /// When the minimap image was last baked, and whether an edit since then
-    /// is waiting for the next bake (see [`MINIMAP_EDIT_REBAKE`]).
-    minimap_baked_at: Option<std::time::Instant>,
-    minimap_edit_pending: bool,
-    /// The strip was last drawn as braille text, where the terminal cannot
-    /// draw images (#1231); `minimap_content_h` then counts dot rows.
-    minimap_text: bool,
-    /// The braille cells for the text strip, rebuilt only when the same
-    /// signature the image bake keys on changes.
-    minimap_text_cache: Option<(MinimapSig, Vec<BrailleCell>)>,
-    /// Whether the editor was wide enough for the strip on the last frame,
-    /// so turning the minimap on can say why it does not show.
-    minimap_room: bool,
     /// What each small chrome image (the PROBLEMS badge, Run and Debug
     /// icon, sidebar illustrations) was last sent over, keyed by overlay,
     /// for [`App::chrome_image_due`]. Keys not checked in a frame (the image
     /// was hidden) are dropped.
     chrome_sent: std::collections::HashMap<&'static str, u64>,
     chrome_seen: std::collections::HashSet<&'static str>,
-    /// A left-drag is panning the view via the minimap strip.
-    minimap_drag: bool,
     /// Clipboard read entrypoint. Production uses the host clipboard; tests
     /// can swap in a deterministic reader for Cmd+V routing assertions.
     clipboard_reader: fn() -> Option<String>,
@@ -2336,10 +2383,8 @@ pub struct App {
     /// and the user hasn't silenced the nudge. Drawn as a dismissible modal
     /// recommending iTerm2 (macOS) / Ghostty (macOS/Linux).
     pending_terminal_warning: bool,
-    /// True while the Source Control commit dropdown (▾ caret) is open.
-    /// The caret button toggles this; clicking a menu row, the commit
-    /// button, or anywhere outside the menu closes it.
-    commit_menu_open: bool,
+    /// A message shown whole in a centred card (see `message_card.rs`).
+    message_card: Option<crate::widgets::message_card::MessageCard>,
     /// Cached default-branch name (e.g. "main" / "master"), refreshed
     /// when the workspace root changes. Surfaced in the commit dropdown's
     /// "View Changes vs <name>" label so users know which branch the
@@ -2364,8 +2409,6 @@ pub struct App {
     /// default 35% split; Some = a user-specified pinned height. Stored
     /// in cells (not percent) so it doesn't drift on window resize.
     terminal_height: Option<u16>,
-    /// Active splitter drag, if any. Cleared on mouse-up.
-    splitter_drag: Option<SplitterDrag>,
     /// Last-rendered geometry of the vertical splitter column (between
     /// sidebar and editor) and the horizontal splitter row (between
     /// editor and terminal). Used by the mouse handler to hit-test cleanly
@@ -2382,50 +2425,12 @@ pub struct App {
     /// group's own `last_full_area` is only its share once the editor is
     /// split, so a geometric hit-test must start from this instead.
     editor_layout_area: Rect,
-    /// Hit-test rectangles of the "[+]" buttons - one per terminal pane,
-    /// indexed in lock-step with `terminals`. Empty when the pane is hidden
-    /// or every pane is too narrow for the label.
-    terminal_add_buttons: Vec<Rect>,
-    /// Hit-test rectangles of the profile-caret (`⌄`) buttons - one per pane,
-    /// in lock-step with `terminals`. Clicking one opens the profile picker.
-    terminal_profile_buttons: Vec<Rect>,
-    /// Hit-test rectangles of the "[-]" buttons - one per terminal pane,
-    /// indexed in lock-step with `terminals`. Empty when only one terminal
-    /// is open (closing the last one would leave the pane empty, which we
-    /// explicitly forbid) or the pane is hidden.
-    terminal_close_buttons: Vec<Rect>,
-    /// Hit rect of the focus-mode (`⛶`) button at the right of the panel's
-    /// tab row (#1980): it maximizes the ACTIVE terminal across the panel, or
-    /// restores the split. One button for the panel rather than one per pane,
-    /// because the mode rearranges every pane at once. Empty with fewer than
-    /// two terminals, off the TERMINAL tab, or while the panel is hidden.
-    terminal_focus_button: Rect,
-    /// Hit rect of the panel's maximize / restore button (#1980), the click
-    /// form of `Ctrl+Shift+J`: grow the panel over the editor, or give the
-    /// editor its rows back. Rightmost on the panel's tab row, on every tab,
-    /// since it sizes the whole panel. Empty while the panel is hidden.
-    panel_maximize_button: Rect,
-    /// Hit-test rectangles of the maximize-mode rail rows down the panel's
-    /// right edge, in lock-step with `terminals`. Clicking one hands that
-    /// terminal the maximized pane. Empty outside maximize mode.
-    terminal_rail_rects: Vec<Rect>,
-    /// The maximize rail's own column, so the wheel can scroll it. Empty
-    /// whenever the rail is not on screen.
-    terminal_rail_area: Rect,
     /// First terminal shown in the rail when there are more terminals than
     /// rows. Clamped during paint, so nothing else has to keep it honest.
     terminal_rail_scroll: usize,
     /// Which terminal the rail last scrolled into view, so the reveal fires
     /// when the active pane changes and never fights a deliberate wheel.
     terminal_rail_revealed: Option<usize>,
-    /// Hit-test rectangles of the pane name pills at each pane's top-left, in
-    /// lock-step with `terminals`. A press on one starts a drag-reorder;
-    /// hidden or unlabeled panes hold an empty rect. Empty with one terminal.
-    terminal_label_rects: Vec<Rect>,
-    /// Hit-test rectangles of the collapse (`‹`) buttons, in lock-step with
-    /// `terminals` (#313). A pane that is hidden, already collapsed, too
-    /// narrow for the glyph, or maximized holds an empty rect.
-    terminal_collapse_buttons: Vec<Rect>,
     /// Extensions whose programs the user has allowed to run (the MCP
     /// consent set, loaded once from prefs and kept current when a consent
     /// is granted here), so a viewer's gate is a set lookup rather than a
@@ -2445,12 +2450,6 @@ pub struct App {
     /// scrollback so the rendered log view can index it from disk (#257).
     /// `~/.cache/croft/scrollback` normally; a test points it at a temp dir.
     scrollback_dir: PathBuf,
-    /// Hit-test rectangles of the one-column strips collapsed panes leave
-    /// behind, in lock-step with `terminals` (#313). Clicking anywhere down a
-    /// strip gives that pane its width back; expanded panes hold an empty
-    /// rect. The WHOLE strip is the target, not just the chevron: one column
-    /// is already a small thing to hit without also demanding the right row.
-    terminal_strip_rects: Vec<Rect>,
     /// Index of the terminal being drag-reordered (grabbed by its pane label
     /// or its maximize-rail row). The reorder is live: crossing another pane
     /// or rail row moves the terminal there immediately, and this follows it.
@@ -2532,20 +2531,10 @@ pub struct App {
     /// While it runs, cadence ticks start no other; one whose thread crashed
     /// is no longer running (#2569).
     label_pass: Option<crate::jobs::Job<terminal_panes::LabelPass>>,
-    /// Hit-test rect of the "PROBLEMS" tab in the panel tab strip. Empty when
-    /// the panel is hidden.
-    problems_tab_rect: Rect,
-    /// Hit-test rect of the "OUTPUT" tab in the panel tab strip. Empty when the
-    /// panel is hidden.
-    output_tab_rect: Rect,
-    /// Hit-test rect of the "PORTS" tab in the panel tab strip. Empty when the
-    /// panel is hidden.
-    ports_tab_rect: Rect,
-    /// Hit-test rect of the "CAPTURES" tab in the panel tab strip.
-    captures_tab_rect: Rect,
-    /// Hit-test rect of the "TERMINAL" tab in the panel tab strip. Empty when
-    /// the panel is hidden.
-    terminal_tab_rect: Rect,
+    /// Where the panel's tabs and buttons are this frame. The frame resets it
+    /// whole before it draws the panel, so a tab or button not drawn this
+    /// frame has no area and a click there does nothing.
+    panel_hits: PanelHitAreas,
     /// Last pointer cell reported by a `Moved` event. Render-time hover
     /// hit-testing (the Black theme's teal pill behind the terminal `-`/`+`
     /// buttons) reads this instead of tracking enter/leave transitions.
@@ -2573,43 +2562,20 @@ pub struct App {
     /// every render so a splitter drag can clamp to the live viewport.
     last_content_width: u16,
     last_content_height: u16,
-    /// Optional LSP orchestrator. None when LspManager::new failed at
-    /// startup (e.g. the background tokio runtime couldn't spawn); the
-    /// rest of the editor stays fully functional without it.
-    pub lsp: Option<crate::lsp::LspManager>,
-    /// Per-path snapshot of the last edit_seq we forwarded to the LSP
-    /// manager. sync_lsp diffs every tick against the current tabs to
-    /// emit did_open / did_change / did_close.
-    lsp_last_seen: std::collections::HashMap<PathBuf, u64>,
+    /// The language servers: manager, sync, diagnostics, progress, questions
+    /// (see [`language_servers::LspState`]).
+    lsp: language_servers::LspState,
     /// Whether this session already looked for shellcheck when a shell
     /// script was opened (#1511), so its notice is shown at most once.
     shell_lint_notice_shown: bool,
     /// The PATH the helper tools servers shell out to are looked up in
     /// (#1511): croft's own, which its servers inherit.
     tool_search_path: Option<std::ffi::OsString>,
-    /// Newest semantic-token request generation already applied per path.
-    /// `seq` alone is not enough: two full requests can be in flight at the
-    /// same seq (`sync_lsp` plus a server-driven refresh), and the request
-    /// retry loop emits an EMPTY batch once its backoff is exhausted, so a
-    /// late empty loser would otherwise blank a good overlay and be written
-    /// to the content-keyed disk cache.
-    semantic_generation_seen: std::collections::HashMap<PathBuf, u64>,
-    /// Diagnostics store: per file, the latest set from each server. Servers
-    /// push complete sets via `textDocument/publishDiagnostics`, so the inner
-    /// map is keyed by server name (ty + ruff can both publish for one file)
-    /// and a server's entry is replaced wholesale on each batch (an empty
-    /// batch removes it). The merged value for the visible file is handed to
-    /// the editor; the store outlives tab switches so re-focusing a file shows
-    /// its squiggles again without waiting for the next server push.
     /// Open-buffer paths as of the last PROBLEMS rebuild. Open Files scope
     /// filters on this set, so the panel must refresh when the set changes —
     /// not only when diagnostics do, or opening a file with stored
     /// diagnostics would show nothing until unrelated churn happened by.
     problems_open_set: std::collections::BTreeSet<PathBuf>,
-    lsp_diagnostics: std::collections::HashMap<
-        PathBuf,
-        std::collections::HashMap<String, Vec<crate::lsp::manager::Diagnostic>>,
-    >,
     /// Markdown-lint's own edit-seq cursor, mirroring `lsp_last_seen` but
     /// independent of the LSP: `.md` files get linted whether or not any
     /// language server is running (there is none for Markdown), so this
@@ -2648,23 +2614,16 @@ pub struct App {
     /// The latest event screen reader mode reads out whatever has focus
     /// (#1547), numbered so a repeat is still read.
     a11y_event: Option<(u64, String)>,
-    /// Why the focused debug session last stopped, until the stop's
-    /// location is known and the pause can be announced (#1547).
-    debug_pause_reason: Option<String>,
+    /// Run and Debug's sessions, configs, console and what a stop last
+    /// reported (see [`debugger::DebugState`]); the view is [`Self::run_debug`].
+    debug: debugger::DebugState,
     /// Terminal command suggestions (#614): on or off, and the one painted
     /// this frame as (pane index, the text Right arrow would type).
     term_suggest_enabled: bool,
     term_suggestion: Option<(usize, String, String)>,
-    /// The command whose new shortcut the next keystroke records (#612).
-    recording_shortcut: Option<(crate::widgets::command_palette::Command, std::time::Instant)>,
-    /// A recorded chord another command already has (#1482), waiting for
-    /// Enter to reassign it: the command, the chord, and every command it
-    /// runs now (a built-in chord can be shared by several).
-    confirming_shortcut: Option<(
-        crate::widgets::command_palette::Command,
-        KeyEvent,
-        Vec<crate::widgets::command_palette::Command>,
-    )>,
+    /// A new shortcut being recorded in the Keyboard Shortcuts editor
+    /// (#612), in whichever of its two phases it is.
+    shortcut_capture: Option<ShortcutCapture>,
     /// Inline AI suggestions (#607): off until the user turns them on, since
     /// they send code to a model. The worker, the backend it was started
     /// for, the request in flight (id plus what it answers for), and the
@@ -2686,7 +2645,7 @@ pub struct App {
     search_editor_job: Option<(
         PathBuf,
         crate::search_editor::Header,
-        std::sync::mpsc::Receiver<Vec<crate::widgets::search::SearchHit>>,
+        std::sync::mpsc::Receiver<Vec<crate::search::SearchHit>>,
     )>,
     /// The open SARIF logs (path, disk stamp) the published diagnostics were
     /// built from (#577); a different set means publish again.
@@ -2698,62 +2657,11 @@ pub struct App {
     /// Every (file, source key) SARIF diagnostics were published under, so a
     /// closed log's results can be withdrawn exactly.
     sarif_published: Vec<(PathBuf, String)>,
-    /// Live LSP work-done progress, keyed by server name (e.g. "rust-analyzer"
-    /// -> "Indexing 112/340 33%"). An entry exists only while that server has
-    /// an active task; the status bar surfaces it so a busy-priming server is
-    /// never mistaken for a dead one. Cleared on the server's `End`.
-    lsp_progress: std::collections::HashMap<String, String>,
-    /// Language-server questions (`window/showMessageRequest`, #1599)
-    /// waiting for the list picker, oldest first, and the one it shows.
-    /// Dropping one answers the server "no action".
-    lsp_questions: std::collections::VecDeque<LspQuestion>,
-    lsp_question: Option<LspQuestion>,
-    /// Active completion popup, when a completion request has been issued
-    /// and the user hasn't dismissed the result. Populated by drain_lsp_completion
-    /// once the worker sends a CompletionResult back.
-    pub completion_popup: Option<crate::widgets::completion_popup::CompletionPopup>,
-    /// Most recent completion request id; later responses with a stale
-    /// id are dropped so a slow earlier response cannot clobber a fresh
-    /// one (e.g. user already moved past the original trigger).
-    completion_request_id: Option<u64>,
-    /// Where the caret was (row, char column) when the pending completion was
-    /// requested: the server's edit ranges describe the line then, and the
-    /// accept shifts them by what was typed or deleted since.
-    completion_origin: Option<(usize, usize)>,
-    /// The caret position the latest completion request was sent at. Unlike
-    /// `completion_origin` (the session's anchor, kept across re-asks so the
-    /// reply still opens in the word) it moves with every re-ask, because a
-    /// server's ranges describe the line at that very point.
-    completion_ask_pos: Option<(usize, usize)>,
-    /// The request position of the reply the open popup's items came from:
-    /// what an accepted item's ranges are shifted from.
-    completion_items_pos: Option<(usize, usize)>,
-    /// The pending completion's last reply was marked `isIncomplete` (#1529):
-    /// each word edit re-asks the server, whether or not any of its old items
-    /// are still on screen. Lives only while `completion_request_id` does.
-    completion_incomplete: bool,
-    /// A word edit in an incomplete session is waiting to re-ask the server;
-    /// sent after `sync_lsp` so the request follows the edit's `didChange`.
-    completion_reask_due: bool,
-    /// A typed key that opens completion (#929) in the file it was typed
-    /// in, waiting like the re-ask: a trigger character or a word begun.
-    completion_ask_due: Option<(CompletionTrigger, PathBuf)>,
-    /// The pending completion was asked for, not opened by typing (#929):
-    /// only then does a reply with nothing matching the word say so.
-    completion_explicit: bool,
+    /// Code completion's popup, request, re-asks and resolve
+    /// (see [`completion::CompletionState`]).
+    completion: completion::CompletionState,
     /// `disable_quick_suggestions` unset: a word begun opens completion.
     quick_suggestions: bool,
-    /// The pending completion was asked for (Ctrl+Space), so the words of
-    /// the open documents fill in when no server offers anything (#1566).
-    /// A `.` typed asks the server alone: a word list there would open on
-    /// every full stop of a plain-text note.
-    completion_words: bool,
-    /// Ids for completions answered here rather than by a server (#1566),
-    /// counting down from the top so they never meet the manager's.
-    local_completion_seq: u64,
-    /// The last accepted completion, while its server resolves the
-    /// auto-import it left out of the list (#928).
-    completion_resolve: Option<PendingCompletionResolve>,
     /// `word_based_suggestions`: which open documents word completion
     /// draws on (#1566).
     pub word_suggestions: crate::word_suggest::WordSuggestions,
@@ -2765,30 +2673,15 @@ pub struct App {
     /// the tick can re-query when the caret moves or the buffer changes while
     /// the popup is open and close it once the caret leaves the call.
     signature_help_anchor: Option<(usize, usize, u64)>,
-    hover: HoverDwell,
-    hover_popup: Option<crate::widgets::hover_popup::HoverPopup>,
-    hover_request_id: Option<u64>,
+    /// The editor's word hover: dwell, popup, request and what it was asked about
+    /// (see [`mouse_input::HoverState`]).
+    hover: mouse_input::HoverState,
     /// The rust-analyzer request a `Rust:` command is waiting on (#1626);
     /// a reply to any other id is stale and dropped.
     rust_analyzer_request: Option<(u64, crate::lsp::rust_analyzer::RaRequest)>,
-    hover_anchor: Option<(u16, u16)>,
-    hover_word: Option<(usize, usize, usize)>,
-    /// Diagnostic block for the point a hover is anchored to, captured
-    /// synchronously when the dwell fires (server diagnostics already live in
-    /// the editor). Stacked above the async LSP hover reply by `compose_hover`
-    /// so a squiggle's message shows even when the server returns no type info.
-    hover_diagnostic: Option<String>,
-    /// Set when the keyboard asked for the hover at the caret (#1518), not
-    /// the pointer's rest: its reply is checked against the caret, and says
-    /// there is no hover only over the status line this holds, the one shown
-    /// at the request, so a newer message is not replaced.
-    hover_at_caret: Option<String>,
-    /// The tab and edit count the hover was asked about: a reply after
-    /// either changed (a paste over the word keeps its span) is dropped.
-    hover_doc: (Option<PathBuf>, u64),
     /// Separate dwell timer for the editor tab strip. Hovering a tab for
     /// `HOVER_DELAY` surfaces `tab_tooltip` with the tab's full path so
-    /// same-named files can be told apart. Kept distinct from `hover`
+    /// same-named files can be told apart. Kept distinct from `hover.dwell`
     /// (which drives LSP word hover in the editor body) so the two never
     /// fight over the same timer.
     tab_hover: HoverDwell,
@@ -2821,7 +2714,7 @@ pub struct App {
     /// jump, different consumer — the response opens the peek popup at the
     /// caret instead of moving it.
     peek_definition_request_id: Option<u64>,
-    /// The open peek popup, rendered beside `hover_popup` against the whole
+    /// The open peek popup, rendered beside `hover.popup` against the whole
     /// frame; `peek_target` is where Enter jumps.
     peek_popup: Option<crate::widgets::hover_popup::HoverPopup>,
     peek_target: Option<(PathBuf, u32, u32)>,
@@ -2915,94 +2808,15 @@ pub struct App {
     /// The actions from the in-flight `textDocument/codeAction` reply, indexed
     /// by the row `id` the Quick Fix [`ListPicker`] presents.
     pending_code_actions: Vec<crate::lsp::manager::CodeActionItem>,
-    /// Review threads loaded onto a file, as `(the file, its threads)` (#366).
-    ///
-    /// A SEPARATE field from `editor.comment_boxes`, which the render loop
-    /// rebuilds from `navigator_notes` on every frame — assigning review
-    /// threads there directly meant they were wiped before the user saw
-    /// one, while the status line still reported having loaded them.
-    ///
-    /// Keyed by PATH because the merge runs on every frame: keyed only by
-    /// "whatever was loaded last", one file's objections would hang off the
-    /// next file's line numbers, against unrelated code. That is the harm
-    /// `threads_are_filtered_to_the_file_being_viewed` prevents on the
-    /// filter axis, and it re-enters through the lifetime axis if the boxes
-    /// outlive the buffer they describe.
-    ///
-    /// Holds `Thread`s rather than finished `CommentBox`es so the geometry
-    /// is derived against the LIVE buffer each frame. `box_line` clamps a
-    /// box past the end back into view; computed once at load, that clamp
-    /// goes stale the moment the user edits, and the box it was protecting
-    /// becomes invisible again.
-    review_boxes: Option<(PathBuf, Vec<crate::review_threads::Thread>)>,
-    /// Writing reviews (#366): comments not yet submitted and the PR they
-    /// were written on, the PR last looked up as (repo root, number), each
-    /// thread's GraphQL node id, the chosen verdict while its summary is
-    /// typed, the `gh` to run, and where finished jobs report.
-    review_pending: Vec<crate::review_threads::PendingComment>,
-    review_pending_pr: Option<(PathBuf, String)>,
-    /// The Submit Review or export in flight, as the `review-submit` job;
-    /// another is refused while it runs, so the same comments are never
-    /// posted twice. A job whose thread crashed no longer counts (#2578).
-    review_submit: Option<crate::jobs::Job<crate::review_ops::Outcome>>,
+    /// Pull-request review's comment boxes, jobs and `gh` reads and writes
+    /// (see [`review::ReviewState`]).
+    review: review::ReviewState,
     /// Sticky notes (#367): every note in the workspace, where the owner
     /// keeps them (`None` under test), and which box id is which note.
     notes: crate::sticky_notes::Notes,
     notes_path: Option<PathBuf>,
     note_box_ids: std::collections::HashMap<u64, String>,
     notes_shown_gen: u64,
-    /// Export to a PR (#368): the previewed comments and the navigator
-    /// notes they came from, the sticky notes it would settle, and the
-    /// prefix that marks the navigator's comments as AI-authored.
-    review_export: Option<(
-        Vec<crate::review_threads::PendingComment>,
-        Vec<u64>,
-        Vec<crate::widgets::list_picker::ListRow>,
-    )>,
-    review_export_sticky: Vec<String>,
-    /// The PR the export preview named: posting goes there, even if a
-    /// thread load answered for another PR in between.
-    review_export_pr: Option<(PathBuf, String)>,
-    review_ai_prefix: String,
-    review_pr: Option<(PathBuf, String)>,
-    /// The branch checked out when `review_pr` was recorded: the number is
-    /// reused only while it is still the branch, or a `gh pr checkout` of
-    /// another PR sent comments to the old one.
-    review_pr_branch: Option<String>,
-    review_nodes: std::collections::HashMap<u64, String>,
-    review_verdict: Option<crate::review_threads::ReviewEvent>,
-    review_gh: String,
-    /// The review tab's `gh` call in flight (#365): what it is for, and
-    /// where its answer arrives.
-    pr_gh: Option<(PrGhJob, std::sync::mpsc::Receiver<Result<String, String>>)>,
-    /// When the open review tab's checks were last re-read (#365).
-    pr_checks_polled: Option<std::time::Instant>,
-    /// GitHub's viewed state being read for the review tab keyed by the
-    /// first half (#365), and [`Self::pr_viewed_seq`] when the read began.
-    pr_viewed_fetch: Option<(String, u64, PrViewedRx)>,
-    /// Viewed marks waiting to reach GitHub, sent one at a time so two
-    /// quick toggles of one file arrive in order (#365).
-    pr_viewed_queue: std::collections::VecDeque<PrViewedWrite>,
-    /// The viewed mutation in flight: its tab's key and file, and gh's
-    /// answer.
-    pr_viewed_write: Option<(String, String, PrViewedWriteRx)>,
-    /// A counter stamped on every viewed write when it is queued and when
-    /// it finishes (#365).
-    pr_viewed_seq: u64,
-    /// Each `(tab key, file)`'s latest stamp from [`Self::pr_viewed_seq`].
-    /// A viewed-state read that began before a file's write settled may
-    /// have seen GitHub before the write landed, so its answer does not
-    /// overwrite that file. Kept on the app, not the review view, so a
-    /// refresh that replaces the view keeps the protection.
-    pr_viewed_touched: std::collections::HashMap<(String, String), u64>,
-    /// The pull request head review mode checked out (#365), removed again
-    /// when review is left with nothing in it worth keeping.
-    pr_checkout: Option<PrCheckout>,
-    /// A checkout still fetching: the PR number, and where the worktree
-    /// path and commit (or git's refusal) arrive.
-    pr_checkout_rx: Option<(u64, PrCheckoutRx)>,
-    review_tx: std::sync::mpsc::Sender<crate::review_ops::Outcome>,
-    review_rx: std::sync::mpsc::Receiver<crate::review_ops::Outcome>,
     /// An open asciicast recording (#356): the writer, the file it appends
     /// to, and when it started. `None` when nothing is being recorded.
     recording: Option<(
@@ -3015,59 +2829,12 @@ pub struct App {
     /// the header's size — so a session resized mid-recording plays back
     /// with every later frame wrapped at the wrong width.
     recorded_size: (u16, u16),
-    /// The open history scrubber (#371), or `None` when the editor is
-    /// showing the live buffer. `Some` at `Position::Working` is a real
-    /// state: the scrubber is open and parked at the user's own edits.
-    scrubber: Option<crate::scrubber::Scrubber>,
-    /// The active file as it was at the scrubber's commit (#371): a separate
-    /// read-only editor painted in place of the live one, which is never
-    /// touched. `None` at the working tree.
-    pub scrub_view: Option<crate::widgets::editor::Editor>,
-    /// The file `scrub_view` was built for. Switching tabs while scrubbing
-    /// rebuilds the view for the new file rather than showing the old one's
-    /// history over it.
-    scrub_for: Option<PathBuf>,
-    /// The file and commit the OUTLINE currently shows while scrubbing
-    /// (#371), so it is recomputed once per step, and so leaving the
-    /// scrubber knows to bring the live file's outline back.
-    outline_scrub_key: Option<(PathBuf, String)>,
+    /// The history scrubber's position, view, slider and caches
+    /// (see [`diff_merge::ScrubState`]).
+    scrub: diff_merge::ScrubState,
     /// `a` in the approval popup (#347): the agent whose edits are
     /// approved without asking, until when.
     auto_approve: Option<(String, std::time::Instant)>,
-    /// The scrubber slider's track, from the last frame, and whether a
-    /// drag that started on it is under way (#371).
-    scrub_slider: Rect,
-    scrub_dragging: bool,
-    /// File text per (commit, workspace-relative path) for the scrubber;
-    /// `None` records that the file did not exist there.
-    scrub_cache: std::collections::HashMap<(String, String), Option<std::sync::Arc<str>>>,
-    /// Each scrubbed commit's tree under the workspace root, for the
-    /// Explorer's dimming (#371); `None` records that the listing failed.
-    scrub_trees: std::collections::HashMap<String, Option<std::sync::Arc<crate::git::CommitTree>>>,
-    /// Per workspace-relative path, the name the file had at each commit
-    /// the scrubber walks, so history before a rename reads the old name
-    /// (#1304). One `--follow` walk per file per scrub.
-    scrub_names: std::collections::HashMap<
-        String,
-        std::sync::Arc<std::collections::HashMap<String, String>>,
-    >,
-    /// Builds highlighted historical views off the UI thread (#371),
-    /// started on the first step.
-    scrub_builder: Option<crate::scrubber::ViewBuilder>,
-    /// Finished views near the scrubber's cursor, most recently used last,
-    /// at most `SCRUB_VIEWS_KEPT`.
-    scrub_views: crate::scrubber::KeptViews,
-    /// Plain stand-ins near the cursor, ready for the next step, likewise.
-    scrub_plain: crate::scrubber::KeptViews,
-    /// Each built view's outline, parsed with it off the UI thread, for the
-    /// OUTLINE to show while scrubbing. Dropped with the kept views.
-    scrub_outlines: std::collections::HashMap<
-        crate::scrubber::ViewKey,
-        Vec<crate::lsp::manager::OutlineSymbol>,
-    >,
-    /// What `scrub_view` shows, and whether it is the finished view rather
-    /// than the plain stand-in awaiting one.
-    scrub_view_key: Option<(crate::scrubber::ViewKey, bool)>,
     /// The running `croft demo` tour (#377), with its scratch project and
     /// the workspace to return to.
     pub tour: Option<TourRun>,
@@ -3078,9 +2845,17 @@ pub struct App {
     pub welcome_tour_button: Rect,
     /// The `gh` executable GitHub features run; tests point it at a stand-in.
     gh_program: PathBuf,
+    /// How long one code scanning `gh` call may take (#2786); tests shorten it.
+    gh_limit: std::time::Duration,
+    /// Code scanning's asks of GitHub in flight (#2786): the analyses to
+    /// offer, the alert behind a result, a dismissal, an analysis to open.
+    code_scan_asks: Vec<crate::jobs::Job<code_scanning::CodeScanAnswer>>,
     /// The SARIF result a code scanning dismissal is for (#577): its log's
     /// path and its run and result indices, marked suppressed on success.
-    dismiss_target: Option<(PathBuf, usize, usize)>,
+    dismiss_target: Option<code_scanning::DismissTarget>,
+    /// The workspace folder the code scanning analysis picker was filled
+    /// from, which the analysis picked is fetched from (#2786).
+    code_scan_picker_root: Option<PathBuf>,
     /// The SARIF location a Locate prompt is open for (#577): its URI and
     /// the 1-based line and column to land on.
     sarif_locate_pending: Option<(String, i64, i64)>,
@@ -3089,16 +2864,6 @@ pub struct App {
     sarif_download: Option<std::sync::mpsc::Receiver<SarifDownload>>,
     /// Fetches a URL's body; a field so tests can stand in for the network.
     sarif_fetch: fn(&str) -> Result<Vec<u8>, String>,
-    /// A breakpoint croft set itself at the assertion the last run failed
-    /// on (#373), as `(file, 1-based line)`. It is NOT one of the user's
-    /// breakpoints: it is added to the launch set, rendered hollow-red like
-    /// any unverified one, and removed when the session ends — a debugger
-    /// that silently left breakpoints behind would be worse than one that
-    /// set none.
-    debug_temp_breakpoint: Option<(PathBuf, usize)>,
-    /// Human-readable note about that breakpoint, folded into whichever
-    /// launch message the user actually ends up seeing.
-    debug_temp_note: Option<String>,
     /// Per-agent ledger of files changed while an agent was working (#345),
     /// and the review baselines that decide which of them still need a
     /// look.
@@ -3167,14 +2932,10 @@ pub struct App {
     shortcuts_modal: Option<crate::widgets::shortcuts::ShortcutsModal>,
     /// The Settings editor (#612).
     settings_editor: Option<crate::widgets::settings_editor::SettingsEditor>,
-    shortcuts_hit_rect: Option<Rect>,
-    /// Status-bar clickable-segment hit rects, recorded each render. Empty when
-    /// the bar is hidden or the segment doesn't fit. Diagnostics → PROBLEMS;
-    /// encoding / EOL / language → their respective "change" pickers.
-    status_diag_rect: Rect,
-    /// The status message's own cells; a click opens the Messages output
-    /// channel, where every message is kept in full (#1609).
-    status_message_rect: Rect,
+    /// Where the status bar's clickable items are this frame. The status bar
+    /// resets it whole before it draws, so an item not drawn this frame has no
+    /// area and a click there does nothing.
+    status_hits: StatusHitAreas,
     /// The last status message logged to the Messages channel, so each one
     /// is logged once, when it first shows (#1609).
     status_logged: String,
@@ -3183,18 +2944,6 @@ pub struct App {
     /// (Ln/Col, encoding, language) takes the whole bar (#1609). The next
     /// key or click hands the room back.
     status_wide: bool,
-    /// The running CodeQL query's status-bar chip; a click cancels it (#578).
-    status_codeql_rect: Rect,
-    /// The croft update pills ("Update ready", the drift rebuild hint); a
-    /// click does what the updater chord does (#865).
-    status_update_rect: Rect,
-    /// The "Update Available" pill under the update card; a click opens or
-    /// folds the card.
-    status_offer_rect: Rect,
-    status_indent_rect: Rect,
-    status_encoding_rect: Rect,
-    status_eol_rect: Rect,
-    status_language_rect: Rect,
     connect_dialog: Option<crate::widgets::connect_dialog::ConnectDialog>,
     connect_auth: Option<crate::remote_connect::SshAuth>,
     install_session: Option<crate::install_session::InstallSession>,
@@ -3203,11 +2952,6 @@ pub struct App {
     /// the local cross-build writes when it finishes shipping a newer
     /// binary, so the running croft can re-exec into it in place.
     update_watch: Option<crate::update_watch::UpdateWatch>,
-    /// True while this croft has stopped its language servers because a
-    /// source build of croft is compiling on the same host (#694), so the
-    /// servers are restarted once it ends. Only a remote-launched croft
-    /// ever sets it.
-    lsp_paused_for_build: bool,
     /// When the build marker was last checked: it is a file read, so at
     /// most once a second rather than every loop iteration.
     build_marker_checked: Option<std::time::Instant>,
@@ -3321,11 +3065,6 @@ pub struct App {
     agents: crate::agents::AgentTable,
     /// Agent transitions from the last sample, drained on the tick.
     agent_events: std::collections::VecDeque<crate::agents::AgentEvent>,
-    /// Hit rect of the status bar's agents chip; empty when no agent is seated.
-    status_agents_rect: Rect,
-    /// Hit rect of the status bar's `Ln X, Col Y` readout. A click opens the
-    /// Go to Line prompt: a readout becomes a control, as in VS Code.
-    status_position_rect: Rect,
     /// User-defined problem matchers (#252): `matchers.json` (user config
     /// dir + workspace `.croft/`), batch-scanned at the FinishedCommand
     /// boundary alongside the built-in table. Swapped wholesale on reload.
@@ -3380,6 +3119,10 @@ pub struct App {
     /// alive but hidden until Cmd+K ⇧T restores the newest or the tick reaps
     /// entries older than [`UNDO_CLOSE_GRACE`]. Newest last.
     pub closed_terminals: Vec<ClosedTerminal>,
+    /// Panes being ended on background jobs ([`App::end_terminal`]): their
+    /// shell's hang-up grace and the wait for their reader never stop the
+    /// UI. The tick clears the finished ones; quitting waits for them all.
+    ending_terminals: Vec<crate::jobs::Job<()>>,
     /// Recently closed editor tabs (VS Code "Reopen Closed Editor"): the
     /// path plus enough view state (pin, cursor, scroll) to restore the tab
     /// as it was. Newest last; Cmd+K ⇧W pops. Bounded at
@@ -3421,24 +3164,6 @@ pub struct App {
     /// Lists running CPython 3.14+ processes; selecting one spawns
     /// `pdb -p <pid>` in a PTY.
     pub process_picker: Option<crate::widgets::process_picker::ProcessPicker>,
-    /// Active debug session: a debugpy DAP launch. None when not debugging.
-    /// Polled each frame by [`App::poll_dap`], which mirrors the paused location
-    /// into `editor.stop_line`.
-    /// The debug sessions in flight, one FOCUSED (#310). Was a bare
-    /// `Option`, which made "the session" the only thing a call site could
-    /// mean; a compound needs several, so every site now says whether it
-    /// means the focused one or all of them.
-    pub debug_sessions: crate::dap::session::DebugSessions,
-    /// launch.json configurations discovered for the picker (#250); refreshed
-    /// on every picker open so edits are picked up without a restart.
-    debug_configs: Vec<crate::dap::configs::DebugConfig>,
-    /// The configuration **Debug: Add Configuration…** is building (#250),
-    /// between its steps.
-    debug_config_draft: Option<crate::dap::configs::ConfigDraft>,
-    /// Compounds declared beside those configurations. Listed in the picker so
-    /// a workspace's compounds are visible; launching one needs the
-    /// multi-session model tracked in #310.
-    debug_compounds: Vec<crate::dap::configs::Compound>,
     /// Name of the launch.json configuration F5 starts. `None` = the
     /// zero-config "Debug active file" behavior.
     selected_debug_config: Option<String>,
@@ -3446,18 +3171,6 @@ pub struct App {
     /// compound. Exclusive with `selected_debug_config`: a compound and a
     /// configuration may share a name, so one string cannot say which (#567).
     selected_debug_compound: Option<String>,
-    /// The launched compound asked for `stopAll: true` (#567): the first
-    /// member to end stops the rest. Set on every compound launch, so a
-    /// single-config launch (one session, no siblings) never reads a stale
-    /// value in a way that matters.
-    debug_stop_all: bool,
-    /// The `postDebugTask`s of the configurations launched into the current
-    /// run (#250), run once each when the run ends: the user stops it, or
-    /// the last session terminates. A new launch starts a fresh list.
-    debug_post_tasks: Vec<String>,
-    /// The running compound's name, kept past launch so the report rebuilt
-    /// when one member ends can still say which compound is live (#567).
-    debug_compound: Option<String>,
     /// A config launch parked behind its `preLaunchTask`: the task runs in
     /// its pane, and the FinishedCommand sweep launches (exit 0) or aborts
     /// (non-zero) when the matching command completes. Replaced by a newer
@@ -3465,13 +3178,6 @@ pub struct App {
     pending_debug_launch: Option<PendingDebugLaunch>,
     /// The `${input:…}` values a launch or task is asking for (#1424).
     input_run: Option<InputRun>,
-    /// F5's C/C++ build running off the UI thread (#1359): the source it
-    /// debugs and where the build's result arrives. `poll_debug_build`
-    /// launches lldb-dap on the program once it is built.
-    debug_build: Option<(
-        PathBuf,
-        std::sync::mpsc::Receiver<Result<crate::cpp_build::Built, crate::cpp_build::Failed>>,
-    )>,
     /// An attach launch waiting for the user to pick its process (#250):
     /// the resolved config and where it launches once `processId` is known.
     pending_attach: Option<(crate::dap::configs::ResolvedConfig, LaunchSlot)>,
@@ -3485,9 +3191,6 @@ pub struct App {
     /// error), and its config launches into its slot when it lands. One per
     /// compound member that builds; Stop Debugging drops them all.
     pending_cargo_launches: Vec<PendingCargoLaunch>,
-    /// Variable `variablesReference`s the user has expanded in the Variables
-    /// panel. Persisted across polls so re-fetched variables stay open.
-    pub debug_expanded: std::collections::HashSet<i64>,
     /// Debugger watch expressions (#112), in display order. Session-scoped.
     pub watch_exprs: Vec<String>,
     /// Latest evaluate result per expression: `(value, success)`.
@@ -3501,25 +3204,6 @@ pub struct App {
     /// clobbered the baseline with the stop's own values — the changed
     /// highlight never fired (#112).
     watch_baseline_pending: bool,
-    /// The latest Copy Value waiting on the adapter's `clipboard` evaluate
-    /// (#1546): the expression asked for and the row's shown value, copied
-    /// instead if the evaluate fails. A response for any other expression
-    /// answers an earlier Copy Value the user has since replaced, and is
-    /// dropped.
-    debug_copy_pending: Option<(String, String)>,
-    /// Debug console log: program stdout/stderr (DAP output events) plus REPL
-    /// echoes and results. Capped; the tail is shown in the Run & Debug panel.
-    /// Each line is escape-free text with the colour spans its SGR sequences
-    /// set (#1501), so search and copy see `FAILED`, not `[31mFAILED[0m`.
-    pub debug_console: Vec<crate::ansi_text::AnsiLine>,
-    /// How many lines have left the front of `debug_console`, to the cap or
-    /// to a new run's clear, so a stream's open line keeps its place by
-    /// counting from the first line the console ever held (#932).
-    debug_console_dropped: usize,
-    /// True once the current/just-ended debug session stopped at least once
-    /// (breakpoint / step / exception). Drives the "exited without hitting a
-    /// breakpoint" end message. Reset when a new session starts.
-    debug_ever_stopped: bool,
     /// zoxide-backed Explorer jump popup (Cmd+Z). None when closed. Opens
     /// only from the Explorer pane, so it never collides with the editor's
     /// Cmd+Z undo.
@@ -3539,8 +3223,6 @@ pub struct App {
         Option<String>,
         crate::widgets::branch_picker::BranchAction,
     )>,
-    /// The Source Control "⋯" title menu (open/expanded state + hit rects).
-    pub scm_menu: crate::widgets::scm_menu::ScmMenuState,
     /// Single-line input modal for SCM ops that need a typed value
     /// (clone URL, branch rename, remote name/URL, tag name).
     pub input_prompt: Option<crate::widgets::input_prompt::InputPrompt>,
@@ -3571,113 +3253,12 @@ pub struct App {
     session_presence_mtime: Option<std::time::SystemTime>,
     /// Cadence gate for the presence poll (stat every 500ms, not every tick).
     last_session_presence_poll: std::time::Instant,
-    /// Phase D independent-viewport collab session (docs/MULTIPLAYER.md):
-    /// per-file replicated documents over the workspace's collab relay.
-    /// None until the lazy connect in `poll_collab` succeeds.
-    collab: Option<crate::collab::CollabSession>,
-    /// The collab socket and role the launch tail exported, read once at
-    /// startup. None when this croft is not a collab participant.
-    collab_config: Option<(PathBuf, crate::collab::CollabRole)>,
-    /// Throttle for the lazy relay connect (the owner starts before any
-    /// guest has spawned the relay, so the first attempts fail by design).
-    last_collab_connect: Option<std::time::Instant>,
-    /// Per-file merge base harvested when the relay link died: the last
-    /// replicated text every participant agreed on. A reconnect bootstrap
-    /// replays only this side's offline delta against it (three-way with the
-    /// owner's snapshot), so owner edits made during the outage survive.
-    collab_offline_base: std::collections::HashMap<String, String>,
-    /// Peers' last-known carets by site id. Painted as ghost carets in the
-    /// peer's color when their file is active, with a name tag while the
-    /// caret is inside its fade window.
-    collab_carets: std::collections::HashMap<u64, CollabCaret>,
-    /// The last caret this croft broadcast, so an unmoved cursor sends
-    /// nothing on the tick.
-    collab_caret_sent: Option<(String, usize, usize)>,
-    /// Whether any caret name tag was inside its fade window last tick;
-    /// flipping to false is the one redraw an expiring tag needs.
-    collab_labels_visible: bool,
-    /// Some while an AI pilot (`croft pair`) streams an edit into a shared
-    /// file: drives the status badge and the gutter stop button; cleared by
-    /// the pilot's StreamState(inactive) broadcast.
-    collab_stream: Option<CollabStreamInfo>,
-    /// The resident navigator (docs/MULTIPLAYER.md): the in-process pilot
-    /// host, seated while the workspace's pair record is enabled. Dropping
-    /// it tears the seat down (revert, hang up, grace-kill).
-    pair_host: Option<crate::pair_host::PairHost>,
-    /// Where the workspace's pair activation record lives. A field so tests
-    /// point it at a tempdir instead of the real sessions dir.
-    pair_record_path: PathBuf,
-    /// The collab socket the navigator (and a self-appointed owner seat)
-    /// uses. A field for the same test reason.
-    pair_socket: PathBuf,
-    /// Path of the single-host lock (see [`pair_host_lock`]). A field for the
-    /// same test reason.
-    pair_host_lock_path: PathBuf,
-    /// Cadence gate for the pair-record stat (1s, not every tick).
-    last_pair_check: Option<std::time::Instant>,
-    /// Per-file (0-based row, body) snapshots of the navigator's anchored
-    /// notes, refreshed each tick from the host; drives the gutter ◆ marks
-    /// and the note popup.
-    navigator_notes: std::collections::HashMap<String, Vec<(u64, usize, String)>>,
-    /// The navigator's prose accumulated over the streaming turn; lands as
-    /// one comment box at the turn's origin when the turn ends (boxes are
-    /// the navigator's single voice — there is no OUTPUT channel for it).
-    pair_commentary_buf: String,
-    /// Where the current turn was invoked: (collab file key, 0-based row).
-    /// Anchors the turn's commentary box.
-    pair_turn_origin: Option<(String, usize)>,
-    /// Notes the navigator left since its turn started, so the TurnDone
-    /// status can surface them instead of overwriting the NoteAdded status.
-    pair_notes_this_turn: usize,
-    /// The file the turn's notes LAST landed in (anchors the turn's prose
-    /// when the invocation origin is unknown).
-    pair_last_noted_file: Option<String>,
-    /// Every file the turn's notes landed in: the TurnDone hint names the
-    /// file only when there is exactly one ("3 comments in b.rs" was a lie
-    /// when two of them sat in a.rs).
-    pair_noted_files: std::collections::BTreeSet<String>,
-    /// Held while this croft is the self-appointed navigator owner: exactly
-    /// one plain croft per workspace may host the pilot (and claim collab
-    /// owner site 1). Released by the OS on exit, so a crashed host hands off.
-    pair_host_lock: Option<crate::session::PairHostLock>,
-    /// Set when the pilot died or failed to seat: suppresses the 1s re-seat
-    /// so a broken claude (unauthenticated, missing, crashing) is not
-    /// respawned forever. Cleared when the record is deactivated OR
-    /// rewritten (any `croft pair` run re-arms seating, as the CLI
-    /// promises), so an explicit off/on (or toggle) re-activates. Matches
-    /// the LSP precedent: no auto-respawn within a session; a fresh croft
-    /// retries.
-    navigator_down: bool,
-    /// The pair record's raw bytes at the last 1s check: changed bytes mean
-    /// someone ran `croft pair` (even enabled→enabled — every write stamps
-    /// the record, so no rewrite is byte-identical) and clear
-    /// [`navigator_down`]. Content, not mtime: a same-grain rewrite on a
-    /// coarse-timestamp filesystem keeps its mtime.
-    last_pair_record_raw: Option<Vec<u8>>,
-    /// Which host-lock refusal has already been announced: the losing
-    /// window keeps polling for takeover every second, and re-announcing
-    /// each poll clobbered its status line forever (and forced a 1 Hz
-    /// repaint). The KIND is latched, not just the fact, so a refusal that
-    /// changes reason (an fd limit clears and another window now holds the
-    /// lock, or the reverse) is announced again rather than leaving a
-    /// message that is no longer true (#337). Per kind, not per message: an
-    /// open failure whose errno changes keeps the first announcement.
-    pair_lock_denied: Option<PairLockDenial>,
-    /// Proactive navigator looks (docs/MULTIPLAYER.md): a completed new
-    /// construct plus a typing pause hands the seated navigator a
-    /// comment-only turn on its own. Opt-out via
-    /// `Prefs::disable_proactive_navigator` / the palette toggle.
-    proactive_navigator_enabled: bool,
-    /// Per file, the edit_seq the proactive trigger last scanned: one
-    /// buffer state is parsed at most once, however long the pause lasts
-    /// and however often the driver switches tabs across visited files.
-    proactive_scanned: std::collections::HashMap<PathBuf, u64>,
-    /// Test seam: builds the PairHost from the config (the real path spawns
-    /// the claude CLI, which a test must never do).
-    #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    pair_spawn_override:
-        Option<Box<dyn Fn(&crate::pair::PairConfig) -> anyhow::Result<crate::pair_host::PairHost>>>,
+    /// The multiplayer session: relay, merge bases, peer carets, AI stream
+    /// (see [`agents_collab::CollabState`]).
+    collab: agents_collab::CollabState,
+    /// The AI navigator's seat, pair record, host lock, turn and notes
+    /// (see [`agents_collab::PairState`]).
+    pair: agents_collab::PairState,
     /// Test seam: the kernel bridge Select Kernel starts, by kernel name
     /// (the real one runs Python).
     #[cfg(test)]
@@ -3719,13 +3300,13 @@ pub struct App {
     pending_replace_all: Option<(usize, usize, usize)>,
     /// Cached workspace file index. Built lazily on first Cmd+P and
     /// shared across reopens so repeated invocations are instant.
-    file_finder_index: Option<std::sync::Arc<Vec<crate::widgets::file_finder::FileEntry>>>,
+    file_finder_index: Option<std::sync::Arc<Vec<crate::file_index::FileEntry>>>,
     /// The background build of that index: App::new starts one that walks
     /// the workspace, so Cmd+P opens against the hot index instead of
     /// walking on the UI thread, and file changes start rebuilds. None once
     /// the index has landed, or the build's thread died (#2618), or no build
     /// was started.
-    file_finder_index_job: Option<crate::jobs::Job<Vec<crate::widgets::file_finder::FileEntry>>>,
+    file_finder_index_job: Option<crate::jobs::Job<Vec<crate::file_index::FileEntry>>>,
     /// Set when a rebuild was requested while one was already in flight.
     /// poll_file_finder_index starts it once that one ends, landed or
     /// crashed (#2618), so a long-running rebuild (multi-GB monorepo) can
@@ -4062,7 +3643,7 @@ impl App {
         // Detect the workspace's package ecosystems up front so the DEPENDENCIES
         // section's visibility, ⋯-menu entry, and header are correct before the
         // first sync tick. Re-detected on every re-root (see sync_explorer_panels).
-        let dep_ecosystems = crate::widgets::dependencies::detect_ecosystems(&root);
+        let dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
         dependencies.set_header(crate::widgets::dependencies::header_label(&dep_ecosystems));
         // The active profile (#618) decides which settings, keybindings and
         // snippets files are read below, so it is chosen first. Never under
@@ -4078,7 +3659,15 @@ impl App {
             crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
         }
         let loaded_prefs = merged_settings.prefs.clone();
-        let (review_tx, review_rx) = std::sync::mpsc::channel();
+        // Built with the defaults, then given the loaded settings by the one
+        // apply step a reload also runs, at the end of this function: a
+        // setting read here and missed on reload would show at once
+        // (#2062 settings card step 2). `settings_to_build_with` names the
+        // few that hold their loaded value while the App is built, and why.
+        let built = settings_to_build_with(&loaded_prefs);
+        // Before the first pane opens below: it takes its settings from here,
+        // reading no settings file of its own (#2905).
+        crate::widgets::terminal::publish_pane_settings(&loaded_prefs);
         let data_dir =
             (!cfg!(test)).then(|| user_data_dir(&croft_cache_dir(), &crate::paths::state_dir()));
         let notes_path = data_dir
@@ -4095,7 +3684,7 @@ impl App {
         // hundreds of apps on parallel threads, and an unguarded write to
         // the process-wide default from each would race the tests that
         // read it; those call `seed_log_highlight_default` explicitly.
-        seed_log_highlight_default_at_startup(!loaded_prefs.disable_log_highlight);
+        seed_log_highlight_default_at_startup(!built.disable_log_highlight);
         // Same treatment for keybindings: a row croft refused (an unknown
         // command id, a gesture that can never fire, a reserved bare click)
         // used to vanish silently, which reads as croft being broken rather
@@ -4130,7 +3719,7 @@ impl App {
         }
         let watch_set = std::sync::Arc::new(matchers.watch_set());
         crate::startup_trace::mark("settings, keymap and matchers loaded");
-        let explorer_views = ExplorerViewVisibility::from_prefs(loaded_prefs.explorer_views);
+        let explorer_views = ExplorerViewVisibility::from_prefs(built.explorer_views);
         let disabled_extensions = loaded_prefs.disabled_extensions.clone();
         // Under test only the bundled set: an extension the developer added
         // must never steer app tests; a test adds what it needs.
@@ -4139,7 +3728,6 @@ impl App {
         } else {
             crate::mcp::catalog::installed_ids(&crate::lsp::manifest::user_extensions_dir())
         };
-        let (codeql_size_tx, codeql_size_rx) = std::sync::mpsc::channel();
         let (history_done_tx, history_done_rx) = std::sync::mpsc::channel();
         let (project_hint_tx, project_hint_rx) = std::sync::mpsc::channel();
         let (test_jump_tx, test_jump_rx) = std::sync::mpsc::channel();
@@ -4182,11 +3770,7 @@ impl App {
         let (search_results_tx, search_results_rx) = std::sync::mpsc::channel();
         let search_root = root.clone();
         std::thread::spawn(move || {
-            crate::widgets::search::search_worker_loop(
-                search_root,
-                search_query_rx,
-                search_results_tx,
-            );
+            crate::search::search_worker_loop(search_root, search_query_rx, search_results_tx);
         });
         // Pre-build the Cmd+P file index on a background job so the
         // first Cmd+P keystroke does not stall the UI for the length of a
@@ -4197,7 +3781,7 @@ impl App {
         let file_finder_index_job = crate::jobs::Job::spawn(
             FILE_INDEX_THREAD,
             crate::jobs::Start::AfterFirstFrame,
-            move || crate::widgets::file_finder::build_file_index(&index_root),
+            move || crate::file_index::build_file_index(&index_root),
         )
         .ok();
         let fs_watch = FsWatch::spawn(&root, &tree);
@@ -4257,22 +3841,22 @@ impl App {
                 "snippets loaded",
                 load_all_snippets([root.as_path()]),
             ),
-            format_on_save: loaded_prefs.format_on_save,
-            default_formatter: loaded_prefs.default_formatter.clone(),
-            language_formatters: loaded_prefs.language_formatters.clone(),
+            format_on_save: built.format_on_save,
+            default_formatter: built.default_formatter.clone(),
+            language_formatters: built.language_formatters.clone(),
             foreign_formatters_noted: std::collections::BTreeSet::new(),
-            language_prefs: loaded_prefs.languages.clone(),
-            copy_on_select: loaded_prefs.copy_on_select,
-            multi_cursor_persist: loaded_prefs.multi_cursor_persist,
+            language_prefs: built.languages.clone(),
+            copy_on_select: built.copy_on_select,
+            multi_cursor_persist: built.multi_cursor_persist,
             files_exclude: Vec::new(),
             files_associations: std::collections::BTreeMap::new(),
             files_associations_roots: Vec::new(),
             files_encoding: None,
-            log_highlight: !loaded_prefs.disable_log_highlight,
-            secret_redaction: !loaded_prefs.disable_secret_redaction,
+            log_highlight: !built.disable_log_highlight,
+            secret_redaction: !built.disable_secret_redaction,
             redaction_reveal_until: None,
-            auto_save: loaded_prefs.auto_save,
-            auto_save_on_focus_change: loaded_prefs.auto_save_on_focus_change,
+            auto_save: built.auto_save,
+            auto_save_on_focus_change: built.auto_save_on_focus_change,
             last_focus_signature: None,
             save_after_format: None,
             prettier_job: None,
@@ -4288,10 +3872,9 @@ impl App {
             explorer_views,
             settings_chain: merged_settings.chain,
             settings_provenance: merged_settings.provenance,
+            applied_settings: built.clone(),
             timeline_fetch: None,
-            codeql_size_rx,
-            codeql_size_tx,
-            codeql_size_pending: std::collections::HashSet::new(),
+            codeql_jobs: codeql::CodeqlJobs::new(built.codeql_cli_path.clone()),
             history_done_rx,
             history_done_tx,
             project_check: None,
@@ -4299,13 +3882,13 @@ impl App {
             project_hint_rx,
             project_hint_tx,
             project_check_hinted: false,
-            problems_project_scope: if loaded_prefs.problems_project_scope.is_empty() {
+            problems_project_scope: if built.problems_project_scope.is_empty() {
                 String::from("auto")
             } else {
-                loaded_prefs.problems_project_scope.clone()
+                built.problems_project_scope.clone()
             },
             build_column_unit: crate::build_matchers::ColumnUnit::from_pref(
-                &loaded_prefs.build_column_unit,
+                &built.build_column_unit,
             ),
             last_problem_jump: None,
             test_jump_rx,
@@ -4318,28 +3901,28 @@ impl App {
             blame_hover: None,
             git_net_job: None,
             git_view_job: None,
+            git_file_lookup: None,
+            git_file_queue: std::collections::VecDeque::new(),
             vim_mode_pref: false,
-            inline_blame_enabled: !loaded_prefs.disable_inline_blame,
+            inline_blame_enabled: !built.disable_inline_blame,
             provenance_overlay: false,
-            indent_guides_enabled: !loaded_prefs.disable_indent_guides,
-            home_walks_rows: loaded_prefs.home_walks_wrapped_rows,
-            bracket_colors_enabled: !loaded_prefs.disable_bracket_colors,
+            indent_guides_enabled: !built.disable_indent_guides,
+            home_walks_rows: built.home_walks_wrapped_rows,
+            bracket_colors_enabled: !built.disable_bracket_colors,
             whitespace_mode: crate::widgets::editor::WhitespaceMode::from_pref(
-                &loaded_prefs.render_whitespace,
+                &built.render_whitespace,
             ),
-            rulers: crate::widgets::editor::normalize_rulers(&loaded_prefs.rulers),
-            line_numbers: crate::widgets::editor::LineNumbers::from_pref(
-                &loaded_prefs.line_numbers,
-            ),
+            rulers: crate::widgets::editor::normalize_rulers(&built.rulers),
+            line_numbers: crate::widgets::editor::LineNumbers::from_pref(&built.line_numbers),
             diff_ws_default: crate::widgets::diff::DiffWhitespace::from_config(
-                &loaded_prefs.diff_ignore_whitespace,
+                &built.diff_ignore_whitespace,
             ),
-            inline_values_enabled: !loaded_prefs.disable_inline_values,
-            save_before_debug: !loaded_prefs.disable_save_before_debug,
-            auto_close_pairs: !loaded_prefs.disable_auto_close_pairs,
-            paste_reindent: !loaded_prefs.disable_paste_reindent,
-            save_cleanup: crate::widgets::editor::SaveCleanup::from_prefs(&loaded_prefs),
-            inlay_hints_enabled: !loaded_prefs.disable_inlay_hints,
+            inline_values_enabled: !built.disable_inline_values,
+            save_before_debug: !built.disable_save_before_debug,
+            auto_close_pairs: !built.disable_auto_close_pairs,
+            paste_reindent: !built.disable_paste_reindent,
+            save_cleanup: crate::widgets::editor::SaveCleanup::from_prefs(&built),
+            inlay_hints_enabled: !built.disable_inlay_hints,
             // Keep the suite off the user's real ~/.config/croft/history: a
             // per-process temp root in test builds, the real dir otherwise.
             history_root: if cfg!(test) {
@@ -4372,7 +3955,7 @@ impl App {
             theme: if cfg!(test) {
                 crate::theme::Theme::default()
             } else {
-                loaded_prefs.theme()
+                built.theme()
             },
             focus: Pane::Tree,
             show_tree: true,
@@ -4384,14 +3967,13 @@ impl App {
             secondary_side_bar_visible: layout_prefs.secondary_side_bar,
             panel_alignment: layout_prefs.panel_alignment,
             quick_input_position: layout_prefs.quick_input_position,
-            zen_mode: false,
             centered_layout: layout_prefs.centered_layout,
             zen_center_layout: layout_prefs.zen_center_layout,
             zen_centered: false,
             centered_layout_width: layout_prefs.centered_layout_width,
             zen_esc_at: None,
             zen_hint_until: None,
-            sidebar_auto_hide: loaded_prefs.sidebar_auto_hide,
+            sidebar_auto_hide: built.sidebar_auto_hide,
             sidebar_auto_hide_suspended: false,
             sidebar_pinned_open: false,
             sidebar_dwell: SidebarDwell::default(),
@@ -4436,52 +4018,11 @@ impl App {
             modified_click: ModifiedClickTracker::default(),
             ports_click: ClickTracker::default(),
             terminal_select_autoscroll: None,
-            scrollbar_drag: None,
-            editor_hscrollbar_drag: false,
-            breakpoint_lane_press: false,
+            gesture: None,
             editor_line_drag: None,
-            outline_scrollbar_drag: false,
             secondary_outline: Default::default(),
-            secondary_outline_scrollbar_drag: false,
-            open_editors_scrollbar_drag: false,
-            timeline_scrollbar_drag: false,
-            deps_scrollbar_drag: false,
-            testing_scrollbar_drag: false,
-            graph_scrollbar_drag: false,
             welcome,
             ext_index_refresh,
-            codeql_program: PathBuf::from("codeql"),
-            codeql_run: None,
-            codeql_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            codeql_run_name: String::new(),
-            codeql_run_queue: std::collections::VecDeque::new(),
-            codeql_batch: (0, 0),
-            codeql_multi_db: None,
-            codeql_upgrade: None,
-            codeql_version: None,
-            codeql_log_summary: None,
-            codeql_log_viewer: None,
-            codeql_model_job: None,
-            codeql_perf_compare: None,
-            codeql_query_help: None,
-            codeql_pack_job: None,
-            codeql_db_job: None,
-            codeql_ast_job: None,
-            codeql_doc_job: None,
-            codeql_results_walk: None,
-            codeql_cli_setting: loaded_prefs.codeql_cli_path.clone(),
-            codeql_cli_source: crate::codeql_cli::Source::Fallback,
-            codeql_cli_latest: None,
-            codeql_cli_download: None,
-            codeql_cli_check: None,
-            codeql_cli_net: crate::codeql_cli::Net::default(),
-            codeql_code_search: None,
-            codeql_variant_submit: None,
-            codeql_variant_poll: None,
-            codeql_variant_polled: None,
-            codeql_variant_results: None,
-            codeql_variant_export: None,
-            codeql_queries_job: None,
             ext_index_manual_refresh: false,
             search_query_tx,
             search_results_rx,
@@ -4498,20 +4039,10 @@ impl App {
             inline_protocol: crate::iterm2_inline::detect_inline_image_protocol(),
             sixel_supported: false,
             resize_repaint_needed: false,
-            minimap_visible: layout_prefs.minimap,
-            minimap_side: MinimapSide::Right,
-            minimap_base: None,
-            minimap_img_rect: Rect::default(),
+            minimap: inline_images::MinimapState::new(layout_prefs.minimap),
             picture_cover: popups::PictureCover::default(),
-            minimap_content_h: 0,
-            minimap_baked_at: None,
-            minimap_edit_pending: false,
-            minimap_text: false,
-            minimap_text_cache: None,
-            minimap_room: true,
             chrome_sent: std::collections::HashMap::new(),
             chrome_seen: std::collections::HashSet::new(),
-            minimap_drag: false,
             clipboard_reader: read_system_clipboard,
             is_relay_session: !cfg!(test) && std::env::var_os("CROFT_RELAY_KEY").is_some(),
             remote_launch: None,
@@ -4519,10 +4050,10 @@ impl App {
             pending_remote_launch_path: None,
             ssh_offer: None,
             ssh_offer_seen: std::collections::BTreeMap::new(),
-            remote_offer_disabled: loaded_prefs.disable_remote_offer,
-            remote_offer_excluded: loaded_prefs.remote_offer_excluded_hosts.clone(),
-            fleet_groups: loaded_prefs.fleet_groups.clone(),
-            code_scanning: loaded_prefs.code_scanning,
+            remote_offer_disabled: built.disable_remote_offer,
+            remote_offer_excluded: built.remote_offer_excluded_hosts.clone(),
+            fleet_groups: built.fleet_groups.clone(),
+            code_scanning: built.code_scanning,
             code_scan_seen: None,
             code_scan_list: None,
             code_scan_fetch: None,
@@ -4533,8 +4064,8 @@ impl App {
                     std::time::SystemTime::now(),
                 ),
             ),
-            lane_agent: loaded_prefs.lane_agent.clone(),
-            color_depth: loaded_prefs
+            lane_agent: built.lane_agent.clone(),
+            color_depth: built
                 .color_depth
                 .as_deref()
                 .and_then(crate::color_depth::ColorDepth::from_setting)
@@ -4591,25 +4122,20 @@ impl App {
             run_tasks: Vec::new(),
             last_task: None,
             pending_terminal_warning: false,
-            commit_menu_open: false,
+            message_card: None,
             default_branch_label: None,
             default_branch_ask: None,
             trust_local_browser: false,
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             terminal_height: None,
-            splitter_drag: None,
             editor_seams: Vec::new(),
             editor_layout_area: Rect::default(),
             sidebar_splitter_x: None,
             terminal_splitter_y: None,
-            terminal_add_buttons: Vec::new(),
-            terminal_profile_buttons: Vec::new(),
-            terminal_close_buttons: Vec::new(),
-            terminal_collapse_buttons: Vec::new(),
-            consented_extensions: crate::startup_trace::after(
-                "extension consents read",
-                crate::prefs::Prefs::load_or_default().mcp_consented,
-            ),
+            // From the merged settings read above, as a reload takes them
+            // (#2920): reading `config.json` again here missed
+            // `config.local.json` and cost a second read before the first frame.
+            consented_extensions: built.mcp_consented.clone(),
             config_dir: crate::paths::config_dir(),
             settings_profile: if cfg!(test) {
                 None
@@ -4617,14 +4143,8 @@ impl App {
                 crate::profiles::active()
             },
             scrollback_dir: crate::session_state::dirs_cache_croft().join("scrollback"),
-            terminal_strip_rects: Vec::new(),
-            terminal_focus_button: Rect::default(),
-            panel_maximize_button: Rect::default(),
-            terminal_rail_rects: Vec::new(),
-            terminal_rail_area: Rect::default(),
             terminal_rail_scroll: 0,
             terminal_rail_revealed: None,
-            terminal_label_rects: Vec::new(),
             terminal_drag_from: None,
             editor_tab_drag_from: None,
             terminal_pointer_forwarded: None,
@@ -4641,11 +4161,7 @@ impl App {
             fleet_command: String::new(),
             last_label_refresh: std::time::Instant::now(),
             label_pass: None,
-            problems_tab_rect: Rect::default(),
-            output_tab_rect: Rect::default(),
-            ports_tab_rect: Rect::default(),
-            captures_tab_rect: Rect::default(),
-            terminal_tab_rect: Rect::default(),
+            panel_hits: PanelHitAreas::default(),
             pointer_cell: None,
             hovered_activity_icon: None,
             hovered_layout_icon: None,
@@ -4653,7 +4169,7 @@ impl App {
             osk_auto: crate::iterm2_inline::detect_osk_auto(),
             last_content_width: 0,
             last_content_height: 0,
-            lsp: crate::startup_trace::after(
+            lsp: language_servers::LspState::new(crate::startup_trace::after(
                 "language server manager built",
                 match crate::lsp::LspManager::new(root.clone()) {
                     Ok(m) => Some(m),
@@ -4662,13 +4178,10 @@ impl App {
                         None
                     }
                 },
-            ),
-            lsp_last_seen: std::collections::HashMap::new(),
+            )),
             shell_lint_notice_shown: false,
             tool_search_path: std::env::var_os("PATH"),
-            semantic_generation_seen: std::collections::HashMap::new(),
             problems_open_set: std::collections::BTreeSet::new(),
-            lsp_diagnostics: std::collections::HashMap::new(),
             markdown_lint_last_seen: std::collections::HashMap::new(),
             live_run_files: std::collections::HashSet::new(),
             live_run_sent: std::collections::HashMap::new(),
@@ -4676,16 +4189,15 @@ impl App {
             md_scroll_synced: None,
             code_lens_enabled: true,
             function_breakpoints: Vec::new(),
-            screen_reader: loaded_prefs.screen_reader,
-            screen_reader_command: loaded_prefs.screen_reader_command.clone(),
+            screen_reader: built.screen_reader,
+            screen_reader_command: built.screen_reader_command.clone(),
             announcer: crate::a11y::Announcer::default(),
             announce_pos: None,
             a11y_event: None,
-            debug_pause_reason: None,
+            debug: debugger::DebugState::new(),
             term_suggest_enabled: true,
             term_suggestion: None,
-            recording_shortcut: None,
-            confirming_shortcut: None,
+            shortcut_capture: None,
             inline_enabled: false,
             inline_worker: None,
             inline_config: None,
@@ -4708,10 +4220,7 @@ impl App {
             sarif_added_polled: None,
             sarif_step_signature: None,
             sarif_published: Vec::new(),
-            lsp_progress: std::collections::HashMap::new(),
-            lsp_questions: std::collections::VecDeque::new(),
-            lsp_question: None,
-            completion_popup: None,
+            completion: completion::CompletionState::new(),
             editor_vim_chord: EditorVimChord::default(),
             cmd_k_leader: None,
             cmd_k_miss_note: None,
@@ -4722,23 +4231,13 @@ impl App {
             vim_visual_line: false,
             shortcuts_modal: None,
             settings_editor: None,
-            shortcuts_hit_rect: None,
-            status_diag_rect: Rect::default(),
-            status_message_rect: Rect::default(),
+            status_hits: StatusHitAreas::default(),
             status_logged: String::new(),
             status_wide: false,
-            status_codeql_rect: Rect::default(),
-            status_update_rect: Rect::default(),
-            status_offer_rect: Rect::default(),
-            status_indent_rect: Rect::default(),
-            status_encoding_rect: Rect::default(),
-            status_eol_rect: Rect::default(),
-            status_language_rect: Rect::default(),
             connect_dialog: None,
             connect_auth: None,
             install_session: None,
             update_watch: None,
-            lsp_paused_for_build: false,
             build_marker_checked: None,
             drift_probe: None,
             local_drift: None,
@@ -4807,15 +4306,13 @@ impl App {
             terminal_copy_mode: None,
             triggers: crate::startup_trace::after(
                 "triggers loaded",
-                load_trigger_set(!loaded_prefs.disable_secret_redaction),
+                load_trigger_set(!built.disable_secret_redaction),
             ),
             agents: crate::startup_trace::after(
                 "agents loaded",
                 crate::agents::AgentTable::load(&crate::agents::agents_path()),
             ),
             agent_events: std::collections::VecDeque::new(),
-            status_agents_rect: Rect::default(),
-            status_position_rect: Rect::default(),
             matchers,
             watch_set,
             task_matcher_by_pane: std::collections::HashMap::new(),
@@ -4823,14 +4320,15 @@ impl App {
             broadcast_input: false,
             pending_broadcast_enable: false,
             pending_terminal_paste: None,
-            multiline_paste_warning: loaded_prefs.terminal_multiline_paste_warning,
+            multiline_paste_warning: built.terminal_multiline_paste_warning,
             pending_run_block: None,
             pending_captures: Vec::new(),
             block_outputs: std::collections::HashMap::new(),
             show_terminal_timestamps: false,
-            notifier: crate::notifications::Notifier::new(&loaded_prefs.notifications),
-            host_accents: compile_host_accents(&loaded_prefs.host_accents),
+            notifier: crate::notifications::Notifier::new(&built.notifications),
+            host_accents: compile_host_accents(&built.host_accents),
             closed_terminals: Vec::new(),
+            ending_terminals: Vec::new(),
             closed_tabs: Vec::new(),
             file_finder: None,
             quick_open_range: None,
@@ -4843,36 +4341,22 @@ impl App {
             mcp_started: None,
             mcp_busy_label: None,
             process_picker: None,
-            debug_sessions: Default::default(),
-            debug_configs: Vec::new(),
-            debug_config_draft: None,
-            debug_compounds: Vec::new(),
             selected_debug_config: None,
             selected_debug_compound: None,
-            debug_stop_all: false,
-            debug_post_tasks: Vec::new(),
-            debug_compound: None,
             pending_debug_launch: None,
             input_run: None,
-            debug_build: None,
             pending_attach: None,
             pending_test_debug: None,
             pending_cargo_launches: Vec::new(),
-            debug_expanded: std::collections::HashSet::new(),
             watch_exprs: Vec::new(),
             watch_vals: std::collections::HashMap::new(),
             watch_prev: std::collections::HashMap::new(),
             watch_baseline_pending: false,
-            debug_copy_pending: None,
-            debug_console: Vec::new(),
-            debug_console_dropped: 0,
-            debug_ever_stopped: false,
             zoxide_jump: None,
             zoxide_add_folder: false,
             branch_picker: None,
             branch_purpose: BranchPurpose::Checkout,
             blocked_switch: None,
-            scm_menu: crate::widgets::scm_menu::ScmMenuState::default(),
             input_prompt: None,
             list_picker: None,
             session_channel: crate::session_host::InnerChannel::from_env(),
@@ -4883,35 +4367,10 @@ impl App {
             session_carets: std::collections::HashMap::new(),
             session_presence_mtime: None,
             last_session_presence_poll: std::time::Instant::now(),
-            collab: None,
-            collab_config: crate::collab::CollabChannel::env_config(),
-            last_collab_connect: None,
-            collab_offline_base: std::collections::HashMap::new(),
-            collab_carets: std::collections::HashMap::new(),
-            collab_caret_sent: None,
-            collab_stream: None,
-            pair_host: None,
-            pair_record_path: crate::session::pair_record_path(&root),
-            pair_socket: crate::session::collab_socket_path(&root),
-            pair_host_lock_path: crate::session::pair_host_lock_path(&root),
-            last_pair_check: None,
-            navigator_notes: std::collections::HashMap::new(),
-            pair_commentary_buf: String::new(),
-            pair_turn_origin: None,
-            pair_notes_this_turn: 0,
-            pair_last_noted_file: None,
-            pair_host_lock: None,
-            navigator_down: false,
-            last_pair_record_raw: None,
-            pair_lock_denied: None,
-            pair_noted_files: std::collections::BTreeSet::new(),
-            proactive_navigator_enabled: !loaded_prefs.disable_proactive_navigator,
-            proactive_scanned: std::collections::HashMap::new(),
-            #[cfg(test)]
-            pair_spawn_override: None,
+            collab: agents_collab::CollabState::new(),
+            pair: agents_collab::PairState::new(&root, !built.disable_proactive_navigator),
             #[cfg(test)]
             kernel_start_override: None,
-            collab_labels_visible: false,
             git_output_log: Vec::new(),
             build_diagnostics: std::collections::HashMap::new(),
             build_diag_files_by_pane: std::collections::HashMap::new(),
@@ -4923,20 +4382,9 @@ impl App {
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,
-            completion_request_id: None,
-            completion_origin: None,
-            completion_ask_pos: None,
-            completion_items_pos: None,
-            completion_incomplete: false,
-            completion_reask_due: false,
-            completion_ask_due: None,
-            completion_explicit: false,
-            quick_suggestions: !loaded_prefs.disable_quick_suggestions,
-            completion_words: false,
-            local_completion_seq: u64::MAX,
-            completion_resolve: None,
+            quick_suggestions: !built.disable_quick_suggestions,
             word_suggestions: crate::word_suggest::WordSuggestions::from_pref(
-                &loaded_prefs.word_based_suggestions,
+                &built.word_based_suggestions,
             ),
             signature_help_popup: None,
             signature_help_request_id: None,
@@ -4948,16 +4396,18 @@ impl App {
             format_request_id: None,
             format_request_seq: None,
             format_request_selection: false,
-            format_on_type: loaded_prefs.format_on_type,
+            format_on_type: built.format_on_type,
             on_type_request: None,
             code_action_request_id: None,
             code_action_pending_resolve: false,
             code_action_baseline: Vec::new(),
             pending_code_actions: Vec::new(),
-            review_boxes: None,
-            review_pending: Vec::new(),
-            review_pending_pr: None,
-            review_submit: None,
+            review: review::ReviewState::new(
+                built
+                    .review_ai_prefix
+                    .clone()
+                    .unwrap_or_else(|| String::from(crate::review_threads::DEFAULT_AI_PREFIX)),
+            ),
             notes: crate::startup_trace::after(
                 "sticky notes read",
                 notes_path
@@ -4968,56 +4418,21 @@ impl App {
             notes_path,
             note_box_ids: std::collections::HashMap::new(),
             notes_shown_gen: 0,
-            review_export: None,
-            review_export_sticky: Vec::new(),
-            review_export_pr: None,
-            review_ai_prefix: loaded_prefs
-                .review_ai_prefix
-                .clone()
-                .unwrap_or_else(|| String::from(crate::review_threads::DEFAULT_AI_PREFIX)),
-            review_pr: None,
-            review_pr_branch: None,
-            review_nodes: std::collections::HashMap::new(),
-            review_verdict: None,
-            review_gh: String::from("gh"),
-            pr_gh: None,
-            pr_checks_polled: None,
-            pr_viewed_fetch: None,
-            pr_viewed_queue: std::collections::VecDeque::new(),
-            pr_viewed_write: None,
-            pr_viewed_seq: 0,
-            pr_viewed_touched: std::collections::HashMap::new(),
-            pr_checkout: None,
-            pr_checkout_rx: None,
-            review_tx,
-            review_rx,
             recording: None,
             recorded_size: (0, 0),
-            scrubber: None,
-            scrub_view: None,
-            scrub_for: None,
-            outline_scrub_key: None,
+            scrub: diff_merge::ScrubState::new(),
             auto_approve: None,
-            scrub_slider: Rect::default(),
-            scrub_dragging: false,
-            scrub_cache: std::collections::HashMap::new(),
-            scrub_trees: std::collections::HashMap::new(),
-            scrub_names: std::collections::HashMap::new(),
-            scrub_builder: None,
-            scrub_views: std::collections::VecDeque::new(),
-            scrub_plain: std::collections::VecDeque::new(),
-            scrub_outlines: std::collections::HashMap::new(),
-            scrub_view_key: None,
             tour: None,
             tour_done: loaded_prefs.tour_done,
             welcome_tour_button: Rect::default(),
             gh_program: PathBuf::from("gh"),
+            gh_limit: code_scanning::CODE_SCAN_GH_LIMIT,
+            code_scan_asks: Vec::new(),
             dismiss_target: None,
+            code_scan_picker_root: None,
             sarif_locate_pending: None,
             sarif_download: None,
             sarif_fetch: fetch_sarif_source,
-            debug_temp_breakpoint: None,
-            debug_temp_note: None,
             agent_ledger: crate::agent_lane::AgentLedger::new(),
             agent_ledger_store: (!cfg!(test)).then(agent_ledger_store_path),
             agent_ledger_saved: (0, std::time::Instant::now()),
@@ -5029,15 +4444,8 @@ impl App {
             pending_color_presentations: Vec::new(),
             pending_color_context: None,
             color_presentations_request: None,
-            hover: HoverDwell::default(),
-            hover_popup: None,
-            hover_request_id: None,
+            hover: mouse_input::HoverState::new(),
             rust_analyzer_request: None,
-            hover_anchor: None,
-            hover_word: None,
-            hover_diagnostic: None,
-            hover_at_caret: None,
-            hover_doc: (None, 0),
             tab_hover: HoverDwell::default(),
             tab_tooltip: None,
             tab_hover_idx: None,
@@ -5073,29 +4481,28 @@ impl App {
             nav: NavHistory::default(),
         };
         crate::startup_trace::mark("editor state built");
-        // Initialise the per-pane focus/gradient flags to match the starting
-        // pane (Tree) and persisted theme. Without this, the explorer boots
-        // focused-but-not-gradient: the Black-theme gradient border only
-        // arms on the first focus change because nothing ran the sync at
-        // construction time.
-        // #1286: start in Vim mode when it was saved as the default.
-        app.follow_vim_mode_pref(loaded_prefs.vim_mode);
-        // #256: the PROBLEMS scope comes from prefs; set it after
-        // construction so the panel keeps one plain `new()`.
-        app.problems.scope =
-            crate::widgets::problems::ProblemScope::from_config(&loaded_prefs.problems_scope);
+        // The loaded settings, through the one step every reload runs
+        // (#2062 settings card step 2): Vim mode when it was saved as the
+        // default (#1286), the PROBLEMS scope (#256), the project's excludes,
+        // file associations and encoding, and every other live setting.
+        app.apply_merged_settings(&loaded_prefs);
         // #578: the Testing view runs CodeQL tests with the same `codeql`
         // as the side bar, from the first tree click on. Tests keep plain
         // `codeql` rather than whatever the machine has installed.
         if cfg!(test) {
             app.test_worker
-                .set_codeql_program(app.codeql_program.clone());
+                .set_codeql_program(app.codeql_jobs.program.clone());
         } else {
             app.resolve_codeql_cli();
         }
         // And finds runners among the extensions the app has added: CodeQL's
         // comes with the CodeQL extension (#1842).
         app.test_worker.set_extensions_dir(app.extensions_dir());
+        // Initialise the per-pane focus/gradient flags to match the starting
+        // pane (Tree) and persisted theme. Without this, the explorer boots
+        // focused-but-not-gradient: the Black-theme gradient border only
+        // arms on the first focus change because nothing ran the sync at
+        // construction time.
         app.sync_focus_flags();
         // Seed the highlighter with the persisted theme's code palette so a
         // file opened before the first theme switch already highlights in the
@@ -5103,11 +4510,6 @@ impl App {
         crate::highlight::set_syntax_palette(app.theme.syntax());
         // The agent review queue as this workspace last left it (#345).
         let root = app.workspace_root().to_path_buf();
-        app.apply_project_excludes(&loaded_prefs);
-        app.tree
-            .set_compact_folders(!loaded_prefs.disable_compact_folders);
-        app.apply_file_associations(&loaded_prefs);
-        app.apply_files_encoding(&loaded_prefs);
         app.watch_project_snippets();
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
@@ -5250,12 +4652,17 @@ impl App {
     /// the root owning the focused editor's file, else the primary
     /// (#149 git, #151 testing/tasks/run).
     fn active_workspace_root(&self) -> PathBuf {
+        self.active_workspace_root_path().to_path_buf()
+    }
+
+    /// [`Self::active_workspace_root`], borrowed: what the per-tick checks
+    /// compare against, so a pass where focus stayed put copies nothing.
+    fn active_workspace_root_path(&self) -> &Path {
         self.editor
             .path
             .as_deref()
             .and_then(|p| self.roots.owning_root(p))
             .unwrap_or_else(|| self.roots.primary())
-            .to_path_buf()
     }
 
     /// Every workspace folder as `(name, root)`, for a compound member's
@@ -5298,11 +4705,16 @@ impl App {
     /// one. `App::editor` is the hoisted active leaf and `inactive_groups`
     /// walks the rest, so together they cover each leaf exactly once.
     fn open_buffer_paths(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.buffer_paths().map(Path::to_path_buf).collect()
+    }
+
+    /// [`Self::open_buffer_paths`] in tab order, borrowed, a file once per
+    /// tab holding it.
+    fn buffer_paths(&self) -> impl Iterator<Item = &Path> + '_ {
         self.editor_layout
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
-            .filter_map(|e| e.path.clone())
-            .collect()
+            .filter_map(|e| e.path.as_deref())
     }
 
     fn cycle_focus(&mut self) {
@@ -5465,17 +4877,6 @@ impl App {
         if self.terminal_find.is_some() && self.terminal_find_pane != self.active_terminal {
             self.close_terminal_find();
         }
-        self.tree.focused = self.focus == Pane::Tree && self.sidebar_view == SidebarView::Explorer;
-        self.search.focused = self.focus == Pane::Tree && self.sidebar_view == SidebarView::Search;
-        self.source_control.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::SourceControl;
-        self.remote.focused = self.focus == Pane::Tree && self.sidebar_view == SidebarView::Remote;
-        self.run_debug.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::RunDebug;
-        self.extensions.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::Extensions;
-        self.testing.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::Testing;
         self.editor.focused = self.focus == Pane::Editor;
         // Inactive groups are by definition NOT the focused editor group, so
         // their borders never light up even while the editor pane holds focus.
@@ -5511,62 +4912,15 @@ impl App {
             ed.diff_ws_default = self.diff_ws_default;
         }
         self.apply_view_prefs();
-        self.tree.focus_gradient = gradient;
-        self.tree.theme = self.theme;
-        self.search.focus_gradient = gradient;
-        self.search.theme = self.theme;
-        self.source_control.focus_gradient = gradient;
-        self.source_control.theme = self.theme;
         self.refresh_scm_repositories();
-        self.run_debug.focus_gradient = gradient;
-        self.run_debug.theme = self.theme;
-        self.codeql.focus_gradient = gradient;
-        self.codeql.theme = self.theme;
-        self.testing.focus_gradient = gradient;
-        self.testing.theme = self.theme;
-        let explorer_focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::Explorer;
-        self.outline.focus_gradient = gradient;
-        self.outline.theme = self.theme;
-        self.outline.focused = explorer_focused;
-        self.open_editors.focus_gradient = gradient;
-        self.open_editors.theme = self.theme;
-        self.open_editors.focused = explorer_focused;
-        self.timeline.focus_gradient = gradient;
-        self.timeline.theme = self.theme;
-        self.timeline.focused = explorer_focused;
-        self.agent_lane_panel.theme = self.theme;
-        self.agent_lane_panel.focused = explorer_focused;
-        self.commit_graph.focus_gradient = gradient;
-        self.commit_graph.theme = self.theme;
-        self.commit_graph.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::SourceControl;
-        self.dependencies.focus_gradient = gradient;
-        self.dependencies.theme = self.theme;
-        self.dependencies.focused = explorer_focused;
-        self.remote.focus_gradient = gradient;
-        self.remote.theme = self.theme;
-        self.extensions.theme = self.theme;
-        self.problems.focus_gradient = gradient;
-        self.problems.theme = self.theme;
-        self.problems.focused = self.focus == Pane::Terminal;
         self.problems.fix_glyph = match self.problems_fix_started {
             Some(t) => update_spinner_frame(t.elapsed().as_millis()),
             None => "",
         };
-        self.output.focus_gradient = gradient;
-        self.output.theme = self.theme;
-        self.output.focused = self.focus == Pane::Terminal;
         self.output.sync();
-        self.ports.focus_gradient = gradient;
-        self.ports.theme = self.theme;
-        self.ports.focused = self.focus == Pane::Terminal;
         for t in self.terminals.iter_mut() {
             t.show_timestamps = self.show_terminal_timestamps;
         }
-        self.captures.focus_gradient = gradient;
-        self.captures.theme = self.theme;
-        self.captures.focused = self.focus == Pane::Terminal;
         for t in self.terminals.iter_mut() {
             t.focus_gradient = gradient;
             t.theme = self.theme;
@@ -5780,15 +5134,16 @@ fn editor_scope_id(ed: &crate::widgets::editor::Editor) -> &'static str {
 /// their `"[…]"` blocks apply. A buffer switched to another language keeps
 /// that language's id.
 fn settings_scope_id(base: &'static str, path: Option<&Path>) -> &'static str {
-    let ext = path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match (base, ext.as_deref()) {
-        ("javascript", Some("jsx")) => "javascriptreact",
-        ("json", Some("jsonc")) => "jsonc",
-        ("css", Some("scss")) => "scss",
-        ("css", Some("sass")) => "sass",
+    let ext_is = |want: &str| {
+        path.and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(want))
+    };
+    match base {
+        "javascript" if ext_is("jsx") => "javascriptreact",
+        "json" if ext_is("jsonc") => "jsonc",
+        "css" if ext_is("scss") => "scss",
+        "css" if ext_is("sass") => "sass",
         _ => base,
     }
 }
@@ -5807,7 +5162,7 @@ fn inlay_hints_on_in(
         .map_or(global, |off| !off)
 }
 
-use crate::widgets::terminal::cwd_is_observable;
+use crate::proc::info::cwd_is_observable;
 
 /// The cells of `r` that lie inside `buf`, row by row.
 fn cells_in(buf: &ratatui::buffer::Buffer, r: Rect) -> Vec<ratatui::buffer::Cell> {
@@ -5992,6 +5347,36 @@ const BEGIN_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026h";
 const END_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026l";
 
 type CroftTerminal = Terminal<CrosstermBackend<CountingWriter>>;
+
+/// Queue `sources` for an scp upload to `alias` as a drop on the Remote
+/// Explorer does, then run them as the main loop does, on a screen of a
+/// fixed size that asks the terminal nothing. For the saved record of every
+/// ssh, rsync and scp call (`src/remote/recorded_calls.rs`, #2062): the
+/// upload needs an app and croft's own screen, and neither leaves this
+/// module.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn run_scp_uploads_for_record(
+    workspace: PathBuf,
+    alias: &str,
+    sources: &[PathBuf],
+) -> Result<()> {
+    let mut app = App::new(workspace)?;
+    app.remote.targets = vec![crate::remote::RemoteTarget {
+        alias: alias.to_string(),
+        host_name: None,
+        user: None,
+    }];
+    app.remote.selected = 0;
+    app.import_paths_into_remote(sources);
+    let backend = CrosstermBackend::new(CountingWriter::new(stdout(), Default::default()));
+    let mut terminal: CroftTerminal = Terminal::with_options(
+        backend,
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+        },
+    )?;
+    remote_sessions::run_pending_scp_uploads(&mut app, &mut terminal)
+}
 
 pub fn run(
     root: PathBuf,
@@ -6225,7 +5610,7 @@ pub fn run(
     let result = main_loop(&mut app, &mut terminal);
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
-    drop(app.collab.take());
+    drop(app.collab.session.take());
 
     // Snapshot the terminal panel for the next launch (cwds are read live
     // here, so plain `cd`s during the session are captured at quit).
@@ -6240,7 +5625,7 @@ pub fn run(
     // nothing sent `disconnect` here, and the debuggee outlived croft.
     // The teardowns run while the terminal is restored and are joined
     // below, before any exit path.
-    if !app.debug_sessions.is_empty() {
+    if !app.debug.sessions.is_empty() {
         app.debug_stop();
     }
 
@@ -6284,7 +5669,7 @@ pub fn run(
     // (process::exit) and self-update (exec) below both bypass Drop, and even
     // a normal return races the detached Drop thread against process exit.
     // shutdown_blocking reverts, hangs up, and grace-kills synchronously.
-    if let Some(host) = app.pair_host.take() {
+    if let Some(host) = app.pair.host.take() {
         host.shutdown_blocking();
     }
     // And every teardown a recent unseat DETACHED (toggle off, record
@@ -6301,6 +5686,9 @@ pub fn run(
     result?;
     if app.drop_to_local {
         crate::widgets::editor::delete_own_gunzip_copies();
+        // `exit` skips dropping the app: finish ending the panes already
+        // closed, or a shell that ignores hang-up outlives croft (#2831).
+        app.wait_for_ending_terminals();
         std::process::exit(crate::remote::DROP_TO_LOCAL_EXIT_CODE);
     }
     // A background self-update landed: serialize the session and replace
@@ -6337,6 +5725,10 @@ pub fn run(
             .arg(&session_path);
         // The relaunched croft reopens each archive from the saved session.
         crate::widgets::editor::delete_own_gunzip_copies();
+        // Replacing the process skips dropping the app too. Only the panes
+        // already closed are waited for: the live ones stay, and a hosted
+        // pane is found again by the relaunched croft (#2831).
+        app.wait_for_ending_terminals();
         let err = CommandExt::exec(&mut cmd);
         eprintln!("croft self-relaunch failed: {err}");
         return Ok(());
@@ -6743,7 +6135,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 // the first file open (#27). Asked now rather than while the
                 // editor was built, so a server's start never competes with
                 // the first frame.
-                if let Some(lsp) = app.lsp.as_ref() {
+                if let Some(lsp) = app.lsp.manager.as_ref() {
                     lsp.prewarm_workspace();
                 }
                 crate::startup_trace::finish();

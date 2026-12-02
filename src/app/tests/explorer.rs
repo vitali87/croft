@@ -6,17 +6,17 @@ use super::*;
 #[test]
 fn explorer_boots_with_gradient_focus_under_the_default_theme() {
     // Regression: the explorer auto-focuses at startup, but the brand-theme
-    // gradient focus used to arm only on the first focus change because
-    // `sync_focus_flags` never ran during construction. `App::new` now syncs
-    // once before returning, so the initial focus already carries the gradient.
+    // gradient focus used to arm only on the first focus change, because the
+    // tree kept its own copy that `sync_focus_flags` filled in. The tree now
+    // draws with the frame's context, built from the app's theme and focus
+    // as they are when it draws, so the first frame has both.
     let tmp = tempfile::tempdir().unwrap();
     let app = App::new(tmp.path().to_path_buf()).unwrap();
     assert_eq!(app.theme, crate::theme::Theme::LOCH);
     assert!(app.theme.gradient(), "the default is a brand theme");
-    assert!(app.tree.focused, "explorer should boot focused");
     assert!(
-        app.tree.focus_gradient,
-        "the gradient focus must arm at startup, not just after a focus change"
+        side_view_has_keys(&app, SidebarView::Explorer),
+        "explorer should boot focused"
     );
 }
 
@@ -1266,7 +1266,7 @@ fn a_rebuild_queued_behind_a_crashed_index_build_still_runs() {
         crate::jobs::Job::spawn(
             "file-index",
             crate::jobs::Start::Now,
-            || -> Vec<crate::widgets::file_finder::FileEntry> {
+            || -> Vec<crate::file_index::FileEntry> {
                 panic!("the index build crashed (on purpose, in a test)")
             },
         )
@@ -1318,12 +1318,12 @@ fn click_on_tree_row_aligned_with_terminal_splitter_y_selects_the_row_not_the_sp
         width: 32,
         height: 12,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 5,
         y: 1,
         width: 30,
         height: 10,
-    };
+    });
     app.sidebar_splitter_x = Some(36);
     // Splitter sits inside the tree's rendered row band.
     app.terminal_splitter_y = Some(6);
@@ -1344,7 +1344,7 @@ fn click_on_tree_row_aligned_with_terminal_splitter_y_selects_the_row_not_the_sp
     };
     app.handle_mouse(click);
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "click in the LEFT (tree) column must never arm a splitter drag, even when the row y lines up with the editor/terminal splitter that lives in the RIGHT column"
     );
     assert_eq!(
@@ -1365,12 +1365,12 @@ fn double_clicking_directory_toggles_only_once() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let sub_idx = app
         .tree
         .nodes
@@ -1551,12 +1551,12 @@ fn drag_drop_moves_marked_paths_to_target_dir() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let src_idx = app
         .tree
         .nodes
@@ -1605,12 +1605,12 @@ fn alt_drag_copies_instead_of_moves() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let src_idx = app
         .tree
         .nodes
@@ -1663,12 +1663,12 @@ fn shift_click_extends_marks_from_anchor() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let first_idx = 1usize;
     let last_idx = app.tree.nodes.len() - 1;
     let first_row = app.tree.last_inner.y + first_idx as u16;
@@ -1707,12 +1707,12 @@ fn alt_click_toggles_individual_mark_on_release() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let a_idx = app
         .tree
         .nodes
@@ -1757,12 +1757,12 @@ fn ctrl_click_also_toggles_individual_mark() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let a_idx = app
         .tree
         .nodes
@@ -1799,12 +1799,12 @@ fn alt_click_does_not_open_the_file() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let idx = app.tree.nodes.iter().position(|n| n.path == f).unwrap();
     let row = app.tree.last_inner.y + idx as u16;
     app.handle_mouse(crossterm::event::MouseEvent {
@@ -2127,7 +2127,8 @@ fn left_pad_app() -> (tempfile::TempDir, App) {
 fn dependencies_text(app: &mut App) -> String {
     let area = ratatui::layout::Rect::new(0, 0, 40, 6);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut app.dependencies, area, &mut buf);
+    let cx = app.view_cx(app.focus == Pane::Tree && app.sidebar_view == SidebarView::Explorer);
+    app.dependencies.draw(&cx, area, &mut buf);
     (0..area.height)
         .map(|y| {
             (0..area.width)
@@ -2148,7 +2149,7 @@ fn a_dependency_lookup_whose_thread_crashed_says_it_could_not_list() {
         crate::jobs::Job::spawn(
             "dependencies",
             crate::jobs::Start::Now,
-            || -> Vec<crate::widgets::dependencies::Dependency> {
+            || -> Vec<crate::dependencies::Dependency> {
                 panic!("the lookup crashed (on purpose, in a test)")
             },
         )
@@ -2175,10 +2176,10 @@ fn a_lookup_for_the_folder_just_left_never_lands_in_the_new_one() {
     let (_tmp, mut app) = left_pad_app();
     // The folder just left still has its lookup out, and it has answered.
     app.deps_fetch = Some(crate::jobs::Job::finished(vec![
-        crate::widgets::dependencies::Dependency {
+        crate::dependencies::Dependency {
             name: "serde".into(),
             version: "1.0.0".into(),
-            ecosystem: crate::widgets::dependencies::Ecosystem::Rust,
+            ecosystem: crate::dependencies::Ecosystem::Rust,
         },
     ]));
     // The re-root that left it.
@@ -2213,7 +2214,8 @@ fn seed_timeline_app() -> (tempfile::TempDir, App, PathBuf) {
 fn timeline_text(app: &mut App) -> String {
     let area = ratatui::layout::Rect::new(0, 0, 40, 8);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut app.timeline, area, &mut buf);
+    let cx = app.view_cx(app.focus == Pane::Tree && app.sidebar_view == SidebarView::Explorer);
+    app.timeline.draw(&cx, area, &mut buf);
     (0..area.height)
         .map(|y| {
             (0..area.width)

@@ -536,7 +536,7 @@ fn tab_list(tabs: &crate::widgets::editor::EditorTabs) -> String {
 
 /// The editor groups as they tile a 120x40 editor: each one's place and size
 /// and its tabs, the active group starred. `1` while there is one group.
-fn groups(app: &App) -> String {
+pub(super) fn groups(app: &App) -> String {
     let rects = app
         .editor_layout
         .leaf_rects(ratatui::layout::Rect::new(0, 0, 120, 40), 1);
@@ -631,9 +631,9 @@ fn explorer(tree: &crate::widgets::file_tree::FileTree, root: &Path) -> String {
 /// is while it is focused, the text selected in the query or another field,
 /// the replace and file fields while shown, the options on, and the hits
 /// with the one selected.
-fn search_view(s: &crate::widgets::search::SearchPanel) -> String {
+fn search_view(s: &crate::widgets::search::SearchPanel, focused: bool) -> String {
     let mut out = format!("{:?}", s.query);
-    if s.focused {
+    if focused {
         out.push_str(&format!(" @{:?}:{}", s.field, s.caret()));
     }
     // A selection is what the next copy or typed key acts on.
@@ -666,13 +666,21 @@ fn search_view(s: &crate::widgets::search::SearchPanel) -> String {
 
 /// The Source Control view: the commit message and its caret, what has
 /// focus, the selected changes and every change listed.
-fn scm_view(sc: &crate::widgets::source_control::SourceControlPanel) -> String {
+fn scm_view(sc: &crate::widgets::source_control::SourceControlPanel, focused: bool) -> String {
     let mut out = format!("{:?}@{}", sc.message, sc.message_cursor);
-    if sc.focused {
+    if focused {
         out.push_str(" +focus");
     }
-    if sc.list_focused {
-        out.push_str(" +list");
+    match sc.keys {
+        crate::widgets::source_control::KeyStop::Message => {}
+        crate::widgets::source_control::KeyStop::List => out.push_str(" +list"),
+        crate::widgets::source_control::KeyStop::Commits => out.push_str(" +commits"),
+        crate::widgets::source_control::KeyStop::Repositories => {
+            out.push_str(&format!(" +repositories@{}", sc.repo_cursor));
+        }
+        crate::widgets::source_control::KeyStop::Card => {
+            out.push_str(&format!(" +card@{}", sc.card_button));
+        }
     }
     if let Some(i) = sc.selected_change {
         out.push_str(&format!(" sel={i}"));
@@ -724,36 +732,19 @@ fn git_state(root: &Path) -> String {
     parts.join(",")
 }
 
-/// `text` with every word that reads as a commit id (7 to 40 lowercase hex
-/// digits, letters among them or not) as `<id>`: a commit's id changes with
-/// the clock.
-fn no_commit_ids(text: &str) -> String {
-    let id = |w: &str| {
-        (7..=40).contains(&w.len())
-            && w.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
-    let mut out = String::new();
-    let mut word = String::new();
-    for c in text.chars().map(Some).chain([None]) {
-        if let Some(c) = c.filter(char::is_ascii_alphanumeric) {
-            word.push(c);
-            continue;
-        }
-        out.push_str(if id(&word) { "<id>" } else { &word });
-        word.clear();
-        out.extend(c);
-    }
-    out
-}
-
 /// What a key can change that a user sees or acts on next.
 fn fingerprint(app: &App, root: &Path) -> Seen {
     // Read from the disk and git once: they are the same for both passes.
     let read = [
         explorer(&app.tree, root),
-        search_view(&app.search),
-        scm_view(&app.source_control),
+        search_view(
+            &app.search,
+            app.focus == Pane::Tree && app.sidebar_view == SidebarView::Search,
+        ),
+        scm_view(
+            &app.source_control,
+            app.focus == Pane::Tree && app.sidebar_view == SidebarView::SourceControl,
+        ),
         git_state(root),
         files_digest(root),
     ];
@@ -891,9 +882,10 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
         vec![
             ("quit", on(app.quit)),
             ("drop_to_local", on(app.drop_to_local)),
-            ("minimap", on(app.minimap_visible)),
+            ("minimap", on(app.minimap.visible)),
+            ("minimap_left", on(app.minimap.side == MinimapSide::Left)),
             ("wrap", on(ed.wrap_enabled())),
-            ("zen", on(app.zen_mode)),
+            ("zen", on(app.zen_mode())),
             ("aux", on(app.secondary_side_bar_visible)),
             ("activity_bar", on(app.activity_bar_visible)),
             ("status_bar", on(app.status_bar_visible)),
@@ -980,8 +972,6 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
                     .map(|p| format!("{} {}", quote(&p.label), quote(&p.buffer))),
             ),
             ("menu", menu),
-            ("scm_menu", on(app.scm_menu.open)),
-            ("commit_menu", on(app.commit_menu_open)),
             (
                 "commit_feedback",
                 app.source_control
@@ -1009,10 +999,10 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
                     .as_ref()
                     .map(|(refs, i)| format!("{i}/{}", refs.len())),
             ),
-            ("hover", on(app.hover_popup.is_some())),
+            ("hover", on(app.hover.popup.is_some())),
             (
                 "completion",
-                app.completion_popup.as_ref().map(|c| {
+                app.completion.popup.as_ref().map(|c| {
                     let row = c.items.get(c.selected).map_or("", |r| &r.label);
                     format!("{} > {}", quote(&c.prefix), quote(row))
                 }),
@@ -1020,10 +1010,22 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
             ("signature", on(app.signature_help_popup.is_some())),
             ("comment", on(ed.comment_focus.is_some())),
             ("leader", on(app.cmd_k_leader.is_some())),
-            ("recording_shortcut", on(app.recording_shortcut.is_some())),
-            ("confirm_shortcut", on(app.confirming_shortcut.is_some())),
-            ("scrubber", on(app.scrubber.is_some())),
-            ("scrub_view", on(app.scrub_view.is_some())),
+            (
+                "recording_shortcut",
+                on(matches!(
+                    app.shortcut_capture,
+                    Some(ShortcutCapture::Recording { .. })
+                )),
+            ),
+            (
+                "confirm_shortcut",
+                on(matches!(
+                    app.shortcut_capture,
+                    Some(ShortcutCapture::Confirming { .. })
+                )),
+            ),
+            ("scrubber", on(app.scrub.scrubber.is_some())),
+            ("scrub_view", on(app.scrub.view.is_some())),
             ("tour", on(app.tour.is_some())),
             ("unsaved", on(app.pending_unsaved.is_some())),
             ("lossy_save", on(app.pending_lossy_save.is_some())),
@@ -1208,9 +1210,18 @@ fn a_keys_effects_name_the_text_selected_in_the_search_view() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "main.rs", "fn main() {}\n");
     app.search.query = String::from("total");
-    assert!(!search_view(&app.search).contains("sel="));
+    assert!(
+        !search_view(
+            &app.search,
+            app.focus == Pane::Tree && app.sidebar_view == SidebarView::Search
+        )
+        .contains("sel=")
+    );
     app.search.select_all_query();
-    let view = search_view(&app.search);
+    let view = search_view(
+        &app.search,
+        app.focus == Pane::Tree && app.sidebar_view == SidebarView::Search,
+    );
     assert!(view.contains(" sel=0-5"), "what a copy takes: {view}");
 }
 
@@ -1474,7 +1485,7 @@ fn build(ctx: &Context) -> Built {
     let cache = crate::session_state::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
     let mut app = App::new(root.clone()).unwrap();
     super::golden::without_user_files(&mut app, &tmp.path().join("config"));
-    app.lsp = None;
+    app.lsp.manager = None;
     app.is_remote = false;
     app.selected_debug_config = Some(String::from("Ledger"));
     let quiet = PtyTerminal::new_running(
@@ -1898,6 +1909,30 @@ struct ProofPlace {
     commands: &'static [Command],
 }
 
+/// Source Control with its change list focused on the row for `path`, in
+/// the ledger's repository: where the list's own keys act (#871).
+fn scm_list_on(app: &mut App, path: &str) {
+    app.set_sidebar_view(SidebarView::SourceControl);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "git status for Source Control",
+        || {
+            app.drain_git_responses();
+            app.source_control.entries.len() == 2
+        },
+    );
+    app.source_control.keys = crate::widgets::source_control::KeyStop::List;
+    app.source_control.selected_change = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == path);
+    assert!(
+        app.source_control.selected_change.is_some(),
+        "{path} has a row"
+    );
+}
+
 /// The places beyond the ledger's own contexts.
 const PROOF_PLACES: &[ProofPlace] = &[
     ProofPlace {
@@ -2076,6 +2111,56 @@ const PROOF_PLACES: &[ProofPlace] = &[
             Command::SearchTogglePreserveCase,
             Command::SearchToggleDetails,
         ],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Source Control's change list on a new file",
+            repo: true,
+            setup: |app| scm_list_on(app, "todo.txt"),
+        },
+        commands: &[
+            Command::GitOpenChanges,
+            Command::GitStageChanges,
+            Command::GitDiscardChanges,
+        ],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Source Control's change list on a staged file",
+            repo: true,
+            setup: |app| scm_list_on(app, "docs/notes.md"),
+        },
+        commands: &[Command::GitUnstageChanges],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Source Control's COMMITS with the keys",
+            repo: true,
+            setup: |app| {
+                scm_list_on(app, "todo.txt");
+                app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+                    .unwrap();
+            },
+        },
+        commands: &[Command::GitRefresh],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Source Control in a folder with no repository",
+            repo: false,
+            setup: |app| {
+                app.set_sidebar_view(SidebarView::SourceControl);
+                crate::test_budget::await_spawned(
+                    std::time::Duration::from_millis(500),
+                    "git status for Source Control",
+                    || {
+                        app.drain_git_responses();
+                        app.source_control.status_known
+                    },
+                );
+            },
+        },
+        commands: &[Command::GitInitializeRepository],
     },
 ];
 

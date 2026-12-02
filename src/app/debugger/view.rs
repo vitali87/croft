@@ -40,9 +40,20 @@ pub(in crate::app) fn push_variable_rows(
 impl App {
     pub(in crate::app) fn handle_run_debug_key(&mut self, key: KeyEvent) {
         // While a session is live the panel is a REPL: text edits the prompt and
-        // Enter evaluates it. Esc always leaves the view.
+        // Enter evaluates it. Esc leaves the view. Tab and Shift+Tab hand the
+        // keys to the rows above (#2748), which have keys of their own.
         if self.run_debug.debug_active {
+            if self.run_debug.row_cursor.is_some() {
+                self.handle_debug_rows_key(key);
+                return;
+            }
             match key.code {
+                KeyCode::Tab => {
+                    self.run_debug.enter_rows(false);
+                }
+                KeyCode::BackTab => {
+                    self.run_debug.enter_rows(true);
+                }
                 KeyCode::Esc => self.set_sidebar_view(SidebarView::Explorer),
                 KeyCode::Enter => {
                     self.debug_repl_submit();
@@ -63,6 +74,104 @@ impl App {
             KeyCode::Enter => self.run_debug_button_action(),
             _ => {}
         }
+    }
+
+    /// A key while a row of the debug tree has the keys (#2748), as VS
+    /// Code's VARIABLES, WATCH and CALL STACK lists take them: the arrows,
+    /// Home / End and PageUp / PageDown move the cursor, Left / Right close
+    /// and open a variable or scope, Enter and Space do what a click on the
+    /// row does, Delete (Cmd+Backspace on a Mac) removes a watch or
+    /// breakpoint. Tab, Shift+Tab and Esc give the prompt the keys back, and
+    /// typing, Backspace included, goes to the prompt.
+    fn handle_debug_rows_key(&mut self, key: KeyEvent) {
+        use crate::widgets::run_debug::DebugRowKind;
+        let Some(idx) = self.run_debug.row_cursor else {
+            return;
+        };
+        let Some(row) = self.run_debug.debug_rows.get(idx).cloned() else {
+            return;
+        };
+        let page = self.run_debug.row_page();
+        let open = match &row.kind {
+            DebugRowKind::Variable {
+                expandable: true,
+                expanded,
+                ..
+            } => Some(*expanded),
+            DebugRowKind::Scope { open, .. } => *open,
+            _ => None,
+        };
+        match key.code {
+            KeyCode::Up => self.run_debug.move_row_cursor(-1),
+            KeyCode::Down => self.run_debug.move_row_cursor(1),
+            KeyCode::PageUp => self.run_debug.move_row_cursor(-page),
+            KeyCode::PageDown => self.run_debug.move_row_cursor(page),
+            KeyCode::Home => {
+                self.run_debug.enter_rows(false);
+            }
+            KeyCode::End => {
+                self.run_debug.enter_rows(true);
+            }
+            // Open a closed variable or scope; on an open one, step to its
+            // first child, as a VS Code tree does.
+            KeyCode::Right => match open {
+                Some(false) => self.debug_panel_click(idx),
+                Some(true) => self.run_debug.move_row_cursor(1),
+                None => {}
+            },
+            // Close an open variable or scope; elsewhere, step to the row
+            // it sits under.
+            KeyCode::Left => {
+                if open == Some(true) {
+                    self.debug_panel_click(idx);
+                } else if let Some(parent) = (0..idx).rev().find(|&i| {
+                    self.run_debug.debug_rows[i].indent < row.indent
+                        && !matches!(
+                            self.run_debug.debug_rows[i].kind,
+                            DebugRowKind::Header { .. }
+                        )
+                }) {
+                    self.run_debug.row_cursor = Some(parent);
+                    self.run_debug.scroll_row_cursor_into_view();
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => match row.kind {
+                DebugRowKind::Breakpoint { index, .. } => self.breakpoint_list_click(index, false),
+                _ => self.debug_panel_click(idx),
+            },
+            // Delete removes, as VS Code's Delete (Cmd+Backspace on a Mac)
+            // does. Plain Backspace is an edit of what is typed: it goes to
+            // the prompt, as typing does, and never removes a row.
+            KeyCode::Delete | KeyCode::Backspace
+                if key.code == KeyCode::Delete || has_cmd(key.modifiers) =>
+            {
+                match row.kind {
+                    DebugRowKind::Watch { index, .. } => {
+                        self.remove_watch_expression(index);
+                        self.refresh_debug_panel();
+                        // Its row is gone: the keys stay at its place, on the
+                        // row that took it, as a VS Code list's do.
+                        self.run_debug.row_cursor = Some(idx);
+                    }
+                    DebugRowKind::Breakpoint { index, .. } => {
+                        self.breakpoint_list_click(index, true);
+                        self.run_debug.row_cursor = Some(idx);
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc => self.run_debug.row_cursor = None,
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.run_debug.row_cursor = None;
+                self.run_debug.repl_input.push(c);
+            }
+            KeyCode::Backspace => {
+                self.run_debug.row_cursor = None;
+                self.run_debug.repl_input.pop();
+            }
+            _ => {}
+        }
+        self.run_debug.settle_row_cursor();
     }
 
     pub(in crate::app) fn refresh_run_debug(&mut self) {
@@ -136,28 +245,30 @@ impl App {
         let (active, status, rows) = self.build_debug_view();
         self.run_debug.debug_active = active;
         self.run_debug.debug_paused = self
-            .debug_sessions
+            .debug
+            .sessions
             .focused()
             .is_some_and(|s| s.phase == crate::dap::session::SessionPhase::Stopped);
         if active {
             self.run_debug.debug_status = status;
-            self.run_debug.debug_rows = rows;
+            self.run_debug.replace_rows(rows);
             let max_scroll = self.run_debug.debug_rows.len().saturating_sub(1);
             if self.run_debug.debug_scroll > max_scroll {
                 self.run_debug.debug_scroll = max_scroll;
             }
             // Show the console tail (most recent output / REPL lines).
-            let n = self.debug_console.len();
-            self.run_debug.console_tail = self.debug_console[n.saturating_sub(50)..].to_vec();
+            let n = self.debug.console.len();
+            self.run_debug.console_tail = self.debug.console[n.saturating_sub(50)..].to_vec();
         } else {
             self.run_debug.debug_rows.clear();
             self.run_debug.debug_scroll = 0;
+            self.run_debug.row_cursor = None;
             self.run_debug.repl_input.clear();
             // Retain the just-ended session's console output until the next run;
             // otherwise the idle Run panel shows nothing.
-            if self.run_debug.session_ended && !self.debug_console.is_empty() {
-                let n = self.debug_console.len();
-                self.run_debug.console_tail = self.debug_console[n.saturating_sub(50)..].to_vec();
+            if self.run_debug.session_ended && !self.debug.console.is_empty() {
+                let n = self.debug.console.len();
+                self.run_debug.console_tail = self.debug.console[n.saturating_sub(50)..].to_vec();
             } else {
                 self.run_debug.console_tail.clear();
             }
@@ -172,7 +283,7 @@ impl App {
     ) -> (bool, String, Vec<crate::widgets::run_debug::DebugRow>) {
         use crate::dap::session::SessionPhase;
         use crate::widgets::run_debug::{DebugRow, DebugRowKind};
-        let Some(session) = self.debug_sessions.focused() else {
+        let Some(session) = self.debug.sessions.focused() else {
             return (false, String::new(), Vec::new());
         };
         // Active for any live session: while Running the tree is empty but the
@@ -189,7 +300,7 @@ impl App {
             return (
                 true,
                 status,
-                breakpoint_section_rows(self.breakpoint_items().len()),
+                breakpoint_section_rows(&self.breakpoint_items()),
             );
         }
         let mut rows = Vec::new();
@@ -259,7 +370,7 @@ impl App {
                 continue;
             }
             if let Some(vars) = session.variables.get(&scope.variables_ref) {
-                push_variable_rows(&mut rows, session, &self.debug_expanded, vars, 2);
+                push_variable_rows(&mut rows, session, &self.debug.expanded, vars, 2);
             }
         }
         rows.push(DebugRow {
@@ -293,7 +404,7 @@ impl App {
             kind: DebugRowKind::WatchAdd,
         });
         // Last, so `sync_breakpoint_list` can swap it without a rebuild.
-        rows.extend(breakpoint_section_rows(self.breakpoint_items().len()));
+        rows.extend(breakpoint_section_rows(&self.breakpoint_items()));
         let status = self
             .run_debug
             .feedback
@@ -311,28 +422,28 @@ impl App {
         };
         match row.kind.clone() {
             DebugRowKind::Thread { id, .. } => {
-                if let Some(session) = self.debug_sessions.focused_mut() {
+                if let Some(session) = self.debug.sessions.focused_mut() {
                     session.select_thread(id);
                 }
-                self.debug_expanded.clear();
+                self.debug.expanded.clear();
             }
             DebugRowKind::Frame { id, .. } => {
-                if let Some(session) = self.debug_sessions.focused_mut() {
+                if let Some(session) = self.debug.sessions.focused_mut() {
                     session.load_frame(id);
                 }
                 // Collapse expansions: variable refs are frame-scoped.
-                self.debug_expanded.clear();
+                self.debug.expanded.clear();
             }
             DebugRowKind::Variable {
                 reference,
                 expandable: true,
                 ..
             } => {
-                if self.debug_expanded.contains(&reference) {
-                    self.debug_expanded.remove(&reference);
+                if self.debug.expanded.contains(&reference) {
+                    self.debug.expanded.remove(&reference);
                 } else {
-                    self.debug_expanded.insert(reference);
-                    if let Some(session) = self.debug_sessions.focused_mut() {
+                    self.debug.expanded.insert(reference);
+                    if let Some(session) = self.debug.sessions.focused_mut() {
                         session.expand_variable(reference);
                     }
                 }
@@ -346,7 +457,7 @@ impl App {
                 open: Some(_),
                 ..
             } => {
-                if let Some(session) = self.debug_sessions.focused_mut() {
+                if let Some(session) = self.debug.sessions.focused_mut() {
                     session.toggle_expensive_scope(index);
                 }
             }
@@ -427,13 +538,14 @@ impl App {
         use crate::dap::session::SessionPhase;
         if let Some(expr) = expression
             && let Some(session) = self
-                .debug_sessions
+                .debug
+                .sessions
                 .focused_mut()
                 .filter(|s| s.phase == SessionPhase::Stopped)
             && session.supports("supportsClipboardContext")
         {
             session.evaluate(&expr, "clipboard");
-            self.debug_copy_pending = Some((expr, value));
+            self.debug.copy_pending = Some((expr, value));
             self.status = String::from("Copying value…");
             return;
         }
@@ -443,7 +555,7 @@ impl App {
     /// Copy Call Stack (#1546): every frame of the paused thread, innermost
     /// first, as `name (path:line)`, VS Code's form.
     pub(in crate::app) fn copy_call_stack(&mut self) {
-        let Some(session) = self.debug_sessions.focused() else {
+        let Some(session) = self.debug.sessions.focused() else {
             return;
         };
         let text = session
@@ -475,9 +587,9 @@ impl App {
         // A fresh session: drop the previous run's retained console + stop
         // tracking so the "exited without hitting a breakpoint" hint and the
         // console reflect only this run.
-        self.debug_console_dropped += self.debug_console.len();
-        self.debug_console.clear();
-        self.debug_ever_stopped = false;
+        self.debug.console_dropped += self.debug.console.len();
+        self.debug.console.clear();
+        self.debug.ever_stopped = false;
         self.run_debug.session_ended = false;
         self.show_tree = true;
         self.set_sidebar_view(SidebarView::RunDebug);

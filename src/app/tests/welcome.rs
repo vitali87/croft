@@ -416,10 +416,31 @@ fn a_welcome_logo_baked_for_an_old_layout_never_goes_up() {
     narrow.draw(|f| app.render_welcome(f, f.area())).unwrap();
     let new = *app.overlays.welcome.layout().expect("laid out");
     assert_ne!(old, new, "the two sizes must lay the logo out apart");
+    // Croft bakes one picture at a time, so two bakes run here in a row: the
+    // one for the old layout lands, is found stale and gives way to a bake
+    // for the new layout, and that one goes up. Each gets one bake's time
+    // (#2927). `landed` keeps a picture that went up early (a stale one, if
+    // the drop ever broke) for the assertion below instead of a time-out.
+    let mut landed = false;
     crate::test_budget::await_spawned(
         std::time::Duration::from_millis(500),
-        "the welcome logo bake to land",
-        || app.poll_welcome_bake(),
+        "the old layout's bake to land and give way to one for the new layout",
+        || {
+            landed |= app.poll_welcome_bake();
+            landed
+                || app
+                    .welcome_bake
+                    .as_ref()
+                    .is_some_and(|(key, _)| key.layout == new)
+        },
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "the new layout's bake to land",
+        || {
+            landed |= app.poll_welcome_bake();
+            landed
+        },
     );
     let osc = app.overlays.welcome.image().expect("the logo is up");
     assert!(
@@ -640,7 +661,7 @@ fn croft_loch_welcome_is_padding_on_the_canvas_with_the_boxed_inset() {
 /// (feature) and `•` (fix) in the muted ink rather than a rocket and a bug.
 #[test]
 fn croft_loch_release_card_is_a_raised_surface_with_quiet_marks() {
-    let t = crate::widgets::surface::tones(crate::theme::Theme::LOCH).unwrap();
+    let t = crate::theme::tones(crate::theme::Theme::LOCH).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.welcome.set_test_notes(vec![
@@ -772,7 +793,7 @@ fn croft_loch_welcome_start_list_shows_keycaps_and_runs_on_click() {
 /// either side, nothing more. "Start" is a heading in the strong ink, bold.
 #[test]
 fn croft_loch_start_keycaps_sit_in_one_column_beside_the_labels() {
-    let t = crate::widgets::surface::tones(crate::theme::Theme::LOCH).unwrap();
+    let t = crate::theme::tones(crate::theme::Theme::LOCH).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.welcome.set_test_notes(long_test_note());
