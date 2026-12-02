@@ -1,1 +1,0 @@
-refactor: An idle croft no longer copies each open file's path and caret on every pass of its loop to find the language servers already up to date, or to see that the caret has not moved for linked editing and occurrence highlights: those checks now compare in place and copy only when something is due, so a pass with nothing to do makes 9 fewer heap allocations with a file open.

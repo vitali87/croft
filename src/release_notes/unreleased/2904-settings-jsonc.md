@@ -1,1 +1,0 @@
-fix: Settings (UI) saves a change to a settings file that has comments, such as the one Open Settings (JSON) creates, instead of refusing it, and the file keeps its comments and layout, as when croft saves a setting from anywhere else (#2904).

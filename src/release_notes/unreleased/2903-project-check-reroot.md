@@ -1,1 +1,0 @@
-fix: A whole-project check still running when you switch workspaces is stopped: its compiler no longer runs on beside the new workspace's check, the old project's problems no longer land in the new workspace's PROBLEMS, and Check Project can start in the new workspace at once (#2903).

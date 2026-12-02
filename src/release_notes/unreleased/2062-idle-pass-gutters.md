@@ -1,1 +1,0 @@
-refactor: An idle croft does less on every pass of its loop: the git gutters, the SARIF step marks, inline blame and the record of who typed each line check whether they have anything to do before building anything, so a pass with nothing to do makes 18 fewer heap allocations with a file open.

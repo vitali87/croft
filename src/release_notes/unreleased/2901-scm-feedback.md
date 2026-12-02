@@ -1,1 +1,0 @@
-fix: After a workspace switch, or when Source Control moves to another folder's repository, it no longer shows the last commit, push or pull result of the repository it showed before under its commit box, including one that finishes after the move; the status bar still says how it went (#2901).

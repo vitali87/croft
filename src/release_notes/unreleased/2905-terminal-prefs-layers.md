@@ -1,1 +1,0 @@
-fix: Terminal scrollback, the rewind budget and persistent panes now follow every user settings layer, including config.local.json, platform blocks and files config.json extends, as the other settings do; they read config.json alone (#2905).
