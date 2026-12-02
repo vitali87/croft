@@ -2663,6 +2663,43 @@ fn the_bookmark_picker_reads_closed_files_as_the_editor_does() {
     assert_eq!(labels, ["a.txt:2  b\u{e9}ta"]);
 }
 
+/// A stale closed bookmark pointing at a FIFO with no writer must be skipped
+/// without blocking the UI thread, while regular files still list normally.
+#[cfg(unix)]
+#[test]
+fn bookmark_picker_skips_a_fifo_without_blocking() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    std::fs::write(&a, "alpha\n").unwrap();
+    let fifo = tmp.path().join("pipe.txt");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path in a private tempdir.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root = tmp.path().to_path_buf();
+    let a_clone = a.clone();
+    let fifo_clone = fifo.clone();
+    std::thread::spawn(move || {
+        let mut app = App::new(root).unwrap();
+        app.closed_bookmarks
+            .insert(a_clone, [1].into_iter().collect());
+        app.closed_bookmarks
+            .insert(fifo_clone, [1].into_iter().collect());
+        app.run_command(Command::ViewAllBookmarks);
+        let labels: Vec<String> = app
+            .list_picker
+            .as_ref()
+            .map(|p| p.rows.iter().map(|r| r.label.clone()).collect())
+            .unwrap_or_default();
+        let _ = tx.send(labels);
+    });
+    let labels = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("ViewAllBookmarks must not block on a FIFO without a writer");
+    assert_eq!(labels, ["a.txt:1  alpha"]);
+}
+
 /// Cmd+K Shift+B opens View All Bookmarks whichever case the terminal
 /// reports the letter in (CSI-u sends `b` with SHIFT).
 #[test]
@@ -2674,7 +2711,7 @@ fn cmd_k_shift_b_opens_all_bookmarks_in_either_case() {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         app.closed_bookmarks
             .insert(a.clone(), [1].into_iter().collect());
-        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL))
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
             .unwrap();
         app.handle_key(key(KeyCode::Char(c), KeyModifiers::SHIFT))
             .unwrap();
