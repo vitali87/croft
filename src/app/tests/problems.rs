@@ -1907,6 +1907,97 @@ fn a_drag_begun_on_the_output_scrollbar_leaves_problems_alone_after_a_tab_switch
     app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bar.x, foot));
 }
 
+/// #2903: a whole-project check still running at a workspace switch is
+/// let go. Its rows describe the old project: kept, they landed in the new
+/// workspace's PROBLEMS when the check finished, and until then a check of
+/// the new workspace was refused as already running.
+#[cfg(unix)]
+#[test]
+fn a_workspace_switch_lets_go_of_the_old_projects_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir_all(a.join("src")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("src/x.ts"), "let x: number = 's';\n").unwrap();
+    let mut app = App::new(a.clone()).unwrap();
+    // The check has finished on its thread but not landed yet.
+    app.queue_project_check_result_for_test(
+        &a,
+        "src/x.ts(1,5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+        "",
+        false,
+    );
+
+    app.change_workspace_root(b);
+    assert!(app.project_check.is_none(), "the old project's check");
+    app.drain_project_check();
+    app.rebuild_problems();
+    assert_eq!(app.problems.total_count(), 0, "{}", app.status);
+    assert!(app.status.starts_with("Workspace root:"), "{}", app.status);
+}
+
+/// #2903 review: letting go of the old project's check at a workspace
+/// switch stops its checker. Kept running, the old project's compile went on
+/// beside the new one's, one more for each switch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workspace_switch_stops_the_old_projects_checker() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    std::fs::write(
+        a.path().join("tsconfig.json"),
+        r#"{ "files": ["main.ts"] }"#,
+    )
+    .unwrap();
+    std::fs::write(a.path().join("main.ts"), "let n = 1;\n").unwrap();
+    let bin = a.path().join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A checker that says where it is, then compiles for half a minute.
+    std::fs::write(
+        bin.join("tsc"),
+        "#!/bin/sh\necho $$ > pid.tmp && mv pid.tmp pid\nexec sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("tsc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut app = App::new(a.path().to_path_buf()).unwrap();
+    app.run_command(crate::widgets::command_palette::Command::ProblemsCheckProject);
+    assert!(app.project_check.is_some(), "{}", app.status);
+    let pid_file = a.path().join("pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !pid_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the checker never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    app.change_workspace_root(b.path().to_path_buf());
+    let running = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let after = stat.rsplit_once(')')?.1.to_string();
+                after.split_whitespace().next().map(|state| state != "Z")
+            })
+            .unwrap_or(false)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while running(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !running(pid),
+        "the old project's checker is still compiling"
+    );
+}
+
 /// #2896: after a workspace switch PROBLEMS and its badge list nothing from
 /// the old workspace, as after Restart Language Servers, instead of keeping its
 /// build and language-server problems until a server of the new root reports.

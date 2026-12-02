@@ -3268,17 +3268,27 @@ impl App {
 
     /// Accessibility: Toggle Screen Reader Mode (#621), persisted.
     pub(super) fn toggle_screen_reader(&mut self) {
-        self.screen_reader = !self.screen_reader;
-        self.announcer.reset();
-        self.a11y_event = None;
+        self.set_screen_reader(!self.screen_reader);
         self.status = String::from(if self.screen_reader {
             "Screen reader mode: on"
         } else {
             "Screen reader mode: off"
         });
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_screen_reader(self.screen_reader));
-        }
+        let on = self.screen_reader;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_screen_reader(on)
+        };
+        self.note_saved_setting(saved, |s| s.screen_reader = on);
+    }
+
+    /// Turn screen reader mode on or off: the toggle, and a settings reload
+    /// that changed it (#2907). What was being announced starts over.
+    pub(super) fn set_screen_reader(&mut self, on: bool) {
+        self.screen_reader = on;
+        self.announcer.reset();
+        self.a11y_event = None;
     }
 
     /// Where screen reader mode parks the cursor when no caret is showing:

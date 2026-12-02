@@ -1,0 +1,1 @@
+refactor: Each setting's scope, when it applies and the values Settings offers are written once, in one table beside the settings themselves, instead of in four lists kept by hand (#2062). Nothing changes in use.

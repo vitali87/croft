@@ -5,8 +5,9 @@
 //!
 //! Sinks come from the `notifications` block in `config.json` (user layers
 //! only: a cloned repo must not be able to make croft run a command or post
-//! to a URL, so the key is not in `WORKSPACE_ALLOWED_KEYS`). Delivery runs
-//! on a background thread with one retry and never on the render path; a
+//! to a URL, so the key is `Scope::User` in `crate::settings_table`).
+//! Delivery runs on a background thread with one retry and never on the
+//! render path; a
 //! failure is a line in the **Notifications** OUTPUT channel, never a
 //! blocked frame. A webhook's headers may carry a secret, so they belong in
 //! `config.local.json` and are never logged.

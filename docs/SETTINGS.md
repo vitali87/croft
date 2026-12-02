@@ -26,8 +26,10 @@ Open any layer from **Preferences: Open Settings** (the hub lists all four
 editable layers) or the palette commands "Preferences: Open Settings (JSON)"
 and "Preferences: Open Workspace Settings (JSON) / — Local (JSON)". Saving a
 layer file applies live: theme, editor toggles, save behavior, and host
-accents re-merge on the spot; the few startup-read settings (layout,
-terminal scrollback) still need a relaunch. A layer, or a file one
+accents re-merge on the spot. Terminal scrollback applies to the next pane
+you open. Three settings are read once, when croft starts, and need a
+relaunch: `layout`, `locale` and `disabled_extensions` (the Extensions
+view's own switches apply at once); Settings (UI) says so when you save one. A layer, or a file one
 `extends`, changed outside croft (a `git pull`, an edit in the terminal, a
 dotfiles sync, another croft window) applies the same way within about two
 seconds. The hub shows where a value came

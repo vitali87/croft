@@ -1734,7 +1734,9 @@ mod tests {
                 "{vscode}"
             );
         }
-        assert!(crate::config_layers::WORKSPACE_ALLOWED_KEYS.contains(&"word_based_suggestions"));
+        assert!(crate::settings_table::workspace_may_set(
+            "word_based_suggestions"
+        ));
     }
 
     #[test]
@@ -2552,12 +2554,12 @@ mod tests {
             "render_whitespace",
         ] {
             assert!(
-                crate::config_layers::WORKSPACE_ALLOWED_KEYS.contains(&key),
+                crate::settings_table::workspace_may_set(key),
                 "{key} should reach a workspace layer"
             );
         }
         assert!(
-            !crate::config_layers::WORKSPACE_ALLOWED_KEYS.contains(&"terminal_scrollback"),
+            !crate::settings_table::workspace_may_set("terminal_scrollback"),
             "a workspace must not set the scrollback, so the filter must drop it"
         );
     }

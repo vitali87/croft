@@ -128,6 +128,7 @@ mod session_host;
 mod session_record;
 mod session_state;
 mod settings_editor;
+mod settings_table;
 mod sheet;
 mod shell_integration;
 mod snippets;

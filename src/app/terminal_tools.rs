@@ -12,18 +12,27 @@ impl App {
     /// built-in key and token rules leave or rejoin the trigger set; the
     /// user's own `redact` rows in triggers.json are unaffected.
     pub fn toggle_secret_redaction(&mut self) {
-        self.secret_redaction = !self.secret_redaction;
-        self.triggers = load_trigger_set(self.secret_redaction);
+        self.set_secret_redaction(!self.secret_redaction);
         self.status = String::from(if self.secret_redaction {
             "Secret redaction: on"
         } else {
             "Secret redaction: off"
         });
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_disable_secret_redaction(
-                !self.secret_redaction,
-            ));
-        }
+        let off = !self.secret_redaction;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_disable_secret_redaction(off)
+        };
+        self.note_saved_setting(saved, |s| s.disable_secret_redaction = off);
+    }
+
+    /// Turn secret redaction on or off: the toggle, and a settings reload
+    /// that changed it (#2907). The trigger set is rebuilt with or without
+    /// the built-in redactions.
+    pub(super) fn set_secret_redaction(&mut self, on: bool) {
+        self.secret_redaction = on;
+        self.triggers = load_trigger_set(on);
     }
 
     /// Palette "Terminal: Reveal Redacted Secrets for 10s": every mask on

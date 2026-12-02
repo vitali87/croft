@@ -1631,6 +1631,75 @@ fn a_settings_editor_write_is_not_reloaded_again_by_the_watch() {
     assert_eq!(app.status, saved);
 }
 
+/// #2904: a layer file that holds comments, like the one Open Settings
+/// (JSON) creates from its template, takes a change from the Settings
+/// editor, which keeps the comments. The editor parsed it as strict JSON
+/// and refused every change with "the settings file does not parse".
+#[test]
+fn the_settings_editor_writes_a_commented_layer_file_and_keeps_its_comments() {
+    use crate::widgets::editor::WhitespaceMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = crate::config_layers::workspace_config_path(tmp.path());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, crate::app::settings::SETTINGS_TEMPLATE).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.open_settings_editor();
+    app.settings_editor.as_mut().unwrap().target = crate::config_layers::LayerKind::Workspace;
+
+    app.write_setting("render_whitespace", serde_json::json!("all"));
+    assert!(
+        app.status.starts_with("render_whitespace saved to"),
+        "{}",
+        app.status
+    );
+    assert_eq!(app.whitespace_mode, WhitespaceMode::All);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("// Your croft settings"), "{text}");
+
+    app.reset_setting("render_whitespace");
+    assert!(
+        app.status.starts_with("render_whitespace reset in"),
+        "{}",
+        app.status
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("// Your croft settings"), "{text}");
+    assert!(!text.contains("render_whitespace"), "{text}");
+}
+
+/// #2906: with a profile active, the machine-local layer is still the
+/// config folder's `config.local.json`, the file the hub opens and the docs
+/// name. The merge read the profile's own folder instead, so a value set
+/// through the hub's local layer was never in force.
+#[test]
+fn a_profile_keeps_the_config_folders_local_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = config.path().to_path_buf();
+    app.settings_profile = Some(String::from("work"));
+    std::fs::create_dir_all(config.path().join("profiles").join("work")).unwrap();
+    std::fs::write(
+        config.path().join("config.local.json"),
+        r#"{ "format_on_save": true }"#,
+    )
+    .unwrap();
+
+    let merged = app.merged_settings_here();
+    assert!(merged.prefs.format_on_save, "the local layer is in force");
+    assert_eq!(
+        crate::config_layers::layer_of(&merged.provenance, "format_on_save"),
+        crate::config_layers::LayerKind::UserLocal
+    );
+    assert!(
+        merged
+            .chain
+            .contains(&config.path().join("config.local.json")),
+        "the watch follows it: {:?}",
+        merged.chain
+    );
+}
+
 /// #2874: Reset Setting writes its layer and applies it itself, like a write
 /// from the Settings editor, so the watch leaves it alone and the reset's own
 /// message stays.
@@ -2567,4 +2636,140 @@ fn vscode_line_numbers_setting_applies() {
         let app = App::new(tmp.path().to_path_buf()).unwrap();
         assert_eq!(app.line_numbers, want, "{value}");
     }
+}
+
+/// #2907: the settings `App::new` reads apply when a reload changes them,
+/// as saving a settings file is documented to; they waited for the next
+/// start while Settings (UI) said they were saved.
+#[test]
+fn a_reload_applies_the_settings_read_at_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut p = app.applied_settings.clone();
+    p.problems_scope = String::from("open_files");
+    p.problems_project_scope = String::from("off");
+    p.diff_ignore_whitespace = String::from("all");
+    p.sidebar_auto_hide = !app.sidebar_auto_hide;
+    p.color_depth = Some(String::from("16"));
+    p.screen_reader = !app.screen_reader;
+    p.screen_reader_command = Some(String::from("say"));
+    p.disable_proactive_navigator = app.pair.proactive_navigator_enabled;
+    p.disable_secret_redaction = app.secret_redaction;
+    let auto_hide = p.sidebar_auto_hide;
+    let reader = p.screen_reader;
+    let proactive = !p.disable_proactive_navigator;
+    let redaction = !p.disable_secret_redaction;
+
+    app.apply_merged_settings(&p);
+    assert_eq!(
+        app.problems.scope,
+        crate::widgets::problems::ProblemScope::from_config("open_files")
+    );
+    assert_eq!(app.problems_project_scope, "off");
+    assert_eq!(
+        app.diff_ws_default,
+        crate::widgets::diff::DiffWhitespace::from_config("all")
+    );
+    assert_eq!(
+        app.editor.diff_ws_default, app.diff_ws_default,
+        "open editors too"
+    );
+    assert_eq!(app.sidebar_auto_hide, auto_hide);
+    assert_eq!(app.color_depth, crate::color_depth::ColorDepth::Ansi16);
+    assert_eq!(app.screen_reader, reader);
+    assert_eq!(app.screen_reader_command.as_deref(), Some("say"));
+    assert_eq!(app.pair.proactive_navigator_enabled, proactive);
+    assert_eq!(app.secret_redaction, redaction);
+}
+
+/// #2907 negative: a reload applies those settings only when they changed,
+/// so a session toggle whose save did not go through (here the PROBLEMS
+/// scope, with `config.json` not parsing) stays as the user left it when
+/// another setting is saved.
+#[test]
+fn a_reload_leaves_a_session_toggle_alone_when_its_setting_did_not_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let before = app.problems.scope;
+    app.problems.scope = before.next();
+    let mut p = app.applied_settings.clone();
+    p.format_on_save = !p.format_on_save;
+    app.apply_merged_settings(&p);
+    assert_eq!(app.problems.scope, before.next());
+}
+
+/// #2907 review: a reload applies `review_ai_prefix`, which App::new read
+/// once: review exports kept the old marker until a relaunch.
+#[test]
+fn a_reload_applies_the_review_ai_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut p = app.applied_settings.clone();
+    p.review_ai_prefix = Some(String::from("[bot] "));
+    app.apply_merged_settings(&p);
+    assert_eq!(app.review.ai_prefix, "[bot] ");
+    p.review_ai_prefix = None;
+    app.apply_merged_settings(&p);
+    assert_eq!(
+        app.review.ai_prefix,
+        crate::review_threads::DEFAULT_AI_PREFIX
+    );
+}
+
+/// #2907 review: a toggle saved from the palette is what a later reload
+/// compares with. Screen reader mode turned on from the palette, then off
+/// in the settings file, stayed on: the settings watch skips croft's own
+/// write, so the reload compared the file's `false` with the `false` read
+/// before the toggle and changed nothing.
+#[test]
+fn a_reload_after_a_palette_toggle_applies_the_value_changed_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let file = app.applied_settings.clone();
+    assert!(!app.screen_reader);
+    app.toggle_screen_reader();
+    app.toggle_sidebar_auto_hide();
+    app.toggle_secret_redaction();
+    app.toggle_proactive_navigator();
+    app.run_command(crate::widgets::command_palette::Command::ProblemsToggleScope);
+    assert!(app.screen_reader);
+
+    // The file changed back to what it said before the toggles.
+    app.apply_merged_settings(&file);
+    assert!(!app.screen_reader, "screen reader mode");
+    assert_eq!(app.sidebar_auto_hide, file.sidebar_auto_hide, "auto-hide");
+    assert_eq!(
+        app.secret_redaction, !file.disable_secret_redaction,
+        "secret redaction"
+    );
+    assert_eq!(
+        app.pair.proactive_navigator_enabled, !file.disable_proactive_navigator,
+        "proactive navigator"
+    );
+    assert_eq!(
+        app.problems.scope,
+        crate::widgets::problems::ProblemScope::from_config(&file.problems_scope),
+        "PROBLEMS scope"
+    );
+}
+
+/// #2907: saving a setting read only at start says so, rather than
+/// "saved" with nothing changing.
+#[test]
+fn saving_a_setting_read_at_start_says_it_applies_at_the_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The user layer this writes is the test's own.
+    app.config_dir = cfg.path().to_path_buf();
+    app.open_settings_editor();
+    app.write_setting("locale", serde_json::json!("de"));
+    assert!(
+        app.status
+            .ends_with("it applies the next time croft starts"),
+        "{}",
+        app.status
+    );
+    app.write_setting("format_on_save", serde_json::json!(true));
+    assert!(!app.status.contains("next time"), "{}", app.status);
 }

@@ -293,27 +293,40 @@ impl App {
     }
 
     /// Rebind the Testing stack to `root` — the focused file's workspace
-    /// folder (#151). Exactly the re-root rebind: the worker's epoch drops
-    /// in-flight results for the old root, the panel resets (its tree
-    /// described another project), a pending debug build is dropped, and
-    /// the front-of-view panel re-discovers immediately.
+    /// folder (#151). The same reset as a workspace switch
+    /// ([`Self::reset_testing_to`]), and the front-of-view panel
+    /// re-discovers immediately.
     pub(super) fn rebind_test_root(&mut self, root: PathBuf) {
-        self.active_test_root = root.clone();
-        self.test_worker.set_root(root);
-        self.testing.reset();
-        // The old root's run will never report its end (#856).
-        self.test_run_status = None;
-        // The build this armed for is being dropped (#373).
-        self.disarm_failure_breakpoint();
-        self.pending_test_debug = None;
-        // Its names belong to the old project (#1535).
-        self.last_test_run = None;
+        self.reset_testing_to(root);
         // `root` was just worked out, on a thread when the per-tick follow
         // landed it (#1973): `discover_tests` would work it out again here,
         // on the UI thread, for the walk that thread was there to take off.
         if self.sidebar_view == SidebarView::Testing {
             self.queue_test_discovery();
         }
+    }
+
+    /// Point the Testing stack at `root` and let go of everything the old
+    /// root's tests left: the one reset both a workspace switch and the
+    /// folder follow ([`Self::rebind_test_root`]) make, so the two cannot
+    /// drift apart (#2900). The worker's epoch drops in-flight results for
+    /// the old root, and the panel resets: its tree described another
+    /// project, its cases kept the beaker badge counting dead failures, and
+    /// a non-empty panel blocks the Testing view's discover-on-empty.
+    /// Discovering the new root is the caller's.
+    pub(super) fn reset_testing_to(&mut self, root: PathBuf) {
+        self.active_test_root = root.clone();
+        self.test_worker.set_root(root);
+        self.testing.reset();
+        // The old root's run will never report its end (#856).
+        self.test_run_status = None;
+        // The build this armed for is being dropped (#373): the drain would
+        // refuse its root-mismatched binary anyway, but the occupied slot
+        // kept refusing new debug builds until the stale compile finished.
+        self.disarm_failure_breakpoint();
+        self.pending_test_debug = None;
+        // Its names belong to the old project (#1535).
+        self.last_test_run = None;
     }
 
     /// Run everything with the runner's coverage tool (#263). Results

@@ -500,8 +500,8 @@ pub struct Prefs {
     /// run executes arbitrary text on every host in the set, so a group is a
     /// list of machines to run commands on. A repo-controlled layer naming
     /// one could add a production box to a group the user then broadcasts
-    /// to. `WORKSPACE_ALLOWED_KEYS` refuses it, and the refusal is visible
-    /// rather than silent.
+    /// to. Its `Scope::User` row in `crate::settings_table` refuses it, and
+    /// the refusal is visible rather than silent.
     ///
     /// Ordered, so the hosts a group names come back in the same order on
     /// every run: a HashMap would shuffle them, and a fleet comparison is
@@ -523,7 +523,7 @@ pub struct Prefs {
     /// The colour depth croft draws for (#1433): "truecolor", "256" or
     /// "16". Unset, it is read from the terminal's environment; set it for
     /// a terminal that draws 24-bit colour without saying so (often over
-    /// SSH, where `COLORTERM` is not passed on). Read at startup.
+    /// SSH, where `COLORTERM` is not passed on). Applies when changed (#2907).
     #[serde(default)]
     pub color_depth: Option<String>,
     /// Scrollback lines kept per terminal pane (VS Code's
@@ -573,9 +573,9 @@ pub struct Prefs {
     /// `LC_ALL` / `LC_MESSAGES` / `LANG`.
     #[serde(default)]
     pub locale: Option<String>,
-    /// Notification sinks; see [`NotificationSink`]. User layers only: not
-    /// in `WORKSPACE_ALLOWED_KEYS`, so a cloned repo cannot make croft run
-    /// a command or post to a URL.
+    /// Notification sinks; see [`NotificationSink`]. User layers only
+    /// (`Scope::User` in `crate::settings_table`), so a cloned repo cannot
+    /// make croft run a command or post to a URL.
     #[serde(default)]
     pub notifications: Vec<NotificationSink>,
     /// The file as it was read, kept so a save rewrites only what changed.

@@ -12,7 +12,7 @@
 //! excluding known-bad names would be shorter and is the wrong shape: a
 //! file added later travels by default, and the failure is silent and
 //! security-relevant. The same reasoning already governs
-//! [`crate::config_layers::WORKSPACE_ALLOWED_KEYS`] and the remote install
+//! [`crate::settings_table::Scope`] and the remote install
 //! stamp, whose deny-list ancestor once read a 98 GB `target.noindex`.
 //!
 //! Adding an entry here is a deliberate review decision: it means "this

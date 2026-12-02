@@ -1550,6 +1550,89 @@ fn refresh_run_debug_syncs_the_config_row() {
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("One"));
 }
 
+/// Two workspaces, each with one launch.json configuration of its own and,
+/// in the first, a compound over it.
+fn two_workspaces_with_launch_configs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    for (dir, launch) in [
+        (
+            &a,
+            r#"{"configurations":[{"name":"Run API","type":"python","program":"a.py"}],
+                "compounds":[{"name":"Stack","configurations":["Run API"]}]}"#,
+        ),
+        (
+            &b,
+            r#"[ { "name": "Serve", "type": "python", "program": "b.py" } ]"#,
+        ),
+    ] {
+        std::fs::create_dir_all(dir.join(".croft")).unwrap();
+        std::fs::write(dir.join(".croft/launch.json"), launch).unwrap();
+    }
+    (tmp, a, b)
+}
+
+/// #2902: the configuration F5 starts was picked from one workspace's
+/// launch.json, so a workspace switch forgets it. Kept, Run and Debug
+/// showed the old workspace's name, and F5 said it "no longer exists"
+/// before debugging the active file.
+#[test]
+fn a_workspace_switch_forgets_the_picked_launch_configuration() {
+    let (_tmp, a, b) = two_workspaces_with_launch_configs();
+    let mut app = App::new(a).unwrap();
+    app.selected_debug_config = Some(String::from("Run API"));
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.selected_config.as_deref(), Some("Run API"));
+
+    app.change_workspace_root(b);
+    assert_eq!(app.selected_debug_config, None);
+    assert_eq!(app.run_debug.selected_config, None, "before any refresh");
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.selected_config, None);
+    assert_eq!(
+        app.run_debug.config_count, 1,
+        "the new workspace's own entry"
+    );
+}
+
+/// #2902, the compound F5 starts: picked from the old workspace's
+/// launch.json, it goes with the switch too.
+#[test]
+fn a_workspace_switch_forgets_the_picked_compound() {
+    let (_tmp, a, b) = two_workspaces_with_launch_configs();
+    let mut app = App::new(a).unwrap();
+    app.selected_debug_compound = Some(String::from("Stack"));
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.selected_config.as_deref(), Some("Stack"));
+
+    app.change_workspace_root(b);
+    app.refresh_run_debug();
+    assert_eq!(app.selected_debug_compound, None);
+    assert_eq!(app.run_debug.selected_config, None);
+}
+
+/// #2902 review: a workspace switch made while Run and Debug is shown (a
+/// Zoxide jump, Open Workspace from File) shows the new workspace's entry
+/// count at once. Only opening the view counted them, so the row kept the
+/// old workspace's count, or stayed hidden over one with entries.
+#[test]
+fn a_workspace_switch_with_run_and_debug_shown_counts_the_new_entries() {
+    let (_tmp, a, b) = two_workspaces_with_launch_configs();
+    let mut app = App::new(a).unwrap();
+    app.set_sidebar_view(SidebarView::RunDebug);
+    assert_eq!(
+        app.run_debug.config_count, 2,
+        "a configuration and a compound"
+    );
+
+    app.change_workspace_root(b);
+    assert_eq!(
+        app.run_debug.config_count, 1,
+        "the new workspace's own entry"
+    );
+    assert_eq!(app.run_debug.selected_config, None);
+}
+
 /// "N of M started" must count sessions, not call sites.
 ///
 /// `launch_resolved_into_set` returns `()` on every validation, spawn and

@@ -1580,6 +1580,11 @@ pub struct App {
     /// Which layer set each top-level settings key, for the hub's
     /// provenance suffix ("· workspace").
     settings_provenance: std::collections::BTreeMap<String, crate::config_layers::LayerKind>,
+    /// The merged settings last applied, at start or by a reload: what a
+    /// reload compares against, so a setting read once at start applies
+    /// when its value changes and leaves a session toggle alone otherwise
+    /// (#2907).
+    applied_settings: crate::prefs::Prefs,
     /// Extension ids the user has disabled in the Extensions panel. Loaded once
     /// from prefs at startup and persisted on every toggle, mirroring how
     /// `explorer_views` is held in memory rather than re-read each access. The
@@ -3645,6 +3650,9 @@ impl App {
             crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
         }
         let loaded_prefs = merged_settings.prefs.clone();
+        // Before the first pane opens below: it takes its settings from here,
+        // reading no settings file of its own (#2905).
+        crate::widgets::terminal::publish_pane_settings(&loaded_prefs);
         let data_dir =
             (!cfg!(test)).then(|| user_data_dir(&croft_cache_dir(), &crate::paths::state_dir()));
         let notes_path = data_dir
@@ -3848,6 +3856,7 @@ impl App {
             explorer_views,
             settings_chain: merged_settings.chain,
             settings_provenance: merged_settings.provenance,
+            applied_settings: loaded_prefs.clone(),
             timeline_fetch: None,
             codeql_jobs: codeql::CodeqlJobs::new(loaded_prefs.codeql_cli_path.clone()),
             history_done_rx,
