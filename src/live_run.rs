@@ -29,11 +29,15 @@
 //! wearing a value its current text never produced.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
+
+/// The name of Live Run's runner thread, which the crash notice names.
+pub const THREAD: &str = "croft-live-run";
+
+use crate::jobs::{Start, Worker, WorkerPoll};
 
 /// The Python side: an AST rewrite plus a JSON report writer.
 pub const INSTRUMENTER: &str = include_str!("../assets/live_run/instrument.py");
@@ -294,59 +298,109 @@ pub struct Done {
     pub outcome: Result<Report, String>,
 }
 
-/// The background runner: one thread, newest job per file wins.
+/// The background runner: one thread, newest job per file wins. A thread
+/// that crashed is started again, and one that crashes again soon after
+/// stops until Live Run is next turned on (#2597).
 pub struct Runner {
-    tx: Sender<Job>,
-    rx: Receiver<Done>,
+    worker: Worker<Job, Done>,
 }
 
 impl Runner {
     pub fn spawn() -> Self {
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
-        let (done_tx, done_rx) = mpsc::channel::<Done>();
-        std::thread::Builder::new()
-            .name("croft-live-run".into())
-            .spawn(move || {
-                // Typing outpaces runs: only the newest buffer of each file
-                // matters, but every armed file with a pending job still runs
-                // (the app won't resubmit a file whose text it already sent).
-                let mut pending: Vec<Job> = Vec::new();
-                loop {
-                    if pending.is_empty() {
-                        match job_rx.recv() {
-                            Ok(job) => pending.push(job),
-                            Err(_) => return,
-                        }
-                    }
-                    while let Ok(newer) = job_rx.try_recv() {
-                        pending.retain(|j| j.path != newer.path);
-                        pending.push(newer);
-                    }
-                    let job = pending.remove(0);
-                    let outcome = run(&job);
-                    let done = Done {
-                        path: job.path,
-                        lines: job.lines,
-                        outcome,
-                    };
-                    if done_tx.send(done).is_err() {
-                        return;
-                    }
-                }
+        Self::spawn_with(run)
+    }
+
+    /// A runner whose thread runs each job with `run_job`: [`run`] outside
+    /// tests.
+    fn spawn_with(
+        run_job: impl Fn(&Job) -> Result<Report, String> + Send + Sync + 'static,
+    ) -> Self {
+        let worker = Worker::spawn(THREAD, Start::Now, move |job_rx, done_tx| {
+            serve(&job_rx, &done_tx, &run_job)
+        })
+        .expect("spawn live-run thread");
+        Runner { worker }
+    }
+
+    /// A runner whose first `crashes` threads panic on their first job,
+    /// and whose later ones answer every job with an empty report that
+    /// says it ran (#2597).
+    #[cfg(test)]
+    pub fn crashing(crashes: usize) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs = AtomicUsize::new(0);
+        Self::spawn_with(move |_| {
+            if runs.fetch_add(1, Ordering::SeqCst) < crashes {
+                panic!("Live Run's runner crashed (on purpose, in a test)");
+            }
+            Ok(Report {
+                summary: String::from("Live Run: ok (stand-in)"),
+                ..Report::default()
             })
-            .expect("spawn live-run thread");
-        Runner {
-            tx: job_tx,
-            rx: done_rx,
-        }
+        })
     }
 
     pub fn submit(&self, job: Job) {
-        let _ = self.tx.send(job);
+        self.worker.send(job);
     }
 
-    pub fn try_recv(&self) -> Option<Done> {
-        self.rx.try_recv().ok()
+    /// A finished run, nothing more for now, or what happened to a thread
+    /// that ended (see [`WorkerPoll`]).
+    pub fn poll(&mut self) -> WorkerPoll<Done> {
+        self.worker.poll()
+    }
+
+    /// Start the runner again as Live Run is turned on, if it stopped after
+    /// crashing twice or its thread has ended where no tick saw it yet;
+    /// true when a fresh thread started, so what the old one was sent must
+    /// be sent again.
+    pub fn restart_if_down(&mut self) -> std::io::Result<bool> {
+        self.worker.restart_if_down()
+    }
+
+    /// Whether it stopped after crashing twice: nothing is sent to it then.
+    pub fn is_stopped(&self) -> bool {
+        self.worker.is_stopped()
+    }
+
+    /// Whether its thread has ended, for a test that must see a crash no
+    /// tick has seen.
+    #[cfg(test)]
+    pub fn has_ended(&mut self) -> bool {
+        self.worker.has_ended()
+    }
+}
+
+/// The runner thread's loop. Typing outpaces runs: only the newest buffer of
+/// each file matters, but every armed file with a pending job still runs (the
+/// app won't resubmit a file whose text it already sent).
+fn serve(
+    job_rx: &Receiver<Job>,
+    done_tx: &Sender<Done>,
+    run_job: &dyn Fn(&Job) -> Result<Report, String>,
+) {
+    let mut pending: Vec<Job> = Vec::new();
+    loop {
+        if pending.is_empty() {
+            match job_rx.recv() {
+                Ok(job) => pending.push(job),
+                Err(_) => return,
+            }
+        }
+        while let Ok(newer) = job_rx.try_recv() {
+            pending.retain(|j| j.path != newer.path);
+            pending.push(newer);
+        }
+        let job = pending.remove(0);
+        let outcome = run_job(&job);
+        let done = Done {
+            path: job.path,
+            lines: job.lines,
+            outcome,
+        };
+        if done_tx.send(done).is_err() {
+            return;
+        }
     }
 }
 
@@ -391,17 +445,6 @@ impl Drop for ReportFile {
     }
 }
 
-/// Kill the run and everything it started (its process group, on unix).
-fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id()) {
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-}
-
 /// How much of a failed run's stderr is kept for its error line.
 const STDERR_TAIL: usize = 16 * 1024;
 
@@ -415,90 +458,58 @@ fn run(job: &Job) -> Result<Report, String> {
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
     let mut cmd = Command::new(&job.python);
-    cmd
-        .arg("-c")
+    cmd.arg("-c")
         .arg(INSTRUMENTER)
         .arg(&job.path)
         .arg(report_file.path())
         .arg(RUN_BUDGET.as_secs_f64().to_string())
         .current_dir(cwd)
         // A live run must not litter the project with bytecode caches.
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    // Its own process group, so the kill below also takes down anything the
-    // script started (a server, `sleep` in a subprocess): otherwise every
-    // re-run on a pause in typing would leave another one behind.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Live Run: cannot start {}: {e}", job.python.display()))?;
+        .env("PYTHONDONTWRITEBYTECODE", "1");
     let mut source = job.lines.join("\n");
     source.push('\n');
-    // Written from its own thread: an interpreter that never reads stdin
-    // would block a large buffer's write forever, before the kill deadline
-    // below even starts. A write error means it exited; stderr says why.
-    if let Some(mut stdin) = child.stdin.take() {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(source.as_bytes());
-        });
+    let limit = RUN_BUDGET + KILL_GRACE;
+    // A session of its own, so what the script started (a server, `sleep`
+    // in a subprocess) is killed with it when it ends, on time or at the
+    // deadline: Live Run re-runs on every pause in typing, and each run left
+    // one more behind (#2776). A program the script deliberately detaches
+    // into a session of its own (`start_new_session=True`, a daemon) is out
+    // of reach, as for the node probe (#2755). The source goes in on stdin only as fast as
+    // the interpreter reads it, and stderr is drained while it runs, so
+    // neither a script that never reads nor one that floods stderr can hold
+    // the run past the deadline.
+    crate::proc::Bounded {
+        stdout: crate::proc::Keep::Nothing,
+        stderr: crate::proc::Keep::Tail(STDERR_TAIL),
+        apart: crate::proc::Apart::Session,
+        limit,
+        retry_busy: false,
     }
-    // Drained while the script runs: one that writes more than a pipe
-    // holds would otherwise block on stderr until the deadline killed it.
-    let stderr = child.stderr.take().map(|mut pipe| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut tail: Vec<u8> = Vec::new();
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = pipe.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                tail.extend_from_slice(&buf[..n]);
-                if tail.len() > STDERR_TAIL {
-                    tail.drain(..tail.len() - STDERR_TAIL);
-                }
-            }
-            let _ = tx.send(String::from_utf8_lossy(&tail).into_owned());
-        });
-        rx
-    });
-    let deadline = Instant::now() + RUN_BUDGET + KILL_GRACE;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() >= deadline => {
-                kill_group(&mut child);
-                let _ = child.wait();
-                return Err(format!(
-                    "Live Run: killed after {}s (a call ignored the interrupt)",
-                    (RUN_BUDGET + KILL_GRACE).as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(format!("Live Run: {e}")),
+    .run_fed(&mut cmd, source.as_bytes())
+    .map_err(|e| match e {
+        crate::proc::RunError::Spawn(e) => {
+            format!("Live Run: cannot start {}: {e}", job.python.display())
         }
-    }
-    let json = std::fs::read_to_string(report_file.path()).unwrap_or_default();
-    if json.trim().is_empty() {
-        // A process the script left behind can hold stderr open; don't
-        // wait on it for long.
-        let err = stderr
-            .and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
-            .unwrap_or_default();
+        crate::proc::RunError::TimedOut => format!(
+            "Live Run: killed after {}s (a call ignored the interrupt)",
+            limit.as_secs()
+        ),
+        crate::proc::RunError::Wait(e) | crate::proc::RunError::Pipe(e) => format!("Live Run: {e}"),
+        // Neither stream is kept whole, so neither can be too long.
+        crate::proc::RunError::TooLong { .. } => String::from("Live Run: too much output"),
+    })
+    .and_then(|ran| {
+        let json = std::fs::read_to_string(report_file.path()).unwrap_or_default();
+        if !json.trim().is_empty() {
+            return parse_report(&json);
+        }
+        let err = ran.stderr.text();
         let last = err.lines().rev().find(|l| !l.trim().is_empty());
-        return Err(match last {
+        Err(match last {
             Some(line) => format!("Live Run: {}", line.trim()),
             None => String::from("Live Run: the script exited before reporting (os._exit?)"),
-        });
-    }
-    parse_report(&json)
+        })
+    })
 }
 
 /// Whether Live Run can run this file at all.
@@ -512,6 +523,7 @@ pub fn supports(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn report(json: &str) -> Report {
         parse_report(json).expect("parses")
@@ -708,5 +720,65 @@ mod tests {
         let r = run(&job).expect("reports instead of being killed");
         assert!(started.elapsed() < RUN_BUDGET);
         assert_eq!(r.notes[&2][0].0, "n = 4");
+    }
+
+    /// What a script starts and leaves running is killed when its run ends,
+    /// not left behind: Live Run re-runs the file on every pause in typing,
+    /// so a script that starts a server would otherwise leave one more each
+    /// time (#2776).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_a_script_leaves_running_is_killed_when_it_ends() {
+        let Ok(out) = Command::new("python3").arg("--version").output() else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper.pid");
+        let job = Job {
+            path: dir.path().join("server.py"),
+            lines: vec![
+                String::from("import subprocess"),
+                String::from(
+                    "p = subprocess.Popen(['sleep', '30'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+                ),
+                format!(
+                    "open({:?}, 'w').write(str(p.pid))",
+                    pid_file.display().to_string()
+                ),
+                String::from("n = 1"),
+            ],
+            python: PathBuf::from("python3"),
+        };
+        run(&job).expect("the script reports");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let alive = |pid: i32| {
+            // SAFETY: signal 0 only asks whether the process exists.
+            let exists = unsafe { libc::kill(pid, 0) } == 0;
+            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let after = stat.rsplit_once(')')?.1.to_owned();
+                    after.split_whitespace().next().map(|state| state == "Z")
+                })
+                .unwrap_or(false);
+            exists && !zombie
+        };
+        while alive(pid) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let left = alive(pid);
+        if left {
+            // SAFETY: a plain signal to the helper this test's script started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(!left, "the script's helper outlived its run");
     }
 }

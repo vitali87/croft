@@ -62,13 +62,13 @@ pub fn list_configs(root: &Path) -> Vec<ConfigFile> {
                 continue;
             }
             let path = ent.path().join("devcontainer.json");
-            if path.is_file() {
-                if let Some(id) = ent.file_name().to_str() {
-                    named.push(ConfigFile {
-                        id: id.to_string(),
-                        path,
-                    });
-                }
+            if path.is_file()
+                && let Some(id) = ent.file_name().to_str()
+            {
+                named.push(ConfigFile {
+                    id: id.to_string(),
+                    path,
+                });
             }
         }
     }
@@ -518,6 +518,16 @@ pub fn exec_args(dc: &DevContainer, container: &str, argv: &[String], tty: bool)
                 out.push(var.into());
             }
         }
+        // The croft inside draws into this terminal but cannot see the
+        // variables that name it (#2661).
+        let underline =
+            crate::color_depth::underline_colors_supported(|name| std::env::var(name).ok());
+        out.push("-e".into());
+        out.push(format!(
+            "{}={}",
+            crate::color_depth::UNDERLINE_COLORS_ENV,
+            if underline { "1" } else { "0" }
+        ));
     }
     if let Some(user) = &dc.remote_user {
         out.push("-u".into());
@@ -605,22 +615,23 @@ pub fn up_and_attach(root: &Path, name: Option<&str>, rebuild: bool) -> Result<(
     // A container made before configs were named carries only the workspace
     // label. Reuse it for the flat file that owned the workspace then, not
     // for `.devcontainer/<name>/` (including a folder named `default`).
-    if container.is_none() && reuses_unlabelled_container(&root, &config) {
-        if let Ok(ids) = docker_out(&["ps", "-aq", "--filter", &label]) {
-            for cid in ids.lines().filter(|l| !l.is_empty()) {
-                // Fail closed: an inspect error is not evidence the container
-                // has no config id. Only a successful read of an absent label
-                // means this is the pre-naming container.
-                let got = docker_out(&[
-                    "inspect",
-                    "-f",
-                    &format!("{{{{index .Config.Labels \"{ID_LABEL}\"}}}}"),
-                    cid,
-                ])?;
-                if got.is_empty() || got == "<no value>" {
-                    container = Some(cid.to_string());
-                    break;
-                }
+    if container.is_none()
+        && reuses_unlabelled_container(&root, &config)
+        && let Ok(ids) = docker_out(&["ps", "-aq", "--filter", &label])
+    {
+        for cid in ids.lines().filter(|l| !l.is_empty()) {
+            // Fail closed: an inspect error is not evidence the container
+            // has no config id. Only a successful read of an absent label
+            // means this is the pre-naming container.
+            let got = docker_out(&[
+                "inspect",
+                "-f",
+                &format!("{{{{index .Config.Labels \"{ID_LABEL}\"}}}}"),
+                cid,
+            ])?;
+            if got.is_empty() || got == "<no value>" {
+                container = Some(cid.to_string());
+                break;
             }
         }
     }
@@ -858,6 +869,15 @@ mod tests {
 
         let exec = exec_args(&dc, "c1", &["ls".into()], false);
         assert_eq!(exec, vec!["exec", "-w", "/workspaces/proj", "c1", "ls"]);
+        // #2661: the croft started in the container is told whether this
+        // terminal reads underline colours.
+        let tty = exec_args(&dc, "c1", &["croft".into()], true).join(" ");
+        let told = if crate::color_depth::underline_colors_supported(|n| std::env::var(n).ok()) {
+            "-e CROFT_UNDERLINE_COLORS=1"
+        } else {
+            "-e CROFT_UNDERLINE_COLORS=0"
+        };
+        assert!(tty.contains(told), "{tty}");
     }
 
     /// #1110: the label's hash is of the container the config makes, so a

@@ -10,6 +10,43 @@ pub(super) const MAX_GUNZIP_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(super) const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
+/// Why a viewer declined a file (#2062), carried in its error so the open
+/// picks the next route by the reason, never by the wording of the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// The bytes are not the format the viewer reads, such as an image
+    /// that does not decode: the next route may read them.
+    NotItsFormat,
+    /// A deliberate size cap, on the file or on what it expands to: the
+    /// open says so instead of quietly taking another route around it.
+    PastCap,
+}
+
+/// A viewer's refusal: its [`Refusal`] and the message the user sees.
+#[derive(Debug)]
+struct Refused {
+    reason: Refusal,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// An error that says `message` and carries `reason` for the router.
+pub(super) fn refused(reason: Refusal, message: String) -> anyhow::Error {
+    anyhow::Error::new(Refused { reason, message })
+}
+
+/// Why a viewer declined, when the error is a refusal made by [`refused`].
+pub(super) fn refusal(e: &anyhow::Error) -> Option<Refusal> {
+    e.downcast_ref::<Refused>().map(|r| r.reason)
+}
+
 /// An image's pixel size from its header alone. Opening a tab decoded the
 /// whole picture on the render thread just to read these two numbers: a
 /// 48-megapixel photo meant a ~190 MB decode per open, and one past the
@@ -73,6 +110,110 @@ pub struct PdfState {
     pub links: Option<crate::pdf::PageLinks>,
 }
 
+/// A PDF's work that runs off the UI thread (#2824): poppler can take
+/// seconds on a large or half-written file, and a key press, click or frame
+/// must not wait for it. A page turn asks for a page and the one shown stays
+/// until it lands, the page count is read after the open, and a link click
+/// waits for its page's links.
+#[derive(Default)]
+pub struct PdfJobs {
+    /// The page being rendered: one at a time, so holding a page key never
+    /// piles up renderers.
+    render: Option<PageJob<Vec<u8>>>,
+    /// The page asked for while one renders, rendered after it: the latest
+    /// one asked for is the one shown.
+    next_page: Option<u32>,
+    /// The page count, read after the open.
+    count: Option<crate::jobs::Job<Option<u32>>>,
+    /// End was pressed before the count was in: go to the last page once it
+    /// is.
+    last_page_wanted: bool,
+    /// The page whose links are being read, and the reading.
+    links: Option<PageJob<crate::pdf::PageLinks>>,
+    /// Where on the page a click waits for its page's links, as fractions of
+    /// the page (left, top, right, bottom).
+    pub waiting_click: Option<(f64, f64, f64, f64)>,
+    /// A rebuild on disk being rendered (#2827).
+    reload: Option<PdfReload>,
+    /// How the last reload went once it landed, for the sweep's report:
+    /// [`ExternalChange::Reloaded`] or [`ExternalChange::ReloadFailed`].
+    pub(super) reload_outcome: Option<ExternalChange>,
+    /// The disk version whose failed reload was reported, so retrying it is
+    /// quiet.
+    pub(super) failed_found: Option<Option<(std::time::SystemTime, u64)>>,
+}
+
+/// What a rebuild's render hands back: the page count, the page it came up
+/// on, and that page.
+type Rebuilt = Result<(Option<u32>, u32, Vec<u8>), String>;
+
+/// A rebuild of a PDF on disk, rendering on a job (#2827).
+struct PdfReload {
+    job: crate::jobs::Job<Rebuilt>,
+    /// The page the reader was on, or asked for, when it started.
+    asked: u32,
+    /// The disk version the tab showed before it.
+    before: Option<(std::time::SystemTime, u64)>,
+    /// The disk version it renders.
+    found: Option<(std::time::SystemTime, u64)>,
+    /// The file's size then.
+    size: u64,
+}
+
+/// A page and the job reading something from it.
+type PageJob<T> = (u32, crate::jobs::Job<Result<T, String>>);
+
+/// Render `page` of `source` on a job, stopped once the job is let go of:
+/// a page the reader has left, or a tab showing another file now, does not
+/// keep its renderer running (#2829 review).
+fn pdf_render_job(
+    source: PathBuf,
+    page: u32,
+    backend: crate::pdf::PdfBackend,
+) -> std::io::Result<crate::jobs::Job<Result<Vec<u8>, String>>> {
+    crate::jobs::Job::spawn_stoppable("pdf-page", crate::jobs::Start::Now, move |unwanted| {
+        crate::pdf::rasterize_page_while_wanted(&source, page, backend, unwanted)
+            .map_err(|e| e.to_string())
+            .and_then(readable_page)
+    })
+}
+
+/// A render that ran to its end but left nothing croft can read (an empty
+/// or damaged picture) is a failed render, as the open that waited for it
+/// once said, not a page that shows nothing (#2829 review).
+pub(super) fn readable_page(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    match image_dimensions_of(&bytes) {
+        Some(_) => Ok(bytes),
+        None => Err(String::from("the rendered page could not be read")),
+    }
+}
+
+impl PdfJobs {
+    /// Whether any of a PDF's work is still running.
+    pub fn busy(&self) -> bool {
+        self.render.is_some()
+            || self.count.is_some()
+            || self.links.is_some()
+            || self.reload.is_some()
+    }
+
+    /// Whether a rebuild on disk is being rendered.
+    pub fn reloading(&self) -> bool {
+        self.reload.is_some()
+    }
+
+    /// Whether a page is being rendered.
+    pub fn rendering(&self) -> bool {
+        self.render.is_some()
+    }
+
+    /// The page being rendered now, for a test.
+    #[cfg(test)]
+    pub fn rendering_page(&self) -> Option<u32> {
+        self.render.as_ref().map(|(page, _)| *page)
+    }
+}
+
 /// The background the image/sheet/diff canvases fill with. On iTerm2,
 /// `Reset` inherits the session bg that `SetColors` re-tints per theme, so
 /// the canvas matches the surrounding panes for free. Every other host
@@ -113,6 +254,7 @@ pub(super) fn image_canvas_bg(
 
 pub(super) fn render_image_placeholder(
     image: &ImageView,
+    rendering: bool,
     path: Option<&Path>,
     inner: Rect,
     buf: &mut Buffer,
@@ -138,12 +280,22 @@ pub(super) fn render_image_placeholder(
             Some(total) => format!("page {} / {}", pdf.current_page, total),
             None => format!("page {}", pdf.current_page),
         };
+        // Nothing on screen yet (#2827): the first page renders on a job,
+        // and the status line says why when it fails.
+        let size = if image.bytes.is_empty() {
+            String::from(if rendering {
+                "rendering…"
+            } else {
+                "not rendered"
+            })
+        } else {
+            format!("{}×{}", image.pixel_w, image.pixel_h)
+        };
         format!(
-            " {} · {} · {}×{} · {} · PDF (← / → to flip) ",
+            " {} · {} · {} · {} · PDF (← / → to flip) ",
             name,
             page_label,
-            image.pixel_w,
-            image.pixel_h,
+            size,
             format_bytes_human(pdf.source_byte_size),
         )
     } else {
@@ -263,39 +415,6 @@ pub(super) fn paint_cell_image(picture: &CellImage, area: Rect, buf: &mut Buffer
     }
 }
 
-/// Resolve one parsed ANSI colour against the active theme, so the rendered
-/// log matches what a terminal pane would show under the same theme. The low
-/// 16 stay symbolic until here precisely so a theme switch recolours without
-/// reparsing the file.
-pub(crate) fn ansi_color_to_tui(
-    c: crate::ansi_text::AnsiColor,
-    theme: crate::theme::Theme,
-) -> Color {
-    use crate::ansi_text::AnsiColor;
-    match c {
-        AnsiColor::Indexed(i) => {
-            let p = theme.ansi();
-            let (r, g, b) = p[(i as usize).min(15)];
-            Color::Rgb(r, g, b)
-        }
-        // The 6x6x6 cube and the 24-step greyscale ramp are fixed by the
-        // xterm spec, not by the theme, so they are computed rather than
-        // looked up.
-        AnsiColor::Palette256(i) => {
-            let i = i as u16;
-            if i < 232 {
-                let n = i - 16;
-                let lvl = |v: u16| -> u8 { if v == 0 { 0 } else { (55 + v * 40) as u8 } };
-                Color::Rgb(lvl(n / 36), lvl((n / 6) % 6), lvl(n % 6))
-            } else {
-                let v = (8 + (i - 232) * 10) as u8;
-                Color::Rgb(v, v, v)
-            }
-        }
-        AnsiColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
-    }
-}
-
 /// Paint a rendered ANSI log tab (#257): one buffer line per file line, with
 /// SGR spans resolved through the theme palette. Mutates the view because the
 /// window is refilled around the viewport — the file is never held whole.
@@ -308,7 +427,7 @@ pub(super) fn render_log(
     bg: Color,
     theme: crate::theme::Theme,
     scroll: usize,
-    search: Option<(&str, crate::widgets::search::SearchOpts)>,
+    search: Option<(&str, crate::search::SearchOpts)>,
     active: Option<(usize, usize, usize)>,
 ) {
     let bg_style = Style::default().bg(bg);
@@ -1055,20 +1174,25 @@ impl Editor {
         self.pr_review = None;
         self.fleet = None;
         self.sarif = None;
+        // A page or links landing after the tab moved on are not its.
+        self.pdf_jobs = PdfJobs::default();
     }
 
-    pub(super) fn open_image(&mut self, path: &Path) -> Result<()> {
-        let meta = std::fs::metadata(path)?;
-        if meta.len() > MAX_IMAGE_BYTES {
-            anyhow::bail!("Image too large ({} bytes)", meta.len());
-        }
-        let bytes = std::fs::read(path)?;
-        let (pixel_w, pixel_h) =
-            image_dimensions_of(&bytes).ok_or_else(|| anyhow::anyhow!("Could not decode image"))?;
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let format_label = image_format_label_from_ext(ext);
+    /// Turn this tab into a viewer of `path`, whose text side is an empty
+    /// stub: drop the text, its history, its language and the place in it,
+    /// and clear every other view ([`Self::clear_viewers`]), so nothing of
+    /// what the tab showed before survives into the new view. `disk_stamp`
+    /// is what a later check for changes on disk compares against. The
+    /// caller then fills its own view and status line.
+    pub(super) fn become_viewer(
+        &mut self,
+        path: &Path,
+        disk_stamp: Option<(std::time::SystemTime, u64)>,
+    ) {
         self.path = Some(path.to_path_buf());
-        self.disk_stamp = Self::disk_stamp_of(path);
+        self.disk_stamp = disk_stamp;
+        // A viewer shows a file that exists: whatever the tab expected of a
+        // file not yet created no longer applies.
         self.disk_expect_absent = false;
         self.disk_conflict = false;
         // A whole-buffer swap: whatever the previous contents could not be
@@ -1080,8 +1204,8 @@ impl Editor {
         // placeholder line was written by no seat, and a save from the
         // viewer must not persist the old map against the new bytes.
         self.provenance = crate::provenance::Provenance::new();
-        // A whole-buffer swap like every other opener: caches memoised on
-        // edit_seq (conflicts, git marks) must not survive into this tab.
+        // Caches memoised on edit_seq (conflicts, git marks) must not
+        // survive into this tab.
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.lang = None;
         self.language_by_hand = false;
@@ -1095,6 +1219,49 @@ impl Editor {
         self.last_edit_kind = None;
         self.highlights = vec![Vec::new()];
         self.clear_viewers();
+    }
+
+    /// The view slots this tab has filled, by name: the viewers that stand
+    /// in for its text and the two layers drawn over it (a merge, a Markdown
+    /// preview). A tab shows one at most; two is the state #2069 was, where
+    /// keys went to a document preview hidden under the image opened after
+    /// it. Test builds check every tab after every key, click and paste
+    /// (`App::assert_one_view_per_tab`).
+    #[cfg(test)]
+    pub(crate) fn views_filled(&self) -> Vec<&'static str> {
+        [
+            ("diff", self.diff.is_some()),
+            ("merge", self.merge.is_some()),
+            ("image", self.image.is_some()),
+            ("sheet", self.sheet.is_some()),
+            ("hex", self.hex.is_some()),
+            ("log", self.log.is_some()),
+            ("archive", self.archive.is_some()),
+            ("markdown preview", self.markdown_preview.is_some()),
+            ("PR review", self.pr_review.is_some()),
+            ("fleet", self.fleet.is_some()),
+            ("SARIF", self.sarif.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, filled)| filled.then_some(name))
+        .collect()
+    }
+
+    pub(super) fn open_image(&mut self, path: &Path) -> Result<()> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_IMAGE_BYTES {
+            anyhow::bail!("Image too large ({} bytes)", meta.len());
+        }
+        let bytes = std::fs::read(path)?;
+        let (pixel_w, pixel_h) = image_dimensions_of(&bytes).ok_or_else(|| {
+            refused(
+                Refusal::NotItsFormat,
+                String::from("Could not decode image"),
+            )
+        })?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let format_label = image_format_label_from_ext(ext);
+        self.become_viewer(path, Self::disk_stamp_of(path));
         self.image = Some(ImageView {
             bytes,
             format_label,
@@ -1110,8 +1277,14 @@ impl Editor {
     }
 
     pub(super) fn open_sheet(&mut self, path: &Path) -> Result<()> {
-        let view = crate::sheet::open_sheet(path)
-            .map_err(|e| anyhow::anyhow!("Spreadsheet open failed: {e}"))?;
+        let view = crate::sheet::open_sheet(path).map_err(|e| {
+            let reason = if crate::sheet::is_size_refusal(&e) {
+                Refusal::PastCap
+            } else {
+                Refusal::NotItsFormat
+            };
+            refused(reason, format!("Spreadsheet open failed: {e}"))
+        })?;
         self.install_sheet_view(path, view);
         Ok(())
     }
@@ -1129,29 +1302,7 @@ impl Editor {
             &mut self.registry,
             Some(&scratch),
         );
-        self.path = Some(path.to_path_buf());
-        self.disk_stamp = Self::disk_stamp_of(path);
-        self.disk_conflict = false;
-        self.encoding_loss = false;
-        self.lossy_save_armed = false;
-        self.lines = vec![String::new()];
-        // The map described the text this swap replaced (#349); a viewer's
-        // placeholder line was written by no seat, and a save from the
-        // viewer must not persist the old map against the new bytes.
-        self.provenance = crate::provenance::Provenance::new();
-        self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.lang = None;
-        self.language_by_hand = false;
-        self.scroll = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.dirty = false;
-        self.selection = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.last_edit_kind = None;
-        self.highlights = vec![Vec::new()];
-        self.clear_viewers();
+        self.become_viewer(path, Self::disk_stamp_of(path));
         self.markdown_preview = Some(crate::markdown::MarkdownPreview {
             rows: Vec::new(),
             selection: None,
@@ -1200,29 +1351,7 @@ impl Editor {
             &mut self.registry,
             Some(&scratch),
         );
-        self.path = Some(path.to_path_buf());
-        self.disk_stamp = Self::disk_stamp_of(path);
-        self.disk_conflict = false;
-        self.encoding_loss = false;
-        self.lossy_save_armed = false;
-        self.lines = vec![String::new()];
-        // The map described the text this swap replaced (#349); a viewer's
-        // placeholder line was written by no seat, and a save from the
-        // viewer must not persist the old map against the new bytes.
-        self.provenance = crate::provenance::Provenance::new();
-        self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.lang = None;
-        self.language_by_hand = false;
-        self.scroll = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.dirty = false;
-        self.selection = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.last_edit_kind = None;
-        self.highlights = vec![Vec::new()];
-        self.clear_viewers();
+        self.become_viewer(path, Self::disk_stamp_of(path));
         self.markdown_preview = Some(crate::markdown::MarkdownPreview {
             rows: Vec::new(),
             selection: None,
@@ -1256,34 +1385,18 @@ impl Editor {
         path: &Path,
         kind: crate::archive::ArchiveKind,
     ) -> Result<()> {
-        let view = crate::archive::list(path, kind)
-            .map_err(|e| anyhow::anyhow!("Archive open failed: {e}"))?;
+        let view = crate::archive::list(path, kind).map_err(|e| {
+            let reason = if crate::archive::is_list_cap_error(&e) {
+                Refusal::PastCap
+            } else {
+                Refusal::NotItsFormat
+            };
+            refused(reason, format!("Archive open failed: {e}"))
+        })?;
         // A listing that succeeds positively disproves any refusal armed
         // for this path, so it cannot be left to explain a later view.
         self.route_note = None;
-        self.path = Some(path.to_path_buf());
-        self.disk_stamp = Self::disk_stamp_of(path);
-        self.disk_conflict = false;
-        self.encoding_loss = false;
-        self.lossy_save_armed = false;
-        self.lines = vec![String::new()];
-        // The map described the text this swap replaced (#349); a viewer's
-        // placeholder line was written by no seat, and a save from the
-        // viewer must not persist the old map against the new bytes.
-        self.provenance = crate::provenance::Provenance::new();
-        self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.lang = None;
-        self.language_by_hand = false;
-        self.scroll = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.dirty = false;
-        self.selection = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.last_edit_kind = None;
-        self.highlights = vec![Vec::new()];
-        self.clear_viewers();
+        self.become_viewer(path, Self::disk_stamp_of(path));
         self.archive = Some(view);
         self.status = format!("Opened archive {}", path.display());
         Ok(())
@@ -1303,34 +1416,7 @@ impl Editor {
             pixels: (pixel_w, pixel_h),
             natural,
         } = crate::svg::render(&src).map_err(|e| anyhow::anyhow!("SVG render failed: {e}"))?;
-        self.path = Some(path.to_path_buf());
-        self.disk_stamp = Self::disk_stamp_of(path);
-        self.disk_expect_absent = false;
-        self.disk_conflict = false;
-        // A whole-buffer swap: whatever the previous contents could not be
-        // encoded as is no longer this tab's problem.
-        self.encoding_loss = false;
-        self.lossy_save_armed = false;
-        self.lines = vec![String::new()];
-        // The map described the text this swap replaced (#349); a viewer's
-        // placeholder line was written by no seat, and a save from the
-        // viewer must not persist the old map against the new bytes.
-        self.provenance = crate::provenance::Provenance::new();
-        // A whole-buffer swap like every other opener: caches memoised on
-        // edit_seq (conflicts, git marks) must not survive into this tab.
-        self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.lang = None;
-        self.language_by_hand = false;
-        self.scroll = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.dirty = false;
-        self.selection = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.last_edit_kind = None;
-        self.highlights = vec![Vec::new()];
-        self.clear_viewers();
+        self.become_viewer(path, Self::disk_stamp_of(path));
         self.image = Some(ImageView {
             bytes: png,
             format_label: String::from("SVG"),
@@ -1352,35 +1438,10 @@ impl Editor {
     /// router (#174), which fetches the view by sniffed kind instead of
     /// by extension.
     pub(super) fn install_sheet_view(&mut self, path: &Path, view: crate::sheet::SheetView) {
-        self.path = Some(path.to_path_buf());
-        self.disk_stamp =
-            Self::disk_stamp_with_wal(path, view.kind == crate::sheet::SheetKind::Sqlite);
-        self.disk_expect_absent = false;
-        self.disk_conflict = false;
-        // A whole-buffer swap: whatever the previous contents could not be
-        // encoded as is no longer this tab's problem.
-        self.encoding_loss = false;
-        self.lossy_save_armed = false;
-        self.lines = vec![String::new()];
-        // The map described the text this swap replaced (#349); a viewer's
-        // placeholder line was written by no seat, and a save from the
-        // viewer must not persist the old map against the new bytes.
-        self.provenance = crate::provenance::Provenance::new();
-        // A whole-buffer swap like every other opener: caches memoised on
-        // edit_seq (conflicts, git marks) must not survive into this tab.
-        self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.lang = None;
-        self.language_by_hand = false;
-        self.scroll = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.dirty = false;
-        self.selection = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.last_edit_kind = None;
-        self.highlights = vec![Vec::new()];
-        self.clear_viewers();
+        self.become_viewer(
+            path,
+            Self::disk_stamp_with_wal(path, view.kind == crate::sheet::SheetKind::Sqlite),
+        );
         self.status = format!("Opened {} ({})", path.display(), view.kind.label());
         self.sheet = Some(view);
     }
@@ -1389,67 +1450,106 @@ impl Editor {
         let backend = crate::pdf::detect_backend()
             .ok_or_else(|| anyhow::anyhow!("Install poppler (pdftoppm) to preview PDFs"))?;
         let meta = std::fs::metadata(path)?;
-        let page_count = crate::pdf::detect_page_count(path);
-        // A reload comes up on the reader's page in this single
-        // rasterisation — clamped when the count is known, so a genuinely
-        // shrunken document lands on its new last page. On failure the
-        // whole open fails and the caller's failed-reload path keeps the
-        // last good render AND the place (#72).
-        let page = match self.pdf_restore_page.take() {
-            Some(p) => p.clamp(1, page_count.unwrap_or(p).max(1)),
-            None => 1,
-        };
-        let bytes = crate::pdf::rasterize_page(path, page, backend)
+        let restore = self.pdf_restore_page.take();
+        // A tab already showing this PDF is reloading it, after a rebuild on
+        // disk; anything else opens it afresh, without waiting (#2827).
+        let reload = self.path.as_deref() == Some(path)
+            && self.image.as_ref().is_some_and(|i| i.pdf.is_some());
+        if !reload {
+            return self.start_pdf(path, backend, meta.len());
+        }
+        // One rebuild renders at a time: a newer one waits for it, and the
+        // sweep starts it once it has landed, since the tab's version is the
+        // older one then.
+        if self.pdf_jobs.reloading() {
+            return Ok(());
+        }
+        // A rebuild on disk renders on a job (#2827): the page on screen
+        // stays until the new one lands, and on a failure it stays with the
+        // reader's place (#72). The job comes up on the reader's page,
+        // clamped to the new count, so a shrunken document lands on its new
+        // last page.
+        // Stopped, like a page's render, if the tab moves on before it lands.
+        let source = path.to_path_buf();
+        let job = crate::jobs::Job::spawn_stoppable(
+            "pdf-reload",
+            crate::jobs::Start::Now,
+            move |unwanted| {
+                let count = crate::pdf::detect_page_count(&source);
+                let page = match restore {
+                    Some(p) => p.clamp(1, count.unwrap_or(p).max(1)),
+                    None => 1,
+                };
+                crate::pdf::rasterize_page_while_wanted(&source, page, backend, unwanted)
+                    .map_err(|e| e.to_string())
+                    .and_then(readable_page)
+                    .map(|bytes| (count, page, bytes))
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("PDF render failed: {e}"))?;
+        let found = Self::disk_stamp_of(path);
+        self.pdf_jobs.reload = Some(PdfReload {
+            job,
+            asked: restore.unwrap_or(1),
+            before: self.disk_stamp,
+            found,
+            size: meta.len(),
+        });
+        // Taken while it renders, so the sweep does not start it again; a
+        // failure gives it back ([`Self::pdf_reload_failed`]).
+        self.disk_stamp = found;
+        Ok(())
+    }
+
+    /// Open `path` as a PDF without waiting for poppler (#2827): the tab
+    /// comes up at once saying page 1 is rendering, page 1 renders on a job
+    /// and the page count is read on another ([`Self::poll_pdf_jobs`]).
+    fn start_pdf(&mut self, path: &Path, backend: crate::pdf::PdfBackend, size: u64) -> Result<()> {
+        let render = pdf_render_job(path.to_path_buf(), 1, backend)
             .map_err(|e| anyhow::anyhow!("PDF render failed: {e}"))?;
-        let (pixel_w, pixel_h) = image_dimensions_of(&bytes)
-            .ok_or_else(|| anyhow::anyhow!("Could not decode rasterised PDF"))?;
-        self.path = Some(path.to_path_buf());
-        self.disk_stamp = Self::disk_stamp_of(path);
-        self.disk_expect_absent = false;
-        self.disk_conflict = false;
-        // A whole-buffer swap: whatever the previous contents could not be
-        // encoded as is no longer this tab's problem.
-        self.encoding_loss = false;
-        self.lossy_save_armed = false;
-        self.lines = vec![String::new()];
-        // The map described the text this swap replaced (#349); a viewer's
-        // placeholder line was written by no seat, and a save from the
-        // viewer must not persist the old map against the new bytes.
-        self.provenance = crate::provenance::Provenance::new();
-        // A whole-buffer swap like every other opener: caches memoised on
-        // edit_seq (conflicts, git marks) must not survive into this tab.
-        self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.lang = None;
-        self.language_by_hand = false;
-        self.scroll = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.dirty = false;
-        self.selection = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.last_edit_kind = None;
-        self.highlights = vec![Vec::new()];
-        self.clear_viewers();
+        self.become_viewer(path, Self::disk_stamp_of(path));
         self.image = Some(ImageView {
-            bytes,
+            bytes: Vec::new(),
             format_label: String::from("PDF"),
-            pixel_w,
-            pixel_h,
+            pixel_w: 0,
+            pixel_h: 0,
             natural_size: None,
-            byte_size: meta.len(),
+            byte_size: size,
             generation: next_image_generation(),
             pdf: Some(PdfState {
                 source_path: path.to_path_buf(),
-                current_page: page,
-                page_count,
+                current_page: 1,
+                page_count: None,
                 backend,
-                source_byte_size: meta.len(),
+                source_byte_size: size,
                 links: None,
             }),
         });
+        let pdf = path.to_path_buf();
+        self.pdf_jobs = PdfJobs {
+            render: Some((1, render)),
+            count: crate::jobs::Job::spawn("pdf-count", crate::jobs::Start::Now, move || {
+                crate::pdf::detect_page_count(&pdf)
+            })
+            .ok(),
+            ..PdfJobs::default()
+        };
         self.status = format!("Opened PDF {}", path.display());
         Ok(())
+    }
+
+    /// Whether a PDF preview has a page on screen: not while its first page
+    /// is still rendering, or after that render failed.
+    pub fn pdf_page_shown(&self) -> bool {
+        self.image
+            .as_ref()
+            .is_some_and(|i| i.pdf.is_some() && !i.bytes.is_empty())
+    }
+
+    /// Why this tab shows its file in the hex viewer rather than the viewer
+    /// its kind gets, when that viewer declined it (#2711).
+    pub fn hex_routed_because(&self) -> Option<&str> {
+        self.hex.as_ref()?.routed_because.as_deref()
     }
 
     /// True when this tab shows any non-text view: a diff, sheet,
@@ -1485,7 +1585,7 @@ impl Editor {
     pub(super) fn route_gzip(&mut self, path: &Path) -> bool {
         match self.open_archive(path, crate::archive::ArchiveKind::TarGz) {
             Ok(()) => return true,
-            Err(e) if crate::archive::is_list_cap_refusal(&e.to_string()) => {
+            Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
                 self.route_note = Some((path.to_path_buf(), e.to_string()));
                 return false;
             }
@@ -1496,7 +1596,7 @@ impl Editor {
         match self.open_gunzipped(path) {
             Ok(()) => true,
             Err(e) => {
-                if e.to_string().contains("too large") {
+                if refusal(&e) == Some(Refusal::PastCap) {
                     self.route_note = Some((path.to_path_buf(), e.to_string()));
                 }
                 false
@@ -1546,7 +1646,19 @@ impl Editor {
             path.hash(&mut h);
             h.finish()
         };
-        let scratch = gunzip_scratch_dir()?.join(format!("{key:016x}-{inner}"));
+        let dir = gunzip_scratch_dir()?;
+        // Off this thread: an archive restored at launch opens before the
+        // first frame, and the sweep must not hold that frame up.
+        let swept = dir.clone();
+        let _ = std::thread::Builder::new()
+            .name(String::from("gunzip-sweep"))
+            .spawn(move || sweep_gunzip_copies(&swept, false));
+        let scratch = dir.join(gunzip_copy_name(
+            key,
+            std::process::id(),
+            next_gunzip_copy_number(key),
+            &inner,
+        ));
         // Never follow a link planted at the name: unlink whatever is there
         // (a link, not its target) and create the file exclusively.
         match std::fs::remove_file(&scratch) {
@@ -1557,17 +1669,25 @@ impl Editor {
             .write(true)
             .create_new(true)
             .open(&scratch)?;
+        // From here every way out deletes the copy (#2675): a gzip corrupt
+        // partway, one too large, or a view that cannot open it.
+        let copy = crate::log_view::OwnedCopy::new(scratch.clone());
         out.write_all(&head)?;
         let written = head.len() as u64 + std::io::copy(&mut decoder, &mut out)?;
         drop(out);
         if written > MAX_GUNZIP_BYTES {
-            let _ = std::fs::remove_file(&scratch);
-            anyhow::bail!(
-                "Decompressed file too large to show (over {} MiB)",
-                MAX_GUNZIP_BYTES / (1024 * 1024)
-            );
+            return Err(refused(
+                Refusal::PastCap,
+                format!(
+                    "Decompressed file too large to show (over {} MiB)",
+                    MAX_GUNZIP_BYTES / (1024 * 1024)
+                ),
+            ));
         }
         self.open_log(&scratch)?;
+        if let Some(log) = self.log.as_mut() {
+            log.own_copy(copy);
+        }
         self.path = Some(path.to_path_buf());
         self.disk_stamp = Self::disk_stamp_of(path);
         self.status = format!("Opened {} decompressed, read-only", path.display());
@@ -1581,29 +1701,7 @@ impl Editor {
     pub fn open_log(&mut self, path: &Path) -> Result<()> {
         let view = crate::log_view::LogView::open(path)
             .map_err(|e| anyhow::anyhow!("Log open failed: {e}"))?;
-        self.path = Some(path.to_path_buf());
-        self.disk_stamp = Self::disk_stamp_of(path);
-        self.disk_conflict = false;
-        self.encoding_loss = false;
-        self.lossy_save_armed = false;
-        self.lines = vec![String::new()];
-        // The map described the text this swap replaced (#349); a viewer's
-        // placeholder line was written by no seat, and a save from the
-        // viewer must not persist the old map against the new bytes.
-        self.provenance = crate::provenance::Provenance::new();
-        self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.lang = None;
-        self.language_by_hand = false;
-        self.scroll = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.dirty = false;
-        self.selection = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.last_edit_kind = None;
-        self.highlights = vec![Vec::new()];
-        self.clear_viewers();
+        self.become_viewer(path, Self::disk_stamp_of(path));
         self.log = Some(view);
         self.log_reload_top = None;
         self.status = format!("Opened {} as a rendered log", path.display());
@@ -1622,29 +1720,7 @@ impl Editor {
         let text = String::from_utf8_lossy(&bytes);
         let log = crate::sarif::load::parse_log(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
         let view = crate::sarif::view::SarifView::open(path, log);
-        self.path = Some(path.to_path_buf());
-        self.disk_stamp = Self::disk_stamp_of(path);
-        self.disk_conflict = false;
-        self.encoding_loss = false;
-        self.lossy_save_armed = false;
-        self.lines = vec![String::new()];
-        // The map described the text this swap replaced (#349); a viewer's
-        // placeholder line was written by no seat, and a save from the
-        // viewer must not persist the old map against the new bytes.
-        self.provenance = crate::provenance::Provenance::new();
-        self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.lang = None;
-        self.language_by_hand = false;
-        self.scroll = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.dirty = false;
-        self.selection = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.last_edit_kind = None;
-        self.highlights = vec![Vec::new()];
-        self.clear_viewers();
+        self.become_viewer(path, Self::disk_stamp_of(path));
         let n = view.entries.len();
         self.sarif = Some(view);
         self.status = format!(
@@ -1710,47 +1786,23 @@ impl Editor {
             self.disk_conflict = false;
             return Ok(());
         }
-        let view =
+        let mut view =
             crate::hex::HexView::open(path).map_err(|e| anyhow::anyhow!("Hex open failed: {e}"))?;
-        self.path = Some(path.to_path_buf());
-        self.disk_stamp = Self::disk_stamp_of(path);
-        self.disk_expect_absent = false;
-        self.disk_conflict = false;
-        // A whole-buffer swap: whatever the previous contents could not be
-        // encoded as is no longer this tab's problem.
-        self.encoding_loss = false;
-        self.lossy_save_armed = false;
-        self.lines = vec![String::new()];
-        // The map described the text this swap replaced (#349); a viewer's
-        // placeholder line was written by no seat, and a save from the
-        // viewer must not persist the old map against the new bytes.
-        self.provenance = crate::provenance::Provenance::new();
-        // A whole-buffer swap like every other opener: caches memoised on
-        // edit_seq (conflicts, git marks) must not survive into this tab.
-        self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.lang = None;
-        self.language_by_hand = false;
-        self.scroll = 0;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.dirty = false;
-        self.selection = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.last_edit_kind = None;
-        self.highlights = vec![Vec::new()];
-        self.clear_viewers();
-        self.hex = Some(view);
+        self.become_viewer(path, Self::disk_stamp_of(path));
         // Only for the file it was set for: an open can set the note and
         // then fail before reaching a viewer, and this is also reached
         // directly by "Reopen as Hex", so a note that outlived its open
         // would explain the wrong file.
-        self.status = match self.route_note.take() {
-            Some((noted, why)) if noted == path => {
-                format!("Opened {} in the hex viewer: {why}", path.display())
-            }
-            _ => format!("Opened {} in the hex viewer", path.display()),
+        let why = match self.route_note.take() {
+            Some((noted, why)) if noted == path => Some(why),
+            _ => None,
         };
+        self.status = match &why {
+            Some(why) => format!("Opened {} in the hex viewer: {why}", path.display()),
+            None => format!("Opened {} in the hex viewer", path.display()),
+        };
+        view.routed_because = why;
+        self.hex = Some(view);
         Ok(())
     }
 
@@ -2025,19 +2077,31 @@ impl Editor {
         let Some(pdf) = self.image.as_ref().and_then(|i| i.pdf.clone()) else {
             return false;
         };
+        // From the page asked for last, so two quick presses move two pages
+        // while the first still renders.
+        let from = self.pdf_target_page().unwrap_or(pdf.current_page);
         let new_page = if let Some(total) = pdf.page_count {
             if total == 0 {
                 return false;
             }
-            let cur = pdf.current_page as i64;
+            let cur = from as i64;
             let next = ((cur - 1 + delta as i64).rem_euclid(total as i64)) + 1;
             next as u32
         } else if delta > 0 {
-            pdf.current_page.saturating_add(delta as u32)
+            from.saturating_add(delta as u32)
         } else {
-            pdf.current_page.saturating_sub((-delta) as u32).max(1)
+            from.saturating_sub((-delta) as u32).max(1)
         };
         self.render_pdf_page(new_page)
+    }
+
+    /// The page an open PDF preview will show: the one asked for while it
+    /// renders, else the one on screen.
+    pub fn pdf_target_page(&self) -> Option<u32> {
+        self.pdf_jobs
+            .next_page
+            .or_else(|| self.pdf_jobs.render.as_ref().map(|(page, _)| *page))
+            .or_else(|| self.pdf_page())
     }
 
     /// Jump the active PDF preview to an absolute page, clamped to the
@@ -2052,6 +2116,13 @@ impl Editor {
         // where mdls reports nothing): rendering the sentinel itself would
         // just spray "PDF page 4294967295 failed" into the status bar.
         if page == u32::MAX && pdf.page_count.is_none() {
+            // Still being read: go there once it is in.
+            if self.pdf_jobs.count.is_some() {
+                // The newest wish: a page asked for before it is dropped.
+                self.pdf_jobs.next_page = None;
+                self.pdf_jobs.last_page_wanted = true;
+                return false;
+            }
             self.status = String::from("PDF page count unknown; cannot jump to the last page");
             return false;
         }
@@ -2059,22 +2130,263 @@ impl Editor {
         self.render_pdf_page(page.clamp(1, last))
     }
 
+    /// Ask for `new_page`, rendered on a job (#2824): the page on screen
+    /// stays until it lands ([`Self::poll_pdf_jobs`]). False: nothing on
+    /// screen changed yet.
     pub(super) fn render_pdf_page(&mut self, new_page: u32) -> bool {
-        let Some(image) = self.image.as_mut() else {
+        let Some(pdf) = self.image.as_ref().and_then(|i| i.pdf.clone()) else {
             return false;
         };
-        let Some(pdf) = image.pdf.clone() else {
-            return false;
-        };
-        if new_page == pdf.current_page {
+        // A page asked for after End, while the count was still being read,
+        // is the newer wish: End is dropped.
+        self.pdf_jobs.last_page_wanted = false;
+        if let Some((rendering, _)) = &self.pdf_jobs.render {
+            // One render at a time: this page goes after the one running
+            // ([`Self::poll_pdf_jobs`]), replacing any asked for before it;
+            // asking for the page rendering drops what was asked since.
+            self.pdf_jobs.next_page = (*rendering != new_page).then_some(new_page);
             return false;
         }
-        let bytes = match crate::pdf::rasterize_page(&pdf.source_path, new_page, pdf.backend) {
-            Ok(b) => b,
+        if new_page == pdf.current_page && self.pdf_page_shown() {
+            // Back to the page on screen, with nothing rendering. A page not
+            // shown yet (its first render failed) is asked for again.
+            self.pdf_jobs.next_page = None;
+            return false;
+        }
+        match pdf_render_job(pdf.source_path.clone(), new_page, pdf.backend) {
+            Ok(job) => self.pdf_jobs.render = Some((new_page, job)),
+            Err(e) => self.status = format!("PDF page {new_page} failed: {e}"),
+        }
+        false
+    }
+
+    /// Read the links of the page on screen on a job, for a click at
+    /// `frac` of the page that waits for them (#2824).
+    pub fn read_pdf_links_for(&mut self, frac: (f64, f64, f64, f64)) {
+        let Some(pdf) = self.image.as_ref().and_then(|i| i.pdf.clone()) else {
+            return;
+        };
+        self.pdf_jobs.waiting_click = Some(frac);
+        if self
+            .pdf_jobs
+            .links
+            .as_ref()
+            .is_some_and(|(page, _)| *page == pdf.current_page)
+        {
+            return;
+        }
+        let (source, page) = (pdf.source_path.clone(), pdf.current_page);
+        match crate::jobs::Job::spawn("pdf-links", crate::jobs::Start::Now, move || {
+            crate::pdf::page_links(&source, page).map_err(|e| e.to_string())
+        }) {
+            Ok(job) => self.pdf_jobs.links = Some((page, job)),
             Err(e) => {
-                self.status = format!("PDF page {new_page} failed: {e}");
-                return false;
+                self.pdf_jobs.waiting_click = None;
+                self.status = format!("PDF links unavailable: {e}");
             }
+        }
+    }
+
+    /// Settle the PDF work that has finished: a page that landed is shown,
+    /// the page count is kept, a page's links are kept for the click that
+    /// waits on them. Whether anything on screen changed.
+    pub fn poll_pdf_jobs(&mut self) -> bool {
+        let mut changed = false;
+        if let Some((page, job)) = &self.pdf_jobs.render {
+            let page = *page;
+            match job.poll() {
+                crate::jobs::Poll::Pending => {}
+                crate::jobs::Poll::Done(Ok(bytes)) => {
+                    self.pdf_jobs.render = None;
+                    match self.pdf_jobs.next_page.take() {
+                        // The reader went back to the page on screen while
+                        // this one rendered: it stays.
+                        Some(next) if Some(next) == self.pdf_page() && self.pdf_page_shown() => {}
+                        next => {
+                            changed |= self.show_pdf_page(page, bytes);
+                            if let Some(next) = next.filter(|&next| next != page) {
+                                self.render_pdf_page(next);
+                            }
+                        }
+                    }
+                }
+                crate::jobs::Poll::Done(Err(e)) => {
+                    self.pdf_jobs.render = None;
+                    self.status = format!("PDF page {page} failed: {e}");
+                    self.pdf_first_render_failed(&e);
+                    changed = true;
+                    if let Some(next) = self.pdf_jobs.next_page.take() {
+                        self.render_pdf_page(next);
+                    }
+                }
+                crate::jobs::Poll::Died => {
+                    self.pdf_jobs.render = None;
+                    self.status = format!("PDF page {page} failed: it stopped before it finished");
+                    changed = true;
+                    if let Some(next) = self.pdf_jobs.next_page.take() {
+                        self.render_pdf_page(next);
+                    }
+                }
+            }
+        }
+        if let Some(job) = &self.pdf_jobs.count {
+            match job.poll() {
+                crate::jobs::Poll::Pending => {}
+                answer => {
+                    self.pdf_jobs.count = None;
+                    let count = match answer {
+                        crate::jobs::Poll::Done(count) => count,
+                        _ => None,
+                    };
+                    if let Some(pdf) = self.image.as_mut().and_then(|i| i.pdf.as_mut()) {
+                        pdf.page_count = count;
+                    }
+                    if std::mem::take(&mut self.pdf_jobs.last_page_wanted) && count.is_some() {
+                        self.set_pdf_page(u32::MAX);
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if let Some((page, job)) = &self.pdf_jobs.links {
+            let page = *page;
+            match job.poll() {
+                crate::jobs::Poll::Pending => {}
+                answer => {
+                    self.pdf_jobs.links = None;
+                    let current = self.pdf_page();
+                    match answer {
+                        crate::jobs::Poll::Done(Ok(links)) if current == Some(page) => {
+                            if let Some(pdf) = self.image.as_mut().and_then(|i| i.pdf.as_mut()) {
+                                pdf.links = Some(links);
+                            }
+                        }
+                        // The page turned meanwhile: those links are not its.
+                        crate::jobs::Poll::Done(Ok(_)) => self.pdf_jobs.waiting_click = None,
+                        // Not kept: a mid-write extraction failure (pdflatex
+                        // rebuilding the file) heals on the next click.
+                        crate::jobs::Poll::Done(Err(e)) => {
+                            self.pdf_jobs.waiting_click = None;
+                            self.status = format!("PDF links unavailable: {e}");
+                        }
+                        _ => {
+                            self.pdf_jobs.waiting_click = None;
+                            self.status = String::from(
+                                "PDF links unavailable: it stopped before it finished",
+                            );
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+        let reloaded = self
+            .pdf_jobs
+            .reload
+            .as_ref()
+            .map(|reload| reload.job.poll())
+            .filter(|answer| !matches!(answer, crate::jobs::Poll::Pending));
+        // Taken only once it has answered: a rebuild still rendering stays.
+        if let Some(answer) = reloaded
+            && let Some(reload) = self.pdf_jobs.reload.take()
+        {
+            match answer {
+                crate::jobs::Poll::Done(Ok((count, page, bytes))) => {
+                    self.land_pdf_reload(reload, count, page, bytes);
+                }
+                crate::jobs::Poll::Done(Err(_)) | crate::jobs::Poll::Died => {
+                    self.pdf_reload_failed(reload.before, reload.found);
+                }
+                crate::jobs::Poll::Pending => unreachable!("filtered above"),
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Show a rebuild of the PDF that landed: its `page` in place of the page
+    /// on screen, its page count, and the version it came from as the one the
+    /// tab now shows. A page the reader turned to while it rendered is asked
+    /// for again, from the new file.
+    fn land_pdf_reload(
+        &mut self,
+        reload: PdfReload,
+        count: Option<u32>,
+        page: u32,
+        bytes: Vec<u8>,
+    ) {
+        let Some((pixel_w, pixel_h)) = image_dimensions_of(&bytes) else {
+            self.pdf_reload_failed(reload.before, reload.found);
+            return;
+        };
+        let wanted = self.pdf_target_page();
+        if let Some(image) = self.image.as_mut() {
+            image.bytes = bytes;
+            image.generation = next_image_generation();
+            image.pixel_w = pixel_w;
+            image.pixel_h = pixel_h;
+            image.byte_size = reload.size;
+            if let Some(pdf) = image.pdf.as_mut() {
+                pdf.current_page = page;
+                pdf.page_count = count;
+                pdf.source_byte_size = reload.size;
+                pdf.links = None;
+            }
+        }
+        // What was rendering or read from the file before it was rebuilt is
+        // the old file's; the reload read the count afresh.
+        self.pdf_jobs.links = None;
+        self.pdf_jobs.waiting_click = None;
+        self.pdf_jobs.render = None;
+        self.pdf_jobs.next_page = None;
+        self.pdf_jobs.count = None;
+        self.pdf_reload_landed();
+        if std::mem::take(&mut self.pdf_jobs.last_page_wanted) && count.is_some() {
+            // End pressed before the old file's count was in.
+            self.set_pdf_page(u32::MAX);
+        } else if let Some(wanted) = wanted.filter(|&w| w != reload.asked) {
+            let last = count.unwrap_or(u32::MAX).max(1);
+            self.render_pdf_page(wanted.clamp(1, last));
+        }
+    }
+
+    /// A file sniffed as a PDF without the `.pdf` extension whose first page
+    /// would not render goes to the hex viewer saying why, as its open did
+    /// when it rendered there: it may not be a PDF at all. A `.pdf` keeps
+    /// its tab, which says the page could not be rendered, and a key press
+    /// or the next rebuild on disk asks again.
+    fn pdf_first_render_failed(&mut self, error: &str) {
+        if self.pdf_page_shown() {
+            return;
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(extension_is_pdf)
+        {
+            return;
+        }
+        self.route_note = Some((
+            path.clone(),
+            format!("the PDF viewer could not render it ({error})"),
+        ));
+        if let Err(e) = self.open_hex(&path) {
+            self.route_note = None;
+            self.status = format!("PDF page 1 failed: {error}; {e}");
+        }
+    }
+
+    /// Show `bytes`, the render of `new_page`, in place of the page on
+    /// screen.
+    fn show_pdf_page(&mut self, new_page: u32, bytes: Vec<u8>) -> bool {
+        // A click waiting on the old page's links is not this page's.
+        self.pdf_jobs.waiting_click = None;
+        self.pdf_jobs.links = None;
+        let Some(image) = self.image.as_mut() else {
+            return false;
         };
         let Some((pixel_w, pixel_h)) = image_dimensions_of(&bytes) else {
             return false;
@@ -2492,6 +2804,21 @@ pub(super) fn log_span_style(s: &crate::ansi_text::AnsiStyle, theme: crate::them
     style
 }
 
+/// Where the private folder for decompressed gzip copies lives, whether or
+/// not it exists yet: one per user.
+fn gunzip_scratch_path() -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        std::env::temp_dir().join(format!("croft-gunzip-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("croft-gunzip")
+    }
+}
+
 /// The private folder that holds decompressed gzip copies (#1469): one per
 /// user, mode 0700 on unix, and refused unless it is a real directory this
 /// user owns that no one else can enter, so another local user can neither
@@ -2502,7 +2829,7 @@ pub(super) fn gunzip_scratch_dir() -> std::io::Result<std::path::PathBuf> {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
         // SAFETY: getuid has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
-        let dir = std::env::temp_dir().join(format!("croft-gunzip-{uid}"));
+        let dir = gunzip_scratch_path();
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
@@ -2518,9 +2845,117 @@ pub(super) fn gunzip_scratch_dir() -> std::io::Result<std::path::PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        let dir = std::env::temp_dir().join("croft-gunzip");
+        let dir = gunzip_scratch_path();
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+}
+
+/// The file name of the `n`th copy this process makes of the archive whose
+/// path hashes to `key` (#2675). Every opening gets its own file, so a tab
+/// closing never deletes a copy another tab still reads, and the process id
+/// tells a later croft whose copy it is. The archive's own name ends it,
+/// cut from the front to its last [`GUNZIP_NAME_KEEP`] bytes, so the whole
+/// stays within the 255 bytes most file systems allow a name and a long
+/// one still opens.
+pub(super) fn gunzip_copy_name(key: u64, pid: u32, n: u64, inner: &str) -> String {
+    let mut cut = inner.len().saturating_sub(GUNZIP_NAME_KEEP);
+    while !inner.is_char_boundary(cut) {
+        cut += 1;
+    }
+    format!("{key:016x}-{pid}-{n}-{}", &inner[cut..])
+}
+
+/// How much of an archive's name its copy keeps: 255 bytes less the
+/// longest key, process id and count with their dashes (16, 10 and 20
+/// digits, 3 dashes).
+const GUNZIP_NAME_KEEP: usize = 255 - (16 + 10 + 20 + 3);
+
+/// How many copies of the archive hashing to `key` this process has made
+/// before this one.
+fn next_gunzip_copy_number(key: u64) -> u64 {
+    static MADE: std::sync::Mutex<std::collections::BTreeMap<u64, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let n = made.entry(key).or_insert(0);
+    *n += 1;
+    *n - 1
+}
+
+/// The process that made the copy named `name`, for a name
+/// [`gunzip_copy_name`] wrote.
+fn gunzip_copy_owner(name: &str) -> Option<u32> {
+    let mut parts = name.splitn(4, '-');
+    let key = parts.next()?;
+    let pid = parts.next()?;
+    let n = parts.next()?;
+    parts.next()?;
+    let named = key.len() == 16
+        && key.bytes().all(|b| b.is_ascii_hexdigit())
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit());
+    named.then(|| pid.parse().ok()).flatten()
+}
+
+/// Delete the copies in `dir` that no running croft reads (#2675): those
+/// of a process that is gone, such as one killed or cut off with its ssh
+/// session, and, when `own` is set, this process's own. The way out that
+/// skips the tabs' own clean-up sets it: the self-update relaunch keeps
+/// this process id, so its copies would look in use forever.
+pub(super) fn sweep_gunzip_copies(dir: &Path, own: bool) {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(gunzip_copy_owner) else {
+            continue;
+        };
+        let unused = if pid == me {
+            own
+        } else {
+            !process_is_running(pid)
+        };
+        if unused {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether a process with this id may be running. Only "no such process"
+/// counts as gone: one this user may not signal, because a security policy
+/// says no or another user took the id, counts as running, so a copy still
+/// in use is never deleted. Where that cannot be asked, every other process
+/// counts as running.
+fn process_is_running(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        if pid <= 0 {
+            return true;
+        }
+        // SAFETY: signal 0 only checks the process exists; nothing is sent.
+        let probe = unsafe { libc::kill(pid, 0) };
+        probe == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Delete this process's decompressed copies before an exit that skips the
+/// tabs' own clean-up (#2675): the self-update relaunch and the drop back
+/// to the local machine.
+pub fn delete_own_gunzip_copies() {
+    let dir = gunzip_scratch_path();
+    if dir.is_dir()
+        && let Ok(dir) = gunzip_scratch_dir()
+    {
+        sweep_gunzip_copies(&dir, true);
     }
 }
 

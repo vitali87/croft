@@ -103,48 +103,6 @@ pub fn layer_of(provenance: &BTreeMap<String, LayerKind>, key: &str) -> LayerKin
     provenance.get(key).copied().unwrap_or(LayerKind::Default)
 }
 
-/// Keys a repo-controlled layer may set: appearance and editor/terminal
-/// behavior toggles. Everything else — extension enablement, MCP consent and
-/// fingerprints, host accents, machine-state flags — is user-config only,
-/// because a cloned repo must not be able to change what croft trusts or
-/// executes. Extending this list is a deliberate review decision.
-pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
-    "theme",
-    "format_on_save",
-    "default_formatter",
-    "language_formatters",
-    "insert_final_newline",
-    "trim_trailing_whitespace",
-    "trim_final_newlines",
-    "format_on_type",
-    "auto_save",
-    "auto_save_on_focus_change",
-    "render_whitespace",
-    "rulers",
-    "word_based_suggestions",
-    "disable_inline_blame",
-    "disable_auto_close_pairs",
-    "disable_paste_reindent",
-    "disable_quick_suggestions",
-    "disable_inline_values",
-    "disable_save_before_debug",
-    "disable_bracket_colors",
-    "disable_indent_guides",
-    "line_numbers",
-    "disable_inlay_hints",
-    "copy_on_select",
-    "disable_log_highlight",
-    "explorer_views",
-    "disable_compact_folders",
-    "files_exclude",
-    "search_exclude",
-    "files_associations",
-    // Per-language overrides (#1440), which hold only the editor settings
-    // in `crate::prefs::LANGUAGE_KEYS`; any other key in a block is dropped.
-    "languages",
-    "files_encoding",
-];
-
 /// The synced layer's file name (#262). Config sync pushes the projection
 /// of the connecting machine's `config.json` here: a file of its own, so
 /// the push can never overwrite consent or fingerprints the remote keeps in
@@ -153,13 +111,14 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
 pub const SYNCED_CONFIG_NAME: &str = "config.synced.json";
 
 /// The keys of a `config.json` document that may travel to another machine
-/// (#262): the [`WORKSPACE_ALLOWED_KEYS`] appearance and editor toggles,
-/// read from the flat top level. `None` when the document has none of
-/// them, so a machine with nothing to share pushes nothing.
+/// (#262): the appearance and editor toggles a workspace may also set
+/// ([`crate::settings_table::Scope::Workspace`]), read from the flat top
+/// level. `None` when the document has none of them, so a machine with
+/// nothing to share pushes nothing.
 pub fn synced_projection(doc: &Map<String, Value>) -> Option<Map<String, Value>> {
     let out: Map<String, Value> = doc
         .iter()
-        .filter(|(k, _)| WORKSPACE_ALLOWED_KEYS.contains(&k.as_str()))
+        .filter(|(k, _)| crate::settings_table::workspace_may_set(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     (!out.is_empty()).then_some(out)
@@ -179,17 +138,35 @@ pub fn workspace_local_config_path(root: &Path) -> PathBuf {
     root.join(".croft").join("config.local.json")
 }
 
-/// Path of the machine-local user layer. Test builds read the user layers
-/// from [`user_layers_dir`] instead, so this path is not in their chain.
+/// Path of the machine-local user layer: this machine's exceptions, in the
+/// config folder whatever the profile (#2906). Test builds read the user
+/// layers from [`user_layers_dir`] instead, so this path is not in their
+/// chain.
 pub fn user_local_config_path() -> PathBuf {
     crate::paths::config_dir().join("config.local.json")
+}
+
+/// Where [`load_merged`] reads the machine-local layer: the config folder,
+/// not the active profile's, which holds `config.json` alone (#2906). Test
+/// builds read it beside their other user layers.
+fn user_local_dir() -> PathBuf {
+    if cfg!(test) {
+        user_layers_dir()
+    } else {
+        crate::paths::config_dir()
+    }
 }
 
 /// Load the full merged view for a workspace (or just the user layers when
 /// `workspace_root` is `None`), reading the user layers from
 /// [`user_layers_dir`].
 pub fn load_merged(workspace_root: Option<&Path>) -> MergedConfig {
-    load_merged_from(&user_layers_dir(), workspace_root, current_platform())
+    load_merged_with(
+        &user_layers_dir(),
+        &user_local_dir(),
+        workspace_root,
+        current_platform(),
+    )
 }
 
 /// Where [`load_merged`] reads the user layers (`config.json` and
@@ -207,6 +184,42 @@ fn user_layers_dir() -> PathBuf {
     }
 }
 
+/// The settings of the user layers alone, merged as for the whole config:
+/// `config.json` with its `extends` chain and platform block, the synced
+/// layer and `config.local.json` (#2905). For user-only settings read where
+/// the App is not, such as a new terminal pane's, which read `config.json`
+/// alone and so ignored the other layers.
+pub fn user_prefs() -> Prefs {
+    #[cfg(test)]
+    if let Some(dir) = TEST_USER_LAYERS.with(|d| d.borrow().clone()) {
+        return load_merged_from(&dir, None, current_platform()).prefs;
+    }
+    load_merged_with(
+        &user_layers_dir(),
+        &user_local_dir(),
+        None,
+        current_platform(),
+    )
+    .prefs
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_USER_LAYERS: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test builds: run `f` with [`user_prefs`] reading the user layers from
+/// `dir` on this thread, so a test can set a user-only setting without
+/// touching the per-process test dir nothing creates (#624).
+#[cfg(test)]
+pub fn with_user_layers<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    TEST_USER_LAYERS.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
+    let out = f();
+    TEST_USER_LAYERS.with(|d| *d.borrow_mut() = None);
+    out
+}
+
 /// The platform key active on this build, matching the scope-block names.
 pub fn current_platform() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -218,18 +231,33 @@ pub fn current_platform() -> &'static str {
     }
 }
 
-const PLATFORM_KEYS: &[&str] = &["macos", "linux", "android"];
+pub(crate) const PLATFORM_KEYS: &[&str] = &["macos", "linux", "android"];
 
-/// Testable core: explicit user config dir and platform.
+/// Testable core: explicit user config dir and platform, with the
+/// machine-local layer in the same dir, as when no profile is active.
+#[cfg(test)]
 pub fn load_merged_from(
     user_dir: &Path,
+    workspace_root: Option<&Path>,
+    platform: &str,
+) -> MergedConfig {
+    load_merged_with(user_dir, user_dir, workspace_root, platform)
+}
+
+/// [`load_merged_from`] with the machine-local layer read from `local_dir`:
+/// with a profile active, `user_dir` is the profile's folder and
+/// `local_dir` the config folder, where the hub opens the local layer and
+/// the docs put it (#2906).
+pub fn load_merged_with(
+    user_dir: &Path,
+    local_dir: &Path,
     workspace_root: Option<&Path>,
     platform: &str,
 ) -> MergedConfig {
     let mut layers: Vec<(LayerKind, PathBuf)> = vec![
         (LayerKind::User, user_dir.join("config.json")),
         (LayerKind::Synced, user_dir.join(SYNCED_CONFIG_NAME)),
-        (LayerKind::UserLocal, user_dir.join("config.local.json")),
+        (LayerKind::UserLocal, local_dir.join("config.local.json")),
     ];
     if let Some(root) = workspace_root {
         layers.push((
@@ -263,7 +291,7 @@ pub fn load_merged_from(
         }
         let Some(doc) = doc else { continue };
         for (key, value) in doc {
-            if kind.is_allowlisted() && !WORKSPACE_ALLOWED_KEYS.contains(&key.as_str()) {
+            if kind.is_allowlisted() && !crate::settings_table::workspace_may_set(&key) {
                 warnings.push(format!(
                     "{}: \"{key}\" is user-config only and was ignored ({} layers may set: appearance and editor toggles)",
                     path.display(),
@@ -295,7 +323,7 @@ const LAYER_FILE_MAX: u64 = 1024 * 1024;
 /// Read a layer file's text, refusing non-regular files (a FIFO would block
 /// startup, a device file would read forever) and oversized ones, both with
 /// a warning. A missing file stays silent — absent layers are normal.
-fn read_layer_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+pub(crate) fn read_layer_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(e)
@@ -484,8 +512,13 @@ fn resolve_extends_path(target: &str, extending_file: &Path) -> PathBuf {
 
 /// Settings whose lists combine across layers instead of replacing (#1494):
 /// in VS Code, `files.exclude` and `search.exclude` from user and workspace
-/// settings merge, so a repo's exclusions add to yours.
-const UNION_KEYS: &[&str] = &["files_exclude", "search_exclude"];
+/// settings merge, so a repo's exclusions add to yours. The extensions'
+/// first-run consents combine too (#2920 review): croft records a consent in
+/// `config.json`, and a `mcp_consented` list in `config.local.json` replaced
+/// that list, so a consent just given was dropped on the next reload and
+/// asked for again at the next start. Only the user's own layers may hold
+/// consents; the synced and workspace layers are refused them.
+const UNION_KEYS: &[&str] = &["files_exclude", "search_exclude", "mcp_consented"];
 
 /// Merge one setting of a layer into the accumulated map: the exclusion
 /// lists combine, everything else deep-merges.
@@ -593,33 +626,30 @@ fn load_vscode_subset(path: &Path, warnings: &mut Vec<String>) -> Option<Map<Str
     // `files.autoSave: "onWindowChange"` while the importer mapped it, so the
     // same file meant different things depending on which path read it.
     //
-    // A workspace layer may only set the appearance and editor toggles in
-    // `WORKSPACE_ALLOWED_KEYS`, so the shared result is filtered to those
-    // here rather than warning about keys the user never wrote.
+    // A workspace layer may only set the appearance and editor toggles
+    // (`crate::settings_table::Scope::Workspace`), so the shared result is
+    // filtered to those here rather than warning about keys the user never
+    // wrote.
     let (mapped, _unmapped, _warnings) = crate::import_vscode::map_settings(obj);
     let out: Map<String, Value> = mapped
         .into_iter()
-        .filter(|(k, _)| WORKSPACE_ALLOWED_KEYS.contains(&k.as_str()))
+        .filter(|(k, _)| crate::settings_table::workspace_may_set(k))
         .collect();
     (!out.is_empty()).then_some(out)
 }
 
-/// Every top-level key a settings layer may hold: each setting's name and
-/// `extends` (#1607).
+/// Every top-level key a settings layer may hold: each setting's name (one
+/// row of [`crate::settings_table::SETTINGS`] each) and `extends` (#1607).
 fn known_setting_keys() -> &'static std::collections::BTreeSet<String> {
     static KEYS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
         std::sync::OnceLock::new();
     KEYS.get_or_init(|| {
-        let mut keys: std::collections::BTreeSet<String> =
-            match serde_json::to_value(Prefs::default()) {
-                Ok(Value::Object(map)) => map.into_iter().map(|(k, _)| k).collect(),
-                _ => Default::default(),
-            };
-        keys.insert(String::from("extends"));
-        // Skipped from the serialized default while it is empty, but a
-        // setting all the same (#1440).
-        keys.insert(String::from("languages"));
-        keys
+        crate::settings_table::SETTINGS
+            .iter()
+            .map(|s| s.key)
+            .chain(["extends"])
+            .map(String::from)
+            .collect()
     })
 }
 
@@ -796,7 +826,7 @@ mod tests {
     fn a_test_build_reads_the_user_layers_outside_the_config_dir() {
         let dir = user_layers_dir();
         assert!(
-            !dir.starts_with(crate::paths::config_dir()),
+            !dir.starts_with(crate::paths::real_config_dir()),
             "user layers read from the real config dir: {}",
             dir.display()
         );
@@ -806,6 +836,38 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    /// #2905: the user-only settings read outside the App take every user
+    /// layer into account: `config.json`'s platform block, a file it
+    /// `extends`, and `config.local.json`, which wins over both.
+    #[test]
+    fn user_prefs_merge_every_user_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("base.json"),
+            r#"{ "terminal_persistent_panes": true }"#,
+        );
+        write(
+            &dir.path().join("config.json"),
+            &format!(
+                r#"{{ "extends": "base.json", "{}": {{ "terminal_rewind_mb": 64 }},
+                     "terminal_scrollback": 1000 }}"#,
+                current_platform()
+            ),
+        );
+        write(
+            &dir.path().join("config.local.json"),
+            r#"{ "terminal_scrollback": 9000 }"#,
+        );
+        let prefs = with_user_layers(dir.path(), user_prefs);
+        assert!(prefs.terminal_persistent_panes, "from the extends base");
+        assert_eq!(
+            prefs.terminal_rewind_mb,
+            Some(64),
+            "from the platform block"
+        );
+        assert_eq!(prefs.terminal_scrollback, 9000, "the local layer wins");
     }
 
     /// A tempdir with a user config dir and a workspace root inside it.
@@ -1312,6 +1374,31 @@ mod tests {
         // Without a workspace only the three user layers are in play.
         let m = load_merged_from(&user, None, "macos");
         assert_eq!(m.chain.len(), 3);
+    }
+
+    /// The extensions' consents in `config.json` and `config.local.json` add
+    /// up (#2920 review): croft records a consent in `config.json`, and a
+    /// list in `config.local.json` replaced it, so a consent just given was
+    /// dropped on the next reload.
+    #[test]
+    fn extension_consents_add_up_across_the_user_layers() {
+        let (_tmp, user, _root) = setup();
+        std::fs::write(
+            user.join("config.json"),
+            r#"{ "mcp_consented": ["saved"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user.join("config.local.json"),
+            r#"{ "mcp_consented": ["this-box"] }"#,
+        )
+        .unwrap();
+        let m = load_merged_from(&user, None, "linux");
+        assert!(
+            m.prefs.mcp_consented.contains("saved") && m.prefs.mcp_consented.contains("this-box"),
+            "both layers' consents count: {:?}",
+            m.prefs.mcp_consented
+        );
     }
 
     /// #262: the synced layer carries the connecting machine's appearance to

@@ -21,7 +21,7 @@ fn opening_a_search_hit_moves_focus_to_the_editor() {
         matches!(app.focus, Pane::Editor),
         "opening a search result must hand keyboard focus to the editor so typing no longer leaks into the search box"
     );
-    assert!(!app.search.focused);
+    assert!(!side_view_has_keys(&app, SidebarView::Search));
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn changing_workspace_root_retargets_search_at_the_new_explorer_root() {
     let inner = tmp.path().join("inner");
     std::fs::create_dir_all(&inner).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.search.hits.push(crate::widgets::search::SearchHit {
+    app.search.hits.push(crate::search::SearchHit {
         path: tmp.path().join("stale.txt"),
         line_no: 1,
         line_text: String::from("stale"),
@@ -236,7 +236,7 @@ fn mouse_wheel_over_search_panel_scrolls_the_results_list() {
     };
     // 1000 hits, well past anything that can fit in 30 rows.
     app.search.hits = (0..1000)
-        .map(|i| crate::widgets::search::SearchHit {
+        .map(|i| crate::search::SearchHit {
             path: tmp.path().join("a.txt"),
             line_no: i + 1,
             line_text: format!("line {i}"),
@@ -280,7 +280,7 @@ fn a_history_reply_does_not_replace_the_lane_diff() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while app.graph_fetch_inflight {
+    while app.graph_fetch.is_some() {
         app.sync_explorer_panels();
         assert!(
             std::time::Instant::now() < deadline,
@@ -304,11 +304,10 @@ fn a_history_reply_does_not_replace_the_lane_diff() {
 
     // The lane diff is up and showing its own commit.
     app.graph_revspec = Some(String::from("main..lane"));
-    app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(vec![row(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "the lane commit",
-        )]));
+    app.commit_graph.set_rows(crate::git::layout_graph(vec![row(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "the lane commit",
+    )]));
 
     // `commit_at` is a click hit-test and needs rendered geometry, so read
     // the top row the way a click would - after a draw.
@@ -330,16 +329,14 @@ fn a_history_reply_does_not_replace_the_lane_diff() {
 
     // A plain history reply for the SAME root arrives (revspec None) carrying
     // a DIFFERENT commit. Same root, different view: the tag must drop it.
-    app.graph_tx
-        .send((
-            app.active_scm_root.clone(),
-            None,
-            crate::widgets::commit_graph::layout_graph(vec![row(
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "a background history refresh",
-            )]),
-        ))
-        .unwrap();
+    app.graph_fetch = Some(crate::jobs::Job::finished((
+        app.active_scm_root.clone(),
+        None,
+        crate::git::layout_graph(vec![row(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "a background history refresh",
+        )]),
+    )));
     app.sync_explorer_panels();
     assert_eq!(
         shown(&mut app, &mut term),
@@ -349,16 +346,14 @@ fn a_history_reply_does_not_replace_the_lane_diff() {
 
     // The matching reply IS taken, so the drop above is the tag working
     // rather than the channel being dead.
-    app.graph_tx
-        .send((
-            app.active_scm_root.clone(),
-            Some(String::from("main..lane")),
-            crate::widgets::commit_graph::layout_graph(vec![row(
-                "cccccccccccccccccccccccccccccccccccccccc",
-                "the refreshed lane diff",
-            )]),
-        ))
-        .unwrap();
+    app.graph_fetch = Some(crate::jobs::Job::finished((
+        app.active_scm_root.clone(),
+        Some(String::from("main..lane")),
+        crate::git::layout_graph(vec![row(
+            "cccccccccccccccccccccccccccccccccccccccc",
+            "the refreshed lane diff",
+        )]),
+    )));
     app.sync_explorer_panels();
     assert_eq!(
         shown(&mut app, &mut term),
@@ -374,7 +369,7 @@ fn search_panel_paints_a_scrollbar_when_hits_exceed_visible_rows() {
     app.sidebar_view = SidebarView::Search;
     app.show_tree = true;
     app.search.hits = (0..500)
-        .map(|i| crate::widgets::search::SearchHit {
+        .map(|i| crate::search::SearchHit {
             path: tmp.path().join("a.txt"),
             line_no: i + 1,
             line_text: format!("line {i}"),
@@ -388,7 +383,8 @@ fn search_panel_paints_a_scrollbar_when_hits_exceed_visible_rows() {
         height: 30,
     };
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut app.search, area, &mut buf);
+    app.search
+        .draw(&crate::widgets::view_cx::ViewCx::default(), area, &mut buf);
     assert!(
         app.search.last_scrollbar.width > 0 && app.search.last_scrollbar.height > 0,
         "scrollbar rect must be tracked when results overflow the viewport"
@@ -426,8 +422,8 @@ fn search_view_focuses_search_input_not_terminal_or_tree() {
     ))
     .unwrap();
     assert!(app.focus == Pane::Tree);
-    assert!(app.search.focused);
-    assert!(!app.tree.focused);
+    assert!(side_view_has_keys(&app, SidebarView::Search));
+    assert!(!side_view_has_keys(&app, SidebarView::Explorer));
     assert!(!app.terminal().focused);
 }
 
@@ -437,7 +433,7 @@ fn cycling_focus_away_from_search_clears_search_focus_flag() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.set_sidebar_view(SidebarView::Search);
     app.cycle_focus();
-    assert!(!app.search.focused);
+    assert!(!side_view_has_keys(&app, SidebarView::Search));
 }
 
 #[test]
@@ -1046,7 +1042,7 @@ fn point_at(app: &mut App, (column, row): (u16, u16)) {
 /// follows the row under the pointer, not the file that was there.
 #[test]
 fn a_search_result_hint_follows_the_rows_that_move_under_a_resting_pointer() {
-    use crate::widgets::search::{SearchEvent, SearchHit};
+    use crate::search::{SearchEvent, SearchHit};
     let tmp = tempfile::tempdir().unwrap();
     let hit = |name: &str| SearchHit {
         path: tmp.path().join(name).join("mod.rs"),
@@ -1093,12 +1089,8 @@ fn a_search_result_hint_follows_the_rows_that_move_under_a_resting_pointer() {
     let before = row_path(&app);
     let (tx, rx) = std::sync::mpsc::channel();
     app.search_results_rx = rx;
-    tx.send(SearchEvent::Hits(
-        app.search.query.clone(),
-        app.search.opts,
-        vec![hit("a")],
-    ))
-    .unwrap();
+    tx.send(SearchEvent::Hits(app.search.run, vec![hit("a")]))
+        .unwrap();
     assert!(app.drain_search_results());
     app.poll_ui_tooltip();
     assert_ne!(row_path(&app), before);
@@ -1192,7 +1184,7 @@ fn grep_scope_app() -> (tempfile::TempDir, App) {
 /// The files of [`grep_scope_app`] the seeded Search (and so Replace All)
 /// would cover.
 fn seeded_scope(app: &App, root: &std::path::Path) -> Vec<&'static str> {
-    let filter = crate::widgets::search::PathFilter::new(&app.search.include, &app.search.exclude);
+    let filter = crate::search::PathFilter::new(&app.search.include, &app.search.exclude);
     ["docs/guide.md", "src/style.py", "vendor/lib.py"]
         .into_iter()
         .filter(|rel| filter.allows(root, &root.join(rel)))
@@ -1313,11 +1305,15 @@ fn seeded_search_matches_case_the_way_the_grep_did() {
 fn seeded_lines(app: &mut App, cmd: &str) -> Vec<String> {
     assert!(seed_at_root(app, cmd), "{cmd}");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !app.search.complete && std::time::Instant::now() < deadline {
+    while app.search.progress != SearchProgress::Finished && std::time::Instant::now() < deadline {
         app.drain_search_results();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(app.search.complete, "{cmd}: the search must finish");
+    assert_eq!(
+        app.search.progress,
+        SearchProgress::Finished,
+        "{cmd}: the search must finish"
+    );
     let mut lines: Vec<String> = app
         .search
         .hits
@@ -1746,12 +1742,12 @@ fn replace_all_requires_confirmation_and_esc_cancels() {
 
     // A still-streaming search refuses: hits arriving after confirmation
     // would be silently missed.
-    app.search.complete = false;
+    app.search.progress = SearchProgress::Running;
     app.run_search_replace_all();
     assert!(app.pending_replace_all.is_none());
     assert!(app.status.contains("still running"));
 
-    app.search.complete = true;
+    app.search.progress = SearchProgress::Finished;
     app.run_search_replace_all();
     assert_eq!(
         app.pending_replace_all,
@@ -1801,7 +1797,7 @@ fn replace_all_skips_files_open_with_unsaved_changes() {
     app.search.query = String::from("beta");
     app.search.replace = String::from("delta");
     app.search.run_query();
-    app.search.complete = true;
+    app.search.progress = SearchProgress::Finished;
     app.run_search_replace_all();
     assert_eq!(
         app.pending_replace_all,
@@ -1999,7 +1995,7 @@ fn every_find_bar_title_fits_the_bar_it_is_painted_in() {
         width: 60,
         height: 12,
     };
-    let opts = crate::widgets::search::SearchOpts::default();
+    let opts = crate::search::SearchOpts::default();
 
     // Every arm of the title match, with the WHOLE title it must paint, and
     // how to reach it. `match_index` matters as much as the count: the
@@ -2351,7 +2347,7 @@ fn line_joins_counted_deletes_and_find_stay_in_the_symbol() {
 
     // Find wraps within the symbol: from `fn a`'s `}`, the next `}` is
     // that same one, not `fn b`'s.
-    let opts = crate::widgets::search::SearchOpts::default();
+    let opts = crate::search::SearchOpts::default();
     let m = app.editor_find_step(true, "}", opts, 2, 0, true).unwrap();
     assert_eq!(m.row, 2);
 
@@ -2567,7 +2563,8 @@ fn a_search_editor_rerun_drops_a_selection_its_results_no_longer_have() {
 /// letters still type.
 #[test]
 fn search_toggles_and_details_answer_the_keyboard() {
-    use crate::widgets::search::{SearchField, SearchOpts};
+    use crate::search::SearchOpts;
+    use crate::widgets::search::SearchField;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.set_sidebar_view(SidebarView::Search);
@@ -2635,36 +2632,338 @@ fn alt_p_toggles_preserve_case_in_the_search_side_bar() {
 }
 
 /// #1612: flipping Preserve Case while a search runs keeps its results:
-/// the worker's events carry the old toggle, and the search still
-/// completes so Replace All is not left blocked.
+/// it shapes the replacements only, so the run goes on and still completes,
+/// and Replace All is not left blocked. A matching toggle starts a new run,
+/// whose predecessor's events are dropped.
 #[test]
 fn toggling_preserve_case_mid_search_keeps_the_search_live() {
-    use crate::widgets::search::SearchEvent;
+    use crate::search::SearchEvent;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.set_sidebar_view(SidebarView::Search);
     app.search.query = String::from("user");
-    let before = app.search.opts;
+    app.submit_search_query();
+    let run = app.search.run;
     app.toggle_search_opt(crate::widgets::search::SearchToggle::PreserveCase);
     assert!(app.search.opts.preserve_case);
-    // Drain whatever the real worker sent, then hand in events stamped
-    // with the options from before the toggle.
+    assert_eq!(app.search.run, run, "the run goes on");
+    // Drain whatever the real worker sent, then hand in the run's end.
     app.drain_search_results();
-    app.search.complete = false;
+    app.search.progress = SearchProgress::Running;
     let (tx, rx) = std::sync::mpsc::channel();
     app.search_results_rx = rx;
-    tx.send(SearchEvent::Done(String::from("user"), before))
-        .unwrap();
+    tx.send(SearchEvent::Done(run)).unwrap();
     assert!(app.drain_search_results());
-    assert!(app.search.complete, "the search must finish");
-    // Negative: a result under a different Match Case is still dropped.
-    app.search.complete = false;
-    let mut other = before;
-    other.case_sensitive = !other.case_sensitive;
-    tx.send(SearchEvent::Done(String::from("user"), other))
-        .unwrap();
+    assert_eq!(
+        app.search.progress,
+        SearchProgress::Finished,
+        "the search must finish"
+    );
+    // Negative: Match Case starts a new run, and the old one's end is
+    // dropped.
+    app.toggle_search_opt(crate::widgets::search::SearchToggle::CaseSensitive);
+    assert_ne!(app.search.run, run);
+    app.drain_search_results();
+    tx.send(SearchEvent::Done(run)).unwrap();
     assert!(!app.drain_search_results());
-    assert!(!app.search.complete);
+    assert_eq!(app.search.progress, SearchProgress::Running);
+}
+
+/// #2608: a search run again while its scan is still going (Refresh)
+/// drops whatever the earlier run still sends: its hits would be listed
+/// twice, and its end would let Replace All go ahead before the new run had
+/// looked at anything.
+#[test]
+fn a_search_run_again_drops_what_the_earlier_run_still_sends() {
+    use crate::search::{SearchEvent, SearchHit};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.submit_search_query();
+    let first = app.search.run;
+    app.submit_search_query();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.search_results_rx = rx;
+    let hit = SearchHit {
+        path: tmp.path().join("a.txt"),
+        line_no: 1,
+        line_text: String::from("needle"),
+        matches: 1,
+    };
+    tx.send(SearchEvent::Hits(first, vec![hit.clone()]))
+        .unwrap();
+    tx.send(SearchEvent::Cancelled(first)).unwrap();
+    tx.send(SearchEvent::Done(first)).unwrap();
+    assert!(
+        !app.drain_search_results(),
+        "nothing of the earlier run lands"
+    );
+    assert!(app.search.hits.is_empty());
+    assert_eq!(app.search.progress, SearchProgress::Running);
+    app.run_search_replace_all();
+    assert!(app.status.contains("still running"), "{}", app.status);
+    tx.send(SearchEvent::Hits(app.search.run, vec![hit]))
+        .unwrap();
+    tx.send(SearchEvent::Done(app.search.run)).unwrap();
+    assert!(app.drain_search_results());
+    assert_eq!(app.search.hits.len(), 1);
+    assert_eq!(app.search.progress, SearchProgress::Finished);
+}
+
+/// #2608: leaving Search stops the scan in flight; the hits so far stay,
+/// but the search is not finished, so Replace All asks for a new search
+/// instead of replacing only what was found, and coming back runs it again.
+#[test]
+fn a_search_stopped_by_leaving_search_runs_again_on_coming_back() {
+    use crate::search::{SearchEvent, SearchRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("a.txt"),
+        "needle
+",
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    let (req_tx, req_rx) = std::sync::mpsc::channel();
+    app.search_query_tx = req_tx;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.search_results_rx = rx;
+    app.search.query = String::from("needle");
+    app.search.replace = String::from("pin");
+    app.submit_search_query();
+    let run = app.search.run;
+    let requests: Vec<SearchRequest> = req_rx.try_iter().collect();
+    assert!(
+        matches!(requests.last(), Some(SearchRequest::Query { run: r, .. }) if *r == run),
+        "{requests:?}"
+    );
+
+    app.set_sidebar_view(SidebarView::Explorer);
+    assert!(
+        matches!(req_rx.try_recv(), Ok(SearchRequest::Cancel)),
+        "leaving Search stops the scan"
+    );
+    assert_eq!(
+        app.search.progress,
+        SearchProgress::Cancelled,
+        "stopped from the moment it is asked to stop"
+    );
+    // The worker stops the run part-way: its end says so.
+    tx.send(SearchEvent::Cancelled(run)).unwrap();
+    assert!(app.drain_search_results());
+    assert_eq!(app.search.progress, SearchProgress::Cancelled);
+    app.run_search_replace_all();
+    assert!(app.pending_replace_all.is_none(), "nothing is replaced");
+    assert!(app.status.contains("was stopped"), "{}", app.status);
+
+    app.set_sidebar_view(SidebarView::Search);
+    assert!(app.search.run > run, "coming back starts a new run");
+    let requests: Vec<SearchRequest> = req_rx.try_iter().collect();
+    assert!(
+        matches!(requests.last(), Some(SearchRequest::Query { run: r, query, .. }) if *r == app.search.run && query == "needle"),
+        "{requests:?}"
+    );
+}
+
+/// #2611: a search whose scan crashed is not left "still running": the
+/// panel takes it as stopped, Replace All asks for a new search, and Refresh
+/// runs it again.
+#[test]
+fn a_search_whose_scan_crashed_stops_and_can_be_run_again() {
+    use crate::search::SearchEvent;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.search_results_rx = rx;
+    app.search.query = String::from("needle");
+    app.search.replace = String::from("pin");
+    app.submit_search_query();
+    let run = app.search.run;
+    tx.send(SearchEvent::Crashed(run)).unwrap();
+    assert!(app.drain_search_results());
+    assert_eq!(app.search.progress, SearchProgress::Crashed);
+    app.run_search_replace_all();
+    assert!(app.pending_replace_all.is_none(), "nothing is replaced");
+    assert!(
+        app.status.contains("stopped when its scan crashed"),
+        "{}",
+        app.status
+    );
+    // Coming back to Search does not run a crashed search again on its own.
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.set_sidebar_view(SidebarView::Search);
+    assert_eq!(app.search.run, run);
+    // Refresh does.
+    app.submit_search_query();
+    assert!(app.search.run > run);
+    assert_eq!(app.search.progress, SearchProgress::Running);
+}
+
+/// #2612 review: leaving Search and coming back before the worker's
+/// `Cancelled` lands still runs the search again; and a `Done` that beat the
+/// cancel keeps the run finished.
+#[test]
+fn a_search_left_and_reopened_before_its_cancel_lands_runs_again() {
+    use crate::search::{SearchEvent, SearchRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    let (req_tx, req_rx) = std::sync::mpsc::channel();
+    app.search_query_tx = req_tx;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.search_results_rx = rx;
+    app.search.query = String::from("needle");
+    app.submit_search_query();
+    let run = app.search.run;
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.set_sidebar_view(SidebarView::Search);
+    assert!(app.search.run > run, "coming back starts a new run");
+    assert_eq!(app.search.progress, SearchProgress::Running);
+    let requests: Vec<SearchRequest> = req_rx.try_iter().collect();
+    assert!(
+        matches!(requests.last(), Some(SearchRequest::Query { run: r, .. }) if *r == app.search.run),
+        "{requests:?}"
+    );
+    // The old run's cancel lands late, and is dropped.
+    tx.send(SearchEvent::Cancelled(run)).unwrap();
+    assert!(!app.drain_search_results());
+    assert_eq!(app.search.progress, SearchProgress::Running);
+
+    // A run that finished before its cancel reached the worker stays
+    // finished.
+    app.set_sidebar_view(SidebarView::Explorer);
+    tx.send(SearchEvent::Done(app.search.run)).unwrap();
+    assert!(app.drain_search_results());
+    assert_eq!(app.search.progress, SearchProgress::Finished);
+}
+
+/// #2612 review: a new root after leaving Search, before the stopped run's
+/// events have landed, still drops them: the run counted as stopped, but
+/// its hits for the old root and its end must not fill the cleared list.
+#[test]
+fn a_new_root_after_leaving_search_drops_the_stopped_runs_events() {
+    use crate::search::{SearchEvent, SearchHit};
+    let tmp = tempfile::tempdir().unwrap();
+    let new_root = tmp.path().join("sub");
+    std::fs::create_dir(&new_root).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.submit_search_query();
+    let run = app.search.run;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.search_results_rx = rx;
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.change_workspace_root(new_root);
+    tx.send(SearchEvent::Hits(
+        run,
+        vec![SearchHit {
+            path: tmp.path().join("a.txt"),
+            line_no: 1,
+            line_text: String::from("needle"),
+            matches: 1,
+        }],
+    ))
+    .unwrap();
+    tx.send(SearchEvent::Done(run)).unwrap();
+    app.drain_search_results();
+    assert!(app.search.hits.is_empty(), "nothing of the old root lands");
+    assert_eq!(
+        app.search.progress,
+        SearchProgress::Cancelled,
+        "and the search is not taken as finished"
+    );
+}
+
+/// #2612 review: a finished search whose workspace then gains or loses a
+/// folder is not the whole answer for the new folders, so Replace All asks
+/// for the search to run again instead of replacing only what the old
+/// folders held (or editing a folder no longer in the workspace), and
+/// coming back to Search runs it again.
+#[test]
+fn a_finished_search_is_not_replaced_after_the_folders_change() {
+    use crate::search::{SearchEvent, SearchHit};
+    let tmp = tempfile::tempdir().unwrap();
+    let added = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.txt"), "needle\n").unwrap();
+    std::fs::write(added.path().join("b.txt"), "needle\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.search_results_rx = rx;
+    app.search.query = String::from("needle");
+    app.search.replace = String::from("pin");
+    app.submit_search_query();
+    let run = app.search.run;
+    tx.send(SearchEvent::Hits(
+        run,
+        vec![SearchHit {
+            path: tmp.path().join("a.txt"),
+            line_no: 1,
+            line_text: String::from("needle"),
+            matches: 1,
+        }],
+    ))
+    .unwrap();
+    tx.send(SearchEvent::Done(run)).unwrap();
+    app.drain_search_results();
+    assert_eq!(app.search.progress, SearchProgress::Finished);
+
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.add_workspace_folder(added.path().to_path_buf());
+    app.run_search_replace_all();
+    assert!(app.pending_replace_all.is_none(), "nothing is replaced");
+    assert!(
+        app.status.contains("refresh to search again"),
+        "{}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("a.txt")).unwrap(),
+        "needle\n"
+    );
+    app.set_sidebar_view(SidebarView::Search);
+    assert_eq!(
+        app.search.progress,
+        SearchProgress::Running,
+        "coming back to Search runs it again, over every folder"
+    );
+}
+
+/// #2608: a new Explorer root cuts the run in flight short: its hits for
+/// the old root are dropped instead of landing in the cleared list, and the
+/// search is not taken as finished.
+#[test]
+fn a_new_root_drops_the_old_roots_search() {
+    use crate::search::{SearchEvent, SearchHit};
+    let tmp = tempfile::tempdir().unwrap();
+    let new_root = tmp.path().join("sub");
+    std::fs::create_dir(&new_root).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.submit_search_query();
+    let run = app.search.run;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.search_results_rx = rx;
+    app.change_workspace_root(new_root);
+    tx.send(SearchEvent::Hits(
+        run,
+        vec![SearchHit {
+            path: tmp.path().join("a.txt"),
+            line_no: 1,
+            line_text: String::from("needle"),
+            matches: 1,
+        }],
+    ))
+    .unwrap();
+    tx.send(SearchEvent::Cancelled(run)).unwrap();
+    app.drain_search_results();
+    assert!(app.search.hits.is_empty(), "nothing of the old root lands");
+    assert_eq!(app.search.progress, SearchProgress::Cancelled);
 }
 
 /// #860: `Ctrl/Cmd+Shift+H` is Replace in Files: the Search side bar opens
@@ -2741,7 +3040,7 @@ fn search_commands_run_from_the_palette_reveal_the_side_bar() {
 /// flips one (`Ctrl+Alt+C` is not Match Case).
 #[test]
 fn search_alt_toggles_stay_inside_the_search_inputs() {
-    use crate::widgets::search::SearchOpts;
+    use crate::search::SearchOpts;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "a.txt", "foo");
     app.set_sidebar_view(SidebarView::Search);
@@ -2852,7 +3151,7 @@ fn search_results_are_announced_with_the_count_and_the_selected_match() {
         None,
         "no results, nothing selected"
     );
-    let hit = |file: &str, line_no: usize, text: &str| crate::widgets::search::SearchHit {
+    let hit = |file: &str, line_no: usize, text: &str| crate::search::SearchHit {
         path: tmp.path().join(file),
         line_no,
         line_text: text.into(),
@@ -2877,7 +3176,7 @@ fn search_announces_every_match_on_a_line() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.focus = Pane::Tree;
     app.sidebar_view = SidebarView::Search;
-    app.search.hits = vec![crate::widgets::search::SearchHit {
+    app.search.hits = vec![crate::search::SearchHit {
         path: tmp.path().join("b.py"),
         line_no: 3,
         line_text: "total += total".into(),
@@ -3042,7 +3341,7 @@ fn a_click_on_the_find_bar_puts_the_caret_under_it() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let mut find = crate::widgets::editor_find::EditorFind::new(
         String::from("needle"),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     find.last_rect = ratatui::layout::Rect {
         x: 10,
@@ -3069,7 +3368,7 @@ fn a_click_on_the_find_bar_from_another_pane_focuses_the_editor() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let mut find = crate::widgets::editor_find::EditorFind::new(
         String::from("needle"),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     find.last_rect = ratatui::layout::Rect {
         x: 10,
@@ -3099,7 +3398,7 @@ fn a_longer_whole_query_puts_the_find_caret_at_its_end() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor_find = Some(crate::widgets::editor_find::EditorFind::new(
         String::from("ab"),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     ));
     app.editor_find_set_query(String::from("abcdef"));
     let st = app.editor_find.as_ref().unwrap();

@@ -218,52 +218,86 @@ fn build_title_uses_basename_and_app_name() {
     assert_eq!(build_title(p), "croft  /");
 }
 
+/// The gh client gives up on a call that hangs, even one that closed its
+/// stdout, at its limit (#2062, card 12 step 7).
 #[test]
-fn bounded_output_gives_up_on_a_command_that_hangs() {
+fn the_gh_client_gives_up_on_a_command_that_hangs() {
     let started = std::time::Instant::now();
-    let budget = std::time::Duration::from_millis(500);
-    assert!(
-        bounded_output(
-            std::process::Command::new("sh").args(["-c", "sleep 30"]),
-            budget
-        )
-        .is_none()
-    );
-    assert!(
-        bounded_output(
-            std::process::Command::new("sh").args(["-c", "exec 1>&-; sleep 30"]),
-            budget
-        )
-        .is_none()
-    );
+    let dir = std::env::temp_dir();
+    let quick = crate::gh::Client::new("sh", &dir, std::time::Duration::from_millis(500));
+    assert!(matches!(
+        quick.run(&["-c", "sleep 30"]),
+        Err(crate::gh::Error::NoAnswer(_))
+    ));
+    assert!(matches!(
+        quick.run(&["-c", "exec 1>&-; sleep 30"]),
+        Err(crate::gh::Error::NoAnswer(_))
+    ));
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    let (status, out) = bounded_output(
-        std::process::Command::new("sh").args(["-c", "printf 42"]),
-        std::time::Duration::from_secs(10),
-    )
-    .unwrap();
-    assert!(status.success());
+    let out = crate::gh::Client::new("sh", &dir, std::time::Duration::from_secs(10))
+        .run(&["-c", "printf 42"])
+        .unwrap();
     assert_eq!(out, b"42");
 }
 
+/// Open `path` for writing as a hanging script and hold it open for `hold`,
+/// so starting it fails with "Text file busy" until then.
+fn busy_script(path: &std::path::Path, hold: std::time::Duration) -> std::thread::JoinHandle<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(path)
+        .unwrap();
+    writer.write_all(b"#!/bin/sh\nsleep 30\n").unwrap();
+    writer.flush().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(hold);
+        drop(writer);
+    })
+}
+
+/// #2422: waiting out a "Text file busy" program counts against the budget.
+/// A program busy past the budget is given up on at the budget, not after
+/// the retries run out, and one that comes free late gets only what is left
+/// of the budget to answer, not the whole budget again.
 #[test]
-fn cwd_of_pid_on_self_returns_a_directory_under_tempdir() {
-    // The harness runs each test from the crate root by default, but
-    // we don't depend on that — we just need cwd_of_pid to round-trip
-    // *some* directory for the current process. lsof / /proc gives us
-    // the live cwd of the shell that started the test runner.
-    let pid = std::process::id();
-    match cwd_of_pid(pid) {
-        Some(p) => assert!(
-            p.is_dir(),
-            "cwd lookup must return a real directory, got {p:?}"
-        ),
-        None => {
-            // Acceptable on platforms where neither /proc nor lsof
-            // resolve the cwd in the sandbox. The fallback in
-            // split_terminal handles that case; nothing to assert here.
-        }
-    }
+fn the_gh_client_counts_a_busy_program_against_its_limit() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+
+    let always_busy = tmp.path().join("always-busy");
+    let release = busy_script(&always_busy, Duration::from_secs(2));
+    let started = Instant::now();
+    let none: [&str; 0] = [];
+    assert!(
+        crate::gh::Client::new(&always_busy, tmp.path(), Duration::from_millis(50))
+            .run(&none)
+            .is_err()
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_millis(400),
+        "a 50 ms budget waited {waited:?} on a busy program"
+    );
+    release.join().unwrap();
+
+    let late = tmp.path().join("late");
+    let release = busy_script(&late, Duration::from_millis(400));
+    let started = Instant::now();
+    assert!(
+        crate::gh::Client::new(&late, tmp.path(), Duration::from_millis(450))
+            .run(&none)
+            .is_err()
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_millis(700),
+        "a 450 ms budget waited {waited:?} on a program busy for 400 ms"
+    );
+    release.join().unwrap();
 }
 
 #[test]
@@ -311,12 +345,12 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
     let lock_dir = tmp.path().join("no-such-dir");
     let lock_path = lock_dir.join("host.lock");
     let mut b = App::new(tmp.path().to_path_buf()).unwrap();
-    b.pair_record_path = tmp.path().join("b.pair.json");
-    b.pair_socket = socket.clone();
-    b.pair_host_lock_path = lock_path.clone();
-    b.pair_spawn_override = Some(Box::new(local_test_spawn));
+    b.pair.record_path = tmp.path().join("b.pair.json");
+    b.pair.socket = socket.clone();
+    b.pair.host_lock_path = lock_path.clone();
+    b.pair.spawn_override = Some(Box::new(local_test_spawn));
     crate::session::write_pair_record(
-        &b.pair_record_path,
+        &b.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "nav".into(),
@@ -327,9 +361,9 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
         },
     )
     .unwrap();
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     b.maybe_seat_navigator();
-    assert!(b.pair_host.is_none(), "cannot host without the lock");
+    assert!(b.pair.host.is_none(), "cannot host without the lock");
     assert!(
         b.status.contains("cannot open host lock") && b.status.contains("no-such-dir"),
         "an unopenable lock names the path and the error, got: {}",
@@ -343,7 +377,7 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
 
     // Same reason next tick: quiet.
     b.status = String::from("Saved src/foo.rs");
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     assert!(
         !b.maybe_seat_navigator(),
         "an unchanged refusal stays quiet"
@@ -354,7 +388,7 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
     // reason changed, so it is announced.
     std::fs::create_dir_all(&lock_dir).unwrap();
     let holder = crate::session::try_acquire_pair_host_lock(&lock_path).expect("holder acquires");
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     assert!(
         b.maybe_seat_navigator(),
         "a changed reason dirties the frame"
@@ -369,7 +403,7 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
     // directory vanishes, so the refusal is an open failure again - and
     // that change of reason is announced too.
     std::fs::remove_dir_all(&lock_dir).unwrap();
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     assert!(b.maybe_seat_navigator(), "Busy -> Io is a changed reason");
     assert!(
         b.status.contains("cannot open host lock"),
@@ -380,14 +414,14 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
 
     // The holder exits: this window takes over.
     drop(holder);
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     b.maybe_seat_navigator();
     assert!(
-        b.pair_host.is_some(),
+        b.pair.host.is_some(),
         "B hosts once the lock frees: {}",
         b.status
     );
-    assert!(b.pair_host_lock.is_some());
+    assert!(b.pair.host_lock.is_some());
 }
 
 /// A zero-sized frame (a host window mid-collapse) has no cells at all:
@@ -533,8 +567,9 @@ fn every_post_draw_overlay_writer_checks_the_screen_bound() {
          change here means a writer was added or removed - guard it."
     );
     assert!(
-        src.contains("if !self.overlay_fits_on_screen(*x, *y, 1, 1)"),
-        "the activity-bar writer keeps its own guard"
+        src.contains("self.overlay_fits_on_screen(*x, *y, 1, 1)"),
+        "the activity-bar writer keeps its own guard, which picks the icons \
+         that go in its batch"
     );
 }
 
@@ -736,7 +771,8 @@ fn show_memory_usage_opens_a_per_subsystem_report() {
             diag(2, 3, DiagnosticSeverity::Error),
         ],
     );
-    app.lsp_diagnostics
+    app.lsp
+        .diagnostics
         .insert(tmp.path().join("a.py"), by_server);
     app.run_command(Command::DeveloperShowMemoryUsage);
     assert_eq!(app.editor.path.as_deref(), Some(Path::new("Memory Usage")));
@@ -808,6 +844,59 @@ fn show_memory_usage_renders_in_the_active_theme() {
     );
 }
 
+/// #2609: the crash notice of a task croft recovers from (a job, stream or
+/// worker) says croft carried on, instead of asking for a restart the task
+/// does not need; the record's place is still named.
+#[test]
+fn a_recovered_tasks_crash_notice_does_not_ask_for_a_restart() {
+    let _slot = crash_slot_lock();
+    note_background_panic("check-project", true);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.poll_background_panic(), "the crash is shown");
+    assert!(
+        app.status.contains("(check-project)")
+            && app.status.contains("croft carried on")
+            && !app.status.contains("restart")
+            && app.status.contains("~/.cache/croft/panic.log"),
+        "{}",
+        app.status
+    );
+}
+
+/// #2616 review: crashes between two notices are all kept, and one croft
+/// did not recover from wins: its work is gone, so the notice still asks for
+/// a restart, and names every thread that crashed.
+#[test]
+fn an_unrecovered_crash_keeps_the_restart_advice_beside_a_recovered_one() {
+    let _slot = crash_slot_lock();
+    note_background_panic("pane-reader", false);
+    note_background_panic("check-project", true);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.poll_background_panic());
+    assert!(
+        app.status.contains("(pane-reader, check-project)") && app.status.contains("restart croft"),
+        "{}",
+        app.status
+    );
+}
+
+/// #2616 review: a task that says on the status line what its crash cost
+/// claims its notice, so the generic one never replaces that message on a
+/// later tick.
+#[test]
+fn a_task_that_says_what_its_crash_cost_keeps_the_status_line() {
+    let _slot = crash_slot_lock();
+    note_background_panic(crate::voice::THREAD, true);
+    claim_background_panic(crate::voice::THREAD);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.status = String::from("the task's own message");
+    assert!(!app.poll_background_panic(), "nothing left to say");
+    assert_eq!(app.status, "the task's own message");
+}
+
 /// #2077: a crash in a background thread leaves croft's terminal as it is
 /// and says on the status bar what crashed. Only a crash on the thread that
 /// drives the screen ends croft, and only then does the panic hook reset the
@@ -815,6 +904,7 @@ fn show_memory_usage_renders_in_the_active_theme() {
 /// alternate screen, with keys echoed and the mouse dead.
 #[test]
 fn a_background_crash_keeps_the_terminal_and_says_what_crashed() {
+    let _slot = crash_slot_lock();
     let ui = std::thread::current().id();
     assert!(
         panic_ends_croft(ui, ui),
@@ -828,7 +918,7 @@ fn a_background_crash_keeps_the_terminal_and_says_what_crashed() {
                 !panic_ends_croft(me.id(), ui),
                 "a background thread's crash does not"
             );
-            note_background_panic(me.name().unwrap());
+            note_background_panic(me.name().unwrap(), false);
         })
         .unwrap()
         .join()

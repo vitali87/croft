@@ -50,6 +50,23 @@ fn ctrl_c_is_editor_copy_key() {
 }
 
 #[test]
+fn ctrl_insert_is_editor_copy_key() {
+    assert!(is_editor_copy_key(key(
+        KeyCode::Insert,
+        KeyModifiers::CONTROL
+    )));
+    // Plain Insert toggles overwrite; none of the other combinations copy.
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+    ] {
+        assert!(!is_editor_copy_key(key(KeyCode::Insert, mods)), "{mods:?}");
+    }
+}
+
+#[test]
 fn cmd_c_is_editor_copy_key() {
     assert!(is_editor_copy_key(key(
         KeyCode::Char('c'),
@@ -975,6 +992,27 @@ fn cmd_v_is_recognised_as_editor_paste_key() {
         KeyCode::Char('a'),
         KeyModifiers::SUPER
     )));
+}
+
+#[test]
+fn shift_insert_is_a_paste_key_and_only_shift_insert() {
+    assert!(is_editor_paste_key(key(
+        KeyCode::Insert,
+        KeyModifiers::SHIFT
+    )));
+    assert!(is_search_paste_key(key(
+        KeyCode::Insert,
+        KeyModifiers::SHIFT
+    )));
+    // Plain Insert toggles overwrite and Ctrl+Insert copies.
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::CONTROL,
+        KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+        KeyModifiers::SHIFT | KeyModifiers::ALT,
+    ] {
+        assert!(!is_editor_paste_key(key(KeyCode::Insert, mods)), "{mods:?}");
+    }
 }
 
 /// #933: where the host clipboard can't be read (Linux with no wl-paste,
@@ -2390,7 +2428,15 @@ fn a_multi_line_validated_range_falls_back_to_the_word_prompt() {
     app.focus_pane(Pane::Editor);
     app.editor.cursor_row = 1;
     app.editor.cursor_col = 9; // inside `value`
-    app.prepare_rename_request = Some((4, path.clone(), 1, 9, app.editor.edit_seq));
+    app.prepare_rename_request = Some(CaretRequest {
+        id: 4,
+        at: CaretSpot {
+            path: path.clone(),
+            row: 1,
+            col: 9,
+            seq: app.editor.edit_seq,
+        },
+    });
     assert!(app.apply_prepare_rename_verdict(PrepareRenameResult {
         request_id: 4,
         unsupported: false,
@@ -2795,7 +2841,7 @@ fn once_the_paste_is_answered_clicks_and_pastes_work_again() {
         .unwrap();
     app.handle_paste("echo again");
     assert_eq!(pasted(&app), "echo again");
-    let other = app.terminal_rail_rects[1];
+    let other = app.panel_hits.rail_rows[1];
     left_click(&mut app, other.x + 1, other.y);
     assert_eq!(app.active_terminal, 1, "the rail row switches panes again");
 }

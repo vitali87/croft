@@ -26,8 +26,8 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::ansi_text::{AnsiLine, AnsiSpan, AnsiStyle, parse_into, parse_line};
-use crate::widgets::editor_find::{MatchPos, line_matches};
-use crate::widgets::search::{SearchOpts, line_may_match};
+use crate::find::{MatchPos, line_matches};
+use crate::search::{SearchOpts, line_may_match};
 
 /// Whether a NEWLY opened view highlights (#466). The app sets it from the
 /// `disable_log_highlight` preference at startup, on a settings remerge (a
@@ -305,6 +305,27 @@ pub struct LogView {
     /// The body rect the last frame painted, for mouse hit-testing. Frame
     /// truth: the renderer writes it, the mouse path reads it.
     pub last_body: ratatui::layout::Rect,
+    /// The file this view reads when it exists only for this view, such as
+    /// the decompressed copy of a `.gz` (#2675): it goes with the view.
+    owned_copy: Option<OwnedCopy>,
+}
+
+/// A file made for one view to read, deleted when that view is dropped
+/// (#2675): closing the tab, opening something else in it, or quitting
+/// leaves nothing behind in the temp folder. Built before the file is
+/// written, so a write that fails partway deletes what it wrote.
+pub struct OwnedCopy(PathBuf);
+
+impl OwnedCopy {
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Drop for OwnedCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// One increment of the index from the background pass (#394).
@@ -368,6 +389,12 @@ impl Indexer {
 }
 
 impl LogView {
+    /// Hand this view the file it reads, to delete when the view goes
+    /// (#2675).
+    pub fn own_copy(&mut self, copy: OwnedCopy) {
+        self.owned_copy = Some(copy);
+    }
+
     /// Index `path`'s line offsets without reading its contents into memory.
     ///
     /// The first [`HEAD_INDEX_BYTES`] are indexed before this returns; a file
@@ -396,6 +423,7 @@ impl LogView {
             selection: None,
             dragging: false,
             last_body: ratatui::layout::Rect::default(),
+            owned_copy: None,
         };
         // The head pass: synchronous, so the first screens never paint off
         // an empty index and a short file needs no thread at all.
@@ -1678,18 +1706,15 @@ mod tests {
                 for col in 0..=lines[row].chars().count() {
                     for skip in [false, true] {
                         let ours = v.find_next("hit", opts, row, col, skip).found();
-                        let theirs = crate::widgets::editor_find::find_next_match(
-                            &buf, "hit", opts, row, col, skip,
-                        );
+                        let theirs =
+                            crate::find::find_next_match(&buf, "hit", opts, row, col, skip);
                         assert_eq!(
                             ours, theirs,
                             "find_next disagreed at row {row} col {col} skip {skip} on {lines:?}"
                         );
                     }
                     let ours = v.find_prev("hit", opts, row, col).found();
-                    let theirs = crate::widgets::editor_find::find_prev_match(
-                        &buf, "hit", opts, row, col, true,
-                    );
+                    let theirs = crate::find::find_prev_match(&buf, "hit", opts, row, col, true);
                     assert_eq!(
                         ours, theirs,
                         "find_prev disagreed at row {row} col {col} on {lines:?}"

@@ -115,7 +115,7 @@ fn a_bound_gesture_dismisses_the_hover_and_tab_tooltip() {
     let (mut app, _tmp) = tree_app_with_keymap(
         r#"[{"key": "ctrl+click", "command": "quick_open", "when": "editor"}]"#,
     );
-    app.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+    app.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
         String::from("stale hover"),
         (1, 1),
     ));
@@ -134,7 +134,7 @@ fn a_bound_gesture_dismisses_the_hover_and_tab_tooltip() {
 
     assert!(app.file_finder.is_some(), "the binding fired");
     assert!(
-        app.hover_popup.is_none(),
+        app.hover.popup.is_none(),
         "a fired binding must dismiss the hover it painted over"
     );
     assert!(app.tab_tooltip.is_none(), "and the tab tooltip with it");
@@ -801,13 +801,317 @@ fn cmd_k_arms_leader_then_unmatched_second_key_clears_it() {
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     assert!(app.cmd_k_leader.is_some(), "Cmd+K arms the chord leader");
-    // A key that completes no Cmd+K chord clears the leader and falls through
-    // to its normal meaning.
-    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE))
+    // A key that completes no Cmd+K chord clears the leader and, as in VS
+    // Code, does nothing else but say so.
+    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
         .unwrap();
     assert!(
         app.cmd_k_leader.is_none(),
         "an unmatched second key clears the leader"
+    );
+    assert_eq!(
+        app.status,
+        format!(
+            "The key combination ({}, !) is not a command.",
+            super_k_label()
+        )
+    );
+}
+
+/// How `Cmd` (`SUPER`) + `K` reads in croft's shortcut names here.
+fn super_k_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd+K"
+    } else {
+        "Super+K"
+    }
+}
+
+/// VS Code's chord wait: while a `Cmd+K` leader waits for its second key
+/// the status bar says "(Cmd+K) was pressed. Waiting for second key of
+/// chord...", and the message under it is back once the chord is done.
+#[test]
+fn an_armed_cmd_k_leader_says_it_waits_for_its_second_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.status = String::from("Saved notes.txt");
+    let waiting = format!(
+        "({}) was pressed. Waiting for second key of chord...",
+        super_k_label()
+    );
+    let draw = |app: &mut App| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        screen_text(&term)
+    };
+    assert!(!draw(&mut app).contains(&waiting), "nothing waits yet");
+
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    let screen = draw(&mut app);
+    assert!(
+        screen.contains(&waiting),
+        "the bar says it waits:\n{screen}"
+    );
+    assert!(!screen.contains("Saved notes.txt"), "the wait has the slot");
+
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::Testing, "Cmd+K B ran");
+    let screen = draw(&mut app);
+    assert!(!screen.contains(&waiting), "the wait is over:\n{screen}");
+
+    // A wait that ends without a chord hands the slot back to the message
+    // that was there.
+    app.status = String::from("Saved notes.txt");
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(draw(&mut app).contains(&waiting));
+    app.on_window_focus_lost();
+    let screen = draw(&mut app);
+    assert!(!screen.contains(&waiting), "the wait is over:\n{screen}");
+    assert!(
+        screen.contains("Saved notes.txt"),
+        "the message is back:\n{screen}"
+    );
+}
+
+/// VS Code waits five seconds for the second key, not croft's old 1.5: a
+/// second key four seconds in still completes the chord, and a leader past
+/// five has left chord mode, its status line with it.
+#[test]
+fn a_cmd_k_leader_waits_five_seconds_for_its_second_key_as_vs_codes_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let back = |app: &mut App, secs: u64| {
+        let leader = app.cmd_k_leader.as_mut().expect("the leader is armed");
+        leader.at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(secs))
+            .unwrap();
+    };
+
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    back(&mut app, 4);
+    assert!(
+        !app.expire_cmd_k(std::time::Instant::now()),
+        "still waiting"
+    );
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.sidebar_view,
+        SidebarView::Testing,
+        "four seconds in, Cmd+K B ran"
+    );
+
+    app.sidebar_view = SidebarView::Explorer;
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    back(&mut app, 6);
+    assert!(
+        app.expire_cmd_k(std::time::Instant::now()),
+        "the wait ended"
+    );
+    assert!(app.cmd_k_leader.is_none());
+    assert_eq!(app.cmd_k_waiting_line(), None, "and its status line");
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.sidebar_view,
+        SidebarView::Explorer,
+        "a late B is no chord"
+    );
+}
+
+/// VS Code: a second key that completes no chord, Esc included, ends the
+/// wait and does nothing else, with "The key combination (Cmd+K, Esc) is
+/// not a command." on the bar for ten seconds; a message that replaced it
+/// in the meantime is left alone.
+#[test]
+fn a_second_key_that_completes_no_cmd_k_chord_only_cancels_it_with_vs_codes_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "notes.txt", "keep this");
+    app.focus_pane(Pane::Editor);
+    let select = |app: &mut App| {
+        app.editor.select_all();
+        assert!(app.editor.selection.is_some());
+    };
+    // Esc on its own clears the selection: the cancel below is no accident.
+    select(&mut app);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.selection.is_none(), "Esc clears the selection");
+
+    select(&mut app);
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_none(), "the wait is over");
+    assert!(
+        app.editor.selection.is_some(),
+        "Esc only cancelled the chord"
+    );
+    let note = format!(
+        "The key combination ({}, Esc) is not a command.",
+        super_k_label()
+    );
+    assert_eq!(app.status, note);
+
+    let later = |secs| std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    assert!(!app.expire_cmd_k(later(9)), "the note shows ten seconds");
+    assert_eq!(app.status, note);
+    assert!(app.expire_cmd_k(later(11)));
+    assert_eq!(app.status, "", "then it goes");
+
+    // A message that came after the note outlives its ten seconds.
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.ends_with("is not a command."));
+    app.status = String::from("Saved notes.txt");
+    assert!(app.expire_cmd_k(later(11)));
+    assert_eq!(app.status, "Saved notes.txt");
+}
+
+/// A character after a stray `Cmd+K` where typing is secret (the shell, a
+/// masked prompt) may be the first one of a password: the "is not a
+/// command" note does not name it, though it still ends the wait.
+#[test]
+fn a_secret_character_after_a_stray_cmd_k_is_not_named_in_the_note() {
+    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let hidden = format!(
+        "The key combination ({}, \u{2022}) is not a command.",
+        super_k_label()
+    );
+
+    app.focus = Pane::Terminal;
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('#'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_none(), "the wait is over");
+    assert_eq!(app.status, hidden, "the shell's character is not named");
+
+    // A masked prompt that opens while the wait runs (a connection asking
+    // for its password) gets the same care: the wait takes the first key.
+    app.status.clear();
+    app.focus = Pane::Editor;
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.input_prompt = Some(InputPrompt::new(InputPurpose::NewWorktreeLane, "Token", "").masked());
+    app.handle_key(key(KeyCode::Char('%'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.status, hidden, "nor a masked prompt's");
+    assert_eq!(
+        app.input_prompt.as_ref().unwrap().value,
+        "",
+        "and the prompt did not take it"
+    );
+
+    // Where typing shows, the key is named, as VS Code names it.
+    app.input_prompt = None;
+    app.status.clear();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.status,
+        format!(
+            "The key combination ({}, !) is not a command.",
+            super_k_label()
+        )
+    );
+}
+
+/// The chord's two status lines go through the UI catalog, so a language
+/// that translates them shows them translated (#849).
+#[test]
+fn the_cmd_k_status_lines_are_translated() {
+    let catalog = r#"{
+        "({}) was pressed. Waiting for second key of chord...": "({}) gedrückt. Warte auf die zweite Taste...",
+        "The key combination ({}) is not a command.": "Die Tastenkombination ({}) ist kein Befehl."
+    }"#;
+    crate::i18n::with_test_catalog(catalog, || {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let draw = |app: &mut App| {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 20)).unwrap();
+            term.draw(|f| app.render(f)).unwrap();
+            screen_text(&term)
+        };
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+            .unwrap();
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains(&format!(
+                "({}) gedrückt. Warte auf die zweite Taste...",
+                super_k_label()
+            )),
+            "{screen}"
+        );
+        app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
+            .unwrap();
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains(&format!(
+                "Die Tastenkombination ({}, !) ist kein Befehl.",
+                super_k_label()
+            )),
+            "{screen}"
+        );
+    });
+}
+
+/// A modifier going down on its way to the second key (`Shift` for
+/// `Cmd+K Shift+X`, reported on its own by the kitty protocol) leaves the
+/// leader waiting, as VS Code's does: it is no answer.
+#[test]
+fn a_modifier_going_down_leaves_the_cmd_k_leader_waiting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(
+        KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftShift),
+        KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert!(
+        app.cmd_k_leader.is_some(),
+        "still waiting for the second key"
+    );
+    assert!(
+        !app.status.contains("is not a command"),
+        "no note for a modifier"
+    );
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::Testing, "Cmd+K B still ran");
+}
+
+/// VS Code leaves chord mode when its window loses focus; so does croft
+/// when the terminal it runs in does.
+#[test]
+fn losing_window_focus_ends_the_cmd_k_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(app.on_window_focus_lost(), "the status line changes");
+    assert!(app.cmd_k_leader.is_none());
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_ne!(
+        app.sidebar_view,
+        SidebarView::Testing,
+        "B after the focus left is no chord"
     );
 }
 
@@ -1454,20 +1758,29 @@ fn a_file_tree_scoped_chord_fires_only_over_the_explorer() {
 }
 
 /// Guard (#843): a `Ctrl`+`K` that leads, then a key that completes no chord,
-/// drops the leader and the key keeps its meaning: `!` is typed where the
-/// caret was, and nothing is killed.
+/// drops the leader and, as VS Code's Linux `Ctrl+K` does, the key only
+/// cancels it: nothing is typed and nothing is killed, and the bar says
+/// the combination is not a command.
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn ctrl_k_then_a_key_that_completes_no_chord_types_it_and_kills_nothing() {
+fn ctrl_k_then_a_key_that_completes_no_chord_types_nothing_and_kills_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "notes.txt", "keep this");
     app.editor.cursor_col = 4;
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL))
         .unwrap();
+    assert_eq!(
+        app.cmd_k_waiting_line().as_deref(),
+        Some("(Ctrl+K) was pressed. Waiting for second key of chord...")
+    );
     app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
         .unwrap();
     assert!(app.cmd_k_leader.is_none());
-    assert_eq!(app.editor.lines[0], "keep! this");
+    assert_eq!(app.editor.lines[0], "keep this");
+    assert_eq!(
+        app.status,
+        "The key combination (Ctrl+K, !) is not a command."
+    );
 }
 
 #[test]
@@ -1533,11 +1846,11 @@ fn opening_the_shortcuts_modal_arms_one_image_clear_so_iterm_evicts_cached_osc_1
     app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
         .unwrap();
     assert!(
-        app.consume_shortcuts_image_clear(),
+        app.consume_popup_image_clear(),
         "F1 must arm terminal.clear() so iTerm2's image cache (activity bar icons, welcome wordmark, editor preview) is wiped before the modal paints, otherwise those cached image cells bleed through the modal text"
     );
     assert!(
-        !app.consume_shortcuts_image_clear(),
+        !app.consume_popup_image_clear(),
         "the flag is one-shot — a second consume call must return false so the driver does not re-clear every frame"
     );
 }
@@ -1548,11 +1861,11 @@ fn closing_the_shortcuts_modal_arms_image_clear_and_re_dirties_overlays() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
         .unwrap();
-    let _ = app.consume_shortcuts_image_clear();
+    let _ = app.consume_popup_image_clear();
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert!(
-        app.consume_shortcuts_image_clear(),
+        app.consume_popup_image_clear(),
         "Esc must also arm terminal.clear() so the modal's text cells get wiped and the activity bar / welcome wordmark / hero icons can be re-emitted cleanly"
     );
     assert!(app.overlays.activity.dirty());
@@ -2130,6 +2443,57 @@ fn format_document_key_is_cmd_opt_shift_f() {
     )));
 }
 
+/// #2647: three Cmd/Ctrl+Shift checks did not rule out Opt, so they took
+/// the Opt+Shift chord of another command, ahead of it. Pressed end to end,
+/// each Opt+Shift chord now reaches its own command, with Cmd (a Mac) and
+/// with Ctrl (elsewhere), and the Shift chords keep theirs.
+#[test]
+fn opt_shift_chords_reach_their_own_commands_not_the_shift_chords() {
+    for (name, cmd) in [
+        ("Cmd", KeyModifiers::SUPER),
+        ("Ctrl", KeyModifiers::CONTROL),
+    ] {
+        let opt_shift = cmd | KeyModifiers::ALT | KeyModifiers::SHIFT;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("main.rs");
+        std::fs::write(&file, "fn main() {\n    let x = 1;\n}\n").unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.lsp.manager = None;
+        app.editor.open_pinned(&file).unwrap();
+        app.focus_pane(Pane::Editor);
+        let side = app.sidebar_view;
+        let terminals = app.terminals.len();
+
+        // Format Document, not the Search view.
+        app.handle_key(key(KeyCode::Char('F'), opt_shift)).unwrap();
+        assert_eq!(app.sidebar_view, side, "{name}+Opt+Shift+F opened Search");
+        assert!(app.focus == Pane::Editor, "{name}+Opt+Shift+F moved focus");
+        assert_eq!(app.status, "No language server for this file");
+
+        // Convert Indentation to Tabs, not a terminal split.
+        app.handle_key(key(KeyCode::Char('T'), opt_shift)).unwrap();
+        assert_eq!(app.terminals.len(), terminals, "{name}+Opt+Shift+T split");
+        assert_eq!(app.editor.lines[1], "\tlet x = 1;");
+        assert_eq!(app.status, "Converted indentation to tabs");
+
+        // Debug: Switch Session with none running leaves the caret alone.
+        (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+        app.handle_key(key(KeyCode::Char('G'), opt_shift)).unwrap();
+        let caret = (app.editor.cursor_row, app.editor.cursor_col);
+        assert_eq!(caret, (0, 0), "{name}+Opt+Shift+G moved the caret");
+
+        // The Shift chords without Opt keep their own commands.
+        let shift = cmd | KeyModifiers::SHIFT;
+        assert!(is_search_jump_key(key(KeyCode::Char('F'), shift)));
+        assert!(is_vim_goto_bottom(key(KeyCode::Char('G'), shift)));
+    }
+    let ctrl_shift_t = key(
+        KeyCode::Char('T'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(is_terminal_split_key(ctrl_shift_t), "the older split chord");
+}
+
 #[test]
 fn go_to_definition_key_is_f12_without_shift() {
     assert!(is_go_to_definition_key(key(
@@ -2367,6 +2731,51 @@ fn cmd_k_shift_backslash_chord_splits_in_group() {
         2,
         "Cmd+K Shift+Cmd+\\ (Split in Group) opens a second view beside the file"
     );
+}
+
+/// Cmd+K then the leader's second key, as the chord tests above press it.
+fn cmd_k_then(app: &mut App, second: KeyEvent) {
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_some(), "Cmd+K arms the chord leader");
+    app.handle_key(second).unwrap();
+}
+
+/// Cmd+K Opt+arrow splits toward that side (#871), as Cmd+Opt+arrow focuses
+/// the group there: the new group is on the arrow's side and has focus.
+#[test]
+fn cmd_k_opt_arrows_split_the_editor_toward_the_arrow() {
+    for (arrow, dir, first) in [
+        (KeyCode::Up, editor_layout::SplitDir::Vertical, true),
+        (KeyCode::Down, editor_layout::SplitDir::Vertical, false),
+        (KeyCode::Left, editor_layout::SplitDir::Horizontal, true),
+        (KeyCode::Right, editor_layout::SplitDir::Horizontal, false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
+        cmd_k_then(&mut app, key(arrow, KeyModifiers::ALT));
+        assert_eq!(app.editor_layout.root_split_dir(), Some(dir), "{arrow:?}");
+        assert_eq!(
+            app.editor_layout.active_dfs_index(),
+            if first { 0 } else { 1 },
+            "Cmd+K Opt+{arrow:?}: the new group is on that side"
+        );
+    }
+}
+
+/// Cmd+K Shift+M is View: Toggle Minimap Side (#871): each press moves the
+/// strip to the other edge.
+#[test]
+fn cmd_k_shift_m_moves_the_minimap_to_the_other_edge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
+    let start = app.minimap.side;
+    let shift_m = key(KeyCode::Char('M'), KeyModifiers::SHIFT);
+    cmd_k_then(&mut app, shift_m);
+    assert!(app.minimap.side != start, "the first press moves it");
+    assert!(!app.terminal_maximized, "not Cmd+K M's terminal maximize");
+    cmd_k_then(&mut app, shift_m);
+    assert!(app.minimap.side == start, "the second press moves it back");
 }
 
 #[test]
@@ -3011,7 +3420,10 @@ fn recording_a_shortcut_writes_it_and_takes_effect_at_once() {
     app.keybindings_file = tmp.path().join("keybindings.json");
     app.open_keyboard_shortcuts();
     let cmd = crate::widgets::command_palette::Command::ToggleLiveRun;
-    app.recording_shortcut = Some((cmd, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
     // Plain typing is refused and ends the recording.
     app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
         .unwrap();
@@ -3021,7 +3433,10 @@ fn recording_a_shortcut_writes_it_and_takes_effect_at_once() {
         app.status
     );
     assert!(!app.keybindings_file.exists());
-    app.recording_shortcut = Some((cmd, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
     app.handle_key(key(
         KeyCode::Char('j'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -3037,15 +3452,45 @@ fn recording_a_shortcut_writes_it_and_takes_effect_at_once() {
     assert_eq!(app.keymap.chord_for(cmd).as_deref(), Some("ctrl+alt+j"));
 }
 
+/// #2874: the shortcut croft writes is loaded at once, so the config watch
+/// does not reload keybindings.json behind it and replace the message saying
+/// what the shortcut now runs with "Keybindings reloaded".
+#[test]
+fn a_recorded_shortcut_is_not_reloaded_again_by_the_config_watch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.keybindings_file = tmp.path().join("keybindings.json");
+    app.config_watch = crate::config_sync::ConfigWatch::new(vec![app.keybindings_file.clone()]);
+    let t0 = std::time::Instant::now();
+    app.open_keyboard_shortcuts();
+    let cmd = crate::widgets::command_palette::Command::ToggleLiveRun;
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
+    app.handle_key(key(
+        KeyCode::Char('j'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    let recorded = app.status.clone();
+    assert!(recorded.starts_with("ctrl+alt+j now runs"), "{recorded}");
+    assert!(
+        !app.tick_config_watch_at(t0 + crate::config_sync::ConfigWatch::INTERVAL * 2),
+        "croft wrote keybindings.json itself"
+    );
+    assert_eq!(app.status, recorded);
+}
+
 #[test]
 fn escape_leaves_the_shortcut_unchanged() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.keybindings_file = tmp.path().join("keybindings.json");
-    app.recording_shortcut = Some((
-        crate::widgets::command_palette::Command::ToggleLiveRun,
-        std::time::Instant::now(),
-    ));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd: crate::widgets::command_palette::Command::ToggleLiveRun,
+        since: std::time::Instant::now(),
+    });
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.status, "Shortcut unchanged");
@@ -3059,14 +3504,20 @@ fn a_stale_or_clicked_away_shortcut_prompt_records_nothing() {
     app.keybindings_file = tmp.path().join("keybindings.json");
     let cmd = crate::widgets::command_palette::Command::ToggleLiveRun;
     let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
-    app.recording_shortcut = Some((cmd, long_ago));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: long_ago,
+    });
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL))
         .unwrap();
     assert!(
         !app.keybindings_file.exists(),
         "a late chord is not recorded"
     );
-    app.recording_shortcut = Some((cmd, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 1,
@@ -3074,7 +3525,10 @@ fn a_stale_or_clicked_away_shortcut_prompt_records_nothing() {
         modifiers: KeyModifiers::NONE,
     });
     assert!(
-        app.recording_shortcut.is_none(),
+        !matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Recording { .. })
+        ),
         "a click cancels the prompt"
     );
 }
@@ -3092,7 +3546,10 @@ fn mod_key_1482() -> KeyModifiers {
 fn recording_1482(tmp: &std::path::Path, cmd: crate::widgets::command_palette::Command) -> App {
     let mut app = App::new(tmp.to_path_buf()).unwrap();
     app.keybindings_file = tmp.join("keybindings.json");
-    app.recording_shortcut = Some((cmd, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
     app
 }
 
@@ -3206,7 +3663,10 @@ fn a_free_chord_or_the_commands_own_chord_applies_at_once() {
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ))
     .unwrap();
-    assert!(app.confirming_shortcut.is_none());
+    assert!(!matches!(
+        app.shortcut_capture,
+        Some(ShortcutCapture::Confirming { .. })
+    ));
     assert_eq!(
         app.status,
         "ctrl+alt+j now runs \u{201c}Transform to Uppercase\u{201d}"
@@ -3215,7 +3675,14 @@ fn a_free_chord_or_the_commands_own_chord_applies_at_once() {
     let mut app = comment;
     app.handle_key(key(KeyCode::Char('/'), mod_key_1482()))
         .unwrap();
-    assert!(app.confirming_shortcut.is_none(), "{}", app.status);
+    assert!(
+        !matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { .. })
+        ),
+        "{}",
+        app.status
+    );
     assert_eq!(
         app.keymap
             .command_for(key(KeyCode::Char('/'), mod_key_1482())),
@@ -3236,7 +3703,10 @@ fn a_users_own_chord_asks_too_and_a_click_cancels() {
     );
     app.handle_key(chord).unwrap();
     let before = std::fs::read_to_string(&app.keybindings_file).unwrap();
-    app.recording_shortcut = Some((Command::TransformUpper, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd: Command::TransformUpper,
+        since: std::time::Instant::now(),
+    });
     app.handle_key(chord).unwrap();
     assert!(
         app.status
@@ -3250,7 +3720,10 @@ fn a_users_own_chord_asks_too_and_a_click_cancels() {
         row: 1,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(app.confirming_shortcut.is_none());
+    assert!(!matches!(
+        app.shortcut_capture,
+        Some(ShortcutCapture::Confirming { .. })
+    ));
     assert_eq!(app.status, "Shortcut unchanged");
     assert_eq!(
         std::fs::read_to_string(&app.keybindings_file).unwrap(),
@@ -3272,7 +3745,14 @@ fn a_repeat_of_the_recorded_chord_keeps_the_question_open() {
     repeat.kind = KeyEventKind::Repeat;
     app.handle_key(repeat).unwrap();
     app.handle_key(repeat).unwrap();
-    assert!(app.confirming_shortcut.is_some(), "{}", app.status);
+    assert!(
+        matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { .. })
+        ),
+        "{}",
+        app.status
+    );
     assert!(!app.keybindings_file.exists());
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
@@ -3427,7 +3907,10 @@ fn the_keyboard_shortcuts_editor_lists_the_editor_tab_commands() {
 #[test]
 fn a_multiline_paste_confirm_disarms_a_pending_cmd_k_chord() {
     let (mut app, _tmp) = plain_paste_app();
-    app.cmd_k_leader = Some(std::time::Instant::now());
+    app.cmd_k_leader = Some(CmdKLeader {
+        at: std::time::Instant::now(),
+        label: String::from("Cmd+K"),
+    });
     app.handle_paste(TWO_LINES);
     assert!(app.pending_terminal_paste.is_some());
     assert!(app.cmd_k_leader.is_none(), "the chord is disarmed");
@@ -3435,4 +3918,63 @@ fn a_multiline_paste_confirm_disarms_a_pending_cmd_k_chord() {
         .unwrap();
     assert!(!app.pending_broadcast_enable, "no broadcast prompt");
     assert!(!app.broadcast_input);
+}
+
+/// `/` starts a filter in the shortcuts view; typed characters go to it (even
+/// `q`), Enter keeps it, Esc clears it and only then does Esc leave the view.
+#[test]
+fn shortcuts_view_filter_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.open_shortcuts_modal();
+    let key = |app: &mut App, c: KeyCode| {
+        app.handle_key(KeyEvent::new(c, KeyModifiers::NONE))
+            .unwrap()
+    };
+    key(&mut app, KeyCode::Char('/'));
+    assert!(app.shortcuts_modal.as_ref().unwrap().editing);
+    for c in "quit".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    let m = app.shortcuts_modal.as_ref().unwrap();
+    assert_eq!(m.filter, "quit", "q is typed, not a close key");
+    key(&mut app, KeyCode::Backspace);
+    assert_eq!(app.shortcuts_modal.as_ref().unwrap().filter, "qui");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.shortcuts_modal.as_ref().unwrap().editing);
+    key(&mut app, KeyCode::Esc);
+    let m = app.shortcuts_modal.as_ref().expect("first Esc only clears");
+    assert!(m.filter.is_empty());
+    key(&mut app, KeyCode::Esc);
+    assert!(app.shortcuts_modal.is_none());
+}
+
+#[test]
+fn shortcuts_filter_ignores_super_chords_and_accepts_paste_only_while_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.open_shortcuts_modal();
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER))
+        .unwrap();
+    assert_eq!(
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "",
+        "Super chords must not type characters into the filter"
+    );
+    app.handle_paste("term\n");
+    assert_eq!(
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "term",
+        "pasting while editing appends to the filter without newlines"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_paste("extra");
+    assert_eq!(
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "term",
+        "pasting after leaving filter edit mode is ignored"
+    );
 }

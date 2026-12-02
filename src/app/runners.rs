@@ -101,11 +101,13 @@ impl App {
     /// [`Self::followed_test_root`] for the per-tick follow, off the UI
     /// thread (#1973): the answer reads manifests and, with the CodeQL runner
     /// added, walks the folder four deep for test packs, which in a home
-    /// folder held the first frame for seconds. `None` while a thread works
-    /// it out; that thread waits for the first frame, and only one runs at
-    /// a time, so switching tabs fast queues no pile of walks.
-    pub(super) fn poll_followed_test_root(&mut self, root: PathBuf) -> Option<PathBuf> {
-        let key = (root, self.editor.path.clone());
+    /// folder held the first frame for seconds. The folder the Testing stack
+    /// should be bound to, when it is bound anywhere else; `None` while a
+    /// thread works it out, and once the stack is where it belongs, which a
+    /// pass with focus unmoved finds by comparing in place. That thread waits
+    /// for the first frame, and only one runs at a time, so switching tabs
+    /// fast queues no pile of walks.
+    pub(super) fn poll_test_root_rebind(&mut self) -> Option<PathBuf> {
         if let Some((asked, rx)) = &self.test_root_pending {
             let answer = match rx.try_recv() {
                 Ok(found) => Some(found),
@@ -120,12 +122,15 @@ impl App {
                 self.test_root_pending = None;
             }
         }
-        if let Some((k, v)) = &self.test_root_follow
-            && *k == key
+        let root = self.active_workspace_root_path();
+        if let Some(((folder, file), found)) = &self.test_root_follow
+            && folder == root
+            && *file == self.editor.path
         {
-            return Some(v.clone());
+            return (*found != self.active_test_root).then(|| found.clone());
         }
         if self.test_root_pending.is_none() {
+            let key = (root.to_path_buf(), self.editor.path.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             let extensions = self.extensions_dir();
             let (root, file) = key.clone();
@@ -237,6 +242,26 @@ impl App {
         true
     }
 
+    /// Say why a test run the drain just ended has no verdict: the worker
+    /// refused it (runner disabled after the entry check, its cases rolled
+    /// back), it was cancelled, or the test runner crashed (#2592).
+    pub(super) fn say_why_test_runs_ended(&mut self) {
+        if self.testing.take_refusal() {
+            self.status = String::from(crate::testing::NO_RUNNER_STATUS);
+        }
+        if self.testing.take_cancelled() {
+            self.status = String::from("Test run cancelled");
+        }
+        if self.testing.take_stopped() {
+            self.status = String::from(TEST_RUNNER_CRASHED);
+            claim_background_panic(crate::testing::worker::RUNNER_THREAD);
+        }
+        if self.test_worker.take_stopped() {
+            self.status = String::from(TEST_RUNNER_STOPPED);
+            claim_background_panic(crate::testing::worker::RUNNER_THREAD);
+        }
+    }
+
     /// Testing: Cancel Test Run, `s` in the Testing view, or its Stop
     /// control (#1534): kill the run or discovery in flight. The panel
     /// settles when the worker reports the run's end.
@@ -273,27 +298,40 @@ impl App {
     }
 
     /// Rebind the Testing stack to `root` — the focused file's workspace
-    /// folder (#151). Exactly the re-root rebind: the worker's epoch drops
-    /// in-flight results for the old root, the panel resets (its tree
-    /// described another project), a pending debug build is dropped, and
-    /// the front-of-view panel re-discovers immediately.
+    /// folder (#151). The same reset as a workspace switch
+    /// ([`Self::reset_testing_to`]), and the front-of-view panel
+    /// re-discovers immediately.
     pub(super) fn rebind_test_root(&mut self, root: PathBuf) {
-        self.active_test_root = root.clone();
-        self.test_worker.set_root(root);
-        self.testing.reset();
-        // The old root's run will never report its end (#856).
-        self.test_run_status = None;
-        // The build this armed for is being dropped (#373).
-        self.disarm_failure_breakpoint();
-        self.pending_test_debug = None;
-        // Its names belong to the old project (#1535).
-        self.last_test_run = None;
+        self.reset_testing_to(root);
         // `root` was just worked out, on a thread when the per-tick follow
         // landed it (#1973): `discover_tests` would work it out again here,
         // on the UI thread, for the walk that thread was there to take off.
         if self.sidebar_view == SidebarView::Testing {
             self.queue_test_discovery();
         }
+    }
+
+    /// Point the Testing stack at `root` and let go of everything the old
+    /// root's tests left: the one reset both a workspace switch and the
+    /// folder follow ([`Self::rebind_test_root`]) make, so the two cannot
+    /// drift apart (#2900). The worker's epoch drops in-flight results for
+    /// the old root, and the panel resets: its tree described another
+    /// project, its cases kept the beaker badge counting dead failures, and
+    /// a non-empty panel blocks the Testing view's discover-on-empty.
+    /// Discovering the new root is the caller's.
+    pub(super) fn reset_testing_to(&mut self, root: PathBuf) {
+        self.active_test_root = root.clone();
+        self.test_worker.set_root(root);
+        self.testing.reset();
+        // The old root's run will never report its end (#856).
+        self.test_run_status = None;
+        // The build this armed for is being dropped (#373): the drain would
+        // refuse its root-mismatched binary anyway, but the occupied slot
+        // kept refusing new debug builds until the stale compile finished.
+        self.disarm_failure_breakpoint();
+        self.pending_test_debug = None;
+        // Its names belong to the old project (#1535).
+        self.last_test_run = None;
     }
 
     /// Run everything with the runner's coverage tool (#263). Results
@@ -341,8 +379,8 @@ impl App {
                 self.status = format!("Coverage: {pct:.0}% of lines");
             }
         }
-        let path = self.editor.path.clone();
-        if fresh || path != self.coverage_lens_path {
+        if fresh || self.editor.path != self.coverage_lens_path {
+            let path = self.editor.path.clone();
             self.coverage_lens_path = path.clone();
             let stale = path
                 .as_ref()
@@ -1299,7 +1337,7 @@ impl App {
                 }
             };
         let hosts: Vec<String> = picked.into_iter().cloned().collect();
-        if self.fleet_running {
+        if self.fleet_run.is_some() {
             self.status = String::from("A fleet run is already in flight");
             return;
         }
@@ -1311,17 +1349,21 @@ impl App {
         // Off the event loop: the run waits on the network for up to
         // FLEET_TIMEOUT, and blocking the loop for that would freeze the
         // editor — the user could not scroll, type, or cancel while their
-        // fleet answered. Results arrive through `fleet_rx` and are drained
-        // on a later tick, the same shape the port poll and label lookup use.
+        // fleet answered. It runs as the `fleet-run` job, collected on a
+        // later tick.
         let host_count = hosts.len();
-        let tx = self.fleet_tx.clone();
         let command = command.to_string();
         self.fleet_command = command.clone();
-        self.fleet_running = true;
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::fleet::run_on_hosts(&hosts, &command, FLEET_TIMEOUT));
+        let job = crate::jobs::Job::spawn("fleet-run", crate::jobs::Start::Now, move || {
+            crate::fleet::run_on_hosts(&hosts, &command, FLEET_TIMEOUT)
         });
-        self.status = format!("Fleet: running on {host_count} hosts…");
+        match job {
+            Ok(job) => {
+                self.fleet_run = Some(job);
+                self.status = format!("Fleet: running on {host_count} hosts…");
+            }
+            Err(e) => self.status = format!("Could not start the fleet run: {e}"),
+        }
     }
 
     /// Report a finished fleet run, if one arrived (#363).
@@ -1330,67 +1372,75 @@ impl App {
     /// whether anything landed, so the caller can redraw only when there is
     /// something new.
     pub(super) fn drain_fleet_results(&mut self) -> bool {
-        // Every queued run, not just the newest. Each message is ONE run's
-        // results, unlike the label channel this idiom comes from where each
-        // message is a complete snapshot — taking `.last()` there is right
-        // and here would drop a whole run's output with no trace of it.
-        let batches: Vec<Vec<crate::fleet::HostResult>> = self.fleet_rx.try_iter().collect();
-        if batches.is_empty() {
-            return false;
-        }
-        self.fleet_running = false;
-        for results in batches {
-            let reference = crate::fleet::reference_output(&results).map(String::from);
-            for r in &results {
-                let mark = match (r.ok(), Some(r.output.as_str()) == reference.as_deref()) {
-                    (false, _) => "FAILED",
-                    (true, true) => "same",
-                    (true, false) => "DIFFERS",
-                };
+        let results = match self.fleet_run.as_ref().map(crate::jobs::Job::poll) {
+            None | Some(crate::jobs::Poll::Pending) => return false,
+            // Its thread crashed, and the crash notice said so. The run is
+            // no longer in flight, so the next one can start (#2566); FLEET
+            // says why this one has no results.
+            Some(crate::jobs::Poll::Died) => {
+                self.fleet_run = None;
                 crate::output::push(
                     crate::output::CHANNEL_FLEET,
-                    if r.ok() {
-                        crate::output::OutputLevel::Info
-                    } else {
-                        crate::output::OutputLevel::Error
-                    },
-                    &format!(
-                        "{}  [{mark}]  ({:.1}s)  {}",
-                        r.host,
-                        r.elapsed.as_secs_f64(),
-                        r.output.replace('\n', " ")
-                    ),
+                    crate::output::OutputLevel::Error,
+                    "the fleet run stopped without results",
                 );
-                // A differing host lists the lines that differ from the
-                // reference, so the row says WHAT differs, not only that
-                // something does.
-                if mark == "DIFFERS"
-                    && let Some(reference) = reference.as_deref()
-                {
-                    for line in crate::fleet::differing_lines(reference, &r.output) {
-                        crate::output::push(
-                            crate::output::CHANNEL_FLEET,
-                            crate::output::OutputLevel::Info,
-                            &format!("    {line}"),
-                        );
-                    }
-                }
+                return true;
             }
-            let summary = crate::fleet::summarise(&results, reference.as_deref());
+            Some(crate::jobs::Poll::Done(results)) => {
+                self.fleet_run = None;
+                results
+            }
+        };
+        let reference = crate::fleet::reference_output(&results).map(String::from);
+        for r in &results {
+            let mark = match (r.ok(), Some(r.output.as_str()) == reference.as_deref()) {
+                (false, _) => "FAILED",
+                (true, true) => "same",
+                (true, false) => "DIFFERS",
+            };
             crate::output::push(
                 crate::output::CHANNEL_FLEET,
-                crate::output::OutputLevel::Info,
-                &summary.line(),
+                if r.ok() {
+                    crate::output::OutputLevel::Info
+                } else {
+                    crate::output::OutputLevel::Error
+                },
+                &format!(
+                    "{}  [{mark}]  ({:.1}s)  {}",
+                    r.host,
+                    r.elapsed.as_secs_f64(),
+                    r.output.replace('\n', " ")
+                ),
             );
-            self.status = format!("Fleet: {}", summary.line());
-            // The tiles (#363); OUTPUT keeps the text record above.
-            self.editor
-                .open_fleet(crate::widgets::fleet::FleetView::new(
-                    self.fleet_command.clone(),
-                    results,
-                ));
-            self.focus_pane(Pane::Editor);
+            // A differing host lists the lines that differ from the
+            // reference, so the row says WHAT differs, not only that
+            // something does.
+            if mark == "DIFFERS"
+                && let Some(reference) = reference.as_deref()
+            {
+                for line in crate::fleet::differing_lines(reference, &r.output) {
+                    crate::output::push(
+                        crate::output::CHANNEL_FLEET,
+                        crate::output::OutputLevel::Info,
+                        &format!("    {line}"),
+                    );
+                }
+            }
         }
+        let summary = crate::fleet::summarise(&results, reference.as_deref());
+        crate::output::push(
+            crate::output::CHANNEL_FLEET,
+            crate::output::OutputLevel::Info,
+            &summary.line(),
+        );
+        self.status = format!("Fleet: {}", summary.line());
+        // The tiles (#363); OUTPUT keeps the text record above.
+        self.editor
+            .open_fleet(crate::widgets::fleet::FleetView::new(
+                self.fleet_command.clone(),
+                results,
+            ));
+        self.focus_pane(Pane::Editor);
         true
     }
 
@@ -1839,12 +1889,11 @@ impl App {
     /// Fold what each kernel said into its notebook. A notebook that is not
     /// the active tab keeps its events until it is.
     pub(super) fn poll_notebook_kernels(&mut self) -> bool {
-        let active = self.editor.path.clone();
         let mut changed = self.poll_kernel_listing();
         let mut choice = None;
         let mut failed = None;
         for (path, run) in self.notebook_kernels.iter_mut() {
-            if !run.collect() || active.as_ref() != Some(path) {
+            if !run.collect() || self.editor.path.as_ref() != Some(path) {
                 continue;
             }
             let text = self.editor.lines.join("\n");
@@ -2399,9 +2448,21 @@ impl App {
             self.status = format!("Live Run: off for {name}");
             return;
         }
-        self.live_run_files.insert(path);
-        self.live_run_runner
+        let runner = self
+            .live_run_runner
             .get_or_insert_with(crate::live_run::Runner::spawn);
+        // A runner that stopped after crashing twice, or whose thread has
+        // ended where no tick saw it, starts again: what it was sent went
+        // with it, so every armed file is sent again (#2597).
+        match runner.restart_if_down() {
+            Ok(true) => self.live_run_sent.clear(),
+            Ok(false) => {}
+            Err(e) => {
+                self.status = format!("Live Run could not start its runner: {e}");
+                return;
+            }
+        }
+        self.live_run_files.insert(path);
         self.status = format!("Live Run: on for {name}, re-running on every pause in typing");
     }
 
@@ -2411,16 +2472,13 @@ impl App {
         path: &Path,
         mut f: impl FnMut(&mut crate::widgets::editor::Editor),
     ) {
-        for tab in self.editor.editors.iter_mut() {
+        for tab in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.editors.iter_mut())
+        {
             if tab.path.as_deref() == Some(path) {
                 f(tab);
-            }
-        }
-        for group in self.editor_layout.inactive_groups_mut() {
-            for tab in group.editors.iter_mut() {
-                if tab.path.as_deref() == Some(path) {
-                    f(tab);
-                }
             }
         }
     }
@@ -2434,9 +2492,22 @@ impl App {
         }
         let mut changed = false;
         let mut landed = Vec::new();
-        if let Some(runner) = &self.live_run_runner {
-            while let Some(done) = runner.try_recv() {
-                landed.push(done);
+        let mut stopped = false;
+        if let Some(runner) = &mut self.live_run_runner {
+            loop {
+                match runner.poll() {
+                    crate::jobs::WorkerPoll::Answer(done) => landed.push(done),
+                    crate::jobs::WorkerPoll::Idle => break,
+                    // Its thread crashed, and the crash notice said so.
+                    // What it was sent went with it, so each armed file is
+                    // sent to the fresh one again once typing has paused
+                    // (#2597).
+                    crate::jobs::WorkerPoll::Restarted => self.live_run_sent.clear(),
+                    crate::jobs::WorkerPoll::Stopped => {
+                        stopped = true;
+                        break;
+                    }
+                }
             }
         }
         for done in landed {
@@ -2465,6 +2536,12 @@ impl App {
             }
             changed = true;
         }
+        // After what landed before it, so no run's summary hides it.
+        if stopped {
+            self.status = String::from(LIVE_RUN_STOPPED);
+            claim_background_panic(crate::live_run::THREAD);
+            changed = true;
+        }
         let tab = &*self.editor;
         let Some(path) = tab.path.clone() else {
             return changed;
@@ -2482,14 +2559,17 @@ impl App {
         let root = self.roots.primary().to_path_buf();
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let python = project_python_for(&dir, &root);
-        self.live_run_sent.insert(path.clone(), lines.clone());
-        if let Some(runner) = &self.live_run_runner {
-            runner.submit(crate::live_run::Job {
-                path,
-                lines,
-                python,
-            });
-        }
+        // Nothing is sent to a runner that stopped, so nothing reads as
+        // sent: turning Live Run on starts it again and sends the file.
+        let Some(runner) = self.live_run_runner.as_ref().filter(|r| !r.is_stopped()) else {
+            return changed;
+        };
+        runner.submit(crate::live_run::Job {
+            path: path.clone(),
+            lines: lines.clone(),
+            python,
+        });
+        self.live_run_sent.insert(path, lines);
         changed
     }
 }
@@ -2770,6 +2850,19 @@ pub(super) fn cwd_matches(cwd: Option<&Path>, root: &Path, observable: bool) -> 
 
 /// The status a run gesture gets while another run is in flight (#1534).
 pub(super) const TEST_RUN_IN_PROGRESS: &str = "A test run is in progress (s in Testing stops it)";
+
+/// The status when Live Run's runner crashed again soon after a restart and
+/// waits to be turned on again (#2597).
+pub(super) const LIVE_RUN_STOPPED: &str =
+    "Live Run stopped after its runner crashed twice: turning it on for a file starts it again";
+
+/// The status when the test runner crashed with a run in flight (#2592).
+pub(super) const TEST_RUNNER_CRASHED: &str = "Test run stopped: the test runner crashed";
+
+/// The status when the test runner crashed again soon after a restart and
+/// waits for the next run to start it (#2592).
+pub(super) const TEST_RUNNER_STOPPED: &str =
+    "Testing stopped after its runner crashed twice: running tests starts it again";
 
 /// `task` with `answers` for its `${input:…}` variables (#1424).
 pub(super) fn with_answers(
