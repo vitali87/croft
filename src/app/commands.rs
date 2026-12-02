@@ -81,12 +81,12 @@ impl App {
     /// set as they are now (#1842): one added, removed or toggled serves its
     /// files, or stops serving them, without a relaunch.
     pub(super) fn reload_lsp_extensions(&mut self) {
-        if self.lsp.is_none() {
+        if self.lsp.manager.is_none() {
             return;
         }
         let sources = crate::lsp::manifest::read_extension_sources(&self.extensions_dir());
         let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
-        let gone = match self.lsp.as_mut() {
+        let gone = match self.lsp.manager.as_mut() {
             Some(lsp) => lsp.reload_extensions(&sources, &self.disabled_extensions),
             None => return,
         };
@@ -96,11 +96,12 @@ impl App {
         // The worker withdraws what a server it stops reported only on the
         // documents it held open; what it reported on files never opened
         // would stay in PROBLEMS with nothing left to clear it.
-        for by_source in self.lsp_diagnostics.values_mut() {
+        for by_source in self.lsp.diagnostics.values_mut() {
             by_source
                 .retain(|key, _| !gone.contains(&crate::lsp::manager::diagnostics_source(key)));
         }
-        self.lsp_diagnostics
+        self.lsp
+            .diagnostics
             .retain(|_, by_source| !by_source.is_empty());
         self.rebuild_problems();
     }
@@ -292,8 +293,18 @@ impl App {
     /// than swallowed, since the user would otherwise be asked again next
     /// launch with no idea why.
     pub(super) fn persist_extension_consent(&mut self, ext_id: &str) {
-        if let Err(e) = crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id) {
-            self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
+        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id) {
+            // Noted as the file's value, so taking it out of the file again
+            // revokes it on the reload (#2920): the settings watch may skip
+            // croft's own write, and the reload compares with this snapshot.
+            Ok(()) => {
+                self.applied_settings
+                    .mcp_consented
+                    .insert(ext_id.to_string());
+            }
+            Err(e) => {
+                self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
+            }
         }
     }
 
@@ -301,7 +312,9 @@ impl App {
     /// returning whether prefs took it.
     pub(super) fn forget_extension_consent(&mut self, id: &str) -> anyhow::Result<()> {
         self.consented_extensions.remove(id);
-        crate::prefs::forget_mcp_consent_in(&self.config_dir, id)
+        crate::prefs::forget_mcp_consent_in(&self.config_dir, id)?;
+        self.applied_settings.mcp_consented.remove(id);
+        Ok(())
     }
 
     /// The user's added extensions, under the app's config dir.
@@ -355,7 +368,7 @@ impl App {
             .map(|(name, lines, bytes)| ChannelMem { name, lines, bytes })
             .collect();
         let mut servers: std::collections::BTreeMap<&str, ServerMem> = Default::default();
-        for by_server in self.lsp_diagnostics.values() {
+        for by_server in self.lsp.diagnostics.values() {
             // A server's pushed and pulled entries are one file (#1102).
             let mut counted = std::collections::HashSet::new();
             for (key, diags) in by_server {
@@ -2020,9 +2033,12 @@ impl App {
                     _ => " (runs on its own unless the workspace is very large)",
                 };
                 self.status = format!("Whole-project check: {next}{effect}");
-                if !cfg!(test) {
-                    self.report_unsaved_setting(crate::prefs::save_problems_project_scope(next));
-                }
+                let saved = if cfg!(test) {
+                    Ok(())
+                } else {
+                    crate::prefs::save_problems_project_scope(next)
+                };
+                self.note_saved_setting(saved, |s| s.problems_project_scope = String::from(next));
             }
             Cmd::ProblemsCheckProject => {
                 // An explicit ask always runs: the cap governs UNASKED runs
@@ -2059,10 +2075,13 @@ impl App {
                         // set where the hint is RECEIVED, which is the only
                         // point that knows one was warranted.
                         let hinted = self.project_check_hinted;
-                        let job = crate::jobs::Job::spawn(
+                        // Stoppable: one let go of (a workspace switch, #2903)
+                        // kills its checker instead of compiling the old
+                        // project to the end beside the new one's.
+                        let job = crate::jobs::Job::spawn_stoppable(
                             "check-project",
                             crate::jobs::Start::Now,
-                            move || {
+                            move |unwanted| {
                                 // The cap's one-time hint (#256 criterion 5).
                                 // Computed HERE, on the thread already spawned
                                 // for the compile, because it is a whole-
@@ -2080,24 +2099,29 @@ impl App {
                                 {
                                     let _ = hint_tx.send(());
                                 }
-                                // .output(), never .status(): the checker must not
-                                // inherit croft's TTY, or its diagnostics spray
-                                // over the UI. One run per referenced project,
-                                // merged: both streams concatenated, and the
-                                // last failing status kept, so one failing
-                                // project fails the sweep.
+                                // Both streams kept, never inherited: the checker
+                                // must not reach croft's TTY, or its diagnostics
+                                // spray over the UI. One run per referenced
+                                // project, merged: both streams concatenated,
+                                // and the last failing status kept, so one
+                                // failing project fails the sweep.
                                 let mut done: Option<std::io::Result<std::process::Output>> = None;
                                 // tsc (or npx) is a Node program: under the
                                 // node croft found off its PATH (#2809).
                                 let node = crate::node::dir();
                                 for (program, args) in runs {
-                                    let out = crate::node::put(
-                                        std::process::Command::new(&program)
-                                            .args(&args)
-                                            .current_dir(&root_for_thread),
-                                        node.as_deref(),
-                                    )
-                                    .output();
+                                    let mut cmd = std::process::Command::new(&program);
+                                    cmd.args(&args).current_dir(&root_for_thread);
+                                    crate::node::put(&mut cmd, node.as_deref());
+                                    let Some(out) = Self::run_project_checker(&mut cmd, unwanted)
+                                    else {
+                                        // Let go of: nobody reads the result.
+                                        done = Some(Err(std::io::Error::new(
+                                            std::io::ErrorKind::Interrupted,
+                                            "the whole-project check was stopped",
+                                        )));
+                                        break;
+                                    };
                                     done = Some(match (done, out) {
                                         (Some(Ok(mut acc)), Ok(o)) => {
                                             acc.stdout.extend(o.stdout);
@@ -2140,11 +2164,13 @@ impl App {
                 self.rebuild_problems();
                 self.refresh_problems_badge();
                 self.status = format!("Problems: {}", self.problems.scope.label());
-                if !cfg!(test) {
-                    self.report_unsaved_setting(crate::prefs::save_problems_scope(
-                        self.problems.scope.to_config(),
-                    ));
-                }
+                let scope = self.problems.scope.to_config();
+                let saved = if cfg!(test) {
+                    Ok(())
+                } else {
+                    crate::prefs::save_problems_scope(scope)
+                };
+                self.note_saved_setting(saved, |s| s.problems_scope = String::from(scope));
             }
             Cmd::DiffToggleIgnoreWhitespace => self.diff_cycle_whitespace_mode(),
             Cmd::RunSelectedText => self.run_selected_text_in_terminal(),
@@ -2274,9 +2300,9 @@ impl App {
             Cmd::NoteAdd => self.open_sticky_note_prompt(),
             Cmd::NoteDelete => self.delete_sticky_note_here(),
             Cmd::ReviewDiscardPending => {
-                let n = self.review_pending.len();
-                self.review_pending.clear();
-                self.review_pending_pr = None;
+                let n = self.review.pending.len();
+                self.review.pending.clear();
+                self.review.pending_pr = None;
                 self.status = format!("Discarded {n} pending comment(s)");
             }
             Cmd::ToggleSessionRecording => self.toggle_session_recording(),

@@ -860,11 +860,18 @@ impl App {
             Pane::Editor => 1,
             Pane::Terminal => 2,
         };
-        let sig = (pane, self.editor.active_index(), self.editor.path.clone());
-        match self.last_focus_signature.replace(sig.clone()) {
+        let tab = self.editor.active_index();
+        // Compared in place: focus that stayed put copies nothing.
+        let moved = match &self.last_focus_signature {
             None => false,
-            Some(prev) => prev != sig,
+            Some((was_pane, was_tab, was_path)) => {
+                (*was_pane, *was_tab) != (pane, tab) || *was_path != self.editor.path
+            }
+        };
+        if moved || self.last_focus_signature.is_none() {
+            self.last_focus_signature = Some((pane, tab, self.editor.path.clone()));
         }
+        moved
     }
 
     /// The shared auto-save sweep. `require_delay` selects the mode:
@@ -1062,7 +1069,7 @@ impl App {
         for (path, ..) in &saved_paths {
             self.reload_config_for_path(path);
         }
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved_paths.iter().zip(saved_texts) {
                 lsp.save_doc(path.clone(), text);
             }
@@ -1366,7 +1373,7 @@ impl App {
     /// PROBLEMS entries) only on `textDocument/didSave`; without this the
     /// panel never refreshes after a save (issue #37).
     pub(super) fn lsp_notify_saved(&mut self) {
-        if let (Some(lsp), Some(path)) = (self.lsp.as_ref(), self.editor.path.clone()) {
+        if let (Some(lsp), Some(path)) = (self.lsp.manager.as_ref(), self.editor.path.clone()) {
             lsp.save_doc(path, self.editor.document_text());
         }
     }
@@ -1395,7 +1402,7 @@ impl App {
                 let text = editor.document_text();
                 self.status = editor.status.clone();
                 self.record_history_snapshot_of(path, seats, described);
-                if let Some(lsp) = self.lsp.as_ref() {
+                if let Some(lsp) = self.lsp.manager.as_ref() {
                     lsp.save_doc(path.to_path_buf(), text);
                 }
                 self.reload_config_for_path(path);
@@ -1487,6 +1494,7 @@ impl App {
                 .and_then(|p| collab_file_key(&self.tree.root, p))
                 .is_some_and(|file| {
                     self.collab
+                        .session
                         .as_ref()
                         .is_some_and(|s| !s.is_local_only(&file) && !s.owner_gone())
                 })
@@ -1657,7 +1665,7 @@ impl App {
         for (path, seats, described, text) in saved {
             self.reload_config_for_path(&path);
             self.approve_saved_edit(&path);
-            if let Some(lsp) = self.lsp.as_ref() {
+            if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.save_doc(path.clone(), text);
             }
             self.record_history_snapshot_of(&path, seats, described);
@@ -2352,7 +2360,7 @@ impl App {
         // leaving it: its edits are already live with the owner, who saves.
         let guest = self.is_collab_guest();
         let root = self.tree.root.clone();
-        let collab = &self.collab;
+        let collab = &self.collab.session;
         let owner_saves = |p: &Path| {
             guest
                 && collab_file_key(&root, p)
@@ -2477,7 +2485,7 @@ impl App {
         for (path, ..) in &saved {
             self.reload_config_for_path(path);
         }
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved.iter().zip(saved_texts) {
                 lsp.save_doc(path.clone(), text);
             }

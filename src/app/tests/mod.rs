@@ -1399,7 +1399,7 @@ fn python_module(defs: usize) -> String {
 /// outline keys on it.
 fn note_edit_for_outline(app: &mut App) {
     let path = app.editor.path.clone().unwrap();
-    app.lsp_last_seen.insert(path, app.editor.edit_seq);
+    app.lsp.last_seen.insert(path, app.editor.edit_seq);
 }
 
 fn diag(
@@ -1682,10 +1682,10 @@ fn owner_and_pilot_on(tmp: &tempfile::TempDir, text: &str) -> (App, crate::colla
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab_config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     owner.open_file_at_launch(&file);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while owner.collab.is_none() {
+    while owner.collab.session.is_none() {
         assert!(Instant::now() < deadline, "owner never joined the relay");
         owner.poll_collab();
         std::thread::sleep(Duration::from_millis(5));
@@ -2095,12 +2095,14 @@ fn linked_tick_only(app: &mut App) -> Option<u64> {
 }
 
 fn answer_linked(app: &App, id: u64, ranges: Vec<(u32, u32, u32, u32)>) {
-    app.lsp.as_ref().unwrap().push_linked_editing_for_test(
-        crate::lsp::manager::LinkedEditingResult {
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .push_linked_editing_for_test(crate::lsp::manager::LinkedEditingResult {
             request_id: id,
             ranges,
-        },
-    );
+        });
 }
 
 /// A file with two functions, `fn b` the LAST thing in it (no trailing
@@ -2411,7 +2413,7 @@ fn app_with_breakpoints() -> (tempfile::TempDir, App, PathBuf, PathBuf) {
 /// Poll until the set shrinks below `from` members or two seconds pass.
 fn poll_until_shrinks(app: &mut App, from: usize) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while app.debug_sessions.len() >= from && std::time::Instant::now() < deadline {
+    while app.debug.sessions.len() >= from && std::time::Instant::now() < deadline {
         app.poll_dap();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -2692,7 +2694,7 @@ fn fake_codeql(dir: &std::path::Path, body: &str, code: i32, err: &str) -> std::
 /// Drain the query run until it lands, or fail after a few seconds.
 fn wait_for_codeql(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.codeql_run.is_some() {
+    while app.codeql_jobs.run.is_some() {
         app.drain_codeql_run();
         assert!(
             std::time::Instant::now() < deadline,
@@ -2873,7 +2875,7 @@ fn settle_viewed_writes(app: &mut App) {
         "the viewed mutations",
         || {
             app.poll_pr_gh();
-            app.pr_viewed_queue.is_empty() && app.pr_viewed_write.is_none()
+            app.review.pr_viewed_queue.is_empty() && app.review.pr_viewed_write.is_none()
         },
     );
 }

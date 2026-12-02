@@ -208,11 +208,10 @@ impl App {
         // focused file (#149): on a switch, seed the panel from that
         // worker's cached status and re-request its change list — the
         // non-active workers' lists are discarded at their drains below.
-        let follow = self.active_workspace_root();
-        if follow != self.scm_follow_root {
+        if self.active_workspace_root_path() != self.scm_follow_root {
             // The user moved focus across folders: the panel resumes
             // following, releasing any overview pin (#161).
-            self.scm_follow_root = follow.clone();
+            self.scm_follow_root = self.active_workspace_root();
             self.scm_pin = None;
         }
         // A pin naming a folder that has since left the workspace would
@@ -225,8 +224,9 @@ impl App {
         {
             self.scm_pin = None;
         }
-        let active = self.scm_pin.clone().unwrap_or_else(|| follow.clone());
-        if active != self.active_scm_root {
+        let active = self.scm_pin.as_ref().unwrap_or(&self.scm_follow_root);
+        if *active != self.active_scm_root {
+            let active = active.clone();
             self.seed_active_scm(active);
         }
         // Ship any refresh the debounce window coalesced once the gap clears,
@@ -235,9 +235,7 @@ impl App {
         // Worked out off this thread (#1973): the answer lands a tick or more
         // later, and a rebind then owes the Testing view a redraw.
         let mut test_rebound = false;
-        if let Some(test_root) = self.poll_followed_test_root(follow)
-            && test_root != self.active_test_root
-        {
+        if let Some(test_root) = self.poll_test_root_rebind() {
             self.rebind_test_root(test_root);
             test_rebound = true;
         }
@@ -247,18 +245,20 @@ impl App {
         // stamp-gated like any filesystem tick.
         let mut heads_moved: Vec<PathBuf> = Vec::new();
         let mut status_arrived = false;
-        let primary_root = self.roots.primary().to_path_buf();
-        let mut worker_roots: Vec<PathBuf> = vec![primary_root];
-        worker_roots.extend(self.git_extra.iter().map(|(r, _)| r.clone()));
-        for ws_root in worker_roots {
-            let is_active = ws_root == self.active_scm_root;
+        // The primary root's worker, then each added folder's, in order;
+        // a root is copied only for a worker with news.
+        for i in 0..=self.git_extra.len() {
             // Split the borrows: the panel is only handed to the active
             // repo's worker.
             let panel = &mut self.source_control;
-            let w = match self.git_extra.iter_mut().find(|(r, _)| *r == ws_root) {
-                Some((_, w)) => w,
-                None => &mut self.git,
+            let (ws_root, w) = match i.checked_sub(1) {
+                None => (self.roots.primary(), &mut self.git),
+                Some(extra) => {
+                    let (root, w) = &mut self.git_extra[extra];
+                    (root.as_path(), w)
+                }
             };
+            let is_active = ws_root == self.active_scm_root;
             w.flush_pending();
             let this_changed = w.drain_into(is_active.then_some(panel));
             // A completed refresh whose status came back identical is still
@@ -281,6 +281,7 @@ impl App {
                 continue;
             }
             changed = true;
+            let ws_root = ws_root.to_path_buf();
             let status = w.status().clone();
             if is_active && status.in_repo && self.default_branch_label.is_none() {
                 self.ask_default_branch();
@@ -401,6 +402,12 @@ impl App {
     /// removed repo's panel on screen, since the switch-detect saw no
     /// difference).
     pub(super) fn seed_active_scm(&mut self, active: PathBuf) {
+        // The line under the commit box describes the repository shown, as
+        // a workspace switch keeps it (#2901).
+        if active != self.active_scm_root {
+            self.source_control.commit_feedback = None;
+            self.source_control.commit_feedback_is_error = false;
+        }
         self.active_scm_root = active.clone();
         self.default_branch_label = None;
         // A lane diff belongs to the root it was asked for. Carried into
@@ -524,6 +531,17 @@ impl App {
     /// ponytail: synchronous fetch on the tick. Move to the git worker thread
     /// if opening a file in a huge repo ever visibly hitches.
     pub(super) fn sync_git_gutters(&mut self) {
+        // Nothing to fetch on most passes: every tab's baseline is already
+        // for its file. Looked at before anything is built, so an idle pass
+        // allocates nothing here (#2062).
+        let stale = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .any(|ed| ed.path.is_some() && ed.git_baseline_for.as_deref() != ed.path.as_deref());
+        if !stale {
+            return;
+        }
         // `HEAD:<rel>` pathspecs resolve against the toplevel (#139), and
         // each file resolves against the repo of ITS owning workspace
         // root (#149). Precompute (workspace root → repo toplevel) so the
@@ -558,12 +576,12 @@ impl App {
         > = std::collections::HashMap::new();
         let groups = self.editor_layout.all_groups_mut(&mut self.editor);
         for ed in groups.flat_map(|g| g.editors.iter_mut()) {
+            if ed.path.is_none() || ed.git_baseline_for.as_deref() == ed.path.as_deref() {
+                continue;
+            }
             let Some(path) = ed.path.clone() else {
                 continue;
             };
-            if ed.git_baseline_for.as_deref() == Some(path.as_path()) {
-                continue;
-            }
             // Untracked files / non-repo dirs yield Err here, so the gutter
             // simply shows nothing; the baseline-for marker still updates so we
             // don't re-shell every tick.
@@ -592,23 +610,24 @@ impl App {
     pub(super) fn sync_blame(&mut self) {
         self.editor.blame_enabled = self.inline_blame_enabled;
         self.editor.provenance_overlay = self.provenance_overlay;
-        self.editor.auto_close_pairs = self.auto_close_pairs_for(editor_scope_id(&self.editor));
+        let scope = editor_scope_id(&self.editor);
+        self.editor.auto_close_pairs = self.auto_close_pairs_for(scope);
         self.editor.overwrite = self.overwrite_mode;
-        self.editor.whitespace_mode = whitespace_mode_in(
-            &self.language_prefs,
-            self.whitespace_mode,
-            editor_scope_id(&self.editor),
-        );
+        self.editor.whitespace_mode =
+            whitespace_mode_in(&self.language_prefs, self.whitespace_mode, scope);
         if !self.inline_blame_enabled {
             return;
         }
-        let Some(path) = self.editor.path.clone() else {
+        if self.editor.path.is_none() {
             self.blame_fetched = None;
             return;
-        };
-        if self.blame_fetched.as_deref() == Some(path.as_path()) {
+        }
+        if self.blame_fetched.as_deref() == self.editor.path.as_deref() {
             return;
         }
+        let Some(path) = self.editor.path.clone() else {
+            return;
+        };
         self.blame_fetched = Some(path.clone());
         // Pair `-C` and the pathspec with the OWNING workspace root
         // (#149): a secondary root's file blames within its own repo;
@@ -683,7 +702,7 @@ impl App {
     /// The pointer rested on the inline blame naming `hash` (#1556): fetch
     /// the commit's card off the UI thread, for [`Self::drain_blame_hover`].
     pub(super) fn hover_blame_card(&mut self, col: u16, row: u16, hash: String) {
-        let shown = self.hover_popup.is_some();
+        let shown = self.hover.popup.is_some();
         if shown && self.blame_hover.as_ref().is_some_and(|(h, _)| *h == hash) {
             return;
         }
@@ -698,9 +717,9 @@ impl App {
             let _ = tx.send(crate::git::commit_card(&dir, &job));
         });
         // A word's hover still in flight must not land over the card.
-        self.hover_request_id = None;
-        self.hover_word = None;
-        self.hover_anchor = Some((col, row));
+        self.hover.request_id = None;
+        self.hover.word = None;
+        self.hover.anchor = Some((col, row));
         self.blame_hover = Some((hash, rx));
     }
 
@@ -718,6 +737,7 @@ impl App {
         };
         let under = self
             .hover
+            .dwell
             .cell()
             .and_then(|(c, r)| self.editor.blame_commit_at(c, r));
         if under != Some(hash.as_str()) {
@@ -725,9 +745,9 @@ impl App {
             return false;
         }
         let card = card.unwrap_or_else(|e| format!("Could not read the commit: {e}"));
-        self.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+        self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
             format!("{card}\n\nClick to open its changes (Git: Open Commit for Line)"),
-            self.hover_anchor.unwrap_or((0, 0)),
+            self.hover.anchor.unwrap_or((0, 0)),
         ));
         true
     }
@@ -1468,6 +1488,33 @@ impl App {
             KeyCode::Char('r' | 'R') => self.refresh_source_control_from_key(),
             _ => {}
         }
+    }
+
+    /// A workspace switch's part for Source Control: the git side
+    /// collapses to the new primary root (#149). The secondary workers go
+    /// with their roots, the active repository is `root`, and the
+    /// per-repository HEAD markers start over. The worker is rebound before
+    /// any query, or the next status request ran against the root captured
+    /// at start and the panel kept reporting the old repository's state, or
+    /// "no repo", after a Make Root into a real git tree. Until the new
+    /// root's status lands, the card the old one may have left does not
+    /// take the keys (#871), and the line under the commit box, which told
+    /// the old repository's last commit, push or pull, is empty (#2901). The
+    /// old repository's graph goes before the refresh refetches it for
+    /// `root`; a reply still in flight for the old root is dropped by the
+    /// drain's root tag.
+    pub(super) fn rebind_source_control(&mut self, root: &Path) {
+        self.git_extra.clear();
+        self.active_scm_root = root.to_path_buf();
+        self.git_head_oids.clear();
+        self.git.bypass_debounce();
+        self.git.set_root(root.to_path_buf());
+        self.source_control.status_known = false;
+        self.source_control.commit_feedback = None;
+        self.source_control.commit_feedback_is_error = false;
+        self.refresh_git_status_debounced();
+        self.commit_graph.clear();
+        self.refresh_source_control();
     }
 
     pub(super) fn refresh_source_control(&mut self) {
@@ -2338,7 +2385,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(job());
         });
-        self.git_net_job = Some((what.to_string(), rx));
+        self.git_net_job = Some((what.to_string(), self.active_scm_root.clone(), rx));
         self.status = format!("Git: {what}\u{2026}");
     }
 
@@ -2378,7 +2425,7 @@ impl App {
     /// branch). A clone writes into another directory and blocks nothing here.
     pub(super) fn repo_git_busy(&mut self) -> bool {
         match &self.git_net_job {
-            Some((running, _)) if running != "clone" => {
+            Some((running, _, _)) if running != "clone" => {
                 self.status = format!("Git: {running} is still running");
                 true
             }
@@ -2388,7 +2435,7 @@ impl App {
 
     /// Whether a network git operation is still running, saying so.
     pub(super) fn git_net_busy(&mut self) -> bool {
-        let Some((running, _)) = &self.git_net_job else {
+        let Some((running, _, _)) = &self.git_net_job else {
             return false;
         };
         self.status = format!("Git: {running} is still running");
@@ -2434,13 +2481,31 @@ impl App {
 
     /// Apply a finished network git operation. True when one landed.
     pub(super) fn drain_git_net(&mut self) -> bool {
-        let Some((what, rx)) = &self.git_net_job else {
+        let Some((what, _, rx)) = &self.git_net_job else {
             return false;
         };
         match rx.try_recv() {
             Ok(done) => {
-                self.git_net_job = None;
+                let Some((_, started_in, _)) = self.git_net_job.take() else {
+                    return false;
+                };
+                // Started for a repository Source Control no longer shows
+                // (the workspace was switched, or another folder's
+                // repository is shown): it still reports in the status bar
+                // and the Git output log, but the line under the commit box
+                // goes on describing the repository the panel shows (#2901).
+                let left = self.active_scm_root != started_in;
+                let feedback = (
+                    self.source_control.commit_feedback.clone(),
+                    self.source_control.commit_feedback_is_error,
+                );
                 done(self);
+                if left {
+                    (
+                        self.source_control.commit_feedback,
+                        self.source_control.commit_feedback_is_error,
+                    ) = feedback;
+                }
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,

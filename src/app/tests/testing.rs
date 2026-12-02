@@ -134,6 +134,37 @@ fn changing_workspace_root_resets_the_testing_panel() {
     );
 }
 
+/// #2900: Rerun Last Run after a workspace switch reruns nothing of the
+/// workspace before. The last run's names belong to the old project
+/// (#1535), and the "Running …" status of a run the switch abandons waits
+/// for an end that never comes (#856), as when Testing follows a newly
+/// focused package. Each project has a runner at its root, so the rerun's
+/// own follow lands on the new root and rebinds nothing.
+#[test]
+fn rerun_last_run_after_a_workspace_switch_runs_nothing_of_the_old_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (a, b) = (root.join("a"), root.join("b"));
+    for dir in [&a, &b] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("jest.config.js"), "export default {};\n").unwrap();
+        std::fs::write(dir.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
+    }
+    let mut app = App::new(a.clone()).unwrap();
+    app.last_test_run = Some(LastTestRun::One(String::from("adds")));
+    app.await_test_run_outcome(String::from("adds"));
+    assert!(app.test_run_status.is_some());
+
+    app.change_workspace_root(b.clone());
+    assert_eq!(app.active_test_root, b);
+    assert_eq!(app.last_test_run, None, "the old project's last run");
+    assert!(app.test_run_status.is_none(), "the abandoned run's status");
+
+    app.rerun_last_test_run();
+    assert_eq!(app.active_test_root, b);
+    assert_eq!(app.status, "Rerun Last Run: no test has run yet");
+}
+
 /// #843 on the path the issue took: on desktop Linux, `Ctrl`+`K` `B` with the
 /// caret in the editor opens Testing and leaves the line alone. Before the
 /// fix `Ctrl`+`K` killed the rest of the line and `b` was typed in its place.
@@ -227,7 +258,7 @@ fn a_test_binary_that_finishes_after_a_workspace_change_is_discarded() {
         "the drain consumed the result"
     );
     assert!(
-        app.debug_sessions.is_empty(),
+        app.debug.sessions.is_empty(),
         "no debugger may launch for a foreign workspace's binary"
     );
     assert!(

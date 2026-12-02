@@ -4,6 +4,47 @@
 use super::*;
 use crate::widgets::source_control::KeyStop;
 
+/// The editor's word hover: the pointer's dwell, the open popup, the
+/// request in flight and the word, document and screen cell it was asked
+/// about, the diagnostic block shown above the reply, and whether the
+/// keyboard asked for it at the caret.
+pub(super) struct HoverState {
+    pub(super) dwell: HoverDwell,
+    pub(super) popup: Option<crate::widgets::hover_popup::HoverPopup>,
+    pub(super) request_id: Option<u64>,
+    pub(super) anchor: Option<(u16, u16)>,
+    pub(super) word: Option<(usize, usize, usize)>,
+    /// Diagnostic block for the point a hover is anchored to, captured
+    /// synchronously when the dwell fires (server diagnostics already live in
+    /// the editor). Stacked above the async LSP hover reply by `compose_hover`
+    /// so a squiggle's message shows even when the server returns no type info.
+    pub(super) diagnostic: Option<String>,
+    /// Set when the keyboard asked for the hover at the caret (#1518), not
+    /// the pointer's rest: its reply is checked against the caret, and says
+    /// there is no hover only over the status line this holds, the one shown
+    /// at the request, so a newer message is not replaced.
+    pub(super) at_caret: Option<String>,
+    /// The tab and edit count the hover was asked about: a reply after
+    /// either changed (a paste over the word keeps its span) is dropped.
+    pub(super) doc: (Option<PathBuf>, u64),
+}
+
+impl HoverState {
+    /// No dwell, popup or request yet.
+    pub(super) fn new() -> Self {
+        Self {
+            dwell: HoverDwell::default(),
+            popup: None,
+            request_id: None,
+            anchor: None,
+            word: None,
+            diagnostic: None,
+            at_caret: None,
+            doc: (None, 0),
+        }
+    }
+}
+
 impl App {
     /// [`Self::ui_tooltip_at`], plus the hints whose text is what sits under
     /// the pointer rather than a control's name: a Search result row shows
@@ -215,11 +256,12 @@ impl App {
     pub(super) fn on_mouse_moved(&mut self, col: u16, row: u16, in_editor: bool) {
         // Crossing onto the hover keeps it, so the wheel can reach it.
         if self
-            .hover_popup
+            .hover
+            .popup
             .as_ref()
             .is_some_and(|p| rect_contains(p.last_area, col, row))
         {
-            self.hover.clear();
+            self.hover.dwell.clear();
             return;
         }
         // Activity-bar hover: brighten the icon under the pointer. Re-emit the
@@ -281,11 +323,11 @@ impl App {
         // tab, so the tooltip keeps showing while the pointer drifts a few
         // cells within the same tab (matches the LSP "same word" rule).
         if let Some(idx) = self.editor.tab_at(col, row) {
-            self.hover.clear();
-            self.hover_popup = None;
-            self.hover_word = None;
-            self.hover_diagnostic = None;
-            self.hover_request_id = None;
+            self.hover.dwell.clear();
+            self.hover.popup = None;
+            self.hover.word = None;
+            self.hover.diagnostic = None;
+            self.hover.request_id = None;
             if self.tab_hover_idx != Some(idx) {
                 self.tab_hover.on_move(std::time::Instant::now(), col, row);
                 self.tab_hover_idx = Some(idx);
@@ -297,25 +339,28 @@ impl App {
         self.tab_tooltip = None;
         self.tab_hover_idx = None;
         if !in_editor {
-            self.hover.clear();
+            self.hover.dwell.clear();
             // A terminal-annotation note survives pointer drift while the
             // pointer stays on its own span (the editor's same-region rule);
             // leaving the span dismisses it. Matching the popup's text to
             // the span's note keeps a stale editor hover from hiding here.
             let over_own_note = self
-                .hover_popup
+                .hover
+                .popup
                 .as_ref()
                 .zip(self.terminal().annotation_at(col, row))
                 .is_some_and(|(popup, (_, note))| popup.lines.join("\n") == note);
             if !over_own_note {
-                self.hover_popup = None;
+                self.hover.popup = None;
             }
-            self.hover_word = None;
-            self.hover_diagnostic = None;
-            self.hover_request_id = None;
+            self.hover.word = None;
+            self.hover.diagnostic = None;
+            self.hover.request_id = None;
             return;
         }
-        self.hover.on_move(std::time::Instant::now(), col, row);
+        self.hover
+            .dwell
+            .on_move(std::time::Instant::now(), col, row);
         // The blame card (#1556) belongs to the annotation of its commit,
         // not to a word: it stays while the pointer moves along that and
         // goes when the pointer leaves it.
@@ -324,34 +369,34 @@ impl App {
                 return;
             }
             self.blame_hover = None;
-            self.hover_popup = None;
+            self.hover.popup = None;
         }
-        if self.hover_popup.is_some() {
+        if self.hover.popup.is_some() {
             let current = self
                 .editor
                 .buffer_pos_at(col, row)
                 .and_then(|(line, c)| self.editor.hover_region_at(line, c));
-            if current != self.hover_word {
-                self.hover_popup = None;
-                self.hover_word = None;
-                self.hover_diagnostic = None;
-                self.hover_request_id = None;
+            if current != self.hover.word {
+                self.hover.popup = None;
+                self.hover.word = None;
+                self.hover.diagnostic = None;
+                self.hover.request_id = None;
             }
         }
     }
 
     pub(super) fn poll_hover(&mut self) {
-        if !self.hover.due(std::time::Instant::now(), HOVER_DELAY) {
+        if !self.hover.dwell.due(std::time::Instant::now(), HOVER_DELAY) {
             return;
         }
-        self.hover.mark_fired();
-        if self.completion_popup.is_some() {
+        self.hover.dwell.mark_fired();
+        if self.completion.popup.is_some() {
             return;
         }
         if self.editor.has_non_text_view() {
             return;
         }
-        let Some((col, row)) = self.hover.cell() else {
+        let Some((col, row)) = self.hover.dwell.cell() else {
             return;
         };
         self.hover_at_cell(col, row);
@@ -376,18 +421,18 @@ impl App {
     /// for the caret, anchored at the caret's cell. Says so when there is
     /// nothing to show, where the pointer's hover stays silent.
     pub(super) fn show_hover_at_caret(&mut self) {
-        self.hover_popup = None;
-        self.hover_diagnostic = None;
-        self.hover_request_id = None;
+        self.hover.popup = None;
+        self.hover.diagnostic = None;
+        self.hover.request_id = None;
         // A pointer that came to rest just before the command would fire its
         // own hover next frame and take this one's place.
-        self.hover.clear();
+        self.hover.dwell.clear();
         let Some(anchor) = self.editor.cursor_screen_pos() else {
             return;
         };
         let (line, c) = self.caret_hover_point();
         self.hover_at(line, c, anchor, true);
-        if self.hover_popup.is_none() && self.hover_request_id.is_none() {
+        if self.hover.popup.is_none() && self.hover.request_id.is_none() {
             self.status = String::from(NO_HOVER_AT_CARET);
         }
     }
@@ -415,18 +460,18 @@ impl App {
         let Some(region) = self.editor.hover_region_at(line, c) else {
             return;
         };
-        self.hover_anchor = Some((col, row));
-        self.hover_word = Some(region);
-        self.hover_at_caret = at_caret.then(|| self.status.clone());
-        self.hover_doc = (self.editor.path.clone(), self.editor.edit_seq);
+        self.hover.anchor = Some((col, row));
+        self.hover.word = Some(region);
+        self.hover.at_caret = at_caret.then(|| self.status.clone());
+        self.hover.doc = (self.editor.path.clone(), self.editor.edit_seq);
         // Debug hover-to-evaluate: while paused, hovering a variable shows its
         // current value (from the loaded locals/globals) instead of the LSP
         // type hover. Takes priority because the live value is what the user
         // wants mid-debug.
         if let Some(text) = self.debug_hover_value(line, c) {
-            self.hover_request_id = None;
-            self.hover_diagnostic = None;
-            self.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+            self.hover.request_id = None;
+            self.hover.diagnostic = None;
+            self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
                 text,
                 (col, row),
             ));
@@ -435,23 +480,23 @@ impl App {
         // Server diagnostics are already in the editor, so capture the
         // message synchronously; the squiggle's message must show even if the
         // server has no type info (or no LSP is attached at all).
-        self.hover_diagnostic =
+        self.hover.diagnostic =
             format_diagnostics(&self.editor.diagnostics_at(line, c, self.workspace_root()));
         // Only a real word is worth a `textDocument/hover` round-trip; over
         // punctuation there is no symbol to describe, so show the diagnostic
         // alone right away.
         let word = self.editor.word_at(line, c).is_some();
-        // Converted before the match: `self.lsp.as_mut()` borrows self for the
+        // Converted before the match: `self.lsp.manager.as_mut()` borrows self for the
         // whole scrutinee, so the editor is unreachable inside the arm.
         let (uline, uchar) = self.editor.pos_to_utf16(line, c);
-        match (word, self.editor.path.clone(), self.lsp.as_mut()) {
+        match (word, self.editor.path.clone(), self.lsp.manager.as_mut()) {
             (true, Some(path), Some(lsp)) => {
                 let id = lsp.request_hover(path, uline, uchar);
-                self.hover_request_id = Some(id);
+                self.hover.request_id = Some(id);
             }
             _ => {
-                self.hover_request_id = None;
-                self.hover_popup = compose_hover(self.hover_diagnostic.as_deref(), None)
+                self.hover.request_id = None;
+                self.hover.popup = compose_hover(self.hover.diagnostic.as_deref(), None)
                     .map(|text| crate::widgets::hover_popup::HoverPopup::new(text, (col, row)));
             }
         }
@@ -486,40 +531,41 @@ impl App {
     }
 
     pub fn drain_lsp_hover(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let mut changed = false;
         while let Some(result) = lsp.drain_hover() {
-            if Some(result.request_id) != self.hover_request_id {
+            if Some(result.request_id) != self.hover.request_id {
                 continue;
             }
-            if self.hover_doc.0 != self.editor.path || self.hover_doc.1 != self.editor.edit_seq {
+            if self.hover.doc.0 != self.editor.path || self.hover.doc.1 != self.editor.edit_seq {
                 continue;
             }
             // A keyboard hover belongs to the caret (#1518), a dwell's to the
             // pointer; either may have moved off the word since the request.
-            let current = if self.hover_at_caret.is_some() {
+            let current = if self.hover.at_caret.is_some() {
                 let (line, ch) = self.caret_hover_point();
                 self.editor.hover_region_at(line, ch)
             } else {
                 self.hover
+                    .dwell
                     .cell()
                     .and_then(|(c, r)| self.editor.buffer_pos_at(c, r))
                     .and_then(|(line, ch)| self.editor.hover_region_at(line, ch))
             };
-            if current != self.hover_word {
+            if current != self.hover.word {
                 continue;
             }
             // Diagnostic on top, type info below (VS Code PR #166560). Either
             // side may be empty; an all-empty compose hides the popup.
-            let anchor = self.hover_anchor.unwrap_or((0, 0));
+            let anchor = self.hover.anchor.unwrap_or((0, 0));
             // The server's part is about a symbol in this file's language,
             // which a `surfaces` card lays out as path, signature and docs.
             let lang = self.editor.language();
             let symbol = result.text.is_some();
-            self.hover_popup =
-                compose_hover(self.hover_diagnostic.as_deref(), result.text.as_deref()).map(
+            self.hover.popup =
+                compose_hover(self.hover.diagnostic.as_deref(), result.text.as_deref()).map(
                     |text| {
                         let popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
                         if symbol {
@@ -529,7 +575,7 @@ impl App {
                         }
                     },
                 );
-            if self.hover_popup.is_none() && self.hover_at_caret.as_ref() == Some(&self.status) {
+            if self.hover.popup.is_none() && self.hover.at_caret.as_ref() == Some(&self.status) {
                 self.status = String::from(NO_HOVER_AT_CARET);
             }
             changed = true;
@@ -547,8 +593,8 @@ impl App {
     /// having two copies is how the swallow branch came to skip it entirely.
     pub(super) fn dismiss_click_overlays(&mut self, m: MouseEvent) {
         if !matches!(m.kind, MouseEventKind::Up(_)) {
-            self.hover_popup = None;
-            self.hover_diagnostic = None;
+            self.hover.popup = None;
+            self.hover.diagnostic = None;
         }
         self.tab_tooltip = None;
         self.tab_hover.clear();
@@ -556,7 +602,7 @@ impl App {
         self.ui_tooltip = None;
         self.ui_hover.clear();
         self.ui_tooltip_label = None;
-        self.hover.clear();
+        self.hover.dwell.clear();
     }
 
     pub(super) fn handle_mouse(&mut self, m: MouseEvent) {
@@ -616,7 +662,7 @@ impl App {
             self.editor.end_box_select();
         }
         self.gesture = None;
-        self.scrub_dragging = false;
+        self.scrub.dragging = false;
         if self.tree_drag.take().is_some() {
             self.tree.drag_target = None;
         }
@@ -709,15 +755,12 @@ impl App {
         }
         // So does a click (#1609), except on the message itself, which opens
         // its full text below.
-        let on_message = rect_contains(self.status_message_rect, m.column, m.row);
+        let on_message = rect_contains(self.status_hits.message, m.column, m.row);
         if matches!(m.kind, MouseEventKind::Down(_)) && !on_message {
             self.status_wide = false;
         }
         // A click means the user moved on from a pending shortcut prompt.
-        if matches!(m.kind, MouseEventKind::Down(_))
-            && (self.recording_shortcut.take().is_some()
-                | self.confirming_shortcut.take().is_some())
-        {
+        if matches!(m.kind, MouseEventKind::Down(_)) && self.shortcut_capture.take().is_some() {
             self.status = String::from("Shortcut unchanged");
         }
         // On-screen keyboard taps outrank every other gate - including the
@@ -822,20 +865,20 @@ impl App {
         // The history scrubber's slider (#371): a press on the track seeks
         // there, and a drag that started on it keeps seeking wherever the
         // pointer goes, so the handle can be dragged off the row and back.
-        if self.scrubber.is_some() && !self.popup_open() {
-            let on_track = rect_contains(self.scrub_slider, m.column, m.row);
+        if self.scrub.scrubber.is_some() && !self.popup_open() {
+            let on_track = rect_contains(self.scrub.slider, m.column, m.row);
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) if on_track => {
-                    self.scrub_dragging = true;
+                    self.scrub.dragging = true;
                     self.scrub_seek_column(m.column);
                     return;
                 }
-                MouseEventKind::Drag(MouseButton::Left) if self.scrub_dragging => {
+                MouseEventKind::Drag(MouseButton::Left) if self.scrub.dragging => {
                     self.scrub_seek_column(m.column);
                     return;
                 }
-                MouseEventKind::Up(MouseButton::Left) if self.scrub_dragging => {
-                    self.scrub_dragging = false;
+                MouseEventKind::Up(MouseButton::Left) if self.scrub.dragging => {
+                    self.scrub.dragging = false;
                     return;
                 }
                 _ => {}
@@ -923,58 +966,50 @@ impl App {
                 _ => {}
             }
         }
-        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
-            && self
-                .shortcuts_hit_rect
-                .is_some_and(|r| rect_contains(r, m.column, m.row))
-        {
-            self.open_shortcuts_modal();
-            return;
-        }
         // Clickable status-bar segments: encoding / EOL / language open a
         // "change" picker; the diagnostics counts jump to the PROBLEMS panel.
         if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
-            if rect_contains(self.status_language_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.language, m.column, m.row) {
                 self.open_status_language_menu(
-                    self.status_language_rect.x,
-                    self.status_language_rect.y,
+                    self.status_hits.language.x,
+                    self.status_hits.language.y,
                 );
                 return;
             }
-            if rect_contains(self.status_eol_rect, m.column, m.row) {
-                self.open_status_eol_menu(self.status_eol_rect.x, self.status_eol_rect.y);
+            if rect_contains(self.status_hits.eol, m.column, m.row) {
+                self.open_status_eol_menu(self.status_hits.eol.x, self.status_hits.eol.y);
                 return;
             }
-            if rect_contains(self.status_encoding_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.encoding, m.column, m.row) {
                 self.open_status_encoding_menu(
-                    self.status_encoding_rect.x,
-                    self.status_encoding_rect.y,
+                    self.status_hits.encoding.x,
+                    self.status_hits.encoding.y,
                 );
                 return;
             }
-            if rect_contains(self.status_position_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.position, m.column, m.row) {
                 self.open_go_to_line_prompt();
                 return;
             }
-            if rect_contains(self.status_indent_rect, m.column, m.row) {
-                self.open_status_indent_menu(self.status_indent_rect.x, self.status_indent_rect.y);
+            if rect_contains(self.status_hits.indent, m.column, m.row) {
+                self.open_status_indent_menu(self.status_hits.indent.x, self.status_hits.indent.y);
                 return;
             }
-            if rect_contains(self.status_codeql_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.codeql, m.column, m.row) {
                 self.cancel_codeql_run();
                 return;
             }
-            if rect_contains(self.status_offer_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.offer, m.column, m.row) {
                 if let Some(t) = self.update_toast.as_mut() {
                     t.open = !t.open;
                 }
                 return;
             }
-            if rect_contains(self.status_update_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.update, m.column, m.row) {
                 self.update_croft();
                 return;
             }
-            if rect_contains(self.status_diag_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.diagnostics, m.column, m.row) {
                 self.set_bottom_panel_tab(BottomPanelTab::Problems);
                 return;
             }
@@ -982,7 +1017,7 @@ impl App {
                 self.show_status_messages();
                 return;
             }
-            if rect_contains(self.status_agents_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.agents, m.column, m.row) {
                 self.focus_agent_pane();
                 return;
             }
@@ -1471,7 +1506,7 @@ impl App {
 
         // The wheel over a hover scrolls its text rather than dismissing it
         // (#1254): a long docstring's Returns/Raises sit below the box.
-        if let Some(popup) = self.hover_popup.as_mut()
+        if let Some(popup) = self.hover.popup.as_mut()
             && rect_contains(popup.last_area, m.column, m.row)
         {
             match m.kind {
@@ -1513,8 +1548,8 @@ impl App {
         // that is what lets a press-and-hold (touch) read the hover after
         // lifting the finger. Every other event dismisses it.
         if !matches!(m.kind, MouseEventKind::Up(_)) {
-            self.hover_popup = None;
-            self.hover_diagnostic = None;
+            self.hover.popup = None;
+            self.hover.diagnostic = None;
         }
         // Any click dismisses the tab tooltip (selecting/closing a tab,
         // or clicking elsewhere) so it can't linger over the new state.
@@ -1543,12 +1578,13 @@ impl App {
             {
                 // clear() before on_move(): a repeat tap on the same cell
                 // must restart the timer (on_move alone keys off cell change).
-                self.hover.clear();
+                self.hover.dwell.clear();
                 self.hover
+                    .dwell
                     .on_move(std::time::Instant::now(), m.column, m.row);
             }
             MouseEventKind::Up(_) => {}
-            _ => self.hover.clear(),
+            _ => self.hover.dwell.clear(),
         }
 
         // Termux: a tap in any editable area raises the on-screen keyboard,
@@ -1566,7 +1602,7 @@ impl App {
             self.osk = Some(osk);
             // The raise reflows the whole frame, so a dwell armed at the
             // pre-raise coordinates would resolve the wrong buffer cell.
-            self.hover.clear();
+            self.hover.dwell.clear();
         }
 
         match m.kind {
@@ -1742,7 +1778,8 @@ impl App {
                     // cleared whenever the panel is not painted, so a stale
                     // strip cannot deaden the seam later.
                     let on_strip = self
-                        .terminal_strip_rects
+                        .panel_hits
+                        .collapsed_strips
                         .iter()
                         .any(|r| rect_contains(*r, m.column, m.row));
                     if (m.column == x || m.column == x.saturating_sub(1))
@@ -1861,32 +1898,32 @@ impl App {
                 // win the hit-test before the splitter-drag handler claims the
                 // click (same precedence as the "[+]" / "[-]" buttons below).
                 // The panel's own controls share that row (#1980).
-                if rect_contains(self.panel_maximize_button, m.column, m.row) {
+                if rect_contains(self.panel_hits.maximize_button, m.column, m.row) {
                     self.toggle_terminal_maximize();
                     return;
                 }
-                if rect_contains(self.terminal_focus_button, m.column, m.row) {
+                if rect_contains(self.panel_hits.focus_button, m.column, m.row) {
                     self.focus_pane(Pane::Terminal);
                     self.toggle_terminal_pane_maximize();
                     return;
                 }
-                if rect_contains(self.problems_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.problems_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Problems);
                     return;
                 }
-                if rect_contains(self.output_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.output_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Output);
                     return;
                 }
-                if rect_contains(self.terminal_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.terminal_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Terminal);
                     return;
                 }
-                if rect_contains(self.ports_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.ports_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Ports);
                     return;
                 }
-                if rect_contains(self.captures_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.captures_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Captures);
                     return;
                 }
@@ -2001,7 +2038,8 @@ impl App {
                 // click. Each terminal pane has its own pair so the user
                 // can kill any pane, not only the active one.
                 if let Some(idx) = self
-                    .terminal_close_buttons
+                    .panel_hits
+                    .close_buttons
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2012,7 +2050,8 @@ impl App {
                     return;
                 }
                 if let Some(idx) = self
-                    .terminal_profile_buttons
+                    .panel_hits
+                    .profile_buttons
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2020,7 +2059,8 @@ impl App {
                     return;
                 }
                 if let Some(idx) = self
-                    .terminal_collapse_buttons
+                    .panel_hits
+                    .collapse_buttons
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2031,7 +2071,8 @@ impl App {
                 // splitter and the pane body below: anything that claims the
                 // click first makes a folded pane impossible to unfold.
                 if let Some(idx) = self
-                    .terminal_strip_rects
+                    .panel_hits
+                    .collapsed_strips
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2039,7 +2080,8 @@ impl App {
                     return;
                 }
                 if let Some(idx) = self
-                    .terminal_rail_rects
+                    .panel_hits
+                    .rail_rows
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2051,7 +2093,8 @@ impl App {
                     return;
                 }
                 if let Some(idx) = self
-                    .terminal_label_rects
+                    .panel_hits
+                    .pane_labels
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2065,7 +2108,8 @@ impl App {
                     return;
                 }
                 if self
-                    .terminal_add_buttons
+                    .panel_hits
+                    .add_buttons
                     .iter()
                     .any(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2137,7 +2181,7 @@ impl App {
                     self.tree_click.clear();
                     return;
                 }
-                if rect_contains(self.minimap_img_rect, m.column, m.row) {
+                if rect_contains(self.minimap.img_rect, m.column, m.row) {
                     self.focus_pane(Pane::Editor);
                     self.minimap_scroll_to_row(m.row);
                     self.gesture = Some(Gesture::Minimap);
@@ -2669,7 +2713,7 @@ impl App {
                     }
                 } else if in_editor_pane && !in_editor {
                     let crumb = self.editor.breadcrumb_index_at(m.column, m.row);
-                    if let Some(i) = crumb.filter(|_| self.scrub_view.is_none()) {
+                    if let Some(i) = crumb.filter(|_| self.scrub.view.is_none()) {
                         // A crumb opens its picker (#1608): a folder's
                         // entries, the file's folder, or the symbol's
                         // siblings.
@@ -3128,7 +3172,8 @@ impl App {
                     // rearrange under the pointer, and `move_terminal` keeps
                     // the dragged pane active.
                     let target = if self.terminal_pane_maximized && self.terminals.len() > 1 {
-                        self.terminal_rail_rects
+                        self.panel_hits
+                            .rail_rows
                             .iter()
                             .position(|r| rect_contains(*r, m.column, m.row))
                     } else {
@@ -3396,7 +3441,7 @@ impl App {
                     if self.terminal().selection().is_some() {
                         self.terminal_mut().clear_selection();
                     }
-                    self.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+                    self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
                         secret,
                         (m.column, m.row),
                     ));
@@ -3417,7 +3462,7 @@ impl App {
                     if self.terminal().selection().is_some() {
                         self.terminal_mut().clear_selection();
                     }
-                    self.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+                    self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
                         note,
                         (m.column, m.row),
                     ));
@@ -3534,7 +3579,7 @@ impl App {
                         self.editor.scroll_down(3);
                     }
                 } else if self.scroll_inactive_group_at(m.column, m.row, 3) {
-                } else if rect_contains(self.terminal_rail_area, m.column, m.row) {
+                } else if rect_contains(self.panel_hits.rail, m.column, m.row) {
                     // The rail is its own scrollable list, like VS Code's
                     // terminal tabs. Paint clamps the offset.
                     self.terminal_rail_scroll = self.terminal_rail_scroll.saturating_add(1);
@@ -3610,7 +3655,7 @@ impl App {
                         self.editor.scroll_up(3);
                     }
                 } else if self.scroll_inactive_group_at(m.column, m.row, -3) {
-                } else if rect_contains(self.terminal_rail_area, m.column, m.row) {
+                } else if rect_contains(self.panel_hits.rail, m.column, m.row) {
                     self.terminal_rail_scroll = self.terminal_rail_scroll.saturating_sub(1);
                 } else if let Some(idx) = terminal_hit {
                     let shift = m.modifiers.contains(KeyModifiers::SHIFT);

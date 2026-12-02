@@ -170,10 +170,11 @@ fn a_second_tap_on_the_same_cell_rearms_the_dwell() {
     use crossterm::event::{MouseButton, MouseEventKind};
     let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
-    app.hover.mark_fired();
+    app.hover.dwell.mark_fired();
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     assert!(
         app.hover
+            .dwell
             .due(std::time::Instant::now() + HOVER_DELAY, HOVER_DELAY),
         "a fresh tap must restart the dwell even on the same cell, else a \
          dismissed popup could never be re-summoned by tapping again"
@@ -928,8 +929,8 @@ fn reordering_a_maximized_pane_keeps_its_rect_with_the_terminal() {
     // between — the main loop drains the whole burst before painting, so the
     // live pane rect still belongs to whichever pane was active at the last
     // paint, not to the one being dragged.
-    let press = app.terminal_rail_rects[0];
-    let target = app.terminal_rail_rects[2];
+    let press = app.panel_hits.rail_rows[0];
+    let target = app.panel_hits.rail_rows[2];
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         column: press.x + 1,
@@ -1010,7 +1011,7 @@ fn clicking_the_status_bar_update_pill_starts_the_rebuild() {
     let backend = ratatui::backend::TestBackend::new(200, 30);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let pill = app.status_update_rect;
+    let pill = app.status_hits.update;
     assert!(pill.width > 0, "the drift pill is a click target");
     let bar: String = (0..200)
         .map(|x| term.backend().buffer()[(x, pill.y)].symbol().to_string())
@@ -1261,7 +1262,7 @@ fn the_active_panel_tab_is_underlined() {
     term.draw(|f| app.render(f)).unwrap();
     // TERMINAL is active by default: its label underlines like a VS Code tab,
     // but the underline hugs the word, not the padded hit rect.
-    let t = app.terminal_tab_rect;
+    let t = app.panel_hits.terminal_tab;
     let buf = term.backend().buffer();
     let underlined = (t.x..t.x + t.width)
         .filter(|&x| buf[(x, t.y)].modifier.contains(Modifier::UNDERLINED))
@@ -1295,7 +1296,7 @@ fn croft_loch_panel_tabs_step_from_muted_to_text_to_strong() {
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let out = app.output_tab_rect;
+    let out = app.panel_hits.output_tab;
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Moved,
         column: out.x + 2,
@@ -1311,14 +1312,18 @@ fn croft_loch_panel_tabs_step_from_muted_to_text_to_strong() {
             .unwrap()
             .clone()
     };
-    let active = word(app.terminal_tab_rect);
+    let active = word(app.panel_hits.terminal_tab);
     assert_eq!(active.fg, t.strong());
     assert!(!active.modifier.contains(Modifier::BOLD));
     assert!(active.modifier.contains(Modifier::UNDERLINED));
     assert_eq!(active.underline_color, t.accent());
-    assert_eq!(word(app.output_tab_rect).fg, t.text(), "hover is body text");
-    assert_eq!(word(app.ports_tab_rect).fg, t.muted());
-    let first = app.problems_tab_rect;
+    assert_eq!(
+        word(app.panel_hits.output_tab).fg,
+        t.text(),
+        "hover is body text"
+    );
+    assert_eq!(word(app.panel_hits.ports_tab).fg, t.muted());
+    let first = app.panel_hits.problems_tab;
     assert_eq!(buf[(first.x, first.y)].symbol(), "P", "no leading pad");
     let inner = app.terminals[0].last_inner;
     assert_eq!(first.x, inner.x, "the first title lines up with the shell");
@@ -1343,7 +1348,7 @@ fn croft_loch_palette_scrim_sinks_the_active_tabs_underline() {
         .set_query("toggle terminal");
     term.draw(|f| app.render(f)).unwrap();
     let card = app.command_palette.as_ref().unwrap().last_rect;
-    let tab = app.terminal_tab_rect;
+    let tab = app.panel_hits.terminal_tab;
     assert!(
         card.intersection(tab).is_empty(),
         "the tab is behind the scrim: {card:?} / {tab:?}"
@@ -1897,8 +1902,8 @@ fn a_wide_workspace_name_keeps_the_status_bar_targets_under_their_text() {
         "the cap names the folder: {row:?}"
     );
     // The counts' target opens on the space before the glyph.
-    assert_eq!(app.status_diag_rect.x + 1, glyph_x);
-    assert_eq!(app.status_diag_rect.y, y);
+    assert_eq!(app.status_hits.diagnostics.x + 1, glyph_x);
+    assert_eq!(app.status_hits.diagnostics.y, y);
 }
 
 /// #925: a message of several lines (git's text, a tool's error) is drawn
@@ -2003,7 +2008,7 @@ fn status_messages_are_kept_in_the_messages_channel() {
         "logged once"
     );
 
-    let r = app.status_message_rect;
+    let r = app.status_hits.message;
     assert!(r.width > 0, "the message has a click target");
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -2041,7 +2046,7 @@ fn a_status_message_that_fits_keeps_the_cluster() {
         "an empty status is not logged"
     );
     assert_eq!(
-        app.status_message_rect.width, 0,
+        app.status_hits.message.width, 0,
         "no message, no click target"
     );
 }
@@ -2234,7 +2239,7 @@ fn zen_mode_hides_all_chrome_then_restores_the_snapshot() {
     app.status_bar_visible = true;
 
     app.toggle_zen_mode();
-    assert!(app.zen_mode, "zen on");
+    assert!(app.zen_mode(), "zen on");
     assert!(!app.activity_bar_visible);
     assert!(!app.status_bar_visible);
     assert!(!app.show_tree);
@@ -2242,7 +2247,7 @@ fn zen_mode_hides_all_chrome_then_restores_the_snapshot() {
     assert!(!app.show_terminal);
 
     app.toggle_zen_mode();
-    assert!(!app.zen_mode, "zen off");
+    assert!(!app.zen_mode(), "zen off");
     assert!(app.show_tree, "restored prior side bar");
     assert!(!app.show_terminal, "restored prior (hidden) panel");
     assert!(
@@ -2258,7 +2263,7 @@ fn zen_mode_hides_all_chrome_then_restores_the_snapshot() {
 /// two together, as VS Code centres an editor with its minimap.
 fn editor_column(app: &App) -> (u16, u16) {
     let text = app.editor.last_full_area;
-    let strip = if app.minimap_visible && app.minimap_room {
+    let strip = if app.minimap.visible && app.minimap.room {
         MINIMAP_WIDTH_CELLS
     } else {
         0
@@ -2274,7 +2279,7 @@ fn zen_mode_centres_the_editor_in_a_wide_window() {
     let (_tmp, mut app) = zen_app();
     app.toggle_zen_mode();
     draw_screen(&mut app, 200, 30);
-    assert!(app.minimap_visible && app.minimap_room, "the minimap shows");
+    assert!(app.minimap.visible && app.minimap.room, "the minimap shows");
     assert_eq!(
         editor_column(&app),
         (40, 120),
@@ -2357,16 +2362,16 @@ fn esc_esc_leaves_zen_mode_and_restores_the_chrome() {
     app.toggle_zen_mode();
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.zen_mode, "one Esc is not enough");
+    assert!(app.zen_mode(), "one Esc is not enough");
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
-    assert!(!app.zen_mode, "Esc Esc leaves Zen");
+    assert!(!app.zen_mode(), "Esc Esc leaves Zen");
     assert!(app.show_tree && app.status_bar_visible);
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
-    assert!(!app.zen_mode, "Esc Esc never enters Zen");
+    assert!(!app.zen_mode(), "Esc Esc never enters Zen");
 }
 
 /// #1585: Zen hides the status bar, so entering it shows how to leave for
@@ -2752,34 +2757,37 @@ fn a_failed_spawner_releases_the_lock_so_another_window_can_host() {
     };
 
     let mut a = App::new(tmp.path().to_path_buf()).unwrap();
-    a.pair_record_path = tmp.path().join("a.pair.json");
-    a.pair_socket = socket.clone();
-    a.pair_host_lock_path = lock_path.clone();
-    a.pair_spawn_override = Some(Box::new(|_| anyhow::bail!("claude is broken")));
-    crate::session::write_pair_record(&a.pair_record_path, &record).unwrap();
-    a.last_pair_check = None;
+    a.pair.record_path = tmp.path().join("a.pair.json");
+    a.pair.socket = socket.clone();
+    a.pair.host_lock_path = lock_path.clone();
+    a.pair.spawn_override = Some(Box::new(|_| anyhow::bail!("claude is broken")));
+    crate::session::write_pair_record(&a.pair.record_path, &record).unwrap();
+    a.pair.last_check = None;
     a.maybe_seat_navigator();
-    assert!(a.pair_host.is_none());
-    assert!(a.navigator_down, "the failure latches, no 1s retry storm");
+    assert!(a.pair.host.is_none());
     assert!(
-        a.pair_host_lock.is_none(),
+        a.pair.navigator_down,
+        "the failure latches, no 1s retry storm"
+    );
+    assert!(
+        a.pair.host_lock.is_none(),
         "a window that cannot host must release the lock"
     );
     assert!(
-        a.collab_config.is_none(),
+        a.collab.config.is_none(),
         "the same-tick self-appointment is undone with it"
     );
 
     let mut b = App::new(tmp.path().to_path_buf()).unwrap();
-    b.pair_record_path = tmp.path().join("b.pair.json");
-    b.pair_socket = socket.clone();
-    b.pair_host_lock_path = lock_path.clone();
-    b.pair_spawn_override = Some(Box::new(local_test_spawn));
-    crate::session::write_pair_record(&b.pair_record_path, &record).unwrap();
-    b.last_pair_check = None;
+    b.pair.record_path = tmp.path().join("b.pair.json");
+    b.pair.socket = socket.clone();
+    b.pair.host_lock_path = lock_path.clone();
+    b.pair.spawn_override = Some(Box::new(local_test_spawn));
+    crate::session::write_pair_record(&b.pair.record_path, &record).unwrap();
+    b.pair.last_check = None;
     b.maybe_seat_navigator();
     assert!(
-        b.pair_host.is_some(),
+        b.pair.host.is_some(),
         "the working window must be able to host: {}",
         b.status
     );
@@ -2914,9 +2922,9 @@ fn auto_hide_is_suppressed_while_dragging_prompting_or_in_zen_mode() {
     app.gesture = None;
 
     // Zen Mode already owns chrome visibility and wins, as it does today.
-    app.zen_mode = true;
+    app.pre_zen = Some(PreZenLayout::default());
     assert!(!app.sidebar_auto_hide_allowed(), "zen mode wins");
-    app.zen_mode = false;
+    app.pre_zen = None;
 
     // Off by default: a user who never opted in never loses their sidebar.
     app.sidebar_auto_hide = false;
@@ -3377,7 +3385,7 @@ fn a_reveal_under_zen_mode_banks_no_pin() {
 
     // Back to a hidden sidebar, now under Zen Mode.
     app.toggle_side_bar();
-    app.zen_mode = true;
+    app.pre_zen = Some(PreZenLayout::default());
     app.activity_bar_visible = false;
 
     app.toggle_side_bar();
@@ -3693,7 +3701,7 @@ fn disabling_auto_hide_drops_a_pin_banked_before_it_was_turned_off() {
 
 /// #302: Zen entry must drop the reveal pin as well as the dwell. Zen sets
 /// BOTH structural conditions — `activity_bar_visible = false` and
-/// `zen_mode = true` — so `toggle_side_bar`'s reason for refusing to bank a
+/// Zen Mode on (`zen_mode()`) — so `toggle_side_bar`'s reason for refusing to bank a
 /// pin there ("no collapse can fire for as long as it lasts") applies in full
 /// to a pin already held.
 ///
@@ -3717,7 +3725,7 @@ fn entering_zen_mode_drops_the_reveal_pin_as_well_as_the_dwell() {
     );
 
     app.toggle_zen_mode();
-    assert!(app.zen_mode, "precondition: Zen is on");
+    assert!(app.zen_mode(), "precondition: Zen is on");
     assert!(
         !app.sidebar_pinned_open,
         "Zen entry drops the pin: no collapse can fire while Zen owns the \
@@ -3729,7 +3737,7 @@ fn entering_zen_mode_drops_the_reveal_pin_as_well_as_the_dwell() {
     // collapses as expected rather than being silently exempted.
     app.toggle_zen_mode();
     assert!(
-        !app.zen_mode && app.show_tree,
+        !app.zen_mode() && app.show_tree,
         "precondition: Zen off, sidebar back"
     );
     assert!(
@@ -3765,12 +3773,12 @@ fn entering_zen_mode_cancels_a_pending_collapse_rather_than_deferring_it() {
 
     // Zen takes over the chrome while the collapse is still pending.
     app.toggle_zen_mode();
-    assert!(app.zen_mode, "precondition: Zen is on");
+    assert!(app.zen_mode(), "precondition: Zen is on");
     assert!(!app.show_tree, "precondition: Zen hid the sidebar");
 
     // The user works in Zen for a long time, then leaves.
     app.toggle_zen_mode();
-    assert!(!app.zen_mode, "precondition: Zen is off");
+    assert!(!app.zen_mode(), "precondition: Zen is off");
     assert!(
         app.show_tree,
         "precondition: leaving Zen restored the sidebar"
@@ -3815,7 +3823,7 @@ fn arming_inside_zen_mode_does_not_collapse_the_sidebar_when_zen_exits() {
 
     // Into Zen FIRST, so there is no pending dwell for Zen entry to cancel.
     app.toggle_zen_mode();
-    assert!(app.zen_mode, "precondition: Zen is on");
+    assert!(app.zen_mode(), "precondition: Zen is on");
     assert!(
         !app.sidebar_auto_hide_allowed(),
         "precondition: Zen structurally suppresses the collapse"
@@ -3860,7 +3868,7 @@ fn arming_inside_zen_mode_does_not_collapse_the_sidebar_when_zen_exits() {
     // it, then check that no stale collapse from the in-Zen focus move is still
     // pending to fire on the next tick.
     app.toggle_zen_mode();
-    assert!(!app.zen_mode, "precondition: Zen is off again");
+    assert!(!app.zen_mode(), "precondition: Zen is off again");
     app.show_tree = true;
     assert!(
         app.sidebar_auto_hide_allowed(),
@@ -3992,7 +4000,7 @@ fn a_strip_on_the_sidebar_seam_still_unfolds_its_pane() {
         app.toggle_terminal_collapse(idx);
         term.draw(|f| app.render(f)).unwrap();
 
-        let strip = app.terminal_strip_rects[idx];
+        let strip = app.panel_hits.collapsed_strips[idx];
         assert_eq!(strip.width, 1, "{pos:?}: pane {idx} is folded to a strip");
         let seam = app
             .sidebar_splitter_x
@@ -4052,7 +4060,8 @@ fn maximize_ignores_the_collapse_flags_and_gives_them_back_on_exit() {
         "maximize must not silently clear the folding"
     );
     assert_eq!(
-        app.terminal_strip_rects
+        app.panel_hits
+            .collapsed_strips
             .iter()
             .filter(|r| r.width > 0)
             .count(),
@@ -4063,7 +4072,7 @@ fn maximize_ignores_the_collapse_flags_and_gives_them_back_on_exit() {
     app.toggle_terminal_pane_maximize();
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(
-        app.terminal_strip_rects[2].width, 1,
+        app.panel_hits.collapsed_strips[2].width, 1,
         "leaving maximize brings the strip back"
     );
 }
@@ -4502,12 +4511,12 @@ fn every_customize_layout_row_has_a_palette_command_that_does_the_same() {
             app.secondary_side_bar_visible,
             app.show_terminal,
             app.status_bar_visible,
-            app.minimap_visible,
+            app.minimap.visible,
             app.sidebar_auto_hide,
             app.side_bar_position,
             app.panel_alignment,
             app.quick_input_position,
-            app.zen_mode,
+            app.zen_mode(),
             app.centered_layout,
         )
     };

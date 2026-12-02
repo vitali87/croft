@@ -243,7 +243,7 @@ fn sarif_columns_are_chosen_with_c_shown_on_rows_and_remembered() {
         app.editor.open(&log).unwrap();
         // The row is read at a fixed width; the minimap strip, drawn in
         // every terminal since #1231, would take six of its columns.
-        app.minimap_visible = false;
+        app.minimap.visible = false;
         assert!(
             app.editor.sarif.as_ref().unwrap().columns.is_empty(),
             "none by default"
@@ -465,16 +465,17 @@ fn a_codeql_query_suite_runs_through_database_analyze_into_sarif() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
         let mut app = codeql_query_fixture(tmp.path(), "select 1");
-        app.codeql_program = fake_codeql(bin.path(), r#"{"version":"2.1.0","runs":[]}"#, 0, "");
+        app.codeql_jobs.program =
+            fake_codeql(bin.path(), r#"{"version":"2.1.0","runs":[]}"#, 0, "");
         // `resolve queries` answers with the suite's queries: one alert
         // query, listed in a file the test can switch to a table query.
         let alert = tmp.path().join("Alert.ql");
         std::fs::write(&alert, "/** @kind problem */ select 1").unwrap();
         let listed = bin.path().join("resolved.json");
         std::fs::write(&listed, format!("[\"{}\"]", alert.display())).unwrap();
-        let script = std::fs::read_to_string(&app.codeql_program).unwrap();
+        let script = std::fs::read_to_string(&app.codeql_jobs.program).unwrap();
         std::fs::write(
-            &app.codeql_program,
+            &app.codeql_jobs.program,
             script.replacen(
                 "\n",
                 &format!(
@@ -487,7 +488,7 @@ fn a_codeql_query_suite_runs_through_database_analyze_into_sarif() {
         .unwrap();
         app.run_command(Command::CodeqlRunQuerySuite);
         assert_eq!(app.status, "Open a .qls query suite to run it");
-        assert!(app.codeql_run.is_none());
+        assert!(app.codeql_jobs.run.is_none());
 
         let suite = tmp.path().join("s.qls");
         std::fs::write(&suite, "- queries: .\n").unwrap();
@@ -499,7 +500,7 @@ fn a_codeql_query_suite_runs_through_database_analyze_into_sarif() {
             app.status,
             "Save s.qls before running it: CodeQL reads it from disk"
         );
-        assert!(app.codeql_run.is_none());
+        assert!(app.codeql_jobs.run.is_none());
         app.editor.dirty = false;
         app.run_command(Command::CodeqlRunQuerySuite);
         assert!(
@@ -695,7 +696,8 @@ fn an_open_sarif_log_publishes_its_results_as_diagnostics() {
     assert!(app.sync_sarif_diagnostics(), "publishing is a change");
     let target = tmp.path().join("src/a.rs");
     let by_source = app
-        .lsp_diagnostics
+        .lsp
+        .diagnostics
         .get(&target)
         .expect("the result's file has diagnostics");
     let diags = by_source.get("SARIF: lint").expect("keyed by the tool");
@@ -731,12 +733,13 @@ fn closing_the_sarif_tab_withdraws_its_diagnostics() {
     app.editor.open(&log).unwrap();
     app.sync_sarif_diagnostics();
     let target = tmp.path().join("src/a.rs");
-    assert!(app.lsp_diagnostics.contains_key(&target));
+    assert!(app.lsp.diagnostics.contains_key(&target));
     // Replace the log's tab with an ordinary file: no SARIF view is open.
     app.editor.open(&target).unwrap();
     assert!(app.sync_sarif_diagnostics(), "withdrawing is a change");
     assert!(
-        app.lsp_diagnostics
+        app.lsp
+            .diagnostics
             .get(&target)
             .is_none_or(|m| !m.contains_key("SARIF: lint")),
         "nothing left behind"
@@ -833,7 +836,8 @@ fn sarif_fix_tab_previews_and_f_applies_the_fix_as_an_unsaved_edit() {
         again.sync_sarif_diagnostics();
         assert!(
             again
-                .lsp_diagnostics
+                .lsp
+                .diagnostics
                 .get(&tmp.path().join("q.rs"))
                 .is_none_or(|m| m.values().all(|v| v.is_empty())),
             "fixed results are withdrawn from the editor"

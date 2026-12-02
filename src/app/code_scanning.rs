@@ -135,10 +135,10 @@ impl App {
         // Withdraw everything published before, then publish afresh.
         let mut touched: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for (target, key) in std::mem::take(&mut self.sarif_published) {
-            if let Some(by_source) = self.lsp_diagnostics.get_mut(&target) {
+            if let Some(by_source) = self.lsp.diagnostics.get_mut(&target) {
                 by_source.remove(&key);
                 if by_source.is_empty() {
-                    self.lsp_diagnostics.remove(&target);
+                    self.lsp.diagnostics.remove(&target);
                 }
             }
             touched.insert(target);
@@ -214,7 +214,8 @@ impl App {
             }
         }
         for ((target, key), diags) in published {
-            self.lsp_diagnostics
+            self.lsp
+                .diagnostics
                 .entry(target.clone())
                 .or_default()
                 .insert(key.clone(), diags);
@@ -769,7 +770,6 @@ impl App {
     /// against the workspace root, else the log's folder), so this is cheap
     /// enough to run every tick.
     pub(super) fn sarif_targets(&self) -> Vec<(usize, usize, PathBuf, i64, i64)> {
-        let root = self.workspace_root().to_path_buf();
         let Some((tab, view)) = self
             .editor
             .editors
@@ -779,6 +779,7 @@ impl App {
         else {
             return Vec::new();
         };
+        let root = self.workspace_root().to_path_buf();
         let mut out = Vec::new();
         for (i, e) in view.entries.iter().enumerate() {
             if e.uri.is_empty() || e.line <= 0 {
@@ -1491,12 +1492,15 @@ impl App {
     /// Select, in an open SARIF viewer, the result on the cursor's line
     /// (#577), the way VS Code's panel follows the editor.
     pub fn sync_sarif_selection_to_cursor(&mut self) {
+        if self.editor.sarif.is_some()
+            || self.editor.path.is_none()
+            || !self.editor.editors.iter().any(|t| t.sarif.is_some())
+        {
+            return;
+        }
         let Some(path) = self.editor.path.clone() else {
             return;
         };
-        if self.editor.sarif.is_some() {
-            return;
-        }
         let line = self.editor.cursor_row as i64 + 1;
         let Some((tab, entry)) = self
             .sarif_targets()
@@ -1686,19 +1690,31 @@ impl App {
     /// ("step 2: user input"), in that file's tab and no other. Recomputed
     /// when the selection or the set of open files changes.
     pub fn sync_sarif_step_marks(&mut self) {
-        let root = self.workspace_root().to_path_buf();
-        let open = self.open_file_paths();
         let selected = self
             .editor
             .editors
             .iter()
             .find_map(|t| t.sarif.as_ref())
             .and_then(|v| v.selected_entry().map(|e| (e.log, e.run, e.result)));
-        let signature = (selected, open.clone());
-        if self.sarif_step_signature.as_ref() == Some(&signature) {
+        // Compared in place against the open tabs: the marks change only
+        // when the selection or the open files do, so a pass that finds
+        // neither changed builds nothing (#2062).
+        let unchanged =
+            self.sarif_step_signature
+                .as_ref()
+                .is_some_and(|(was_selected, was_open)| {
+                    *was_selected == selected
+                        && was_open
+                            .iter()
+                            .map(PathBuf::as_path)
+                            .eq(self.editor.iter_tabs().filter_map(|t| t.path.as_deref()))
+                });
+        if unchanged {
             return;
         }
-        self.sarif_step_signature = Some(signature);
+        let root = self.workspace_root().to_path_buf();
+        let open = self.open_file_paths();
+        self.sarif_step_signature = Some((selected, open.clone()));
         let learned = crate::sarif::resolve::saved_prefixes(self.workspace_root());
         let mut by_file: std::collections::HashMap<PathBuf, Vec<(usize, String)>> =
             std::collections::HashMap::new();

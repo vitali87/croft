@@ -3,6 +3,8 @@ mod agent_approval;
 mod agent_hook;
 mod agent_lane;
 mod agents;
+#[cfg(test)]
+mod alloc_count;
 mod ansi_text;
 mod app;
 mod archive;
@@ -128,6 +130,7 @@ mod session_host;
 mod session_record;
 mod session_state;
 mod settings_editor;
+mod settings_table;
 mod sheet;
 mod shell_integration;
 mod snippets;

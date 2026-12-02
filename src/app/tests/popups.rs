@@ -633,7 +633,7 @@ fn only_a_picture_whose_cells_changed_counts_as_covered() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
-    app.minimap_img_rect = Rect::new(30, 0, 4, 10);
+    app.minimap.img_rect = Rect::new(30, 0, 4, 10);
     app.source_control.last_hero_area = Rect::new(2, 2, 10, 4);
     app.note_pictures_before_popups(&buf);
     buf[(31, 3)].set_symbol("x");
@@ -1170,7 +1170,7 @@ fn closing_a_popup_with_esc_is_not_half_of_zen_esc_esc() {
         app.editor.open(&file).unwrap();
         app.focus_pane(Pane::Editor);
         app.toggle_zen_mode();
-        assert!(app.zen_mode, "setup: Zen Mode is on");
+        assert!(app.zen_mode(), "setup: Zen Mode is on");
         let _hook = open(&mut app, p);
         app.focus = Pane::Editor;
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
@@ -1181,7 +1181,7 @@ fn closing_a_popup_with_esc_is_not_half_of_zen_esc_esc() {
         }
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
-        if !app.zen_mode {
+        if !app.zen_mode() {
             left.push(format!("{p:?}"));
         }
     }
@@ -1294,12 +1294,12 @@ fn the_scrubber_never_seeks_under_a_popup() {
         app.editor.open(&repo.path().join("a.txt")).unwrap();
         app.scrub_history();
         draw(&mut app, 120, 30);
-        let track = app.scrub_slider;
+        let track = app.scrub.slider;
         assert!(track.width > 10, "setup: the slider lays out");
-        let before = app.scrub_view.as_ref().map(|v| v.lines.clone());
+        let before = app.scrub.view.as_ref().map(|v| v.lines.clone());
         let _hook = open(&mut app, p);
         left_click(&mut app, track.x, track.y);
-        if app.scrub_view.as_ref().map(|v| v.lines.clone()) != before {
+        if app.scrub.view.as_ref().map(|v| v.lines.clone()) != before {
             sought.push(format!("{p:?}"));
         }
     }
