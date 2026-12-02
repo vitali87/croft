@@ -949,6 +949,52 @@ fn an_exit_in_the_pane_hosts_greeting_keeps_its_code() {
     assert_eq!(link.backend.try_exit(true), Some(Some(7)));
 }
 
+/// #2553: a signal that lands while croft waits for a pane host's greeting
+/// is not the host's answer. A socket read with a timeout is never
+/// restarted, whatever the handler asks, so it failed with "Interrupted
+/// system call" and a restore gave the pane a fresh shell. It reads again.
+#[test]
+fn a_signal_while_waiting_for_the_pane_hosts_greeting_does_not_end_the_attach() {
+    use crate::session_host::{Control, encode_control_frame};
+    use std::io::{Read, Write};
+    extern "C" fn on_usr1(_: libc::c_int) {}
+    // SAFETY: sigaction(2) on a zeroed struct; the handler does nothing.
+    // SA_RESTART, as croft's own handlers ask: the timed read still fails.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_usr1 as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("pane.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (thread_tx, thread_rx) = std::sync::mpsc::channel();
+    let attach_socket = socket.clone();
+    let attacher = std::thread::spawn(move || {
+        // SAFETY: pthread_self has no preconditions.
+        thread_tx.send(unsafe { libc::pthread_self() }).unwrap();
+        PaneLink::attach(&attach_socket, 80, 24).map(|link| link.shell_pid)
+    });
+    let attacher_thread = thread_rx.recv().unwrap();
+    let (mut conn, _) = listener.accept().unwrap();
+    let mut hello = [0u8; 512];
+    let _ = conn.read(&mut hello);
+    // Croft has said hello and waits for the greeting: interrupt the wait.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // SAFETY: the attacher thread is alive until it is joined below.
+    unsafe { libc::pthread_kill(attacher_thread, libc::SIGUSR1) };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // An attach that gave up has closed its end: the result says why.
+    let _ = conn.write_all(&encode_control_frame(&Control::PaneInfo { pid: 4242 }));
+    let pid = attacher.join().unwrap();
+    assert_eq!(
+        pid.map_err(|e| format!("{e:#}")),
+        Ok(Some(4242)),
+        "the attach ended on the signal"
+    );
+}
+
 /// #912: a shell that exits while its pane lives is reaped then, not
 /// left a zombie until the pane is dropped, and its exit code goes
 /// under its output.
@@ -1492,18 +1538,6 @@ fn pristine_covers_only_an_untouched_interactive_shell() {
     );
 }
 
-#[test]
-fn tpgid_is_read_past_a_command_name_with_spaces_and_parens() {
-    let stat = "4242 (my (odd) sh) S 1 4242 4242 34816 5151 4194560 0 0";
-    assert_eq!(parse_tpgid(stat), Some(5151));
-    assert_eq!(
-        parse_tpgid("1 (init) S 0 1 1 0 -1 4194560"),
-        None,
-        "no terminal"
-    );
-    assert_eq!(parse_tpgid("garbage"), None);
-}
-
 /// A pane host for `argv` on a socket in `dir`, served on a thread.
 #[cfg(target_os = "linux")]
 fn serve_pane(
@@ -1604,7 +1638,7 @@ fn terminal_find_matches_are_an_amber_tint_on_croft_loch_and_gold_when_boxed() {
     wait_for_grid(&term, |ls| ls.iter().any(|l| l.starts_with("find the")));
     term.set_search(
         Some(String::from("needle")),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     let area = Rect::new(0, 0, 60, 10);
     term.last_inner = Rect::new(1, 1, 58, 8);
@@ -1624,7 +1658,7 @@ fn terminal_find_matches_are_an_amber_tint_on_croft_loch_and_gold_when_boxed() {
     let gold = Color::Rgb(0xff, 0xd7, 0x4a);
 
     assert!(
-        crate::widgets::surface::tones(term.theme).is_some(),
+        crate::theme::tones(term.theme).is_some(),
         "Croft Loch by default"
     );
     let mut buf = Buffer::empty(area);
@@ -2497,15 +2531,6 @@ fn command_output_and_input_extract_and_select() {
 }
 
 #[test]
-fn human_duration_formats_ms_seconds_minutes() {
-    let d = std::time::Duration::from_millis;
-    assert_eq!(human_duration(d(480)), "480ms");
-    assert_eq!(human_duration(d(3400)), "3.4s");
-    assert_eq!(human_duration(d(59_940)), "59.9s");
-    assert_eq!(human_duration(d(125_000)), "2m 05s");
-}
-
-#[test]
 fn osc133_decorations_carry_exit_and_duration_end_to_end() {
     // A real PTY run emitting the mark protocol: the finished command
     // must surface as one decoration with its exit code and a duration
@@ -2624,7 +2649,7 @@ fn croft_loch_paints_a_quiet_accent_dot_and_a_hairline_top_edge() {
     }
     term.theme = crate::theme::Theme::LOCH;
     term.focused = false;
-    let t = crate::widgets::surface::tones(term.theme).unwrap();
+    let t = crate::theme::tones(term.theme).unwrap();
     let area = Rect::new(0, 0, 40, 12);
     let mut buf = Buffer::empty(area);
     (&mut term).render(area, &mut buf);
@@ -3692,10 +3717,10 @@ fn grid_lines_exposes_output_for_terminal_find() {
     loop {
         let (lines, top) = term.grid_lines();
         if let Some(row) = lines.iter().position(|l| l.contains(needle)) {
-            let hit = crate::widgets::editor_find::find_next_match(
+            let hit = crate::find::find_next_match(
                 &lines,
                 needle,
-                crate::widgets::search::SearchOpts::default(),
+                crate::search::SearchOpts::default(),
                 0,
                 0,
                 false,
@@ -3856,30 +3881,6 @@ fn cell_in_selection_spans_multiple_rows() {
     assert!(cell_in_selection(3, 2, 1, 5, 3, 2));
     assert!(!cell_in_selection(3, 3, 1, 5, 3, 2));
     assert!(!cell_in_selection(4, 0, 1, 5, 3, 2));
-}
-
-#[test]
-fn osc52_copy_seq_wraps_with_correct_envelope() {
-    let bytes = osc52_copy_seq("hello");
-    assert_eq!(bytes, b"\x1b]52;c;aGVsbG8=\x07");
-}
-
-#[test]
-fn osc52_copy_seq_handles_empty() {
-    assert_eq!(osc52_copy_seq(""), b"\x1b]52;c;\x07");
-}
-
-#[test]
-fn osc52_copy_seq_handles_unicode() {
-    let bytes = osc52_copy_seq("héllo");
-    assert!(bytes.starts_with(b"\x1b]52;c;"));
-    assert_eq!(*bytes.last().unwrap(), 0x07);
-    let body = &bytes[7..bytes.len() - 1];
-    use base64::Engine;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(body)
-        .unwrap();
-    assert_eq!(decoded, "héllo".as_bytes());
 }
 
 #[test]
@@ -5137,7 +5138,7 @@ fn croft_loch_pins_the_sticky_command_on_the_raised_surface() {
     use crate::shell_integration::OscEvent;
     let (_tmp, mut t) = quiet_pty();
     t.theme = crate::theme::Theme::LOCH;
-    let tones = crate::widgets::surface::tones(t.theme).unwrap();
+    let tones = crate::theme::tones(t.theme).unwrap();
     let area = Rect::new(0, 0, 80, 20);
     let mut buf = Buffer::empty(area);
     (&mut t).render(area, &mut buf);
@@ -5421,46 +5422,6 @@ fn selection_spanning_scrollback_into_live_extracts_every_line() {
     // the way to the last live line (FFFF = Line(2)).
     let all = extract_selection_text(&t, -3, 0, 2, 19);
     assert_eq!(all, "AAAA\nBBBB\nCCCC\nDDDD\nEEEE\nFFFF");
-}
-
-#[test]
-fn process_name_resolves_a_live_pid() {
-    let me = std::process::id() as i32;
-    let name = process_name(me);
-    assert!(
-        name.as_deref().is_some_and(|n| !n.is_empty()),
-        "the test process resolves to a non-empty name: {name:?}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn process_cmdline_reads_a_live_process_argv() {
-    // #1846: the plain refresh never read the command line, so this was
-    // always `None` and no pane running `ssh box` read as an ssh session.
-    let mut child = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .expect("sleep runs");
-    // `spawn` can return while the child still reads as the test binary
-    // that forked it, before its exec lands; a loaded runner caught that.
-    // Read until the argv is sleep's: a process_cmdline that never reads
-    // the command line still fails here, when the budget runs out.
-    let mut argv = None;
-    crate::test_budget::await_spawned(
-        std::time::Duration::from_millis(200),
-        "the child's argv to read as sleep's",
-        || {
-            argv = process_cmdline(child.id() as i32);
-            argv.as_ref()
-                .is_some_and(|a| a.last().map(String::as_str) == Some("30"))
-        },
-    );
-    let _ = child.kill();
-    let _ = child.wait();
-    let argv = argv.expect("a live child's argv");
-    assert!(argv[0].ends_with("sleep"), "{argv:?}");
-    assert_eq!(argv.last().map(String::as_str), Some("30"), "{argv:?}");
 }
 
 #[test]
@@ -5794,5 +5755,134 @@ fn finished_output_keeps_a_final_line_without_trailing_newline() {
         f.output.contains("lib.c:2:1: error: no newline here"),
         "the unterminated final row must be captured; got {:?}",
         f.output
+    );
+}
+
+/// The reader lets go of the pane once it is done with the screen: the
+/// problem matchers and trigger sends after it read only the output's own
+/// lines, and painting or typing must not wait for them.
+#[test]
+fn the_reader_lets_go_of_the_pane_before_the_problem_matchers_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let pane = PtyTerminal::new_running(
+        "/bin/sh",
+        &[
+            String::from("-c"),
+            String::from("sleep 0.5; echo hello; sleep 30"),
+        ],
+        dir.path(),
+    )
+    .unwrap();
+    let answers = lock_probe::ask(&pane.grid_lock_for_test());
+    let free = answers
+        .recv_timeout(crate::test_budget::spawn_budget(
+            std::time::Duration::from_secs(5),
+        ))
+        .expect("the shell's output is read");
+    assert!(
+        free,
+        "the reader still held the pane when it was done with the screen"
+    );
+}
+
+/// What a saved session keeps of a pane (#249), read from the end, is row
+/// for row what masking the whole scrollback and then cutting gave: wrapped
+/// lines, a secret the cut falls inside, blank rows above the cut and under
+/// the last output, and an empty pane.
+#[test]
+fn the_masked_transcript_tail_matches_masking_the_whole_scrollback() {
+    let triggers = crate::triggers::TriggerSet::default().with_builtin_redactions();
+    let whole = |term: &Term<VoidListener>, keep: usize| {
+        let (lines, wraps, _) = grid_rows_wrapped(term);
+        let end = lines
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .map_or(0, |i| i + 1);
+        let masked = crate::triggers::mask_rows(&lines[..end], &wraps, &triggers);
+        masked[end.saturating_sub(keep)..end].to_vec()
+    };
+    let token = format!("ghp_{}", &"A1b2C3d4E5".repeat(4)[..36]);
+    let cases: Vec<(usize, usize, String)> = vec![
+        (20, 5, String::new()),
+        (20, 5, String::from("one\r\ntwo\r\n\r\n\r\n")),
+        (20, 5, (0..50).map(|i| format!("line {i}\r\n")).collect()),
+        (12, 4, format!("a\r\nexport TOKEN={token}\r\nb\r\n")),
+        (12, 4, format!("x\r\nexport TOKEN={token}")),
+        (
+            12,
+            4,
+            format!("{}\r\n\r\n\r\nafter blanks\r\n\r\n", "w".repeat(30)),
+        ),
+    ];
+    for (cols, rows, out) in cases {
+        let mut term = fresh_term(cols, rows);
+        feed(&mut term, out.as_bytes());
+        for keep in [1, 2, 3, 4, 5, 8, 200] {
+            let tail = masked_tail_rows(&term, keep, &triggers);
+            assert_eq!(
+                tail,
+                whole(&term, keep),
+                "{cols} columns, keep {keep}: {out:?}"
+            );
+            assert!(
+                tail.iter().all(|row| !row.contains("C3d4")),
+                "no part of the token is kept: {tail:?}"
+            );
+        }
+    }
+}
+
+/// #2905 review: a pane opened once the App has merged the settings takes
+/// them from the App, reading no settings file of its own: the first pane
+/// opens before the first frame, and reading the user layers again there
+/// added to the work the App had already done.
+#[test]
+fn a_new_pane_takes_the_settings_the_app_published() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config.path().join("config.json"),
+        r#"{ "terminal_scrollback": 200 }"#,
+    )
+    .unwrap();
+    let published = crate::prefs::Prefs {
+        terminal_scrollback: 8000,
+        ..Default::default()
+    };
+    crate::widgets::terminal::publish_pane_settings(&published);
+    let term =
+        crate::config_layers::with_user_layers(config.path(), || PtyTerminal::new(tmp.path()))
+            .unwrap();
+    let transcript: Vec<String> = (0..7000).map(|i| format!("line {i}")).collect();
+    term.replay_transcript(&transcript);
+    let history = term.term.lock().grid().history_size();
+    assert!(
+        history > 5000,
+        "the pane kept {history} lines, not the published 8000"
+    );
+}
+
+/// #2905: a new pane's scrollback is the merged user setting, here set in
+/// `config.local.json`, the machine-local layer the docs recommend for
+/// per-machine exceptions. The pane read `config.json` alone and kept the
+/// built-in 5,000 lines while Settings (UI) showed the local value.
+#[test]
+fn a_new_pane_takes_its_scrollback_from_the_local_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config.path().join("config.local.json"),
+        r#"{ "terminal_scrollback": 8000 }"#,
+    )
+    .unwrap();
+    let term =
+        crate::config_layers::with_user_layers(config.path(), || PtyTerminal::new(tmp.path()))
+            .unwrap();
+    let transcript: Vec<String> = (0..7000).map(|i| format!("line {i}")).collect();
+    term.replay_transcript(&transcript);
+    let history = term.term.lock().grid().history_size();
+    assert!(
+        history > 5000,
+        "the pane kept {history} lines, not the local layer's 8000"
     );
 }

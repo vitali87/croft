@@ -162,8 +162,15 @@ fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
     app.flush_terminal_session();
     let auto_save_changed = app.tick_auto_save();
     app.tick_hot_exit(std::time::Instant::now());
+    // OUTPUT follows its channel while on screen (#2861).
+    let output_changed = app.sync_output_panel();
     crate::startup_trace::mark("terminal panes and saves ticked");
-    symbol_views_changed || bells_changed || captures_changed || labels_changed || auto_save_changed
+    symbol_views_changed
+        || bells_changed
+        || captures_changed
+        || labels_changed
+        || auto_save_changed
+        || output_changed
 }
 
 /// Highlighting, pictures baked off the UI thread, and the bookmarks of
@@ -171,8 +178,10 @@ fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
 fn tick_highlights_and_pictures(app: &mut App) -> bool {
     let highlights_changed = app.poll_highlights();
     // Pictures baked off the UI thread (#1973) go up as they land.
-    let images_changed =
-        app.poll_chrome_bake() | app.poll_welcome_bake() | app.poll_saved_session();
+    let images_changed = app.poll_chrome_bake()
+        | app.poll_welcome_bake()
+        | app.poll_saved_session()
+        | app.poll_pdf_previews();
     // A closed tab's bookmarks are kept, and come back with its file.
     let bookmarks_changed = app.settle_bookmarks();
     crate::startup_trace::mark("highlights and pictures polled");
@@ -228,10 +237,13 @@ fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
     app.poll_sarif_download();
     app.sync_git_gutters();
     app.sync_blame();
-    app.sync_provenance();
-    let blame_changed = app.drain_blame() | app.drain_git_net() | app.drain_git_view();
+    let provenance_changed = app.sync_provenance();
+    let blame_changed = app.drain_blame()
+        | app.drain_git_net()
+        | app.drain_git_view()
+        | app.drain_git_file_lookup();
     crate::startup_trace::mark("lint, gutters and blame synced");
-    markdown_lint_changed || sarif_diagnostics_changed || blame_changed
+    markdown_lint_changed || sarif_diagnostics_changed || provenance_changed || blame_changed
 }
 
 /// The OUTLINE, workspace symbols, and the Explorer's other views.
@@ -323,7 +335,7 @@ fn tick_language_server_replies(app: &mut App) -> bool {
 /// The debugger, the test runner and its coverage and watch, and the
 /// notice of a red test run.
 fn tick_debugger_and_tests(app: &mut App) -> bool {
-    let dap_changed = app.poll_dap() | app.poll_debug_build();
+    let dap_changed = app.poll_dap() | app.poll_debug_build() | app.poll_debug_setups();
     let tests_changed = app.test_worker.drain(&mut app.testing)
         | app.drain_pending_test_debug()
         | app.drain_pending_cargo_launch();
@@ -380,7 +392,8 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
     // server, so "installed" becomes "working" without a further action.
     let just_installed = crate::lsp::install::take_just_installed();
     if !just_installed.is_empty() {
-        app.lsp_last_seen
+        app.lsp
+            .last_seen
             .retain(|path, _| !just_installed_covers_path(&just_installed, path));
     }
     voice_changed

@@ -13,13 +13,14 @@
 //! The filter is local-only: there is no marketplace, so it narrows the
 //! installed list rather than searching a remote registry.
 
+use crate::widgets::surface::put_clipped;
+use crate::widgets::view_cx::ViewCx;
 use std::collections::BTreeSet;
 
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
-    widgets::Widget,
 };
 
 use crate::lsp::manifest::ExtensionSummary;
@@ -35,7 +36,6 @@ const DESC_FG: Color = Color::Rgb(0x79, 0x82, 0x90); // blurb / dim text
 /// every Nerd Font (Powerline glyphs are universal).
 const SWITCH_CAP_L: char = '\u{e0b6}'; // left half-circle
 const SWITCH_CAP_R: char = '\u{e0b4}'; // right half-circle
-const SWITCH_KNOB: char = '\u{ebb4}'; // codicon circle-large-filled, cell-centered
 const SWITCH_OFF_TRACK: Color = Color::Rgb(0x3c, 0x44, 0x4e); // grey track (off)
 const SWITCH_KNOB_OFF: Color = Color::Rgb(0xcd, 0xd3, 0xdc); // dim knob (off)
 /// Codicon `search` magnifier for the filter box (matches the activity bar's
@@ -49,10 +49,10 @@ const REFRESH_GLYPH: char = '\u{eb37}';
 /// Each list item is two cells tall: mark + name + toggle on the first line,
 /// blurb on the second, like VS Code's two-line extension rows.
 const ROW_H: u16 = 2;
-/// Cells reserved at the right edge for the toggle pill: 4 for the switch
-/// (2 caps + track + knob) plus a 1-cell margin. The click zone is everything
+/// Cells reserved at the right edge for the toggle pill: 5 for the switch
+/// (2 caps + 3 track cells the knob rides on) plus a 1-cell margin. The click zone is everything
 /// from `last_switch_left` to the panel edge.
-const SWITCH_ZONE: u16 = 5;
+const SWITCH_ZONE: u16 = 6;
 /// Cells reserved just left of the switch for a row's uninstall (trash) button,
 /// drawn only on removable INSTALLED rows: the glyph plus a 1-cell gap. The
 /// click zone is `[last_uninstall_left, last_switch_left)`.
@@ -89,8 +89,12 @@ impl Palette {
 /// Paint the rounded toggle pill at `(sw_x, y)` over the row background `row_bg`
 /// (so the half-circle caps blend into the panel or the selection fill). On =
 /// the theme's lit track with the knob to the right; off = a grey track with the
-/// knob to the left. Occupies 4 cells: `[cap, track, track, cap]` with the knob
-/// overlaying a track cell.
+/// knob to the left. Occupies 5 cells: `[cap, track, track, track, cap]`.
+///
+/// The knob is a full circle glued from two half-circle glyphs in adjacent
+/// cells (left half, right half), so it fits its two cells in any font; a single
+/// wide glyph spilled out of its cell and was clipped next to a cap. It covers
+/// cells 1-2 (off) or 2-3 (on).
 fn draw_switch(
     buf: &mut Buffer,
     sw_x: u16,
@@ -104,7 +108,7 @@ fn draw_switch(
         .fg(track)
         .bg(row_bg.unwrap_or(Color::Reset));
     buf.set_string(sw_x, y, SWITCH_CAP_L.to_string(), cap_style);
-    for i in 1..=2 {
+    for i in 1..=3 {
         buf.set_string(sw_x + i, y, " ", Style::default().bg(track));
     }
     let (knob_i, knob_fg) = if on {
@@ -112,13 +116,10 @@ fn draw_switch(
     } else {
         (1, SWITCH_KNOB_OFF)
     };
-    buf.set_string(
-        sw_x + knob_i,
-        y,
-        SWITCH_KNOB.to_string(),
-        Style::default().fg(knob_fg).bg(track),
-    );
-    buf.set_string(sw_x + 3, y, SWITCH_CAP_R.to_string(), cap_style);
+    let knob_style = Style::default().fg(knob_fg).bg(track);
+    buf.set_string(sw_x + knob_i, y, SWITCH_CAP_L.to_string(), knob_style);
+    buf.set_string(sw_x + knob_i + 1, y, SWITCH_CAP_R.to_string(), knob_style);
+    buf.set_string(sw_x + 4, y, SWITCH_CAP_R.to_string(), cap_style);
 }
 
 #[cfg(test)]
@@ -288,11 +289,6 @@ pub fn items_from_vscode(rows: &[crate::vscode_extensions::Comparison]) -> Vec<E
 }
 
 pub struct ExtensionsPanel {
-    pub focused: bool,
-    pub hover_pointer: Option<(u16, u16)>,
-    /// Active theme, pushed by the app each frame so the palette matches the
-    /// rest of the chrome.
-    pub theme: Theme,
     pub last_area: Rect,
     items: Vec<ExtensionItem>,
     /// Local filter query. Narrows the visible list by case-insensitive match on
@@ -327,9 +323,6 @@ pub struct ExtensionsPanel {
 impl ExtensionsPanel {
     pub fn new() -> Self {
         Self {
-            focused: false,
-            hover_pointer: None,
-            theme: Theme::default(),
             last_area: Rect::default(),
             items: Vec::new(),
             filter: String::new(),
@@ -349,8 +342,8 @@ impl ExtensionsPanel {
     /// for the app to drive the host's blinking hardware caret (mirroring
     /// `SourceControlPanel::cursor_screen_pos`). `None` when the panel isn't
     /// focused or hasn't been laid out yet.
-    pub fn cursor_screen_pos(&self) -> Option<(u16, u16)> {
-        if !self.focused {
+    pub fn cursor_screen_pos(&self, focused: bool) -> Option<(u16, u16)> {
+        if !focused {
             return None;
         }
         self.caret_cell
@@ -558,21 +551,9 @@ impl Default for ExtensionsPanel {
     }
 }
 
-/// Write `s` at `(x, y)` styled, clipped to the half-open column range
-/// `[x, right)`, returning the column just past what was drawn.
-fn put(buf: &mut Buffer, x: u16, y: u16, right: u16, s: &str, style: Style) -> u16 {
-    if x >= right {
-        return x;
-    }
-    let budget = (right - x) as usize;
-    let clipped: String = s.chars().take(budget).collect();
-    let drawn = clipped.chars().count() as u16;
-    buf.set_string(x, y, &clipped, style);
-    x + drawn
-}
-
-impl Widget for &mut ExtensionsPanel {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl ExtensionsPanel {
+    /// Draw the view into `area` with this frame's [`ViewCx`].
+    pub fn draw(&mut self, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         self.last_area = area;
         self.row_hits.clear();
         self.last_switch_left = u16::MAX;
@@ -585,17 +566,17 @@ impl Widget for &mut ExtensionsPanel {
         }
         let right = area.x + area.width;
         let bottom = area.y + area.height;
-        let pal = Palette::for_theme(self.theme);
+        let pal = Palette::for_theme(cx.theme);
 
         // Header caption.
-        put(
+        put_clipped(
             buf,
             area.x + 1,
             area.y,
             right,
             "EXTENSIONS",
             Style::default()
-                .fg(self.theme.ui(SECTION_HEADER))
+                .fg(cx.theme.ui(SECTION_HEADER))
                 .add_modifier(Modifier::BOLD),
         );
 
@@ -611,7 +592,7 @@ impl Widget for &mut ExtensionsPanel {
             };
             self.last_search_area = box_rect;
             buf.set_style(box_rect, Style::default().bg(pal.search_bg));
-            let x = put(
+            let x = put_clipped(
                 buf,
                 box_rect.x + 1,
                 search_y,
@@ -638,7 +619,7 @@ impl Widget for &mut ExtensionsPanel {
             // The query/clear area ends just before the refresh icon.
             let text_right = refresh_x.saturating_sub(1);
             if self.filter.is_empty() {
-                put(
+                put_clipped(
                     buf,
                     x,
                     search_y,
@@ -648,12 +629,12 @@ impl Widget for &mut ExtensionsPanel {
                 );
                 // Caret sits at the text start so the user sees where typing
                 // lands even before the first character, like the commit box.
-                if self.focused {
+                if cx.focused {
                     self.caret_cell = Some((x.min(text_right), search_y));
                 }
             } else {
                 let clear_x = text_right.saturating_sub(1);
-                let after = put(
+                let after = put_clipped(
                     buf,
                     x,
                     search_y,
@@ -664,7 +645,7 @@ impl Widget for &mut ExtensionsPanel {
                 // Caret rides just past the filter text (clamped before the
                 // clear glyph) so the app can blink the host's hardware caret
                 // there instead of leaving the field cursor-less.
-                if self.focused {
+                if cx.focused {
                     self.caret_cell = Some((after.min(clear_x), search_y));
                 }
                 buf.set_string(
@@ -696,6 +677,7 @@ impl Widget for &mut ExtensionsPanel {
         self.last_uninstall_left = uninstall_x;
 
         let visible = self.visible_indices();
+        let tones = crate::theme::tones(cx.theme);
         let mut prev_group: Option<u8> = None;
         for (vis_idx, &item_idx) in visible.iter().enumerate().skip(self.scroll) {
             let item = &self.items[item_idx];
@@ -712,7 +694,7 @@ impl Widget for &mut ExtensionsPanel {
                     2 => "AVAILABLE",
                     _ => "FROM VS CODE",
                 };
-                put(
+                put_clipped(
                     buf,
                     area.x + 1,
                     y,
@@ -735,12 +717,27 @@ impl Widget for &mut ExtensionsPanel {
                 height: ROW_H,
             };
             let row_bg = if is_selected {
-                Some(pal.selection)
+                Some(match tones {
+                    // Croft Loch: the side bar's one selected-row band,
+                    // greyed while another pane has the keyboard (#2862), as
+                    // the Explorer's and Search's rows are.
+                    Some(t) => crate::gradient::rgb_color(
+                        crate::widgets::surface::selected_row_fill(t, t.chrome, cx.focused),
+                    ),
+                    None => pal.selection,
+                })
             } else {
-                crate::widgets::hover::row_hover_bg(row_rect, self.hover_pointer, self.theme)
+                crate::widgets::hover::row_hover_bg(row_rect, cx.pointer, cx.theme)
             };
-            if let Some(bg) = row_bg {
-                buf.set_style(row_rect, Style::default().bg(bg));
+            match (is_selected, tones) {
+                (true, Some(t)) => crate::widgets::surface::paint_selected_row(
+                    buf, row_rect, t, t.chrome, cx.focused,
+                ),
+                _ => {
+                    if let Some(bg) = row_bg {
+                        buf.set_style(row_rect, Style::default().bg(bg));
+                    }
+                }
             }
 
             let name_fg = if item.enabled { NAME_FG } else { DESC_FG };
@@ -760,12 +757,12 @@ impl Widget for &mut ExtensionsPanel {
                 sw_x.saturating_sub(1)
             };
             let (chip, chip_color) =
-                chip_for(&item.id).unwrap_or(('\u{25c6}', self.theme.ui(ICON_CHIP_FALLBACK)));
+                chip_for(&item.id).unwrap_or(('\u{25c6}', cx.theme.ui(ICON_CHIP_FALLBACK)));
             let mut chip_style = Style::default().fg(chip_color);
             if let Some(bg) = row_bg {
                 chip_style = chip_style.bg(bg);
             }
-            let x = put(
+            let x = put_clipped(
                 buf,
                 area.x + 1,
                 y,
@@ -773,7 +770,7 @@ impl Widget for &mut ExtensionsPanel {
                 &format!("{chip} "),
                 chip_style,
             );
-            put(buf, x, y, name_right, &item.name, name_style);
+            put_clipped(buf, x, y, name_right, &item.name, name_style);
 
             // Installed rows get an enable/disable switch; AVAILABLE catalog
             // rows get a "+ Add" affordance in the same hit zone (toggling it
@@ -783,7 +780,7 @@ impl Widget for &mut ExtensionsPanel {
                     .fg(pal.accent)
                     .bg(row_bg.unwrap_or(Color::Reset))
                     .add_modifier(Modifier::BOLD);
-                put(buf, sw_x, y, right, "+Add", add_style);
+                put_clipped(buf, sw_x, y, right, "+Add", add_style);
             } else if !item.vscode {
                 draw_switch(buf, sw_x, y, item.enabled, row_bg, &pal);
             }
@@ -804,7 +801,7 @@ impl Widget for &mut ExtensionsPanel {
 
             // Line 2: the blurb.
             let line2_y = y + 1;
-            put(
+            put_clipped(
                 buf,
                 area.x + 3,
                 line2_y,
@@ -884,7 +881,7 @@ mod tests {
             },
         ]));
         panel.set_items(its);
-        let (_buf, text) = render(&mut panel, 60, 30);
+        let (_buf, text) = render(&mut panel, &ViewCx::default(), 60, 30);
         assert!(text.contains("FROM VS CODE"), "section header:\n{text}");
         assert!(
             text.contains("built in"),
@@ -940,7 +937,7 @@ mod tests {
             install: None,
         });
         panel.set_items(its);
-        let (_buf, text) = render(&mut panel, 40, 24);
+        let (_buf, text) = render(&mut panel, &ViewCx::default(), 40, 24);
         assert!(
             text.contains(TRASH_GLYPH),
             "a removable row must paint a trash button"
@@ -1012,7 +1009,7 @@ mod tests {
         ]
     }
 
-    fn render(panel: &mut ExtensionsPanel, w: u16, h: u16) -> (Buffer, String) {
+    fn render(panel: &mut ExtensionsPanel, cx: &ViewCx, w: u16, h: u16) -> (Buffer, String) {
         let area = Rect {
             x: 0,
             y: 0,
@@ -1020,7 +1017,7 @@ mod tests {
             height: h,
         };
         let mut buf = Buffer::empty(area);
-        Widget::render(panel, area, &mut buf);
+        panel.draw(cx, area, &mut buf);
         let mut dump = String::new();
         for y in 0..h {
             for x in 0..w {
@@ -1031,11 +1028,47 @@ mod tests {
         (buf, dump)
     }
 
+    /// Croft Loch: the selected extension wears the side bar's one
+    /// selected-row anatomy (#2862): the accent band with the bar in the
+    /// left padding while Extensions has the keyboard, and the grey band
+    /// without the bar once another pane takes it, as VS Code dims an
+    /// unfocused list's selection.
+    #[test]
+    fn the_selected_row_greys_when_another_pane_has_the_keyboard() {
+        use crate::theme::tones;
+        use crate::widgets::surface::{ROW_BAR, selected_row_fill};
+        let mut cx = ViewCx::default();
+        let mut panel = ExtensionsPanel::new();
+        let t = tones(cx.theme).expect("the default theme is Croft Loch");
+        panel.set_items(items());
+        let row_of = |dump: &str, name: &str| {
+            dump.lines()
+                .position(|l| l.contains(name))
+                .unwrap_or_else(|| panic!("{name} drawn:\n{dump}")) as u16
+        };
+
+        cx.focused = true;
+        let (buf, dump) = render(&mut panel, &cx, 44, 16);
+        let y = row_of(&dump, "PDF Viewer");
+        assert_eq!(buf[(0, y)].symbol(), ROW_BAR, "the bar in the padding");
+        assert_eq!(buf[(0, y)].fg, t.accent());
+        let band = crate::gradient::rgb_color(selected_row_fill(t, t.chrome, true));
+        assert_eq!(buf[(10, y)].bg, band, "the focused band");
+
+        cx.focused = false;
+        let (buf, dump) = render(&mut panel, &cx, 44, 16);
+        let y = row_of(&dump, "PDF Viewer");
+        assert_ne!(buf[(0, y)].symbol(), ROW_BAR, "no bar without focus");
+        let grey = crate::gradient::rgb_color(selected_row_fill(t, t.chrome, false));
+        assert_eq!(buf[(10, y)].bg, grey, "the grey band without focus");
+        assert_eq!(buf[(10, y + 1)].bg, grey, "both of the row's lines");
+    }
+
     #[test]
     fn lists_names_blurbs_a_filter_box_and_a_builtin_header() {
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        let (_buf, dump) = render(&mut panel, 44, 16);
+        let (_buf, dump) = render(&mut panel, &ViewCx::default(), 44, 16);
         assert!(dump.contains("EXTENSIONS"), "title:\n{dump}");
         assert!(
             dump.contains("Filter extensions"),
@@ -1048,10 +1081,11 @@ mod tests {
 
     #[test]
     fn enabled_state_renders_as_a_pill_switch_not_a_word_label() {
+        let mut cx = ViewCx::default();
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        panel.theme = Theme::BLACK;
-        let (buf, dump) = render(&mut panel, 44, 16);
+        cx.theme = Theme::BLACK;
+        let (buf, dump) = render(&mut panel, &cx, 44, 16);
         assert!(
             !dump.contains("Enabled"),
             "no 'Enabled' word label:\n{dump}"
@@ -1083,13 +1117,37 @@ mod tests {
     }
 
     #[test]
+    fn the_knob_is_two_half_circles_in_adjacent_cells_inside_the_pill() {
+        let mut cx = ViewCx::default();
+        let mut panel = ExtensionsPanel::new();
+        panel.set_items(items());
+        cx.theme = Theme::BLACK;
+        let (buf, _) = render(&mut panel, &cx, 44, 16);
+        let sw_x = panel.last_switch_left;
+        // Row 0 is enabled (knob right, cells 2-3), row 1 disabled (cells 1-2).
+        for (row, left) in [(0usize, 2u16), (1, 1)] {
+            let y = panel.row_hits[row].0;
+            let sym = |i: u16| buf[(sw_x + i, y)].symbol().chars().next();
+            assert_eq!(sym(left), Some(SWITCH_CAP_L), "row {row}: knob left half");
+            assert_eq!(
+                sym(left + 1),
+                Some(SWITCH_CAP_R),
+                "row {row}: knob right half"
+            );
+            assert_eq!(sym(0), Some(SWITCH_CAP_L), "row {row}: pill left cap");
+            assert_eq!(sym(4), Some(SWITCH_CAP_R), "row {row}: pill right cap");
+        }
+    }
+
+    #[test]
     fn the_panel_palette_follows_the_active_theme() {
+        let mut cx = ViewCx::default();
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
         panel.select(0);
         // Black theme: selected row wears the brand teal fill.
-        panel.theme = Theme::BLACK;
-        let (buf, _) = render(&mut panel, 44, 16);
+        cx.theme = Theme::BLACK;
+        let (buf, _) = render(&mut panel, &cx, 44, 16);
         let y0 = panel.row_hits[0].0;
         assert_eq!(
             buf[(2, y0)].style().bg,
@@ -1097,8 +1155,8 @@ mod tests {
             "Black theme selection is the brand teal"
         );
         // Dark-Blue theme: selected row wears the historical blue fill.
-        panel.theme = Theme::DARK_BLUE;
-        let (buf, _) = render(&mut panel, 44, 16);
+        cx.theme = Theme::DARK_BLUE;
+        let (buf, _) = render(&mut panel, &cx, 44, 16);
         let y0 = panel.row_hits[0].0;
         assert_eq!(
             buf[(2, y0)].style().bg,
@@ -1143,7 +1201,7 @@ mod tests {
     fn row_at_maps_screen_y_to_visible_item_below_the_section_header() {
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        let _ = render(&mut panel, 44, 16);
+        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
         let y0 = panel.row_hits[0].0;
         assert_eq!(panel.row_at(y0), Some(0), "first cell of row 0");
         assert_eq!(panel.row_at(y0 + 1), Some(0), "second cell still row 0");
@@ -1160,7 +1218,7 @@ mod tests {
     fn clicking_a_rows_switch_zone_is_an_action_not_a_plain_select() {
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        let _ = render(&mut panel, 44, 16);
+        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
         let y0 = panel.row_hits[0].0;
         let sw_x = panel.last_switch_left;
         assert!(
@@ -1177,7 +1235,7 @@ mod tests {
     fn refresh_button_renders_and_only_its_own_cell_triggers_a_refresh() {
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        let _ = render(&mut panel, 44, 16);
+        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
         let r = panel.last_refresh_area;
         assert!(r.width > 0, "the refresh icon must render");
         assert!(
@@ -1204,7 +1262,7 @@ mod tests {
         // the extension. The zone must end at the panel's right edge.
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        let _ = render(&mut panel, 44, 16);
+        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
         let y0 = panel.row_hits[0].0;
         let panel_right = panel.last_area.right();
         assert!(
@@ -1225,14 +1283,14 @@ mod tests {
     fn the_clear_button_appears_only_with_a_filter_and_hit_tests() {
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        let _ = render(&mut panel, 44, 16);
+        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
         assert_eq!(
             panel.last_clear_area,
             Rect::default(),
             "no clear while empty"
         );
         panel.push_filter_char('p');
-        let _ = render(&mut panel, 44, 16);
+        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
         let c = panel.last_clear_area;
         assert!(c.width > 0, "a non-empty filter lays out a clear button");
         assert!(panel.click_clear(c.x, c.y), "the clear button hit-tests");
@@ -1240,33 +1298,37 @@ mod tests {
 
     #[test]
     fn a_focused_filter_exposes_a_caret_for_the_blinking_hardware_cursor() {
+        let mut cx = ViewCx::default();
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        panel.focused = true;
+        cx.focused = true;
         // Empty filter: caret sits at the text start, just past the magnifier.
-        let _ = render(&mut panel, 44, 16);
+        let _ = render(&mut panel, &cx, 44, 16);
         let (cx0, cy0) = panel
-            .cursor_screen_pos()
+            .cursor_screen_pos(cx.focused)
             .expect("a focused, empty filter still shows where typing will land");
         assert_eq!(cy0, panel.last_search_area.y, "caret rides the filter row");
         // Typing advances the caret to the right of the entered text so the
         // user sees where the next character goes, like the commit box.
         panel.push_filter_char('p');
         panel.push_filter_char('d');
-        let _ = render(&mut panel, 44, 16);
-        let (cx1, _) = panel.cursor_screen_pos().expect("caret after typing");
+        let _ = render(&mut panel, &cx, 44, 16);
+        let (cx1, _) = panel
+            .cursor_screen_pos(cx.focused)
+            .expect("caret after typing");
         assert!(cx1 > cx0, "caret advances past the typed characters");
     }
 
     #[test]
     fn an_unfocused_filter_exposes_no_caret() {
+        let mut cx = ViewCx::default();
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        panel.focused = false;
+        cx.focused = false;
         panel.push_filter_char('p');
-        let _ = render(&mut panel, 44, 16);
+        let _ = render(&mut panel, &cx, 44, 16);
         assert!(
-            panel.cursor_screen_pos().is_none(),
+            panel.cursor_screen_pos(cx.focused).is_none(),
             "an unfocused panel must not claim the hardware caret"
         );
     }

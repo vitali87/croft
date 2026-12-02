@@ -52,7 +52,7 @@ impl PtyTerminal {
     /// the accent eased a quarter of the way into the canvas, so success
     /// reads as on-palette and quieter than a failure's red.
     pub(super) fn quiet_ok_ink(&self) -> Color {
-        match crate::widgets::surface::tones(self.theme) {
+        match crate::theme::tones(self.theme) {
             Some(t) => {
                 crate::gradient::rgb_color(crate::gradient::lerp_rgb(t.accent, t.canvas, 0.25))
             }
@@ -197,7 +197,7 @@ impl Widget for &mut PtyTerminal {
         let mut redacted_spans = 0usize;
         // Croft Loch's inks and fills, looked up once per frame for the find
         // highlight's amber tint rather than once per cell.
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         for y in 0..rows {
             // Find matches on this row once, then paint them per cell below.
             // Match positions are char indices in the spacer-skipped row text
@@ -213,9 +213,7 @@ impl Widget for &mut PtyTerminal {
                 let (logical, offset, start) = logical_row_span(&term, row_line_idx);
                 let row_len = text.chars().count();
                 let mut paint = vec![0u8; cols as usize];
-                for (mc, ml) in
-                    crate::widgets::editor_find::line_matches(&logical, self.search_opts, needle)
-                {
+                for (mc, ml) in crate::find::line_matches(&logical, self.search_opts, needle) {
                     let (lo, hi) = (mc.max(offset), (mc + ml).min(offset + row_len));
                     if lo >= hi {
                         continue;
@@ -616,7 +614,7 @@ impl Widget for &mut PtyTerminal {
             if let Some(text) = header {
                 // Croft Loch pins the command on the raised surface in body
                 // text, the scroll depth muted: a quiet card, not a banner.
-                let tones = crate::widgets::surface::tones(self.theme);
+                let tones = crate::theme::tones(self.theme);
                 let bg = tones.map_or(self.theme.ui(Color::Rgb(0x25, 0x2b, 0x36)), |t| t.raised());
                 let command_style = match tones {
                     Some(t) => Style::default().fg(t.text()).bg(bg),

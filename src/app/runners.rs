@@ -101,11 +101,13 @@ impl App {
     /// [`Self::followed_test_root`] for the per-tick follow, off the UI
     /// thread (#1973): the answer reads manifests and, with the CodeQL runner
     /// added, walks the folder four deep for test packs, which in a home
-    /// folder held the first frame for seconds. `None` while a thread works
-    /// it out; that thread waits for the first frame, and only one runs at
-    /// a time, so switching tabs fast queues no pile of walks.
-    pub(super) fn poll_followed_test_root(&mut self, root: PathBuf) -> Option<PathBuf> {
-        let key = (root, self.editor.path.clone());
+    /// folder held the first frame for seconds. The folder the Testing stack
+    /// should be bound to, when it is bound anywhere else; `None` while a
+    /// thread works it out, and once the stack is where it belongs, which a
+    /// pass with focus unmoved finds by comparing in place. That thread waits
+    /// for the first frame, and only one runs at a time, so switching tabs
+    /// fast queues no pile of walks.
+    pub(super) fn poll_test_root_rebind(&mut self) -> Option<PathBuf> {
         if let Some((asked, rx)) = &self.test_root_pending {
             let answer = match rx.try_recv() {
                 Ok(found) => Some(found),
@@ -120,12 +122,15 @@ impl App {
                 self.test_root_pending = None;
             }
         }
-        if let Some((k, v)) = &self.test_root_follow
-            && *k == key
+        let root = self.active_workspace_root_path();
+        if let Some(((folder, file), found)) = &self.test_root_follow
+            && folder == root
+            && *file == self.editor.path
         {
-            return Some(v.clone());
+            return (*found != self.active_test_root).then(|| found.clone());
         }
         if self.test_root_pending.is_none() {
+            let key = (root.to_path_buf(), self.editor.path.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             let extensions = self.extensions_dir();
             let (root, file) = key.clone();
@@ -293,27 +298,40 @@ impl App {
     }
 
     /// Rebind the Testing stack to `root` — the focused file's workspace
-    /// folder (#151). Exactly the re-root rebind: the worker's epoch drops
-    /// in-flight results for the old root, the panel resets (its tree
-    /// described another project), a pending debug build is dropped, and
-    /// the front-of-view panel re-discovers immediately.
+    /// folder (#151). The same reset as a workspace switch
+    /// ([`Self::reset_testing_to`]), and the front-of-view panel
+    /// re-discovers immediately.
     pub(super) fn rebind_test_root(&mut self, root: PathBuf) {
-        self.active_test_root = root.clone();
-        self.test_worker.set_root(root);
-        self.testing.reset();
-        // The old root's run will never report its end (#856).
-        self.test_run_status = None;
-        // The build this armed for is being dropped (#373).
-        self.disarm_failure_breakpoint();
-        self.pending_test_debug = None;
-        // Its names belong to the old project (#1535).
-        self.last_test_run = None;
+        self.reset_testing_to(root);
         // `root` was just worked out, on a thread when the per-tick follow
         // landed it (#1973): `discover_tests` would work it out again here,
         // on the UI thread, for the walk that thread was there to take off.
         if self.sidebar_view == SidebarView::Testing {
             self.queue_test_discovery();
         }
+    }
+
+    /// Point the Testing stack at `root` and let go of everything the old
+    /// root's tests left: the one reset both a workspace switch and the
+    /// folder follow ([`Self::rebind_test_root`]) make, so the two cannot
+    /// drift apart (#2900). The worker's epoch drops in-flight results for
+    /// the old root, and the panel resets: its tree described another
+    /// project, its cases kept the beaker badge counting dead failures, and
+    /// a non-empty panel blocks the Testing view's discover-on-empty.
+    /// Discovering the new root is the caller's.
+    pub(super) fn reset_testing_to(&mut self, root: PathBuf) {
+        self.active_test_root = root.clone();
+        self.test_worker.set_root(root);
+        self.testing.reset();
+        // The old root's run will never report its end (#856).
+        self.test_run_status = None;
+        // The build this armed for is being dropped (#373): the drain would
+        // refuse its root-mismatched binary anyway, but the occupied slot
+        // kept refusing new debug builds until the stale compile finished.
+        self.disarm_failure_breakpoint();
+        self.pending_test_debug = None;
+        // Its names belong to the old project (#1535).
+        self.last_test_run = None;
     }
 
     /// Run everything with the runner's coverage tool (#263). Results
@@ -361,8 +379,8 @@ impl App {
                 self.status = format!("Coverage: {pct:.0}% of lines");
             }
         }
-        let path = self.editor.path.clone();
-        if fresh || path != self.coverage_lens_path {
+        if fresh || self.editor.path != self.coverage_lens_path {
+            let path = self.editor.path.clone();
             self.coverage_lens_path = path.clone();
             let stale = path
                 .as_ref()
@@ -1871,12 +1889,11 @@ impl App {
     /// Fold what each kernel said into its notebook. A notebook that is not
     /// the active tab keeps its events until it is.
     pub(super) fn poll_notebook_kernels(&mut self) -> bool {
-        let active = self.editor.path.clone();
         let mut changed = self.poll_kernel_listing();
         let mut choice = None;
         let mut failed = None;
         for (path, run) in self.notebook_kernels.iter_mut() {
-            if !run.collect() || active.as_ref() != Some(path) {
+            if !run.collect() || self.editor.path.as_ref() != Some(path) {
                 continue;
             }
             let text = self.editor.lines.join("\n");

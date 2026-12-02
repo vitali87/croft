@@ -50,6 +50,23 @@ fn ctrl_c_is_editor_copy_key() {
 }
 
 #[test]
+fn ctrl_insert_is_editor_copy_key() {
+    assert!(is_editor_copy_key(key(
+        KeyCode::Insert,
+        KeyModifiers::CONTROL
+    )));
+    // Plain Insert toggles overwrite; none of the other combinations copy.
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+    ] {
+        assert!(!is_editor_copy_key(key(KeyCode::Insert, mods)), "{mods:?}");
+    }
+}
+
+#[test]
 fn cmd_c_is_editor_copy_key() {
     assert!(is_editor_copy_key(key(
         KeyCode::Char('c'),
@@ -975,6 +992,27 @@ fn cmd_v_is_recognised_as_editor_paste_key() {
         KeyCode::Char('a'),
         KeyModifiers::SUPER
     )));
+}
+
+#[test]
+fn shift_insert_is_a_paste_key_and_only_shift_insert() {
+    assert!(is_editor_paste_key(key(
+        KeyCode::Insert,
+        KeyModifiers::SHIFT
+    )));
+    assert!(is_search_paste_key(key(
+        KeyCode::Insert,
+        KeyModifiers::SHIFT
+    )));
+    // Plain Insert toggles overwrite and Ctrl+Insert copies.
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::CONTROL,
+        KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+        KeyModifiers::SHIFT | KeyModifiers::ALT,
+    ] {
+        assert!(!is_editor_paste_key(key(KeyCode::Insert, mods)), "{mods:?}");
+    }
 }
 
 /// #933: where the host clipboard can't be read (Linux with no wl-paste,
@@ -2803,7 +2841,7 @@ fn once_the_paste_is_answered_clicks_and_pastes_work_again() {
         .unwrap();
     app.handle_paste("echo again");
     assert_eq!(pasted(&app), "echo again");
-    let other = app.terminal_rail_rects[1];
+    let other = app.panel_hits.rail_rows[1];
     left_click(&mut app, other.x + 1, other.y);
     assert_eq!(app.active_terminal, 1, "the rail row switches panes again");
 }

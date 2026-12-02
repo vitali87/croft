@@ -80,7 +80,7 @@ impl App {
         // A `surfaces` theme: the title in the strong ink on the card (no
         // chip), the caret and the prompt mark in the accent (the field has
         // the keyboard), the value in body text and the hint muted.
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let cursor_fg = match tones {
             Some(t) => t.accent(),
             None if grad => rgb_color(GRAD_TL),
@@ -242,7 +242,7 @@ impl App {
     /// Open a single-line input modal for an SCM value (clone URL, branch
     /// rename, …).
     pub(super) fn open_input_prompt(&mut self, prompt: crate::widgets::input_prompt::InputPrompt) {
-        self.scm_menu.close();
+        self.close_scm_menus();
         self.input_prompt = Some(prompt);
         self.overlays.popup_clear.request();
     }
@@ -265,7 +265,7 @@ impl App {
         picker: crate::widgets::list_picker::ListPicker,
         empty_msg: &str,
     ) {
-        self.scm_menu.close();
+        self.close_scm_menus();
         if picker.rows.is_empty() {
             self.status = empty_msg.to_string();
             return;
@@ -285,7 +285,7 @@ impl App {
 
     pub(super) fn close_list_picker(&mut self) {
         // A server question closed without a pick is answered "no action".
-        self.lsp_question = None;
+        self.lsp.question = None;
         if self.list_picker.take().is_some() {
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
@@ -309,8 +309,8 @@ impl App {
         match purpose {
             InputPurpose::GoToLine => {
                 self.close_input_prompt();
-                match value.trim().parse::<usize>() {
-                    Ok(n) if n > 0 => {
+                match parse_line_and_column(&value) {
+                    Some((n, col)) if n > 0 => {
                         // The typed line is 1-based (what the status bar shows);
                         // goto_line_centered takes a 0-based row index. A
                         // selection left behind would be replaced by the next
@@ -328,7 +328,16 @@ impl App {
                         self.focus_pane(Pane::Editor);
                         self.editor.clear_selection();
                         self.editor.goto_line_centered(n - 1);
-                        self.status = format!("Line {n}");
+                        // `line:column` also puts the caret on the column, as
+                        // the status bar counts it; a bare line keeps the
+                        // caret's column, as it always did.
+                        self.status = match col {
+                            Some(col) => {
+                                self.editor.goto_visual_col(col);
+                                format!("Line {n}, column {col}")
+                            }
+                            None => format!("Line {n}"),
+                        };
                     }
                     _ => self.status = format!("Not a line number: {}", value.trim()),
                 }
@@ -787,7 +796,7 @@ impl App {
                 // gone or gone busy while the user typed) keeps the box open
                 // with the draft intact for a retry, like a failed comment
                 // reply keeps its draft.
-                let Some(host) = &self.pair_host else {
+                let Some(host) = &self.pair.host else {
                     self.status = String::from("Navigator is not active");
                     return;
                 };
@@ -799,7 +808,7 @@ impl App {
                         self.close_input_prompt();
                         self.status = format!("Asked {name} about {file}:{}", range.0 + 1);
                         // Anchor the turn's prose commentary where it was asked.
-                        self.pair_turn_origin = Some((file, range.0));
+                        self.pair.turn_origin = Some((file, range.0));
                     }
                     Err(e) => self.status = format!("Ask Navigator failed: {e}"),
                 }
@@ -818,7 +827,7 @@ impl App {
         };
         let purpose = picker.purpose;
         let selected = picker.selected;
-        let question = self.lsp_question.take();
+        let question = self.lsp.question.take();
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
@@ -1011,7 +1020,7 @@ impl App {
                 }
             }
             ListPurpose::DebugConfigType => {
-                self.debug_config_draft = Some(crate::dap::configs::ConfigDraft::new(
+                self.debug.config_draft = Some(crate::dap::configs::ConfigDraft::new(
                     &row.id,
                     crate::dap::configs::RequestKind::Launch,
                 ));
@@ -1044,7 +1053,7 @@ impl App {
                 }
             }
             ListPurpose::DebugConfigRequest => {
-                if let Some(draft) = self.debug_config_draft.as_mut() {
+                if let Some(draft) = self.debug.config_draft.as_mut() {
                     draft.request = if row.id == "attach" {
                         crate::dap::configs::RequestKind::Attach
                     } else {
@@ -1064,7 +1073,7 @@ impl App {
                     let found = idx
                         .parse::<usize>()
                         .ok()
-                        .and_then(|i| self.debug_compounds.get(i));
+                        .and_then(|i| self.debug.compounds.get(i));
                     if let Some(compound) = found.cloned() {
                         self.selected_debug_config = None;
                         self.selected_debug_compound = Some(compound.name.clone());
@@ -1082,7 +1091,7 @@ impl App {
                     .id
                     .parse::<usize>()
                     .ok()
-                    .and_then(|i| self.debug_configs.get(i))
+                    .and_then(|i| self.debug.configs.get(i))
                     .cloned()
                 {
                     self.selected_debug_config = Some(cfg.name.clone());
@@ -1112,7 +1121,7 @@ impl App {
             }
             ListPurpose::ReviewVerdict => {
                 use crate::review_threads::ReviewEvent;
-                self.review_verdict = Some(match row.id.as_str() {
+                self.review.verdict = Some(match row.id.as_str() {
                     "APPROVE" => ReviewEvent::Approve,
                     "REQUEST_CHANGES" => ReviewEvent::RequestChanges,
                     _ => ReviewEvent::Comment,
@@ -1172,7 +1181,10 @@ impl App {
                     .strip_prefix("kb:")
                     .and_then(crate::widgets::command_palette::Command::from_id)
                 {
-                    self.recording_shortcut = Some((cmd, std::time::Instant::now()));
+                    self.shortcut_capture = Some(ShortcutCapture::Recording {
+                        cmd,
+                        since: std::time::Instant::now(),
+                    });
                     self.status = format!(
                         "Press the new shortcut for \u{201c}{}\u{201d} (a function key or a chord with Cmd/Ctrl/Alt; Esc cancels)",
                         cmd.title()
@@ -1646,7 +1658,7 @@ impl App {
                 // The prompt captured buffer coordinates; the server wants
                 // UTF-16, so convert here rather than casting the char column.
                 let (line, character) = self.editor.pos_to_utf16(row, col);
-                let Some(lsp) = self.lsp.as_mut() else {
+                let Some(lsp) = self.lsp.manager.as_mut() else {
                     if let Some(p) = self.prompt.as_mut() {
                         p.error = Some("No language server for this file".to_string());
                     }
@@ -1768,4 +1780,47 @@ pub(super) fn resolve_typed_path(value: &str, home: Option<&Path>, root: &Path) 
         None => PathBuf::from(v),
     };
     Some(if p.is_absolute() { p } else { root.join(p) })
+}
+
+/// What Go to Line was given: `N` or `N:M` (also `N,M` and `N M`, the way
+/// the status bar's `Ln N, Col M` reads), as the 1-based line and, when
+/// there is one, the 1-based column. `None` for anything else.
+fn parse_line_and_column(value: &str) -> Option<(usize, Option<usize>)> {
+    let mut parts = value
+        .trim()
+        .split(|c: char| c == ':' || c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty());
+    let line = parts.next()?.parse().ok()?;
+    let col = match parts.next() {
+        Some(p) => Some(p.parse().ok()?),
+        None => None,
+    };
+    parts.next().is_none().then_some((line, col))
+}
+
+#[cfg(test)]
+mod line_and_column_tests {
+    use super::parse_line_and_column;
+
+    #[test]
+    fn a_line_alone_or_with_a_column_parses() {
+        assert_eq!(parse_line_and_column("8"), Some((8, None)));
+        assert_eq!(parse_line_and_column(" 8 "), Some((8, None)));
+        assert_eq!(parse_line_and_column("8:12"), Some((8, Some(12))));
+        assert_eq!(parse_line_and_column("8,12"), Some((8, Some(12))));
+        assert_eq!(parse_line_and_column("8, 12"), Some((8, Some(12))));
+        assert_eq!(parse_line_and_column("8 12"), Some((8, Some(12))));
+    }
+
+    #[test]
+    fn anything_else_does_not() {
+        for bad in ["", ":", "x", "8:", "8:x", "8:1:2", "-3", "8.5"] {
+            assert_eq!(
+                parse_line_and_column(bad),
+                bad.strip_suffix(':')
+                    .and_then(|l| l.parse().ok().map(|l| (l, None))),
+                "{bad:?}"
+            );
+        }
+    }
 }

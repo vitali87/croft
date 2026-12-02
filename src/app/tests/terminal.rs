@@ -42,6 +42,7 @@ fn overlays_render_on_a_tiny_terminal_without_panicking() {
     draw(&mut app, 80, 9);
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.pending_discard = Some(PendingDiscard {
+        root: std::path::PathBuf::new(),
         rel_path: String::from("a.txt"),
         untracked: false,
         staged: false,
@@ -612,7 +613,7 @@ fn terminal_decoration_dot_click_is_not_hijacked_by_the_sidebar_splitter() {
     );
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "pressing a decoration dot must not start a sidebar resize"
     );
     assert!(
@@ -3120,7 +3121,7 @@ fn dragging_terminal_splitter_resizes_terminal() {
         row: 15,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Terminal));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Terminal)));
     // Drag the splitter up to row 10: terminal height = 20 - 10 = 10.
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
@@ -3148,7 +3149,7 @@ fn terminal_drag_grabs_one_row_above_seam() {
         row: 14,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Terminal));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Terminal)));
 }
 
 #[test]
@@ -3187,22 +3188,104 @@ fn each_terminal_paints_its_own_add_close_buttons_when_multiple_open() {
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(
-        app.terminal_add_buttons.len(),
+        app.panel_hits.add_buttons.len(),
         3,
         "each terminal pane must record its own [+] hit rect"
     );
     assert_eq!(
-        app.terminal_close_buttons.len(),
+        app.panel_hits.close_buttons.len(),
         3,
         "each terminal pane must record its own [-] hit rect when more than one is open"
     );
     // Distinct columns: the buttons must sit on different panes.
-    let xs: std::collections::HashSet<u16> = app.terminal_add_buttons.iter().map(|r| r.x).collect();
+    let xs: std::collections::HashSet<u16> =
+        app.panel_hits.add_buttons.iter().map(|r| r.x).collect();
     assert_eq!(
         xs.len(),
         3,
         "add-button rects must be on three distinct columns"
     );
+}
+
+/// A frame that stops drawing the panel's panes or the panel itself leaves
+/// none of what it drew clickable: those cells now belong to whatever is
+/// drawn there, the PROBLEMS view or the editor.
+#[test]
+fn a_frame_without_the_terminal_panes_or_the_panel_leaves_none_of_their_buttons_clickable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.split_terminal().unwrap();
+    app.split_terminal().unwrap();
+    app.terminal_pane_maximized = true;
+    let backend = ratatui::backend::TestBackend::new(180, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let hits = &app.panel_hits;
+    assert!(!hits.terminal_tab.is_empty() && !hits.maximize_button.is_empty());
+    assert!(
+        !hits.focus_button.is_empty(),
+        "three panes have the focus-mode button"
+    );
+    assert!(
+        !hits.rail.is_empty() && hits.rail_rows.len() == 3,
+        "the rail lists all three"
+    );
+    assert_eq!(hits.add_buttons.len(), 3, "one [+] slot per pane");
+
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    term.draw(|f| app.render(f)).unwrap();
+    let hits = &app.panel_hits;
+    assert!(!hits.problems_tab.is_empty(), "the tab row is still drawn");
+    assert!(
+        hits.focus_button.is_empty(),
+        "focus mode is a TERMINAL-tab button"
+    );
+    assert!(
+        hits.rail.is_empty() && hits.rail_rows.is_empty(),
+        "no rail behind PROBLEMS"
+    );
+    for (name, list) in [
+        ("add", &hits.add_buttons),
+        ("profile", &hits.profile_buttons),
+        ("close", &hits.close_buttons),
+        ("label", &hits.pane_labels),
+        ("collapse", &hits.collapse_buttons),
+        ("strip", &hits.collapsed_strips),
+    ] {
+        assert!(
+            list.is_empty(),
+            "no {name} button behind PROBLEMS: {list:?}"
+        );
+    }
+
+    app.show_terminal = false;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.panel_hits,
+        PanelHitAreas::default(),
+        "nothing of a hidden panel"
+    );
+}
+
+/// A frame without the status bar leaves none of its items clickable: the
+/// row is the editor's or the panel's now.
+#[test]
+fn a_frame_without_the_status_bar_leaves_none_of_its_items_clickable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.status = "Saved".into();
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(!app.status_hits.message.is_empty(), "the message is drawn");
+    assert!(
+        !app.status_hits.diagnostics.is_empty(),
+        "the counts are drawn"
+    );
+
+    app.status_bar_visible = false;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.status_hits, StatusHitAreas::default());
 }
 
 #[test]
@@ -3214,7 +3297,7 @@ fn clicking_restore_button_returns_to_split_layout() {
     let backend = ratatui::backend::TestBackend::new(180, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let r = app.terminal_focus_button;
+    let r = app.panel_hits.focus_button;
     assert!(r.width > 0, "the panel row paints a restore button");
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -3232,7 +3315,7 @@ fn clicking_restore_button_returns_to_split_layout() {
         "all panes are visible again after restore"
     );
     assert!(
-        app.terminal_rail_rects.is_empty(),
+        app.panel_hits.rail_rows.is_empty(),
         "the rail disappears with the split restored"
     );
 }
@@ -4145,7 +4228,7 @@ fn osc_9_4_progress_paints_a_border_gauge_and_pill_percent() {
     );
     // Croft Loch keeps the gauge on its palette: the accent eased into the
     // canvas, not VS Code's blue. The focused pane's name is the strong ink.
-    if let Some(t) = crate::widgets::surface::tones(app.theme) {
+    if let Some(t) = crate::theme::tones(app.theme) {
         let buf = term.backend().buffer();
         let quiet = crate::gradient::rgb_color(crate::gradient::lerp_rgb(t.accent, t.canvas, 0.25));
         assert_eq!(buf[(inner.x, area.y + area.height - 1)].fg, quiet);
@@ -5303,9 +5386,9 @@ fn typing_into_an_unattached_pane_of_a_live_file_is_gated_not_wiped() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab_config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab_config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
     owner.open_file_at_launch(&file);
     guest.open_file_at_launch(&file);
     let pump_until =
@@ -5319,7 +5402,10 @@ fn typing_into_an_unattached_pane_of_a_live_file_is_gated_not_wiped() {
             }
         };
     pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab.as_ref().is_some_and(|s| s.is_live("f.txt"))
+        g.collab
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_live("f.txt"))
     });
     guest.editor.insert_str("SESSION ");
     pump_until(&mut owner, &mut guest, "session edit converges", &|o, g| {
@@ -5449,6 +5535,8 @@ fn the_terminal_image_yields_to_an_open_context_menu() {
         crumb: None,
         scroll: Default::default(),
         submenu_scroll: Default::default(),
+        look: MenuLook::Panel,
+        keyed: true,
         origin: (l.cell_x, l.cell_y),
         items: vec![
             MenuEntry::Item {
@@ -6793,7 +6881,7 @@ fn the_minus_button_still_closes_and_the_chevron_collapses() {
     // test that only exercised one of them.
     let (_tmp, mut app, _term) = app_with_terminal_panes(3);
 
-    let fold = app.terminal_collapse_buttons[1];
+    let fold = app.panel_hits.collapse_buttons[1];
     assert!(fold.width > 0, "the collapse button must be painted");
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -6803,7 +6891,7 @@ fn the_minus_button_still_closes_and_the_chevron_collapses() {
     assert_eq!(app.terminals.len(), 3, "collapsing must never close a pane");
     assert!(app.terminals[1].collapsed, "the clicked pane folded");
 
-    let close = app.terminal_close_buttons[0];
+    let close = app.panel_hits.close_buttons[0];
     assert!(close.width > 0, "the close button must be painted");
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -6926,7 +7014,7 @@ fn right_clicking_a_collapsed_strip_offers_to_expand_it() {
     let (_tmp, mut app, mut term) = app_with_terminal_panes(3);
     app.toggle_terminal_collapse(1);
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.terminal_strip_rects[1];
+    let strip = app.panel_hits.collapsed_strips[1];
     assert_eq!(strip.width, 1, "precondition: the strip is painted");
 
     app.handle_mouse(mouse(
@@ -7029,7 +7117,7 @@ fn maximizing_from_a_folded_strip_shows_the_pane_the_menu_named() {
     let (_tmp, mut app, mut term) = app_with_terminal_panes(3);
     app.toggle_terminal_collapse(1);
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.terminal_strip_rects[1];
+    let strip = app.panel_hits.collapsed_strips[1];
     let folded_width = app.terminals[1].last_area.width;
 
     app.handle_mouse(mouse(
@@ -7066,7 +7154,7 @@ fn maximizing_from_a_folded_strip_shows_the_pane_the_menu_named() {
         app.terminals[1].last_area.width
     );
     assert!(
-        app.terminal_strip_rects.iter().all(|r| r.width == 0),
+        app.panel_hits.collapsed_strips.iter().all(|r| r.width == 0),
         "no strip survives maximize, or a click could land on a pane that is not painted"
     );
 }
@@ -8350,7 +8438,7 @@ fn a_click_while_asking_cannot_move_the_paste_to_another_pane() {
     // pane's rail row must not send it there instead.
     let (mut app, _tmp) = two_pane_paste_app();
     app.handle_paste(TWO_LINES);
-    let other = app.terminal_rail_rects[1];
+    let other = app.panel_hits.rail_rows[1];
     left_click(&mut app, other.x + 1, other.y);
     assert_eq!(app.active_terminal, 0, "the click is ignored while asking");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))

@@ -114,7 +114,7 @@ impl App {
     /// F5: start debugging the active file, or resume if already paused.
     pub fn debug_start_or_continue(&mut self) {
         use crate::dap::session::SessionPhase;
-        if let Some(session) = self.debug_sessions.focused_mut() {
+        if let Some(session) = self.debug.sessions.focused_mut() {
             if session.phase == SessionPhase::Stopped {
                 session.continue_execution();
                 self.editor.stop_line = None;
@@ -137,9 +137,10 @@ impl App {
     pub(in crate::app) fn start_selected_debug_now(&mut self) {
         if let Some(name) = self.selected_debug_compound.clone() {
             let root = self.active_workspace_root();
-            self.debug_compounds = crate::dap::configs::discover_compounds(&root);
+            self.debug.compounds = crate::dap::configs::discover_compounds(&root);
             if let Some(compound) = self
-                .debug_compounds
+                .debug
+                .compounds
                 .iter()
                 .find(|c| c.name == name)
                 .cloned()
@@ -156,8 +157,8 @@ impl App {
         }
         if let Some(name) = self.selected_debug_config.clone() {
             let root = self.active_workspace_root();
-            self.debug_configs = crate::dap::configs::discover_configs(&root);
-            if let Some(cfg) = self.debug_configs.iter().find(|c| c.name == name).cloned() {
+            self.debug.configs = crate::dap::configs::discover_configs(&root);
+            if let Some(cfg) = self.debug.configs.iter().find(|c| c.name == name).cloned() {
                 self.launch_debug_config(&cfg);
                 return;
             }
@@ -195,14 +196,14 @@ impl App {
                 return;
             }
         }
-        if !self.debug_sessions.is_empty() {
+        if !self.debug.sessions.is_empty() {
             self.debug_stop();
         }
-        self.pending_debug_launch = None;
-        self.debug_build = None;
+        self.supersede_waiting_launches();
+        self.debug.build = None;
         self.pending_cargo_launches.clear();
         // A new run: the previous run's cleanup is not this one's.
-        self.debug_post_tasks.clear();
+        self.debug.post_tasks.clear();
         // A compound member from another workspace folder resolves, and
         // finds its preLaunchTask, there (#1425).
         let root = cfg
@@ -350,8 +351,13 @@ impl App {
                             ))
                         })
                 } else {
-                    match crate::dap::install::ensure_debug_venv() {
-                        Ok(py) => {
+                    let Some(py) = self.debug_python_or_park(|| {
+                        ParkedLaunch::Resolved(Box::new(rc.clone()), slot)
+                    }) else {
+                        return;
+                    };
+                    {
+                        {
                             let adapter_args =
                                 vec![String::from("-m"), String::from("debugpy.adapter")];
                             let program_py = config_project_python(
@@ -382,10 +388,6 @@ impl App {
                                 request,
                                 breakpoints,
                             )
-                        }
-                        Err(e) => {
-                            self.debug_error(format!("Debugger setup failed: {e}"));
-                            return;
                         }
                     }
                 }
@@ -489,19 +491,10 @@ impl App {
                     return;
                 }
                 let browser = configs::browser_type(&rc.type_name).is_some();
-                let node = match crate::dap::install::node_program() {
-                    Ok(n) => n,
-                    Err(e) => {
-                        self.debug_error(format!("{e}"));
-                        return;
-                    }
-                };
-                let server = match crate::dap::install::ensure_js_debug() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        self.debug_error(format!("Debugger setup failed: {e}"));
-                        return;
-                    }
+                let Some((node, server)) =
+                    self.debug_js_or_park(|| ParkedLaunch::Resolved(Box::new(rc.clone()), slot))
+                else {
+                    return;
                 };
                 let mut request = configs::js_request(&rc);
                 // A browser croft has no screen for would open where no one
@@ -564,8 +557,8 @@ impl App {
     ) {
         session.set_function_breakpoints(self.function_breakpoints.clone());
         match slot {
-            LaunchSlot::Replace => self.debug_sessions.replace_with(name, session),
-            LaunchSlot::Add => self.debug_sessions.push(name, session),
+            LaunchSlot::Replace => self.debug.sessions.replace_with(name, session),
+            LaunchSlot::Add => self.debug.sessions.push(name, session),
         }
     }
 }

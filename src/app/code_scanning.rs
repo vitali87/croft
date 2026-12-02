@@ -4,9 +4,13 @@
 
 use super::*;
 
-/// GET `url`'s body, up to 64 MiB, for a SARIF location's source.
+/// The largest SARIF location source croft downloads to show.
+const SARIF_SOURCE_CAP: u64 = 64 << 20;
+
+/// GET `url`'s body for a SARIF location's source, refused past
+/// [`SARIF_SOURCE_CAP`]: a larger file opened cut short, as if whole
+/// (#2791).
 pub(super) fn fetch_sarif_source(url: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     let resp = crate::net::builder(url)
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -18,12 +22,68 @@ pub(super) fn fetch_sarif_source(url: &str) -> Result<Vec<u8>, String> {
             ureq::Error::Status(code, _) => format!("HTTP {code}"),
             other => other.to_string(),
         })?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(64 << 20)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    Ok(bytes)
+    crate::net::read_capped(resp.into_reader(), SARIF_SOURCE_CAP).map_err(|e| e.to_string())
+}
+
+/// How long one code scanning `gh` call may take before it is killed and
+/// reported, as the review tab's calls are: a stalled network must neither
+/// freeze croft nor leave a lookup waiting for good (#2786).
+pub(super) const CODE_SCAN_GH_LIMIT: std::time::Duration = crate::pr_review::GH_TIMEOUT;
+
+/// Run `gh` with `args` in `root` for at most `limit` ([`crate::gh::Client`]).
+/// Its stdout, or the first line of what it said went wrong: GitHub's own
+/// message when the API sent one, else gh's; or that gh is missing, signed
+/// out or too slow.
+fn code_scanning_gh(
+    gh: &Path,
+    root: &Path,
+    args: &[String],
+    limit: std::time::Duration,
+) -> Result<String, String> {
+    crate::gh::Client::new(gh, root, limit)
+        .run(args)
+        .map(|out| String::from_utf8_lossy(&out).into_owned())
+        .map_err(|e| e.api_message())
+}
+
+/// The SARIF result a code scanning dismissal is for: its log's path, its
+/// run and result indices, and the workspace folder the dismissal began in.
+/// gh dismisses the alert in that folder's repository, though another folder
+/// may be focused by the time the reason is given, now that the alert is
+/// looked up off the UI thread (#2786).
+#[derive(Debug, Clone)]
+pub(super) struct DismissTarget {
+    log: PathBuf,
+    run: usize,
+    result: usize,
+    root: PathBuf,
+}
+
+/// What one of code scanning's asks of GitHub came back with (#2786). Each
+/// runs on a job, so the UI keeps drawing while gh waits on the network.
+pub(super) enum CodeScanAnswer {
+    /// The analyses `root`'s repository has, with the picker's title.
+    Analyses {
+        root: PathBuf,
+        listed: Result<(Vec<crate::sarif::github::Analysis>, String), String>,
+    },
+    /// The open alert a result without a stamped number matched, if any.
+    Alert {
+        target: DismissTarget,
+        found: Result<Option<u64>, String>,
+    },
+    /// GitHub's answer to dismissing alert `number` for `target`.
+    Dismissed {
+        number: u64,
+        reason: crate::sarif::github::DismissReason,
+        target: Option<DismissTarget>,
+        result: Result<(), String>,
+    },
+    /// Analysis `id` saved as SARIF in croft's cache, to open.
+    Analysis {
+        id: u64,
+        saved: Result<PathBuf, String>,
+    },
 }
 
 impl App {
@@ -75,10 +135,10 @@ impl App {
         // Withdraw everything published before, then publish afresh.
         let mut touched: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for (target, key) in std::mem::take(&mut self.sarif_published) {
-            if let Some(by_source) = self.lsp_diagnostics.get_mut(&target) {
+            if let Some(by_source) = self.lsp.diagnostics.get_mut(&target) {
                 by_source.remove(&key);
                 if by_source.is_empty() {
-                    self.lsp_diagnostics.remove(&target);
+                    self.lsp.diagnostics.remove(&target);
                 }
             }
             touched.insert(target);
@@ -154,7 +214,8 @@ impl App {
             }
         }
         for ((target, key), diags) in published {
-            self.lsp_diagnostics
+            self.lsp
+                .diagnostics
                 .entry(target.clone())
                 .or_default()
                 .insert(key.clone(), diags);
@@ -709,7 +770,6 @@ impl App {
     /// against the workspace root, else the log's folder), so this is cheap
     /// enough to run every tick.
     pub(super) fn sarif_targets(&self) -> Vec<(usize, usize, PathBuf, i64, i64)> {
-        let root = self.workspace_root().to_path_buf();
         let Some((tab, view)) = self
             .editor
             .editors
@@ -719,6 +779,7 @@ impl App {
         else {
             return Vec::new();
         };
+        let root = self.workspace_root().to_path_buf();
         let mut out = Vec::new();
         for (i, e) in view.entries.iter().enumerate() {
             if e.uri.is_empty() || e.line <= 0 {
@@ -748,48 +809,138 @@ impl App {
     }
 
     /// List recent code scanning analyses to open one (#577): the current
-    /// branch's when it has any, else the repository's.
+    /// branch's when it has any, else the repository's. Asked off the UI
+    /// thread; the picker opens when the answer comes (#2786).
     pub(super) fn open_code_scanning_picker(&mut self) {
         use crate::sarif::github;
-        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
-        let fetch = |app: &Self, git_ref: Option<&str>| {
-            app.run_gh(&github::analyses_args(git_ref))
-                .and_then(|json| github::parse_analyses(&json))
-        };
+        let gh = self.gh_program.clone();
+        let root = self.active_workspace_root().to_path_buf();
+        let limit = self.gh_limit;
         let branch = self.source_control.status.branch.clone();
-        let on_branch = match &branch {
-            Some(b) => match fetch(self, Some(&format!("refs/heads/{b}"))) {
-                Ok(a) => a,
-                Err(e) => {
-                    self.status = format!("Code scanning: {e}");
-                    return;
-                }
-            },
-            None => Vec::new(),
-        };
-        let (analyses, title) = if on_branch.is_empty() {
-            match fetch(self, None) {
-                Ok(a) => (a, String::from("Open Code Scanning Analysis")),
-                Err(e) => {
-                    self.status = format!("Code scanning: {e}");
-                    return;
-                }
+        self.ask_code_scanning("Fetching code scanning analyses…", move || {
+            let fetch = |git_ref: Option<&str>| {
+                code_scanning_gh(&gh, &root, &github::analyses_args(git_ref), limit)
+                    .and_then(|json| github::parse_analyses(&json))
+            };
+            let listed = (|| {
+                let on_branch = match &branch {
+                    Some(b) => fetch(Some(&format!("refs/heads/{b}")))?,
+                    None => Vec::new(),
+                };
+                Ok(if on_branch.is_empty() {
+                    (fetch(None)?, String::from("Open Code Scanning Analysis"))
+                } else {
+                    let b = branch.unwrap_or_default();
+                    (on_branch, format!("Open Code Scanning Analysis \u{b7} {b}"))
+                })
+            })();
+            CodeScanAnswer::Analyses { root, listed }
+        });
+    }
+
+    /// Start `work`, one of code scanning's asks of GitHub, on a job, and
+    /// say `status` while it runs; [`Self::poll_code_scanning`] takes its
+    /// answer.
+    fn ask_code_scanning(
+        &mut self,
+        status: &str,
+        work: impl FnOnce() -> CodeScanAnswer + Send + 'static,
+    ) {
+        match crate::jobs::Job::spawn("code-scanning", crate::jobs::Start::Now, work) {
+            Ok(job) => {
+                self.code_scan_asks.push(job);
+                self.status = String::from(status);
             }
-        } else {
-            let b = branch.unwrap_or_default();
-            (on_branch, format!("Open Code Scanning Analysis \u{b7} {b}"))
-        };
-        let rows = analyses
-            .iter()
-            .map(|a| ListRow {
-                id: a.id.to_string(),
-                label: github::label(a),
-            })
-            .collect();
-        self.open_list_picker(
-            ListPicker::new(ListPurpose::CodeScanningAnalysis, title, rows),
-            "This repository has no code scanning analyses",
-        );
+            Err(e) => self.status = format!("Code scanning: {e}"),
+        }
+    }
+
+    /// Act on what one of code scanning's asks came back with.
+    fn code_scan_answered(&mut self, answer: CodeScanAnswer) {
+        use crate::sarif::github;
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        match answer {
+            CodeScanAnswer::Analyses { listed: Err(e), .. } => {
+                self.status = format!("Code scanning: {e}");
+            }
+            CodeScanAnswer::Analyses {
+                root,
+                listed: Ok((analyses, title)),
+            } => {
+                self.status.clear();
+                // The analysis picked is fetched from this repository, not
+                // whichever folder is focused when it is picked.
+                self.code_scan_picker_root = Some(root);
+                let rows = analyses
+                    .iter()
+                    .map(|a| ListRow {
+                        id: a.id.to_string(),
+                        label: github::label(a),
+                    })
+                    .collect();
+                self.open_list_picker(
+                    ListPicker::new(ListPurpose::CodeScanningAnalysis, title, rows),
+                    "This repository has no code scanning analyses",
+                );
+            }
+            CodeScanAnswer::Alert {
+                found: Err(err), ..
+            } => {
+                self.status = format!("Code scanning alerts: {err}");
+            }
+            CodeScanAnswer::Alert {
+                found: Ok(None), ..
+            } => {
+                self.status = String::from("No code scanning alert matches this result");
+            }
+            CodeScanAnswer::Alert {
+                target,
+                found: Ok(Some(number)),
+            } => {
+                self.status.clear();
+                self.ask_dismiss_reason(target, number);
+            }
+            CodeScanAnswer::Dismissed {
+                number,
+                target,
+                result: Err(e),
+                ..
+            } => {
+                // Kept for another try, unless a newer result took its place.
+                if self.dismiss_target.is_none() {
+                    self.dismiss_target = target;
+                }
+                self.status = format!("Alert #{number} was not dismissed: {e}");
+            }
+            CodeScanAnswer::Dismissed {
+                number,
+                reason,
+                target,
+                result: Ok(()),
+            } => {
+                if let (Some(target), Some(view)) = (target, self.editor.sarif.as_mut()) {
+                    let log = view.logs.iter().position(|l| l.path == target.log);
+                    for e in &mut view.entries {
+                        if Some(e.log) == log && e.run == target.run && e.result == target.result {
+                            e.suppression = crate::sarif::semantics::SuppressionState::Suppressed;
+                        }
+                    }
+                }
+                self.status = format!("Dismissed alert #{number} as {}", reason.api());
+            }
+            CodeScanAnswer::Analysis { saved: Err(e), .. } => self.status = e,
+            CodeScanAnswer::Analysis {
+                id,
+                saved: Ok(path),
+            } => match self.editor.open(&path) {
+                Ok(()) => {
+                    self.sync_open_file_poll_mtime();
+                    self.focus_pane(Pane::Editor);
+                    self.status = format!("Opened code scanning analysis #{id}");
+                }
+                Err(e) => self.status = format!("Code scanning analysis #{id}: {e}"),
+            },
+        }
     }
 
     /// The branch code scanning follows (#577): its name, or `HEAD <oid>`
@@ -813,19 +964,19 @@ impl App {
         let gh = self.gh_program.clone();
         let root = self.active_workspace_root().to_path_buf();
         let git_ref = (!branch.starts_with("HEAD ")).then(|| format!("refs/heads/{branch}"));
+        let limit = self.gh_limit;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            // gh's answer whatever its exit: a refusal is GitHub's error
+            // JSON, which the parser reports.
+            let client = crate::gh::Client::new(&gh, &root, limit);
             let gh_json = |git_ref: Option<&str>| -> Result<String, String> {
-                let mut cmd = std::process::Command::new(&gh);
-                cmd.args(github::analyses_args(git_ref))
-                    .current_dir(&root)
-                    .stdin(std::process::Stdio::null());
-                let out = crate::review_ops::output_retrying_busy(&mut cmd)
-                    .map_err(|e| crate::gh::spawn_error(&e, Some(root.as_path())))?;
-                if crate::gh::signed_out(out.status) {
-                    return Err(String::from(crate::gh::SIGNED_OUT));
+                match client.run(&github::analyses_args(git_ref)) {
+                    Ok(out) | Err(crate::gh::Error::Refused { stdout: out, .. }) => {
+                        Ok(String::from_utf8_lossy(&out).into_owned())
+                    }
+                    Err(e) => Err(e.first_line()),
                 }
-                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
             };
             let result = (|| {
                 let mut analyses = match git_ref.as_deref() {
@@ -852,6 +1003,22 @@ impl App {
     pub(super) fn poll_code_scanning(&mut self) -> bool {
         use crate::sarif::github::CodeScanningMode;
         let mut changed = false;
+        let mut i = 0;
+        while i < self.code_scan_asks.len() {
+            match self.code_scan_asks[i].poll() {
+                crate::jobs::Poll::Pending => i += 1,
+                crate::jobs::Poll::Done(answer) => {
+                    self.code_scan_asks.remove(i);
+                    self.code_scan_answered(answer);
+                    changed = true;
+                }
+                // Its thread crashed, and the crash notice said so.
+                crate::jobs::Poll::Died => {
+                    self.code_scan_asks.remove(i);
+                    changed = true;
+                }
+            }
+        }
         if self.code_scanning != CodeScanningMode::Off
             && self.code_scan_list.is_none()
             && let Some(branch) = self.code_scan_branch()
@@ -928,26 +1095,24 @@ impl App {
         let gh = self.gh_program.clone();
         let root = self.active_workspace_root().to_path_buf();
         let dir = croft_cache_dir().join("code-scanning");
+        let limit = self.gh_limit;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let files = chosen
                 .iter()
                 .map(|a| {
-                    let mut cmd = std::process::Command::new(&gh);
-                    cmd.args(crate::sarif::github::sarif_args(a.id))
-                        .current_dir(&root)
-                        .stdin(std::process::Stdio::null());
-                    let out = crate::review_ops::output_retrying_busy(&mut cmd)
-                        .map_err(|e| crate::gh::spawn_error(&e, Some(root.as_path())))?;
-                    if crate::gh::signed_out(out.status) {
-                        return Err(String::from(crate::gh::SIGNED_OUT));
-                    }
-                    if !out.status.success() {
-                        return Err(format!("analysis #{} could not be downloaded", a.id));
-                    }
+                    let out = match crate::gh::Client::new(&gh, &root, limit)
+                        .run(&crate::sarif::github::sarif_args(a.id))
+                    {
+                        Ok(out) => out,
+                        Err(crate::gh::Error::Refused { .. }) => {
+                            return Err(format!("analysis #{} could not be downloaded", a.id));
+                        }
+                        Err(e) => return Err(e.first_line()),
+                    };
                     let path = dir.join(format!("analysis-{}.sarif", a.id));
                     std::fs::create_dir_all(&dir)
-                        .and_then(|()| std::fs::write(&path, &out.stdout))
+                        .and_then(|()| std::fs::write(&path, &out))
                         .map_err(|e| format!("{}: {e}", path.display()))?;
                     Ok(path)
                 })
@@ -962,8 +1127,7 @@ impl App {
     /// number GitHub stamped on the result, or else the open alert with the
     /// same rule, path and line; then ask why.
     pub(super) fn start_dismiss_code_scanning_alert(&mut self) {
-        use crate::sarif::github::{self, DismissReason};
-        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        use crate::sarif::github;
         let Some(view) = self.editor.sarif.as_ref() else {
             return;
         };
@@ -992,29 +1156,35 @@ impl App {
             .and_then(|a| crate::sarif::resolve::location_parts(run, a))
             .map(|(uri, _)| uri)
             .unwrap_or_default();
-        let number = match stamped {
-            Some(n) => n,
-            None => {
-                let alerts = match self
-                    .run_gh(&github::alerts_args(None))
-                    .and_then(|json| github::parse_alerts(&json))
-                {
-                    Ok(a) => a,
-                    Err(err) => {
-                        self.status = format!("Code scanning alerts: {err}");
-                        return;
-                    }
-                };
-                match github::match_alert(&alerts, &e.rule_id, &path, e.line) {
-                    Some(n) => n,
-                    None => {
-                        self.status = String::from("No code scanning alert matches this result");
-                        return;
-                    }
-                }
-            }
+        let root = self.active_workspace_root().to_path_buf();
+        let target = DismissTarget {
+            log: log_path,
+            run: e.run,
+            result: e.result,
+            root: root.clone(),
         };
-        self.dismiss_target = Some((log_path, e.run, e.result));
+        if let Some(number) = stamped {
+            self.ask_dismiss_reason(target, number);
+            return;
+        }
+        // Matched against the open alerts, asked off the UI thread (#2786).
+        let gh = self.gh_program.clone();
+        let limit = self.gh_limit;
+        let (rule, line) = (e.rule_id.clone(), e.line);
+        self.ask_code_scanning("Finding the code scanning alert…", move || {
+            let found = code_scanning_gh(&gh, &root, &github::alerts_args(None), limit)
+                .and_then(|json| github::parse_alerts(&json))
+                .map(|alerts| github::match_alert(&alerts, &rule, &path, line));
+            CodeScanAnswer::Alert { target, found }
+        });
+    }
+
+    /// Ask why alert `number`, found for the SARIF result `target`, is
+    /// dismissed (#577).
+    fn ask_dismiss_reason(&mut self, target: DismissTarget, number: u64) {
+        use crate::sarif::github::DismissReason;
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        self.dismiss_target = Some(target);
         let rows = DismissReason::ALL
             .iter()
             .enumerate()
@@ -1038,8 +1208,9 @@ impl App {
         );
     }
 
-    /// Send the dismissal of alert `number` (#577); on success the result
-    /// it came from is marked suppressed, which the default filter hides.
+    /// Send the dismissal of alert `number` (#577), off the UI thread
+    /// (#2786); on success the result it came from is marked suppressed,
+    /// which the default filter hides.
     pub(super) fn dismiss_code_scanning_alert(
         &mut self,
         number: u64,
@@ -1051,46 +1222,51 @@ impl App {
             .get(reason)
             .copied()
             .unwrap_or(DismissReason::FalsePositive);
-        if let Err(e) = self.run_gh(&github::dismiss_args(number, reason, comment)) {
-            self.status = format!("Alert #{number} was not dismissed: {e}");
-            return;
-        }
-        if let (Some((log_path, run, result)), Some(view)) =
-            (self.dismiss_target.take(), self.editor.sarif.as_mut())
-        {
-            let log = view.logs.iter().position(|l| l.path == log_path);
-            for e in &mut view.entries {
-                if Some(e.log) == log && e.run == run && e.result == result {
-                    e.suppression = crate::sarif::semantics::SuppressionState::Suppressed;
-                }
+        let gh = self.gh_program.clone();
+        let target = self.dismiss_target.take();
+        // The repository the dismissal began in, whatever is focused now.
+        let root = target
+            .as_ref()
+            .map_or_else(|| self.active_workspace_root(), |t| t.root.clone());
+        let limit = self.gh_limit;
+        let args = github::dismiss_args(number, reason, comment);
+        self.ask_code_scanning(&format!("Dismissing alert #{number}…"), move || {
+            let result = code_scanning_gh(&gh, &root, &args, limit).map(drop);
+            CodeScanAnswer::Dismissed {
+                number,
+                reason,
+                target,
+                result,
             }
-        }
-        self.status = format!("Dismissed alert #{number} as {}", reason.api());
+        });
     }
 
-    /// Download code scanning analysis `id` as SARIF and open it (#577).
+    /// Download code scanning analysis `id` as SARIF and open it (#577),
+    /// off the UI thread (#2786).
     pub(super) fn open_code_scanning_analysis(&mut self, id: u64) {
-        let text = match self.run_gh(&crate::sarif::github::sarif_args(id)) {
-            Ok(t) => t,
-            Err(e) => {
-                self.status = format!("Code scanning analysis #{id}: {e}");
-                return;
-            }
-        };
+        let gh = self.gh_program.clone();
+        let root = self
+            .code_scan_picker_root
+            .take()
+            .unwrap_or_else(|| self.active_workspace_root());
+        let limit = self.gh_limit;
         let dir = croft_cache_dir().join("code-scanning");
-        let path = dir.join(format!("analysis-{id}.sarif"));
-        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
-            self.status = format!("{}: {e}", path.display());
-            return;
-        }
-        match self.editor.open(&path) {
-            Ok(()) => {
-                self.sync_open_file_poll_mtime();
-                self.focus_pane(Pane::Editor);
-                self.status = format!("Opened code scanning analysis #{id}");
-            }
-            Err(e) => self.status = format!("Code scanning analysis #{id}: {e}"),
-        }
+        self.ask_code_scanning(
+            &format!("Downloading code scanning analysis #{id}…"),
+            move || {
+                let saved =
+                    code_scanning_gh(&gh, &root, &crate::sarif::github::sarif_args(id), limit)
+                        .map_err(|e| format!("Code scanning analysis #{id}: {e}"))
+                        .and_then(|text| {
+                            let path = dir.join(format!("analysis-{id}.sarif"));
+                            std::fs::create_dir_all(&dir)
+                                .and_then(|()| std::fs::write(&path, text))
+                                .map(|()| path.clone())
+                                .map_err(|e| format!("{}: {e}", path.display()))
+                        });
+                CodeScanAnswer::Analysis { id, saved }
+            },
+        );
     }
 
     /// Write the SARIF viewer's visible results to a CSV file (#577),
@@ -1316,12 +1492,15 @@ impl App {
     /// Select, in an open SARIF viewer, the result on the cursor's line
     /// (#577), the way VS Code's panel follows the editor.
     pub fn sync_sarif_selection_to_cursor(&mut self) {
+        if self.editor.sarif.is_some()
+            || self.editor.path.is_none()
+            || !self.editor.editors.iter().any(|t| t.sarif.is_some())
+        {
+            return;
+        }
         let Some(path) = self.editor.path.clone() else {
             return;
         };
-        if self.editor.sarif.is_some() {
-            return;
-        }
         let line = self.editor.cursor_row as i64 + 1;
         let Some((tab, entry)) = self
             .sarif_targets()
@@ -1511,19 +1690,31 @@ impl App {
     /// ("step 2: user input"), in that file's tab and no other. Recomputed
     /// when the selection or the set of open files changes.
     pub fn sync_sarif_step_marks(&mut self) {
-        let root = self.workspace_root().to_path_buf();
-        let open = self.open_file_paths();
         let selected = self
             .editor
             .editors
             .iter()
             .find_map(|t| t.sarif.as_ref())
             .and_then(|v| v.selected_entry().map(|e| (e.log, e.run, e.result)));
-        let signature = (selected, open.clone());
-        if self.sarif_step_signature.as_ref() == Some(&signature) {
+        // Compared in place against the open tabs: the marks change only
+        // when the selection or the open files do, so a pass that finds
+        // neither changed builds nothing (#2062).
+        let unchanged =
+            self.sarif_step_signature
+                .as_ref()
+                .is_some_and(|(was_selected, was_open)| {
+                    *was_selected == selected
+                        && was_open
+                            .iter()
+                            .map(PathBuf::as_path)
+                            .eq(self.editor.iter_tabs().filter_map(|t| t.path.as_deref()))
+                });
+        if unchanged {
             return;
         }
-        self.sarif_step_signature = Some(signature);
+        let root = self.workspace_root().to_path_buf();
+        let open = self.open_file_paths();
+        self.sarif_step_signature = Some((selected, open.clone()));
         let learned = crate::sarif::resolve::saved_prefixes(self.workspace_root());
         let mut by_file: std::collections::HashMap<PathBuf, Vec<(usize, String)>> =
             std::collections::HashMap::new();

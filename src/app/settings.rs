@@ -48,6 +48,8 @@ impl App {
             crumb: None,
             scroll: Default::default(),
             submenu_scroll: Default::default(),
+            look: MenuLook::Panel,
+            keyed: true,
             origin,
             items: items.into_iter().map(MenuEntry::from).collect(),
             selected,
@@ -359,11 +361,13 @@ impl App {
     }
 
     /// The merged settings as the Settings editor sees them: the user layers
-    /// from [`Self::user_settings_dir`], the workspace layers from the
-    /// primary root.
+    /// from [`Self::user_settings_dir`], the machine-local one from the
+    /// config folder whatever the profile (#2906), the workspace layers from
+    /// the primary root.
     pub(super) fn merged_settings_here(&self) -> crate::config_layers::MergedConfig {
-        crate::config_layers::load_merged_from(
+        crate::config_layers::load_merged_with(
             &self.user_settings_dir(),
+            &self.config_dir,
             Some(self.roots.primary()),
             crate::config_layers::current_platform(),
         )
@@ -401,16 +405,16 @@ impl App {
                 return;
             }
         };
+        // Applied just below, so it is croft's own write: the settings watch
+        // must not apply it again.
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, new));
+            .and_then(|()| crate::config_sync::write_own(&path, new));
         if let Err(e) = written {
             self.status = format!("{}: {e}", path.display());
             return;
         }
-        // Applied just below, so the settings watch must not apply it again.
-        self.config_watch.note(&path);
         let merged = self.merged_settings_here();
         for w in &merged.warnings {
             crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
@@ -420,7 +424,14 @@ impl App {
         if let Some(ed) = self.settings_editor.as_mut() {
             ed.rows = crate::settings_editor::rows(&merged.prefs, &merged.provenance);
         }
-        self.status = format!("{key} saved to {}", path.display());
+        self.status = if crate::settings_table::applies_at_next_start(key) {
+            format!(
+                "{key} saved to {}; it applies the next time croft starts",
+                path.display()
+            )
+        } else {
+            format!("{key} saved to {}", path.display())
+        };
     }
 
     /// The layer file the Settings editor writes `key` to: the user's
@@ -432,7 +443,7 @@ impl App {
         let target = self.settings_editor.as_ref()?.target;
         match target {
             LayerKind::Workspace => {
-                if !crate::config_layers::WORKSPACE_ALLOWED_KEYS.contains(&key) {
+                if !crate::settings_table::workspace_may_set(key) {
                     self.status =
                         format!("{key} can only be set in your user settings (Tab switches layer)");
                     return None;
@@ -507,7 +518,9 @@ impl App {
                 return;
             }
         };
-        if let Err(e) = std::fs::write(&path, new) {
+        // Applied just below, so it is croft's own write: the settings watch
+        // must not apply it again and replace this reset's message (#2874).
+        if let Err(e) = crate::config_sync::write_own(&path, new) {
             self.status = format!("{}: {e}", path.display());
             return;
         }
@@ -673,7 +686,8 @@ impl App {
                 ConfigFileSeed::Agents => crate::agents::TEMPLATE.to_string(),
                 ConfigFileSeed::Matchers => crate::problem_matchers::TEMPLATE.to_string(),
             };
-            if let Err(e) = std::fs::write(&path, contents) {
+            // croft's own write, not a change from outside to reload (#2874).
+            if let Err(e) = crate::config_sync::write_own(&path, contents) {
                 self.status = format!("Could not create {}: {e}", path.display());
                 return;
             }
@@ -923,7 +937,11 @@ impl App {
                 quoted_titles(&owners),
                 cmd.title()
             );
-            self.confirming_shortcut = Some((cmd, key, owners));
+            self.shortcut_capture = Some(ShortcutCapture::Confirming {
+                cmd,
+                chord: key,
+                owners,
+            });
             return;
         }
         self.write_shortcut(cmd, key, &[]);
@@ -959,7 +977,10 @@ impl App {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = std::fs::write(&path, text) {
+        // Loaded just below, so it is croft's own write: the config watch
+        // must not reload it and replace the message saying what the
+        // shortcut now runs (#2874).
+        if let Err(e) = crate::config_sync::write_own(&path, text) {
             self.status = format!("Could not write {}: {e}", path.display());
             return;
         }
@@ -1137,13 +1158,13 @@ impl App {
         search.extend(p.search_exclude.iter().cloned());
         if search != self.search.project_exclude {
             self.search.project_exclude = search;
-            if !crate::widgets::search::as_typed(&self.search.query).is_empty() {
+            if !crate::search::as_typed(&self.search.query).is_empty() {
                 self.submit_search_query();
             }
         }
         if p.files_exclude != self.files_exclude {
             self.files_exclude = p.files_exclude.clone();
-            self.tree.exclude = crate::widgets::search::PathFilter::excluding(&self.files_exclude);
+            self.tree.exclude = crate::search::PathFilter::excluding(&self.files_exclude);
             self.tree.refresh_children(0);
         }
     }
@@ -1182,7 +1203,8 @@ impl App {
             .filter_map(picked)
             .collect();
         let servers_before: Vec<(PathBuf, Option<crate::lsp::Language>)> = self
-            .lsp_last_seen
+            .lsp
+            .last_seen
             .keys()
             .map(|p| (p.clone(), crate::lsp::manager::path_to_language(p)))
             .collect();
@@ -1204,11 +1226,11 @@ impl App {
             if crate::lsp::manager::path_to_language(&path) == before {
                 continue;
             }
-            if let Some(lsp) = self.lsp.as_ref() {
+            if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.close_doc(path.clone());
             }
-            self.lsp_last_seen.remove(&path);
-            dropped_any |= self.lsp_diagnostics.remove(&path).is_some();
+            self.lsp.last_seen.remove(&path);
+            dropped_any |= self.lsp.diagnostics.remove(&path).is_some();
             self.code_lens_requested.remove(&path);
         }
         if dropped_any {
@@ -1278,6 +1300,25 @@ impl App {
         };
     }
 
+    /// A toggle's save (#923): said on the status line when it failed, and,
+    /// when it went through, noted in `applied_settings`. The settings watch
+    /// skips croft's own write, so without the note a reload compared with
+    /// the value from before the toggle, and an edit back to it changed
+    /// nothing: screen reader mode turned on from the palette stayed on when
+    /// Settings (UI) turned it off (#2907 review). Under test the save
+    /// itself is skipped, as it would write the developer's own settings, and
+    /// counted as made.
+    pub(super) fn note_saved_setting(
+        &mut self,
+        saved: anyhow::Result<()>,
+        note: impl FnOnce(&mut crate::prefs::Prefs),
+    ) {
+        if saved.is_ok() {
+            note(&mut self.applied_settings);
+        }
+        self.report_unsaved_setting(saved);
+    }
+
     /// Say on the status line that a setting change was not saved (#923),
     /// most often because `config.json` does not parse and croft will not
     /// write defaults over it. The change still holds for this session; a
@@ -1293,6 +1334,8 @@ impl App {
     /// individual toggles do, minus their persistence (the values already
     /// live in config files) and minus their status chatter.
     pub(super) fn apply_merged_settings(&mut self, p: &crate::prefs::Prefs) {
+        // The next terminal pane opens with these (#2905).
+        crate::widgets::terminal::publish_pane_settings(p);
         self.notifier = crate::notifications::Notifier::new(&p.notifications);
         let theme = p.theme();
         if theme != self.theme {
@@ -1316,8 +1359,14 @@ impl App {
         // here (#364); turning it off also takes down an offer on screen.
         self.remote_offer_disabled = p.disable_remote_offer;
         self.lane_agent = p.lane_agent.clone();
-        if p.codeql_cli_path != self.codeql_cli_setting {
-            self.codeql_cli_setting = p.codeql_cli_path.clone();
+        // The marker review exports put on AI-written comments: read once at
+        // start, it kept the old marker until a relaunch (#2907 review).
+        self.review.ai_prefix = p
+            .review_ai_prefix
+            .clone()
+            .unwrap_or_else(|| String::from(crate::review_threads::DEFAULT_AI_PREFIX));
+        if p.codeql_cli_path != self.codeql_jobs.cli_setting {
+            self.codeql_jobs.cli_setting = p.codeql_cli_path.clone();
             self.resolve_codeql_cli();
         }
         // Live like every other pref here (#363): editing a group in
@@ -1436,6 +1485,108 @@ impl App {
         self.save_before_debug = !p.disable_save_before_debug;
         self.explorer_views = ExplorerViewVisibility::from_prefs(p.explorer_views);
         self.set_host_accents(&p.host_accents);
+        let old = std::mem::replace(&mut self.applied_settings, p.clone());
+        self.apply_changed_startup_settings(&old, p);
+    }
+
+    /// The settings a reload applied only at the next start before #2907,
+    /// applied when their value changed since the last apply, at start (from
+    /// [`settings_to_build_with`]) as on every reload. Only on a change: a
+    /// session toggle (the PROBLEMS scope, the auto-hide side bar) stays as
+    /// the user left it when another setting is saved. `locale`,
+    /// `disabled_extensions`, `layout` and `tour_done` are read once, at start
+    /// (`crate::settings_table::Applies::NextStart`).
+    fn apply_changed_startup_settings(
+        &mut self,
+        old: &crate::prefs::Prefs,
+        p: &crate::prefs::Prefs,
+    ) {
+        if old.problems_scope != p.problems_scope {
+            self.problems.scope =
+                crate::widgets::problems::ProblemScope::from_config(&p.problems_scope);
+            self.rebuild_problems();
+            self.refresh_problems_badge();
+        }
+        if old.problems_project_scope != p.problems_project_scope {
+            self.problems_project_scope = if p.problems_project_scope.is_empty() {
+                String::from("auto")
+            } else {
+                p.problems_project_scope.clone()
+            };
+        }
+        if old.diff_ignore_whitespace != p.diff_ignore_whitespace {
+            // The default a diff opens with; one already open keeps its own.
+            self.diff_ws_default =
+                crate::widgets::diff::DiffWhitespace::from_config(&p.diff_ignore_whitespace);
+            let default = self.diff_ws_default;
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+            {
+                ed.diff_ws_default = default;
+            }
+        }
+        if old.sidebar_auto_hide != p.sidebar_auto_hide {
+            self.set_sidebar_auto_hide(p.sidebar_auto_hide);
+        }
+        if old.color_depth != p.color_depth {
+            self.color_depth = p
+                .color_depth
+                .as_deref()
+                .and_then(crate::color_depth::ColorDepth::from_setting)
+                .unwrap_or_else(|| {
+                    crate::color_depth::ColorDepth::detect(|name| std::env::var(name).ok())
+                });
+        }
+        if old.screen_reader != p.screen_reader {
+            self.set_screen_reader(p.screen_reader);
+        }
+        if old.screen_reader_command != p.screen_reader_command {
+            self.screen_reader_command = p.screen_reader_command.clone();
+        }
+        if old.disable_proactive_navigator != p.disable_proactive_navigator {
+            self.pair.proactive_navigator_enabled = !p.disable_proactive_navigator;
+        }
+        if old.disable_secret_redaction != p.disable_secret_redaction {
+            self.set_secret_redaction(!p.disable_secret_redaction);
+        }
+        // An extension's first-run consent (#2920): one taken out of the
+        // file asks again at the next viewer open or command, one put in
+        // (another window, a hand edit) is honoured. A grant whose save
+        // failed was never in the file, so it holds for the session.
+        for revoked in old.mcp_consented.difference(&p.mcp_consented) {
+            self.consented_extensions.remove(revoked);
+        }
+        for granted in p.mcp_consented.difference(&old.mcp_consented) {
+            self.consented_extensions.insert(granted.clone());
+        }
+    }
+}
+
+/// The settings `App::new` builds the App with, before the loaded settings
+/// go through [`App::apply_merged_settings`], the step every reload runs
+/// (#2062 settings card step 2). The defaults, so that a setting read at
+/// start and missed on reload is missed at start too, where it shows at
+/// once. Four hold their loaded value while the App is built:
+/// - `theme`: the first frame is drawn in it, and applying it afterwards
+///   would announce the theme and send the terminal its colours again;
+/// - `disable_log_highlight`: it seeds the log view's process-wide default,
+///   which the App only writes on a change;
+/// - `disable_secret_redaction`: it picks the trigger set, read from disk,
+///   which a change would read a second time before the first frame;
+/// - `codeql_cli_path`: start resolves the CodeQL program from it once.
+///
+/// The settings read only at start (`Applies::NextStart` in
+/// `crate::settings_table`) are read from the loaded settings directly, and
+/// a test keeps `App::new` to those.
+pub(super) fn settings_to_build_with(loaded: &crate::prefs::Prefs) -> crate::prefs::Prefs {
+    crate::prefs::Prefs {
+        theme: loaded.theme.clone(),
+        disable_log_highlight: loaded.disable_log_highlight,
+        disable_secret_redaction: loaded.disable_secret_redaction,
+        codeql_cli_path: loaded.codeql_cli_path.clone(),
+        ..crate::prefs::Prefs::default()
     }
 }
 

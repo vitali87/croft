@@ -115,7 +115,7 @@ fn a_bound_gesture_dismisses_the_hover_and_tab_tooltip() {
     let (mut app, _tmp) = tree_app_with_keymap(
         r#"[{"key": "ctrl+click", "command": "quick_open", "when": "editor"}]"#,
     );
-    app.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+    app.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
         String::from("stale hover"),
         (1, 1),
     ));
@@ -134,7 +134,7 @@ fn a_bound_gesture_dismisses_the_hover_and_tab_tooltip() {
 
     assert!(app.file_finder.is_some(), "the binding fired");
     assert!(
-        app.hover_popup.is_none(),
+        app.hover.popup.is_none(),
         "a fired binding must dismiss the hover it painted over"
     );
     assert!(app.tab_tooltip.is_none(), "and the tab tooltip with it");
@@ -2458,7 +2458,7 @@ fn opt_shift_chords_reach_their_own_commands_not_the_shift_chords() {
         let file = tmp.path().join("main.rs");
         std::fs::write(&file, "fn main() {\n    let x = 1;\n}\n").unwrap();
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.lsp = None;
+        app.lsp.manager = None;
         app.editor.open_pinned(&file).unwrap();
         app.focus_pane(Pane::Editor);
         let side = app.sidebar_view;
@@ -2731,6 +2731,51 @@ fn cmd_k_shift_backslash_chord_splits_in_group() {
         2,
         "Cmd+K Shift+Cmd+\\ (Split in Group) opens a second view beside the file"
     );
+}
+
+/// Cmd+K then the leader's second key, as the chord tests above press it.
+fn cmd_k_then(app: &mut App, second: KeyEvent) {
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_some(), "Cmd+K arms the chord leader");
+    app.handle_key(second).unwrap();
+}
+
+/// Cmd+K Opt+arrow splits toward that side (#871), as Cmd+Opt+arrow focuses
+/// the group there: the new group is on the arrow's side and has focus.
+#[test]
+fn cmd_k_opt_arrows_split_the_editor_toward_the_arrow() {
+    for (arrow, dir, first) in [
+        (KeyCode::Up, editor_layout::SplitDir::Vertical, true),
+        (KeyCode::Down, editor_layout::SplitDir::Vertical, false),
+        (KeyCode::Left, editor_layout::SplitDir::Horizontal, true),
+        (KeyCode::Right, editor_layout::SplitDir::Horizontal, false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
+        cmd_k_then(&mut app, key(arrow, KeyModifiers::ALT));
+        assert_eq!(app.editor_layout.root_split_dir(), Some(dir), "{arrow:?}");
+        assert_eq!(
+            app.editor_layout.active_dfs_index(),
+            if first { 0 } else { 1 },
+            "Cmd+K Opt+{arrow:?}: the new group is on that side"
+        );
+    }
+}
+
+/// Cmd+K Shift+M is View: Toggle Minimap Side (#871): each press moves the
+/// strip to the other edge.
+#[test]
+fn cmd_k_shift_m_moves_the_minimap_to_the_other_edge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
+    let start = app.minimap.side;
+    let shift_m = key(KeyCode::Char('M'), KeyModifiers::SHIFT);
+    cmd_k_then(&mut app, shift_m);
+    assert!(app.minimap.side != start, "the first press moves it");
+    assert!(!app.terminal_maximized, "not Cmd+K M's terminal maximize");
+    cmd_k_then(&mut app, shift_m);
+    assert!(app.minimap.side == start, "the second press moves it back");
 }
 
 #[test]
@@ -3375,7 +3420,10 @@ fn recording_a_shortcut_writes_it_and_takes_effect_at_once() {
     app.keybindings_file = tmp.path().join("keybindings.json");
     app.open_keyboard_shortcuts();
     let cmd = crate::widgets::command_palette::Command::ToggleLiveRun;
-    app.recording_shortcut = Some((cmd, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
     // Plain typing is refused and ends the recording.
     app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
         .unwrap();
@@ -3385,7 +3433,10 @@ fn recording_a_shortcut_writes_it_and_takes_effect_at_once() {
         app.status
     );
     assert!(!app.keybindings_file.exists());
-    app.recording_shortcut = Some((cmd, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
     app.handle_key(key(
         KeyCode::Char('j'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -3401,15 +3452,45 @@ fn recording_a_shortcut_writes_it_and_takes_effect_at_once() {
     assert_eq!(app.keymap.chord_for(cmd).as_deref(), Some("ctrl+alt+j"));
 }
 
+/// #2874: the shortcut croft writes is loaded at once, so the config watch
+/// does not reload keybindings.json behind it and replace the message saying
+/// what the shortcut now runs with "Keybindings reloaded".
+#[test]
+fn a_recorded_shortcut_is_not_reloaded_again_by_the_config_watch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.keybindings_file = tmp.path().join("keybindings.json");
+    app.config_watch = crate::config_sync::ConfigWatch::new(vec![app.keybindings_file.clone()]);
+    let t0 = std::time::Instant::now();
+    app.open_keyboard_shortcuts();
+    let cmd = crate::widgets::command_palette::Command::ToggleLiveRun;
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
+    app.handle_key(key(
+        KeyCode::Char('j'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    let recorded = app.status.clone();
+    assert!(recorded.starts_with("ctrl+alt+j now runs"), "{recorded}");
+    assert!(
+        !app.tick_config_watch_at(t0 + crate::config_sync::ConfigWatch::INTERVAL * 2),
+        "croft wrote keybindings.json itself"
+    );
+    assert_eq!(app.status, recorded);
+}
+
 #[test]
 fn escape_leaves_the_shortcut_unchanged() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.keybindings_file = tmp.path().join("keybindings.json");
-    app.recording_shortcut = Some((
-        crate::widgets::command_palette::Command::ToggleLiveRun,
-        std::time::Instant::now(),
-    ));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd: crate::widgets::command_palette::Command::ToggleLiveRun,
+        since: std::time::Instant::now(),
+    });
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.status, "Shortcut unchanged");
@@ -3423,14 +3504,20 @@ fn a_stale_or_clicked_away_shortcut_prompt_records_nothing() {
     app.keybindings_file = tmp.path().join("keybindings.json");
     let cmd = crate::widgets::command_palette::Command::ToggleLiveRun;
     let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
-    app.recording_shortcut = Some((cmd, long_ago));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: long_ago,
+    });
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL))
         .unwrap();
     assert!(
         !app.keybindings_file.exists(),
         "a late chord is not recorded"
     );
-    app.recording_shortcut = Some((cmd, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 1,
@@ -3438,7 +3525,10 @@ fn a_stale_or_clicked_away_shortcut_prompt_records_nothing() {
         modifiers: KeyModifiers::NONE,
     });
     assert!(
-        app.recording_shortcut.is_none(),
+        !matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Recording { .. })
+        ),
         "a click cancels the prompt"
     );
 }
@@ -3456,7 +3546,10 @@ fn mod_key_1482() -> KeyModifiers {
 fn recording_1482(tmp: &std::path::Path, cmd: crate::widgets::command_palette::Command) -> App {
     let mut app = App::new(tmp.to_path_buf()).unwrap();
     app.keybindings_file = tmp.join("keybindings.json");
-    app.recording_shortcut = Some((cmd, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
     app
 }
 
@@ -3570,7 +3663,10 @@ fn a_free_chord_or_the_commands_own_chord_applies_at_once() {
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ))
     .unwrap();
-    assert!(app.confirming_shortcut.is_none());
+    assert!(!matches!(
+        app.shortcut_capture,
+        Some(ShortcutCapture::Confirming { .. })
+    ));
     assert_eq!(
         app.status,
         "ctrl+alt+j now runs \u{201c}Transform to Uppercase\u{201d}"
@@ -3579,7 +3675,14 @@ fn a_free_chord_or_the_commands_own_chord_applies_at_once() {
     let mut app = comment;
     app.handle_key(key(KeyCode::Char('/'), mod_key_1482()))
         .unwrap();
-    assert!(app.confirming_shortcut.is_none(), "{}", app.status);
+    assert!(
+        !matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { .. })
+        ),
+        "{}",
+        app.status
+    );
     assert_eq!(
         app.keymap
             .command_for(key(KeyCode::Char('/'), mod_key_1482())),
@@ -3600,7 +3703,10 @@ fn a_users_own_chord_asks_too_and_a_click_cancels() {
     );
     app.handle_key(chord).unwrap();
     let before = std::fs::read_to_string(&app.keybindings_file).unwrap();
-    app.recording_shortcut = Some((Command::TransformUpper, std::time::Instant::now()));
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd: Command::TransformUpper,
+        since: std::time::Instant::now(),
+    });
     app.handle_key(chord).unwrap();
     assert!(
         app.status
@@ -3614,7 +3720,10 @@ fn a_users_own_chord_asks_too_and_a_click_cancels() {
         row: 1,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(app.confirming_shortcut.is_none());
+    assert!(!matches!(
+        app.shortcut_capture,
+        Some(ShortcutCapture::Confirming { .. })
+    ));
     assert_eq!(app.status, "Shortcut unchanged");
     assert_eq!(
         std::fs::read_to_string(&app.keybindings_file).unwrap(),
@@ -3636,7 +3745,14 @@ fn a_repeat_of_the_recorded_chord_keeps_the_question_open() {
     repeat.kind = KeyEventKind::Repeat;
     app.handle_key(repeat).unwrap();
     app.handle_key(repeat).unwrap();
-    assert!(app.confirming_shortcut.is_some(), "{}", app.status);
+    assert!(
+        matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { .. })
+        ),
+        "{}",
+        app.status
+    );
     assert!(!app.keybindings_file.exists());
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();

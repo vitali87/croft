@@ -138,7 +138,7 @@ impl App {
         // Downloads and extraction run on a worker (#1155): a database is
         // commonly hundreds of megabytes, and inline the whole UI froze until
         // it was on disk.
-        if let Some((what, _)) = &self.codeql_db_job {
+        if let Some((what, _)) = &self.codeql_jobs.db_job {
             self.status = format!("Still adding the CodeQL database {what}");
             return;
         }
@@ -178,12 +178,12 @@ impl App {
             let _ = tx.send(job());
         });
         self.status = format!("Adding the CodeQL database {what}\u{2026}");
-        self.codeql_db_job = Some((what, rx));
+        self.codeql_jobs.db_job = Some((what, rx));
     }
 
     /// Register a database that finished downloading or extracting (#1155).
     pub fn drain_codeql_db_job(&mut self) -> bool {
-        let Some((what, rx)) = self.codeql_db_job.as_ref() else {
+        let Some((what, rx)) = self.codeql_jobs.db_job.as_ref() else {
             return false;
         };
         let outcome = match rx.try_recv() {
@@ -193,7 +193,7 @@ impl App {
                 "Adding the CodeQL database {what} stopped unexpectedly"
             )),
         };
-        self.codeql_db_job = None;
+        self.codeql_jobs.db_job = None;
         match outcome {
             Ok(dir) => self.register_codeql_database(&dir),
             Err(why) => self.status = why,
@@ -293,7 +293,7 @@ impl App {
                     "--jq",
                     ".[].language",
                 ]);
-                let out = crate::review_ops::output_retrying_busy(&mut cmd).map_err(|e| {
+                let out = crate::proc::output_retrying_busy(&mut cmd).map_err(|e| {
                     format!(
                         "Could not look up {repo}'s CodeQL databases: {}",
                         crate::gh::spawn_error(&e, None)
@@ -338,7 +338,7 @@ impl App {
             .stdin(std::process::Stdio::null())
             .stdout(file)
             .stderr(std::process::Stdio::piped());
-        let out = crate::review_ops::spawn_retrying_busy(&mut cmd)
+        let out = crate::proc::spawn_retrying_busy(&mut cmd)
             .and_then(std::process::Child::wait_with_output)
             .map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);

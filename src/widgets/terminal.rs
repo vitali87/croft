@@ -38,16 +38,15 @@ mod shell_env;
 mod spawn;
 mod status;
 mod text;
+use crate::proc::info::{cwd_of_pid, foreground_group_of};
 use backend::*;
 use captures::*;
 use clock::*;
 pub use commands::CommandDecoration;
 pub use commands::PromptJump;
-pub use commands::human_duration;
 use commands::*;
 pub use images::SIXEL_HOST;
 use images::*;
-pub use input::osc52_copy_seq;
 pub use mouse::MouseAction;
 pub use mouse::MouseButtonKind;
 pub use mouse::MouseMods;
@@ -55,10 +54,7 @@ pub use mouse::MouseMods;
 use mouse::*;
 pub use overlays::HintSpan;
 pub use processes::CLEAR_TYPED_LINE;
-pub use processes::cwd_is_observable;
-pub use processes::cwd_of_pid;
-pub use processes::process_cmdline;
-pub use processes::process_name;
+#[cfg(test)]
 use processes::*;
 pub(crate) use scroll::resize_term;
 use scroll::scroll_line_to_top;
@@ -72,6 +68,7 @@ pub use shell_env::parse_shells;
 #[cfg(test)]
 pub(crate) use shell_env::sequence_editor_command;
 use shell_env::*;
+pub use spawn::publish_pane_settings;
 #[cfg(test)]
 use status::*;
 pub use text::FindLine;
@@ -375,7 +372,7 @@ pub struct PtyTerminal {
     /// Set by the app's terminal find bar; the render loop paints every
     /// occurrence on each visible row.
     search_needle: Option<String>,
-    search_opts: crate::widgets::search::SearchOpts,
+    search_opts: crate::search::SearchOpts,
     /// The active match painted in the brighter accent, versus the muted
     /// highlight on every other occurrence (VS Code's current-vs-other match
     /// colours). Stored as `(clock_rec, line_rec, col, len)` — the line is
@@ -602,6 +599,42 @@ impl PtyTerminal {
     #[cfg(test)]
     pub fn grid_lock_for_test(&self) -> Arc<FairMutex<Term<VoidListener>>> {
         self.term.clone()
+    }
+}
+
+/// Test-only: whether a pane's grid is free once its reader is done with the
+/// screen for a read, which tests ask of one pane at a time.
+#[cfg(test)]
+mod lock_probe {
+    use super::*;
+
+    type Grid = Arc<FairMutex<Term<VoidListener>>>;
+
+    /// A pane asked about, and where its answers go.
+    type Asked = (
+        std::sync::Weak<FairMutex<Term<VoidListener>>>,
+        std::sync::mpsc::Sender<bool>,
+    );
+
+    /// The panes asked about.
+    static ASKED: std::sync::Mutex<Vec<Asked>> = std::sync::Mutex::new(Vec::new());
+
+    /// Answers, one per read from here on, whether `grid` was free.
+    pub(super) fn ask(grid: &Grid) -> std::sync::mpsc::Receiver<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        ASKED.lock().unwrap().push((Arc::downgrade(grid), tx));
+        rx
+    }
+
+    /// Called by the reader once it is done with the screen for a read.
+    pub(super) fn after_screen_work(grid: &Grid) {
+        let mut asked = ASKED.lock().unwrap();
+        asked.retain(|(pane, _)| pane.strong_count() > 0);
+        for (pane, tx) in asked.iter() {
+            if std::ptr::eq(pane.as_ptr(), Arc::as_ptr(grid)) {
+                let _ = tx.send(grid.try_lock_unfair().is_some());
+            }
+        }
     }
 }
 

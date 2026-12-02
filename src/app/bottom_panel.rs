@@ -100,7 +100,7 @@ impl App {
             if !current.insert(path.clone()) {
                 continue;
             }
-            if self.lsp.as_ref().is_some_and(|lsp| {
+            if self.lsp.manager.as_ref().is_some_and(|lsp| {
                 lsp.document_reported_by(path, crate::markdown_lint::SUPERSEDED_BY)
             }) {
                 superseded.push(path.clone());
@@ -126,11 +126,11 @@ impl App {
         }
         for (path, lines, seq) in to_lint {
             let diags = crate::markdown_lint::lint(&lines.join("\n"));
-            let by_server = self.lsp_diagnostics.entry(path.clone()).or_default();
+            let by_server = self.lsp.diagnostics.entry(path.clone()).or_default();
             if diags.is_empty() {
                 changed |= by_server.remove("Markdown Lint").is_some();
                 if by_server.is_empty() {
-                    self.lsp_diagnostics.remove(&path);
+                    self.lsp.diagnostics.remove(&path);
                 }
             } else if by_server.get("Markdown Lint") != Some(&diags) {
                 // Only a different set is a change: storing the same
@@ -150,10 +150,10 @@ impl App {
             .collect();
         for p in closed {
             self.markdown_lint_last_seen.remove(&p);
-            if let Some(by_server) = self.lsp_diagnostics.get_mut(&p) {
+            if let Some(by_server) = self.lsp.diagnostics.get_mut(&p) {
                 changed |= by_server.remove("Markdown Lint").is_some();
                 if by_server.is_empty() {
-                    self.lsp_diagnostics.remove(&p);
+                    self.lsp.diagnostics.remove(&p);
                 }
             }
         }
@@ -173,14 +173,14 @@ impl App {
         if self.markdown_lint_last_seen.remove(path).is_none() {
             return false;
         }
-        let Some(by_server) = self.lsp_diagnostics.get_mut(path) else {
+        let Some(by_server) = self.lsp.diagnostics.get_mut(path) else {
             return false;
         };
         if by_server.remove("Markdown Lint").is_none() {
             return false;
         }
         if by_server.is_empty() {
-            self.lsp_diagnostics.remove(path);
+            self.lsp.diagnostics.remove(path);
         }
         self.show_merged_diagnostics(path);
         true
@@ -201,7 +201,8 @@ impl App {
     /// the editor. Servers are layered, not merged across (each owns its own
     /// findings), so this is a simple concatenation of every server's set.
     pub(super) fn merged_diagnostics(&self, path: &Path) -> Vec<crate::lsp::manager::Diagnostic> {
-        self.lsp_diagnostics
+        self.lsp
+            .diagnostics
             .get(path)
             .map(|by_server| {
                 diagnostics_by_source(by_server)
@@ -388,6 +389,57 @@ impl App {
     /// than having one: the setting overrides it either way.
     pub(super) const PROJECT_CHECK_AUTO_MAX_FILES: usize = 100_000;
 
+    /// The longest a whole-project checker may run: longer than any check
+    /// croft has been asked to wait for, so only a checker that hangs is
+    /// stopped by it, instead of holding the one check slot for good.
+    const PROJECT_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    /// The most of each output stream a whole-project checker may write: a
+    /// checker past it is stopped and the check refused, never read in part.
+    const PROJECT_CHECK_OUTPUT_CAP: usize = 64 << 20;
+
+    /// Run one whole-project checker, in a session of its own so a stop
+    /// takes what it started (npx's node, tsc's workers) with it. `None` once
+    /// `unwanted` is set: the check was let go of, and its checker killed
+    /// (#2903).
+    pub(super) fn run_project_checker(
+        cmd: &mut std::process::Command,
+        unwanted: &std::sync::atomic::AtomicBool,
+    ) -> Option<std::io::Result<std::process::Output>> {
+        use crate::proc::{Apart, Bounded, Keep, RunError};
+        let ran = Bounded {
+            stdout: Keep::All {
+                cap: Self::PROJECT_CHECK_OUTPUT_CAP,
+            },
+            stderr: Keep::All {
+                cap: Self::PROJECT_CHECK_OUTPUT_CAP,
+            },
+            apart: Apart::Session,
+            limit: Self::PROJECT_CHECK_LIMIT,
+            retry_busy: false,
+        }
+        .run_unless(cmd, unwanted)?;
+        Some(match ran {
+            Ok(ran) => Ok(std::process::Output {
+                status: ran.status,
+                stdout: ran.stdout.into_bytes(),
+                stderr: ran.stderr.into_bytes(),
+            }),
+            Err(RunError::Spawn(e) | RunError::Wait(e) | RunError::Pipe(e)) => Err(e),
+            Err(RunError::TimedOut) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "it ran longer than {} minutes and was stopped",
+                    Self::PROJECT_CHECK_LIMIT.as_secs() / 60
+                ),
+            )),
+            Err(RunError::TooLong { cap, .. }) => Err(std::io::Error::other(format!(
+                "its output passed {} MiB",
+                cap >> 20
+            ))),
+        })
+    }
+
     /// Whether `root` holds more than `limit` files worth counting (#256).
     ///
     /// Stops at `limit + 1` rather than completing the walk. Counting a
@@ -407,7 +459,7 @@ impl App {
             .filter_entry(|e| {
                 e.depth() == 0
                     || !e.file_type().is_some_and(|t| t.is_dir())
-                    || !crate::widgets::file_finder::is_noise_dir(e.file_name())
+                    || !crate::file_index::is_noise_dir(e.file_name())
             })
             .build()
         {
@@ -491,11 +543,12 @@ impl App {
             return Some(ProjectCheck::Empty);
         }
         let local = root.join("node_modules").join(".bin").join("tsc");
-        let (program, prefix): (std::ffi::OsString, &[&str]) = if local.is_file() {
-            (local.into_os_string(), &[])
-        } else {
-            (std::ffi::OsString::from("npx"), &["--no-install", "tsc"])
-        };
+        let (program, prefix): (std::ffi::OsString, &[&str]) =
+            if crate::proc::find::runnable(&local) {
+                (local.into_os_string(), &[])
+            } else {
+                (std::ffi::OsString::from("npx"), &["--no-install", "tsc"])
+            };
         Some(ProjectCheck::Run(
             runs.into_iter()
                 .map(|args| {
@@ -750,6 +803,25 @@ impl App {
         };
     }
 
+    /// A workspace switch's part for PROBLEMS' build side. Build
+    /// diagnostics describe the old workspace's files: a re-root that kept
+    /// them showed the previous project's errors forever. A whole-project
+    /// check still running was asked of the old workspace: it is let go,
+    /// which stops its checker, so its rows never land in the new one and a
+    /// check of the new one can start at once without the old compile
+    /// running beside it (#2903). Both stores PROBLEMS is built from are
+    /// empty then (the language servers' rebind emptied theirs), so the
+    /// list and its badge follow at once, as after Restart Language
+    /// Servers, instead of keeping the old workspace's rows until a new
+    /// server reports (#2896).
+    pub(super) fn forget_build_problems(&mut self) {
+        self.build_diagnostics.clear();
+        self.build_diag_files_by_pane.clear();
+        self.project_check = None;
+        self.rebuild_problems();
+        self.refresh_problems_badge();
+    }
+
     pub(super) fn clear_build_diagnostics(&mut self) {
         let n: usize = self.build_diagnostics.values().map(Vec::len).sum();
         self.build_diagnostics.clear();
@@ -768,7 +840,8 @@ impl App {
     pub(super) fn rebuild_problems(&mut self) -> bool {
         use crate::widgets::problems::{ProblemGroup, ProblemItem, ProblemRelated};
         let mut paths: Vec<&PathBuf> = self
-            .lsp_diagnostics
+            .lsp
+            .diagnostics
             .keys()
             .chain(self.build_diagnostics.keys())
             .collect();
@@ -789,7 +862,7 @@ impl App {
                 continue;
             }
             let mut items: Vec<ProblemItem> = Vec::new();
-            if let Some(by_server) = self.lsp_diagnostics.get(path) {
+            if let Some(by_server) = self.lsp.diagnostics.get(path) {
                 // Hints (unused names, unreachable code) stay in the editor
                 // and its hover, out of the list and its count, as in VS
                 // Code (#1522).
@@ -862,7 +935,7 @@ impl App {
         // Collect first so the immutable borrow of `lsp` ends before the store
         // and the editors are mutated below.
         let mut updates = Vec::new();
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             while let Some(u) = lsp.drain_diagnostics() {
                 updates.push(u);
             }
@@ -891,27 +964,32 @@ impl App {
                 continue;
             }
             touched.insert(u.path.clone());
-            store_diagnostics_update(&mut self.lsp_diagnostics, u);
+            store_diagnostics_update(&mut self.lsp.diagnostics, u);
         }
         // The active editor re-decodes when its file was touched this tick OR
         // when it now shows a file whose stored diagnostics it hasn't applied
         // yet (a tab switch: diagnostics are pushed, never re-requested).
-        if let Some(path) = self.editor.path.clone() {
-            let stale = self.editor.diagnostics_path() != Some(path.as_path());
-            if stale || touched.contains(&path) {
-                let merged = self.merged_diagnostics(&path);
-                self.editor.apply_diagnostics(path, merged);
-                changed = true;
-            }
+        // Judged in place: a path is copied only for an editor that is due
+        // (#2062), so a pass with nothing new copies none.
+        let due = |path: &Path, shown: Option<&Path>| shown != Some(path) || touched.contains(path);
+        if let Some(path) = self
+            .editor
+            .path
+            .as_deref()
+            .filter(|p| due(p, self.editor.diagnostics_path()))
+            .map(Path::to_path_buf)
+        {
+            let merged = self.merged_diagnostics(&path);
+            self.editor.apply_diagnostics(path, merged);
+            changed = true;
         }
         // Same for every inactive group, computed without overlapping borrows.
         let mut split_targets: Vec<PathBuf> = self
             .editor_layout
-            .inactive_groups_mut()
+            .inactive_groups()
             .filter_map(|s| {
-                let p = s.path.clone()?;
-                let stale = s.diagnostics_path() != Some(p.as_path());
-                (stale || touched.contains(&p)).then_some(p)
+                let p = s.path.as_deref()?;
+                due(p, s.diagnostics_path()).then(|| p.to_path_buf())
             })
             .collect();
         split_targets.dedup();
@@ -975,18 +1053,12 @@ impl App {
     /// non-zero problem count rides the PROBLEMS label as a badge.
     pub(super) fn paint_panel_tabs(&mut self, frame: &mut ratatui::Frame, strip: Rect) {
         use ratatui::widgets::Block;
-        // Every target on this row is cleared before anything can return: a
-        // row that is not painted must not keep the last frame's, whose cells
-        // now belong to whatever is drawn there (the status bar, in a one-row
-        // window).
-        self.problems_tab_rect = Rect::default();
-        self.output_tab_rect = Rect::default();
-        self.ports_tab_rect = Rect::default();
-        self.captures_tab_rect = Rect::default();
-        self.terminal_tab_rect = Rect::default();
+        // The row's tabs and buttons start the frame with no area (the frame
+        // resets `panel_hits` before drawing the panel), and the badge's cell
+        // is cleared here before anything can return: a row that is not
+        // painted must not keep the last frame's, whose cells now belong to
+        // whatever is drawn there (the status bar, in a one-row window).
         self.problems_badge_cell = None;
-        self.panel_maximize_button = Rect::default();
-        self.terminal_focus_button = Rect::default();
         // The labels go through `set_stringn`, which indexes the buffer
         // directly, so a strip with no row inside the frame paints nothing.
         let strip = strip.intersection(frame.area());
@@ -996,7 +1068,7 @@ impl App {
         // Croft Loch's title row is a chrome band over the canvas the views
         // paint on, with muted inactive titles.
         let surfaces = self.theme.surfaces();
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let strip_bg = surfaces.map_or(self.theme.editor_bg(), |s| s.chrome());
         frame.render_widget(Block::default().style(Style::default().bg(strip_bg)), strip);
         let brand = self.theme.gradient();
@@ -1081,11 +1153,11 @@ impl App {
                 height: 1,
             };
             match tab {
-                BottomPanelTab::Problems => self.problems_tab_rect = rect,
-                BottomPanelTab::Output => self.output_tab_rect = rect,
-                BottomPanelTab::Ports => self.ports_tab_rect = rect,
-                BottomPanelTab::Captures => self.captures_tab_rect = rect,
-                BottomPanelTab::Terminal => self.terminal_tab_rect = rect,
+                BottomPanelTab::Problems => self.panel_hits.problems_tab = rect,
+                BottomPanelTab::Output => self.panel_hits.output_tab = rect,
+                BottomPanelTab::Ports => self.panel_hits.ports_tab = rect,
+                BottomPanelTab::Captures => self.panel_hits.captures_tab = rect,
+                BottomPanelTab::Terminal => self.panel_hits.terminal_tab = rect,
             }
             placed.push((tab, label, rect, badge_w));
             x = x.saturating_add(w + 1);
@@ -1219,7 +1291,7 @@ impl App {
             buf.set_string(bx, strip.y, label, style);
             rect
         };
-        self.panel_maximize_button = place(if self.terminal_maximized {
+        self.panel_hits.maximize_button = place(if self.terminal_maximized {
             PANEL_RESTORE_LABEL
         } else {
             PANEL_MAXIMIZE_LABEL
@@ -1227,9 +1299,9 @@ impl App {
         // With one terminal there is nothing to focus against.
         if self.bottom_panel_tab == BottomPanelTab::Terminal
             && self.terminals.len() > 1
-            && !self.panel_maximize_button.is_empty()
+            && !self.panel_hits.maximize_button.is_empty()
         {
-            self.terminal_focus_button = place(if self.terminal_pane_maximized {
+            self.panel_hits.focus_button = place(if self.terminal_pane_maximized {
                 TERMINAL_RESTORE_LABEL
             } else {
                 TERMINAL_MAX_LABEL
@@ -1245,6 +1317,16 @@ impl App {
             self.show_terminal = true;
         }
         self.focus_pane(Pane::Terminal);
+    }
+
+    /// OUTPUT follows its channel while it is on screen (#2861): a line
+    /// written there, or a Clear, shows on the next frame rather than when
+    /// focus next moves. Says whether what the view shows changed, for the
+    /// redraw; a hidden view is left to catch up when it is drawn.
+    pub(super) fn sync_output_panel(&mut self) -> bool {
+        self.bottom_panel_tab == BottomPanelTab::Output
+            && self.output.last_area.width > 0
+            && self.output.sync()
     }
 
     /// The OUTPUT tab on the Messages channel (#1609): every status message
@@ -1329,7 +1411,7 @@ impl App {
             width,
             height,
         };
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let block = ratatui::widgets::Block::default()
             .borders(ratatui::widgets::Borders::ALL)
             .border_style(Style::default().fg(accent));

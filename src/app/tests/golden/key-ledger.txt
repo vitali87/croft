@@ -139,12 +139,15 @@ editor | ctrl+f12 | -
 editor | ctrl+f2 | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 4 occurrences (type to replace, Esc to cancel)"
 editor | ctrl+g g | caret=0:0 status="Top of file"
 editor | ctrl+home | caret=0:0
+editor | ctrl+insert | -
 editor | ctrl+j | panel=hidden
 editor | ctrl+k | +leader
 editor | ctrl+k [ | status="Cannot collapse the last expanded terminal"
 editor | ctrl+k \ | groups=*0,0+120x20[*main.rs] 0,20+120x20[*main.rs]
 editor | ctrl+k ] | status="No collapsed terminal panes"
 editor | ctrl+k a | status="Not a persistent session (start one with `croft attach`)"
+editor | ctrl+k alt+down | groups=0,0+120x20[*main.rs] *0,20+120x20[*main.rs]
+editor | ctrl+k alt+left | groups=*0,0+60x40[*main.rs] 60,0+60x40[*main.rs]
 editor | ctrl+k b | focus=side side=Testing
 editor | ctrl+k c | status="Compare with Selected: nothing selected yet"
 editor | ctrl+k ctrl+/ | folded=1-2
@@ -165,6 +168,7 @@ editor | ctrl+k ctrl+l | caret=3:8 folded=4-7
 editor | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
 editor | ctrl+k ctrl+q | status="No edits this session"
 editor | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
+editor | ctrl+k ctrl+shift+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
 editor | ctrl+k ctrl+t | +menu("  Croft Black" > "✔ Croft Loch")
 editor | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log"
 editor | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
@@ -183,22 +187,28 @@ editor | ctrl+k r | +prompt("Rename Terminal" "")
 editor | ctrl+k right | status="No tabs to the right to close"
 editor | ctrl+k s | status="Selected main.rs for compare"
 editor | ctrl+k shift+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
-editor | ctrl+k shift+c | status="Compare with Selected: nothing selected yet"
+editor | ctrl+k shift+a | focus=side side=SourceControl scm=""@0 +focus +menu("Pull" > "Pull")
+editor | ctrl+k shift+c | focus=side side=SourceControl scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
 editor | ctrl+k shift+d | status="Type hierarchy: no language server for this file"
+editor | ctrl+k shift+down | status="Move: the editor is already a single group"
 editor | ctrl+k shift+e | status="No code lens on this line"
 editor | ctrl+k shift+enter | status="No test runner detected in this workspace"
 editor | ctrl+k shift+f | tabs=main.rs,*Search Editor text=3L#6cabf539 caret=0:0 status="Search Editor: type a query on the first line, then Cmd+K Shift+R"
 editor | ctrl+k shift+h | status="Call hierarchy: no language server for this file"
 editor | ctrl+k shift+i | status=" excluded from broadcast input"
 editor | ctrl+k shift+l | +input("New worktree lane" "" @0)
+editor | ctrl+k shift+left | status="Move: the editor is already a single group"
+editor | ctrl+k shift+m | +minimap_left
 editor | ctrl+k shift+n | status="The key combination (Ctrl+K, Shift+N) is not a command."
 editor | ctrl+k shift+o | status="New Window failed: opening a new window is only supported on macOS"
 editor | ctrl+k shift+p | status="Tab is already kept open"
 editor | ctrl+k shift+q | status="Not attached to a persistent session: nothing to detach from"
 editor | ctrl+k shift+r | status="Not a Search Editor"
+editor | ctrl+k shift+right | status="Move: the editor is already a single group"
 editor | ctrl+k shift+s | status="Selected main.rs for compare"
 editor | ctrl+k shift+t | status="No recently closed terminals"
 editor | ctrl+k shift+u | status="Type hierarchy: no language server for this file"
+editor | ctrl+k shift+up | status="Move: the editor is already a single group"
 editor | ctrl+k shift+v | tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab"
 editor | ctrl+k shift+w | status="No closed tabs to reopen"
 editor | ctrl+k shift+x | status="No other tabs to close"
@@ -237,7 +247,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 387 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 408 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -258,6 +268,7 @@ editor | ctrl+w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed tab"
 editor | ctrl+x | -
 editor | ctrl+y y | status="Yanked 1 line" clip="    let total = add(1, 2);\n"
 editor | ctrl+z | status="Nothing to undo"
+editor | d | tabs=*● main.rs text=15L#6c17b2f4 caret=4:9
 editor | delete | tabs=*● main.rs text=15L#39142b54
 editor | down | caret=5:8
 editor | down enter | tabs=*● main.rs text=16L#e5b3b506 caret=6:4
@@ -289,6 +300,7 @@ editor | shift+cmd+\ | caret=8:0
 editor | shift+cmd+t | focus=panel
 editor | shift+down | caret=5:8 sel=4:8-5:8
 editor | shift+end | caret=4:26 sel=4:8-4:26
+editor | shift+f10 | +menu("Go to Definition" > "Go to Definition")
 editor | shift+f11 | -
 editor | shift+f12 | -
 editor | shift+f4 | status="No navigator comments in this file"
@@ -297,6 +309,7 @@ editor | shift+f7 | status="No changes in this file"
 editor | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
 editor | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 editor | shift+home | caret=4:4 sel=4:8-4:4
+editor | shift+insert | tabs=*● main.rs text=15L#ebaedc8c caret=4:12 status="Pasted 4 chars"
 editor | shift+left | caret=4:7 sel=4:8-4:7
 editor | shift+pagedown | caret=14:8 sel=4:8-14:8 scroll=14:0
 editor | shift+pageup | caret=0:2 sel=4:8-0:2
@@ -407,12 +420,15 @@ selection | ctrl+f12 | -
 selection | ctrl+f2 | status="No symbol under cursor"
 selection | ctrl+g g | caret=0:0 sel=- status="Top of file"
 selection | ctrl+home | caret=0:0 sel=-
+selection | ctrl+insert | status="Copied 5 chars to clipboard" clip="total"
 selection | ctrl+j | panel=hidden
 selection | ctrl+k | +leader
 selection | ctrl+k [ | status="Cannot collapse the last expanded terminal"
 selection | ctrl+k \ | groups=*0,0+120x20[*main.rs] 0,20+120x20[*main.rs] sel=-
 selection | ctrl+k ] | status="No collapsed terminal panes"
 selection | ctrl+k a | status="Not a persistent session (start one with `croft attach`)"
+selection | ctrl+k alt+down | groups=0,0+120x20[*main.rs] *0,20+120x20[*main.rs] sel=-
+selection | ctrl+k alt+left | groups=*0,0+60x40[*main.rs] 60,0+60x40[*main.rs] sel=-
 selection | ctrl+k b | focus=side side=Testing
 selection | ctrl+k c | status="Compare with Selected: nothing selected yet"
 selection | ctrl+k ctrl+/ | folded=1-2
@@ -433,6 +449,7 @@ selection | ctrl+k ctrl+l | caret=3:11 folded=4-7
 selection | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
 selection | ctrl+k ctrl+q | status="No edits this session"
 selection | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
+selection | ctrl+k ctrl+shift+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] sel=-
 selection | ctrl+k ctrl+t | +menu("  Croft Black" > "✔ Croft Loch")
 selection | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 sel=- status="Opened 1 scrollback lines as a rendered log"
 selection | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
@@ -451,22 +468,28 @@ selection | ctrl+k r | +prompt("Rename Terminal" "")
 selection | ctrl+k right | status="No tabs to the right to close"
 selection | ctrl+k s | status="Selected main.rs for compare"
 selection | ctrl+k shift+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] sel=-
-selection | ctrl+k shift+c | status="Compare with Selected: nothing selected yet"
+selection | ctrl+k shift+a | focus=side side=SourceControl scm=""@0 +focus +menu("Pull" > "Pull")
+selection | ctrl+k shift+c | focus=side side=SourceControl scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
 selection | ctrl+k shift+d | status="Type hierarchy: no language server for this file"
+selection | ctrl+k shift+down | status="Move: the editor is already a single group"
 selection | ctrl+k shift+e | status="No code lens on this line"
 selection | ctrl+k shift+enter | status="No test runner detected in this workspace"
 selection | ctrl+k shift+f | tabs=main.rs,*Search Editor text=3L#6cabf539 caret=0:0 sel=- status="Search Editor: type a query on the first line, then Cmd+K Shift+R"
 selection | ctrl+k shift+h | status="Call hierarchy: no language server for this file"
 selection | ctrl+k shift+i | status=" excluded from broadcast input"
 selection | ctrl+k shift+l | +input("New worktree lane" "" @0)
+selection | ctrl+k shift+left | status="Move: the editor is already a single group"
+selection | ctrl+k shift+m | +minimap_left
 selection | ctrl+k shift+n | status="The key combination (Ctrl+K, Shift+N) is not a command."
 selection | ctrl+k shift+o | status="New Window failed: opening a new window is only supported on macOS"
 selection | ctrl+k shift+p | status="Tab is already kept open"
 selection | ctrl+k shift+q | status="Not attached to a persistent session: nothing to detach from"
 selection | ctrl+k shift+r | status="Not a Search Editor"
+selection | ctrl+k shift+right | status="Move: the editor is already a single group"
 selection | ctrl+k shift+s | status="Selected main.rs for compare"
 selection | ctrl+k shift+t | status="No recently closed terminals"
 selection | ctrl+k shift+u | status="Type hierarchy: no language server for this file"
+selection | ctrl+k shift+up | status="Move: the editor is already a single group"
 selection | ctrl+k shift+v | tabs=main.rs,*main · main.rs sel=- scroll=3:0 status="Opened main as its own tab"
 selection | ctrl+k shift+w | status="No closed tabs to reopen"
 selection | ctrl+k shift+x | status="No other tabs to close"
@@ -505,7 +528,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 387 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 408 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -526,6 +549,7 @@ selection | ctrl+w | tabs=*untitled text=0L#811c9dc5 caret=0:0 sel=- status="Clo
 selection | ctrl+x | tabs=*● main.rs text=15L#bb0bf786 caret=4:8 sel=- status="Cut 5 chars to clipboard" clip="total"
 selection | ctrl+y y | status="Yanked 1 line" clip="    let total = add(1, 2);\n"
 selection | ctrl+z | status="Nothing to undo"
+selection | d | tabs=*● main.rs text=15L#9ccd3884 caret=4:9 sel=-
 selection | delete | tabs=*● main.rs text=15L#bb0bf786 caret=4:8 sel=-
 selection | down | caret=5:13 sel=-
 selection | down enter | tabs=*● main.rs text=16L#922519de caret=6:4 sel=-
@@ -557,6 +581,7 @@ selection | shift+cmd+\ | caret=8:0 sel=-
 selection | shift+cmd+t | focus=panel
 selection | shift+down | caret=5:13 sel=4:8-5:13
 selection | shift+end | caret=4:26 sel=4:8-4:26
+selection | shift+f10 | +menu("Go to Definition" > "Go to Definition")
 selection | shift+f11 | -
 selection | shift+f12 | -
 selection | shift+f4 | status="No navigator comments in this file"
@@ -565,6 +590,7 @@ selection | shift+f7 | status="No changes in this file"
 selection | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
 selection | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 selection | shift+home | caret=4:4 sel=4:8-4:4
+selection | shift+insert | tabs=*● main.rs text=15L#968f684c caret=4:12 sel=- status="Pasted 4 chars"
 selection | shift+left | caret=4:12 sel=4:8-4:12
 selection | shift+pagedown | caret=14:13 sel=4:8-14:13 scroll=14:0
 selection | shift+pageup | caret=0:2 sel=4:8-0:2
@@ -675,12 +701,15 @@ explorer | ctrl+f12 | -
 explorer | ctrl+f2 | +prompt("Rename main.rs" "main.rs")
 explorer | ctrl+g g | -
 explorer | ctrl+home | tree=./+,.vscode/,docs/,main.rs > .
+explorer | ctrl+insert | status="Copied 1 item"
 explorer | ctrl+j | panel=hidden
 explorer | ctrl+k | +leader
 explorer | ctrl+k [ | status="Cannot collapse the last expanded terminal"
 explorer | ctrl+k \ | focus=editor groups=*0,0+120x20[*main.rs] 0,20+120x20[*main.rs]
 explorer | ctrl+k ] | status="No collapsed terminal panes"
 explorer | ctrl+k a | status="Not a persistent session (start one with `croft attach`)"
+explorer | ctrl+k alt+down | focus=editor groups=0,0+120x20[*main.rs] *0,20+120x20[*main.rs]
+explorer | ctrl+k alt+left | focus=editor groups=*0,0+60x40[*main.rs] 60,0+60x40[*main.rs]
 explorer | ctrl+k b | side=Testing
 explorer | ctrl+k c | status="Compare with Selected: nothing selected yet"
 explorer | ctrl+k ctrl+/ | folded=1-2
@@ -701,6 +730,7 @@ explorer | ctrl+k ctrl+l | caret=3:8 folded=4-7
 explorer | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
 explorer | ctrl+k ctrl+q | status="No edits this session"
 explorer | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
+explorer | ctrl+k ctrl+shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
 explorer | ctrl+k ctrl+t | +menu("  Croft Black" > "✔ Croft Loch")
 explorer | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log"
 explorer | ctrl+k e | status="Revealed main.rs in Explorer"
@@ -719,22 +749,28 @@ explorer | ctrl+k r | +prompt("Rename Terminal" "")
 explorer | ctrl+k right | status="No tabs to the right to close"
 explorer | ctrl+k s | status="Selected main.rs for compare"
 explorer | ctrl+k shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
-explorer | ctrl+k shift+c | status="Compare with Selected: nothing selected yet"
+explorer | ctrl+k shift+a | side=SourceControl scm=""@0 +focus +menu("Pull" > "Pull")
+explorer | ctrl+k shift+c | side=SourceControl scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
 explorer | ctrl+k shift+d | status="Type hierarchy: no language server for this file"
+explorer | ctrl+k shift+down | status="Move: the editor is already a single group"
 explorer | ctrl+k shift+e | status="No code lens on this line"
 explorer | ctrl+k shift+enter | status="No test runner detected in this workspace"
 explorer | ctrl+k shift+f | focus=editor tabs=main.rs,*Search Editor text=3L#6cabf539 caret=0:0 status="Search Editor: type a query on the first line, then Cmd+K Shift+R"
 explorer | ctrl+k shift+h | status="Call hierarchy: no language server for this file"
 explorer | ctrl+k shift+i | status=" excluded from broadcast input"
 explorer | ctrl+k shift+l | +input("New worktree lane" "" @0)
+explorer | ctrl+k shift+left | status="Move: the editor is already a single group"
+explorer | ctrl+k shift+m | +minimap_left
 explorer | ctrl+k shift+n | status="The key combination (Ctrl+K, Shift+N) is not a command."
 explorer | ctrl+k shift+o | status="New Window failed: opening a new window is only supported on macOS"
 explorer | ctrl+k shift+p | status="Tab is already kept open"
 explorer | ctrl+k shift+q | status="Not attached to a persistent session: nothing to detach from"
 explorer | ctrl+k shift+r | status="Not a Search Editor"
+explorer | ctrl+k shift+right | status="Move: the editor is already a single group"
 explorer | ctrl+k shift+s | status="Selected main.rs for compare"
 explorer | ctrl+k shift+t | status="No recently closed terminals"
 explorer | ctrl+k shift+u | status="Type hierarchy: no language server for this file"
+explorer | ctrl+k shift+up | status="Move: the editor is already a single group"
 explorer | ctrl+k shift+v | focus=editor tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab"
 explorer | ctrl+k shift+w | status="No closed tabs to reopen"
 explorer | ctrl+k shift+x | status="No other tabs to close"
@@ -773,7 +809,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 387 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 408 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -793,6 +829,7 @@ explorer | ctrl+v | status="Explorer clipboard is empty"
 explorer | ctrl+w | -
 explorer | ctrl+x | status="Cut 1 item"
 explorer | ctrl+y y | -
+explorer | d | -
 explorer | delete | +input("Move 'main.rs' to Trash?" "" @0)
 explorer | down | -
 explorer | down enter | focus=editor status="Opened <root>/main.rs"
@@ -824,6 +861,7 @@ explorer | shift+cmd+\ | -
 explorer | shift+cmd+t | focus=panel
 explorer | shift+down | -
 explorer | shift+end | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
+explorer | shift+f10 | +menu("New File" > "New File")
 explorer | shift+f11 | -
 explorer | shift+f12 | -
 explorer | shift+f4 | -
@@ -832,6 +870,7 @@ explorer | shift+f7 | -
 explorer | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
 explorer | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 explorer | shift+home | tree=./+,.vscode/,docs/,main.rs > . marked=.
+explorer | shift+insert | status="Explorer clipboard is empty"
 explorer | shift+left | -
 explorer | shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
@@ -942,12 +981,15 @@ terminal | ctrl+f12 | typed=0:"\u{1b}[24;5~"
 terminal | ctrl+f2 | typed=0:"\u{1b}[1;5Q"
 terminal | ctrl+g g | typed=0:"\u{7}g"
 terminal | ctrl+home | typed=0:"\u{1b}[1;5H"
+terminal | ctrl+insert | typed=0:"\u{1b}[2;5~"
 terminal | ctrl+j | focus=editor panel=hidden
 terminal | ctrl+k | typed=0:"\u{b}"
 terminal | ctrl+k [ | typed=0:"\u{b}["
 terminal | ctrl+k \ | typed=0:"\u{b}\\"
 terminal | ctrl+k ] | typed=0:"\u{b}]"
 terminal | ctrl+k a | typed=0:"\u{b}a"
+terminal | ctrl+k alt+down | typed=0:"\u{b}\u{1b}[1;3B"
+terminal | ctrl+k alt+left | typed=0:"\u{b}\u{1b}b"
 terminal | ctrl+k b | typed=0:"\u{b}b"
 terminal | ctrl+k c | typed=0:"\u{b}c"
 terminal | ctrl+k ctrl+/ | typed=0:"\u{b}\u{1f}"
@@ -968,6 +1010,7 @@ terminal | ctrl+k ctrl+l | typed=0:"\u{b}\u{c}"
 terminal | ctrl+k ctrl+m | typed=0:"\u{b}\r"
 terminal | ctrl+k ctrl+q | typed=0:"\u{b}\u{11}"
 terminal | ctrl+k ctrl+s | status="Saved <root>/main.rs" typed=0:"\u{b}"
+terminal | ctrl+k ctrl+shift+\ | typed=0:"\u{b}\u{1c}"
 terminal | ctrl+k ctrl+t | typed=0:"\u{b}\u{14}"
 terminal | ctrl+k d | typed=0:"\u{b}d"
 terminal | ctrl+k e | typed=0:"\u{b}e"
@@ -986,22 +1029,28 @@ terminal | ctrl+k r | typed=0:"\u{b}r"
 terminal | ctrl+k right | typed=0:"\u{b}\u{1b}[C"
 terminal | ctrl+k s | typed=0:"\u{b}s"
 terminal | ctrl+k shift+\ | typed=0:"\u{b}\\"
+terminal | ctrl+k shift+a | typed=0:"\u{b}A"
 terminal | ctrl+k shift+c | typed=0:"\u{b}C"
 terminal | ctrl+k shift+d | typed=0:"\u{b}D"
+terminal | ctrl+k shift+down | typed=0:"\u{b}\u{1b}[1;2B"
 terminal | ctrl+k shift+e | typed=0:"\u{b}E"
 terminal | ctrl+k shift+enter | typed=0:"\u{b}\r"
 terminal | ctrl+k shift+f | typed=0:"\u{b}F"
 terminal | ctrl+k shift+h | typed=0:"\u{b}H"
 terminal | ctrl+k shift+i | typed=0:"\u{b}I"
 terminal | ctrl+k shift+l | typed=0:"\u{b}L"
+terminal | ctrl+k shift+left | typed=0:"\u{b}\u{1b}[1;2D"
+terminal | ctrl+k shift+m | typed=0:"\u{b}M"
 terminal | ctrl+k shift+n | typed=0:"\u{b}N"
 terminal | ctrl+k shift+o | typed=0:"\u{b}O"
 terminal | ctrl+k shift+p | typed=0:"\u{b}P"
 terminal | ctrl+k shift+q | typed=0:"\u{b}Q"
 terminal | ctrl+k shift+r | typed=0:"\u{b}R"
+terminal | ctrl+k shift+right | typed=0:"\u{b}\u{1b}[1;2C"
 terminal | ctrl+k shift+s | typed=0:"\u{b}S"
 terminal | ctrl+k shift+t | typed=0:"\u{b}T"
 terminal | ctrl+k shift+u | typed=0:"\u{b}U"
+terminal | ctrl+k shift+up | typed=0:"\u{b}\u{1b}[1;2A"
 terminal | ctrl+k shift+v | typed=0:"\u{b}V"
 terminal | ctrl+k shift+w | typed=0:"\u{b}W"
 terminal | ctrl+k shift+x | typed=0:"\u{b}X"
@@ -1040,7 +1089,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 387 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 408 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1061,6 +1110,7 @@ terminal | ctrl+w | typed=0:"\u{17}"
 terminal | ctrl+x | typed=0:"\u{18}"
 terminal | ctrl+y y | typed=0:"\u{19}y"
 terminal | ctrl+z | typed=0:"\u{1a}"
+terminal | d | typed=0:"d"
 terminal | delete | typed=0:"\u{1b}[3~"
 terminal | down | typed=0:"\u{1b}[B"
 terminal | down enter | typed=0:"\u{1b}[B\r"
@@ -1092,6 +1142,7 @@ terminal | shift+cmd+\ | typed=0:"\\"
 terminal | shift+cmd+t | -
 terminal | shift+down | typed=0:"\u{1b}[1;2B"
 terminal | shift+end | -
+terminal | shift+f10 | +menu("Paste" > "Paste")
 terminal | shift+f11 | -
 terminal | shift+f12 | typed=0:"\u{1b}[24;2~"
 terminal | shift+f4 | typed=0:"\u{1b}[1;2S"
@@ -1100,6 +1151,7 @@ terminal | shift+f7 | typed=0:"\u{1b}[18;2~"
 terminal | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
 terminal | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 terminal | shift+home | -
+terminal | shift+insert | typed=0:"CLIP"
 terminal | shift+left | typed=0:"\u{1b}[1;2D"
 terminal | shift+pagedown | -
 terminal | shift+pageup | -
@@ -1210,12 +1262,15 @@ search | ctrl+f12 | -
 search | ctrl+f2 | -
 search | ctrl+g g | status="Search: unhandled Ctrl+g" search="totalg" @Query:6 hits=0@0
 search | ctrl+home | search="total" @Query:0 hits=4@0
+search | ctrl+insert | -
 search | ctrl+j | panel=hidden
 search | ctrl+k | +leader
 search | ctrl+k [ | status="Cannot collapse the last expanded terminal"
 search | ctrl+k \ | focus=editor groups=*0,0+120x20[*main.rs] 0,20+120x20[*main.rs] search="total" hits=4@0
 search | ctrl+k ] | status="No collapsed terminal panes"
 search | ctrl+k a | status="Not a persistent session (start one with `croft attach`)"
+search | ctrl+k alt+down | focus=editor groups=0,0+120x20[*main.rs] *0,20+120x20[*main.rs] search="total" hits=4@0
+search | ctrl+k alt+left | focus=editor groups=*0,0+60x40[*main.rs] 60,0+60x40[*main.rs] search="total" hits=4@0
 search | ctrl+k b | side=Testing search="total" hits=4@0
 search | ctrl+k c | status="Compare with Selected: nothing selected yet"
 search | ctrl+k ctrl+/ | folded=1-2
@@ -1236,6 +1291,7 @@ search | ctrl+k ctrl+l | caret=3:8 folded=4-7
 search | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
 search | ctrl+k ctrl+q | status="No edits this session"
 search | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
+search | ctrl+k ctrl+shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] search="total" hits=4@0
 search | ctrl+k ctrl+t | +menu("  Croft Black" > "✔ Croft Loch")
 search | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log" search="total" hits=4@0
 search | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs search="total" hits=4@0
@@ -1254,22 +1310,28 @@ search | ctrl+k r | +prompt("Rename Terminal" "")
 search | ctrl+k right | status="No tabs to the right to close"
 search | ctrl+k s | status="Selected main.rs for compare"
 search | ctrl+k shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] search="total" hits=4@0
-search | ctrl+k shift+c | status="Compare with Selected: nothing selected yet"
+search | ctrl+k shift+a | side=SourceControl search="total" hits=4@0 scm=""@0 +focus +menu("Pull" > "Pull")
+search | ctrl+k shift+c | side=SourceControl search="total" hits=4@0 scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
 search | ctrl+k shift+d | status="Type hierarchy: no language server for this file"
+search | ctrl+k shift+down | status="Move: the editor is already a single group"
 search | ctrl+k shift+e | status="No code lens on this line"
 search | ctrl+k shift+enter | status="No test runner detected in this workspace"
 search | ctrl+k shift+f | focus=editor tabs=main.rs,*Search: total text=9L#c0995ee4 caret=0:0 status="Search Editor: 4 result(s)" search="total" hits=4@0
 search | ctrl+k shift+h | status="Call hierarchy: no language server for this file"
 search | ctrl+k shift+i | status=" excluded from broadcast input"
 search | ctrl+k shift+l | +input("New worktree lane" "" @0)
+search | ctrl+k shift+left | status="Move: the editor is already a single group"
+search | ctrl+k shift+m | +minimap_left
 search | ctrl+k shift+n | status="The key combination (Ctrl+K, Shift+N) is not a command."
 search | ctrl+k shift+o | status="New Window failed: opening a new window is only supported on macOS"
 search | ctrl+k shift+p | status="Tab is already kept open"
 search | ctrl+k shift+q | status="Not attached to a persistent session: nothing to detach from"
 search | ctrl+k shift+r | status="Not a Search Editor"
+search | ctrl+k shift+right | status="Move: the editor is already a single group"
 search | ctrl+k shift+s | status="Selected main.rs for compare"
 search | ctrl+k shift+t | status="No recently closed terminals"
 search | ctrl+k shift+u | status="Type hierarchy: no language server for this file"
+search | ctrl+k shift+up | status="Move: the editor is already a single group"
 search | ctrl+k shift+v | focus=editor tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab" search="total" hits=4@0
 search | ctrl+k shift+w | status="No closed tabs to reopen"
 search | ctrl+k shift+x | status="No other tabs to close"
@@ -1308,7 +1370,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 387 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 408 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1329,6 +1391,7 @@ search | ctrl+w | status="Search: unhandled Ctrl+w"
 search | ctrl+x | -
 search | ctrl+y y | status="Search: unhandled Ctrl+y" search="totaly" @Query:6 hits=0@0
 search | ctrl+z | status="Search: unhandled Ctrl+z"
+search | d | search="totald" @Query:6 hits=0@0
 search | delete | -
 search | down | search="total" @Query:5 hits=4@1
 search | down enter | focus=editor status="Opened main.rs at line 5" search="total" hits=4@1
@@ -1360,6 +1423,7 @@ search | shift+cmd+\ | status="Search: unhandled Cmd+\\"
 search | shift+cmd+t | focus=panel search="total" hits=4@0
 search | shift+down | search="total" @Query:5 hits=4@1
 search | shift+end | -
+search | shift+f10 | -
 search | shift+f11 | -
 search | shift+f12 | -
 search | shift+f4 | -
@@ -1368,6 +1432,7 @@ search | shift+f7 | -
 search | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
 search | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 search | shift+home | search="total" @Query:0 hits=4@0
+search | shift+insert | status="Cmd+V: pasted into search field" search="totalCLIP" @Query:9 hits=0@0
 search | shift+left | search="total" @Query:4 hits=4@0
 search | shift+pagedown | -
 search | shift+pageup | -
@@ -1478,12 +1543,15 @@ scm | ctrl+f12 | -
 scm | ctrl+f2 | -
 scm | ctrl+g g | scm="Ship itg"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+home | scm="Ship it"@0 +focus StagedModified:docs/notes.md Untracked:todo.txt
+scm | ctrl+insert | -
 scm | ctrl+j | panel=hidden
 scm | ctrl+k | +leader
 scm | ctrl+k [ | status="Cannot collapse the last expanded terminal"
 scm | ctrl+k \ | focus=editor groups=*0,0+120x20[*main.rs] 0,20+120x20[*main.rs] scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k ] | status="No collapsed terminal panes"
 scm | ctrl+k a | status="Not a persistent session (start one with `croft attach`)"
+scm | ctrl+k alt+down | focus=editor groups=0,0+120x20[*main.rs] *0,20+120x20[*main.rs] scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
+scm | ctrl+k alt+left | focus=editor groups=*0,0+60x40[*main.rs] 60,0+60x40[*main.rs] scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k b | side=Testing scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k c | status="Compare with Selected: nothing selected yet"
 scm | ctrl+k ctrl+/ | folded=1-2
@@ -1504,6 +1572,7 @@ scm | ctrl+k ctrl+l | caret=3:8 folded=4-7
 scm | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
 scm | ctrl+k ctrl+q | status="No edits this session"
 scm | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
+scm | ctrl+k ctrl+shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k ctrl+t | +menu("  Croft Black" > "✔ Croft Loch")
 scm | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.git/,.vscode/,docs/,main.rs,todo.txt > main.rs scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1522,22 +1591,28 @@ scm | ctrl+k r | +prompt("Rename Terminal" "")
 scm | ctrl+k right | status="No tabs to the right to close"
 scm | ctrl+k s | status="Selected main.rs for compare"
 scm | ctrl+k shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
-scm | ctrl+k shift+c | status="Compare with Selected: nothing selected yet"
+scm | ctrl+k shift+a | +menu("Pull" > "Pull")
+scm | ctrl+k shift+c | +menu("Commit & Push" > "Commit & Push")
 scm | ctrl+k shift+d | status="Type hierarchy: no language server for this file"
+scm | ctrl+k shift+down | status="Move: the editor is already a single group"
 scm | ctrl+k shift+e | status="No code lens on this line"
 scm | ctrl+k shift+enter | status="No test runner detected in this workspace"
 scm | ctrl+k shift+f | focus=editor tabs=main.rs,*Search Editor text=3L#6cabf539 caret=0:0 status="Search Editor: type a query on the first line, then Cmd+K Shift+R" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k shift+h | status="Call hierarchy: no language server for this file"
 scm | ctrl+k shift+i | status=" excluded from broadcast input"
 scm | ctrl+k shift+l | +input("New worktree lane" "" @0)
+scm | ctrl+k shift+left | status="Move: the editor is already a single group"
+scm | ctrl+k shift+m | +minimap_left
 scm | ctrl+k shift+n | status="The key combination (Ctrl+K, Shift+N) is not a command."
 scm | ctrl+k shift+o | status="New Window failed: opening a new window is only supported on macOS"
 scm | ctrl+k shift+p | status="Tab is already kept open"
 scm | ctrl+k shift+q | status="Not attached to a persistent session: nothing to detach from"
 scm | ctrl+k shift+r | status="Not a Search Editor"
+scm | ctrl+k shift+right | status="Move: the editor is already a single group"
 scm | ctrl+k shift+s | status="Selected main.rs for compare"
 scm | ctrl+k shift+t | status="No recently closed terminals"
 scm | ctrl+k shift+u | status="Type hierarchy: no language server for this file"
+scm | ctrl+k shift+up | status="Move: the editor is already a single group"
 scm | ctrl+k shift+v | focus=editor tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k shift+w | status="No closed tabs to reopen"
 scm | ctrl+k shift+x | status="No other tabs to close"
@@ -1576,7 +1651,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 387 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 408 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1597,6 +1672,7 @@ scm | ctrl+w | -
 scm | ctrl+x | -
 scm | ctrl+y y | scm="Ship ity"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+z | -
+scm | d | scm="Ship itd"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | delete | -
 scm | down | scm="Ship it"@7 +focus +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
 scm | down enter | focus=editor tabs=main.rs,*notes.md (HEAD) ↔ notes.md text=0L#811c9dc5 caret=0:0 scm="Ship it"@7 +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1623,11 +1699,12 @@ scm | pageup | -
 scm | r | scm="Ship itr"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | right | -
 scm | s | scm="Ship its"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
-scm | shift+backtab | -
+scm | shift+backtab | scm="Ship it"@7 +focus +commits StagedModified:docs/notes.md Untracked:todo.txt
 scm | shift+cmd+\ | -
 scm | shift+cmd+t | focus=panel scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | shift+down | scm="Ship it"@7 +focus +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
 scm | shift+end | -
+scm | shift+f10 | -
 scm | shift+f11 | -
 scm | shift+f12 | -
 scm | shift+f4 | -
@@ -1636,6 +1713,7 @@ scm | shift+f7 | -
 scm | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
 scm | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 scm | shift+home | scm="Ship it"@0 +focus StagedModified:docs/notes.md Untracked:todo.txt
+scm | shift+insert | scm="Ship itCLIP"@11 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | shift+left | scm="Ship it"@6 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | shift+pagedown | -
 scm | shift+pageup | -
@@ -1747,12 +1825,15 @@ palette | ctrl+f2 | -
 palette | ctrl+f5 | -
 palette | ctrl+g g | ~palette("g" @1 > "Go Back")
 palette | ctrl+home | -
+palette | ctrl+insert | -
 palette | ctrl+j | -
 palette | ctrl+k | -
 palette | ctrl+k [ | ~palette("[" @1 > "")
 palette | ctrl+k \ | ~palette("\\" @1 > "")
 palette | ctrl+k ] | ~palette("]" @1 > "")
 palette | ctrl+k a | ~palette("a" @1 > "Fold All")
+palette | ctrl+k alt+down | ~palette("" @0 > "Move Line Down")
+palette | ctrl+k alt+left | -
 palette | ctrl+k b | ~palette("b" @1 > "Git: Open Commit for Line")
 palette | ctrl+k c | ~palette("c" @1 > "Git: Commit")
 palette | ctrl+k ctrl+/ | -
@@ -1773,6 +1854,7 @@ palette | ctrl+k ctrl+l | -
 palette | ctrl+k ctrl+m | -
 palette | ctrl+k ctrl+q | -
 palette | ctrl+k ctrl+s | -
+palette | ctrl+k ctrl+shift+\ | -
 palette | ctrl+k ctrl+t | -
 palette | ctrl+k d | ~palette("d" @1 > "Delete Line")
 palette | ctrl+k e | ~palette("e" @1 > "Kill to End of Line")
@@ -1791,8 +1873,10 @@ palette | ctrl+k r | ~palette("r" @1 > "Redo")
 palette | ctrl+k right | -
 palette | ctrl+k s | ~palette("s" @1 > "File: Save")
 palette | ctrl+k shift+\ | ~palette("\\" @1 > "")
+palette | ctrl+k shift+a | ~palette("A" @1 > "Fold All")
 palette | ctrl+k shift+c | ~palette("C" @1 > "Git: Commit")
 palette | ctrl+k shift+d | ~palette("D" @1 > "Delete Line")
+palette | ctrl+k shift+down | ~palette("" @0 > "Move Line Down")
 palette | ctrl+k shift+e | ~palette("E" @1 > "Kill to End of Line")
 palette | ctrl+k shift+enter | tabs=*● main.rs text=15L#614ba9a0 caret=3:8 status="" -palette
 palette | ctrl+k shift+f | ~palette("F" @1 > "Quick Fix")
@@ -1800,14 +1884,18 @@ palette | ctrl+k shift+g | ~palette("G" @1 > "Go Back")
 palette | ctrl+k shift+h | ~palette("H" @1 > "Git: Stage Hunk")
 palette | ctrl+k shift+i | ~palette("I" @1 > "Replace in File")
 palette | ctrl+k shift+l | ~palette("L" @1 > "View: Toggle Primary Side Bar")
+palette | ctrl+k shift+left | -
+palette | ctrl+k shift+m | ~palette("M" @1 > "Move Line Up")
 palette | ctrl+k shift+n | ~palette("N" @1 > "Go to Next Change")
 palette | ctrl+k shift+o | ~palette("O" @1 > "View: Keep Editor")
 palette | ctrl+k shift+p | ~palette("P" @1 > "Git: Push")
 palette | ctrl+k shift+q | ~palette("Q" @1 > "Quick Fix")
 palette | ctrl+k shift+r | ~palette("R" @1 > "Redo")
+palette | ctrl+k shift+right | -
 palette | ctrl+k shift+s | ~palette("S" @1 > "File: Save")
 palette | ctrl+k shift+t | ~palette("T" @1 > "Toggle Fold")
 palette | ctrl+k shift+u | ~palette("U" @1 > "Undo")
+palette | ctrl+k shift+up | -
 palette | ctrl+k shift+v | ~palette("V" @1 > "Toggle Vim Mode")
 palette | ctrl+k shift+w | ~palette("W" @1 > "File: Save with Sudo")
 palette | ctrl+k shift+x | ~palette("X" @1 > "Quick Fix")
@@ -1868,6 +1956,7 @@ palette | ctrl+w | -
 palette | ctrl+x | -
 palette | ctrl+y y | ~palette("y" @1 > "View: Toggle Primary Side Bar")
 palette | ctrl+z | -
+palette | d | ~palette("d" @1 > "Delete Line")
 palette | delete | -
 palette | down | ~palette("" @0 > "Move Line Down")
 palette | down enter | tabs=*● main.rs text=15L#1cf61342 caret=5:8 status="" -palette
@@ -1899,6 +1988,7 @@ palette | shift+cmd+\ | -
 palette | shift+cmd+t | -
 palette | shift+down | ~palette("" @0 > "Move Line Down")
 palette | shift+end | -
+palette | shift+f10 | -
 palette | shift+f11 | -
 palette | shift+f12 | -
 palette | shift+f4 | -
@@ -1907,6 +1997,7 @@ palette | shift+f7 | -
 palette | shift+f8 | -
 palette | shift+f9 | -
 palette | shift+home | -
+palette | shift+insert | -
 palette | shift+left | -
 palette | shift+pagedown | ~palette("" @0 > "Kill to End of Line")
 palette | shift+pageup | -
@@ -2018,12 +2109,15 @@ confirm | ctrl+f2 | -
 confirm | ctrl+f5 | -
 confirm | ctrl+g g | -
 confirm | ctrl+home | -
+confirm | ctrl+insert | -
 confirm | ctrl+j | -
 confirm | ctrl+k | -
 confirm | ctrl+k [ | -
 confirm | ctrl+k \ | -
 confirm | ctrl+k ] | -
 confirm | ctrl+k a | -
+confirm | ctrl+k alt+down | -
+confirm | ctrl+k alt+left | -
 confirm | ctrl+k b | -
 confirm | ctrl+k c | -
 confirm | ctrl+k ctrl+/ | -
@@ -2044,6 +2138,7 @@ confirm | ctrl+k ctrl+l | -
 confirm | ctrl+k ctrl+m | -
 confirm | ctrl+k ctrl+q | -
 confirm | ctrl+k ctrl+s | -
+confirm | ctrl+k ctrl+shift+\ | -
 confirm | ctrl+k ctrl+t | -
 confirm | ctrl+k d | +quit -unsaved
 confirm | ctrl+k e | -
@@ -2062,8 +2157,10 @@ confirm | ctrl+k r | -
 confirm | ctrl+k right | -
 confirm | ctrl+k s | tabs=*main.rs files=27L#afbd942b +quit -unsaved
 confirm | ctrl+k shift+\ | -
+confirm | ctrl+k shift+a | -
 confirm | ctrl+k shift+c | -
 confirm | ctrl+k shift+d | +quit -unsaved
+confirm | ctrl+k shift+down | -
 confirm | ctrl+k shift+e | -
 confirm | ctrl+k shift+enter | tabs=*main.rs files=27L#afbd942b +quit -unsaved
 confirm | ctrl+k shift+f | -
@@ -2071,14 +2168,18 @@ confirm | ctrl+k shift+g | -
 confirm | ctrl+k shift+h | -
 confirm | ctrl+k shift+i | -
 confirm | ctrl+k shift+l | -
+confirm | ctrl+k shift+left | -
+confirm | ctrl+k shift+m | -
 confirm | ctrl+k shift+n | status="Cancelled: did not quit" -unsaved
 confirm | ctrl+k shift+o | -
 confirm | ctrl+k shift+p | -
 confirm | ctrl+k shift+q | -
 confirm | ctrl+k shift+r | -
+confirm | ctrl+k shift+right | -
 confirm | ctrl+k shift+s | tabs=*main.rs files=27L#afbd942b +quit -unsaved
 confirm | ctrl+k shift+t | -
 confirm | ctrl+k shift+u | -
+confirm | ctrl+k shift+up | -
 confirm | ctrl+k shift+v | -
 confirm | ctrl+k shift+w | -
 confirm | ctrl+k shift+x | -
@@ -2139,6 +2240,7 @@ confirm | ctrl+w | -
 confirm | ctrl+x | -
 confirm | ctrl+y y | -
 confirm | ctrl+z | -
+confirm | d | +quit -unsaved
 confirm | delete | -
 confirm | down | -
 confirm | down enter | tabs=*main.rs files=27L#afbd942b +quit -unsaved
@@ -2170,6 +2272,7 @@ confirm | shift+cmd+\ | -
 confirm | shift+cmd+t | -
 confirm | shift+down | -
 confirm | shift+end | -
+confirm | shift+f10 | -
 confirm | shift+f11 | -
 confirm | shift+f12 | -
 confirm | shift+f4 | -
@@ -2178,6 +2281,7 @@ confirm | shift+f7 | -
 confirm | shift+f8 | -
 confirm | shift+f9 | -
 confirm | shift+home | -
+confirm | shift+insert | -
 confirm | shift+left | -
 confirm | shift+pagedown | -
 confirm | shift+pageup | -

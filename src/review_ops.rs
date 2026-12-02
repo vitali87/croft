@@ -4,9 +4,8 @@
 //! work and returns what the app should show.
 
 use crate::review_threads::{PendingComment, ReviewEvent};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// What a posted export settles once it lands: navigator notes to remove
 /// and sticky notes to mark resolved. It rides the job and comes back in
@@ -106,10 +105,11 @@ fn flatten_pages(json: &str) -> String {
 
 /// The PR number for the branch checked out in `root`, if it has one; or
 /// why gh could not tell (#917).
-fn pr_number(program: &str, root: &Path) -> Result<Option<String>, String> {
+fn pr_number(program: &str, root: &Path, budget: &Budget) -> Result<Option<String>, String> {
     match gh(
         program,
         root,
+        budget,
         &["pr", "view", "--json", "number", "--jq", ".number"],
         None,
     ) {
@@ -121,85 +121,70 @@ fn pr_number(program: &str, root: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// gh's first stderr line, which names the problem (scope, rate limit, a
-/// line outside the diff) better than anything croft could say; or that
-/// gh has no account signed in (#917).
-fn gh_error(out: &std::process::Output) -> String {
-    if crate::gh::signed_out(out.status) {
-        return String::from(crate::gh::SIGNED_OUT);
-    }
-    let err = String::from_utf8_lossy(&out.stderr);
-    err.trim().lines().next().unwrap_or("gh failed").to_string()
+/// One job's time with gh: every call the job makes comes out of the same
+/// limit, so a submit that reads the diff and then posts still ends at its
+/// limit, not at twice it (#2787).
+struct Budget {
+    limit: Duration,
+    ends: std::time::Instant,
 }
 
-/// Spawn `cmd`, trying again for a moment while its program is "Text file
-/// busy" (ETXTBSY). A file just written is busy while any process forked
-/// meanwhile still holds the write descriptor, until that child execs,
-/// which takes microseconds. A freshly installed or updated `gh` can hit it,
-/// and a test's stand-in script hits it whenever another test forks.
-pub(crate) fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
-    retry_while_busy(|| cmd.spawn(), |r| r.as_ref().is_err_and(text_file_busy))
-}
-
-/// [`Command::output`] through [`spawn_retrying_busy`]: stdin closed, stdout
-/// and stderr captured, waiting out a moment of "Text file busy".
-pub(crate) fn output_retrying_busy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    spawn_retrying_busy(cmd)?.wait_with_output()
-}
-
-/// Whether a spawn failed because its program is "Text file busy" (ETXTBSY).
-pub(crate) fn text_file_busy(e: &std::io::Error) -> bool {
-    const ETXTBSY: i32 = 26;
-    e.raw_os_error() == Some(ETXTBSY)
-}
-
-/// Call `attempt` again, 10 ms apart and at most 50 more times, while `busy`
-/// says its result is a moment of "Text file busy". Nothing `attempt` takes
-/// is held across the pause, so a caller that spawns under a lock lets
-/// others in between tries.
-pub(crate) fn retry_while_busy<R>(mut attempt: impl FnMut() -> R, busy: impl Fn(&R) -> bool) -> R {
-    let mut tries = 0;
-    loop {
-        let result = attempt();
-        if tries >= 50 || !busy(&result) {
-            return result;
+impl Budget {
+    fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            ends: std::time::Instant::now() + limit,
         }
-        tries += 1;
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    /// What is left of the limit; nothing once it has passed.
+    fn left(&self) -> Duration {
+        self.ends
+            .saturating_duration_since(std::time::Instant::now())
+    }
+
+    /// Why a call ran out of it.
+    fn spent(&self, program: &str) -> String {
+        format!("{program} took longer than {}s", self.limit.as_secs())
     }
 }
 
-fn gh(program: &str, root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-    let mut child =
-        spawn_retrying_busy(&mut cmd).map_err(|e| crate::gh::spawn_error(&e, Some(root)))?;
-    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        let _ = pipe.write_all(input.as_bytes());
+/// Run `gh` (`program`) with `args` in `root`, handing it `stdin` when
+/// there is one, for at most what is left of `budget`: a write that stalls
+/// on a slow network ends with that said (#2787). Its stdout, or gh's first
+/// stderr line, which names the problem (scope, rate limit, a line outside
+/// the diff) better than anything croft could say; or that gh is missing or
+/// has no account signed in (#917).
+fn gh(
+    program: &str,
+    root: &Path,
+    budget: &Budget,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> Result<String, String> {
+    let limit = budget.left();
+    if limit.is_zero() {
+        return Err(budget.spent(program));
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("gh failed: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(gh_error(&out))
+    let client = crate::gh::Client::new(program, root, limit);
+    match stdin {
+        Some(input) => client.run_fed(args, input.as_bytes()),
+        None => client.run(args),
     }
+    .map(|out| String::from_utf8_lossy(&out).into_owned())
+    .map_err(|e| match e {
+        // Out of time: said against the job's whole limit, not what was
+        // left of it for this one call.
+        crate::gh::Error::NoAnswer(_) if budget.left().is_zero() => budget.spent(program),
+        e => e.first_line(),
+    })
 }
 
-/// Carry out `job` with `program` (normally `gh`) in `root`.
-pub fn run(program: &str, root: &Path, job: Job) -> Outcome {
+/// Carry out `job` with `program` (normally `gh`) in `root`, in at most
+/// `limit` for all the gh calls it makes together.
+pub fn run(program: &str, root: &Path, job: Job, limit: Duration) -> Outcome {
+    let budget = Budget::new(limit);
+    let budget = &budget;
     match job {
         Job::Reply {
             number,
@@ -212,6 +197,7 @@ pub fn run(program: &str, root: &Path, job: Job) -> Outcome {
             match gh(
                 program,
                 root,
+                budget,
                 &["api", "-X", "POST", &endpoint, "-f", &body],
                 None,
             ) {
@@ -229,6 +215,7 @@ pub fn run(program: &str, root: &Path, job: Job) -> Outcome {
             match gh(
                 program,
                 root,
+                budget,
                 &["api", "graphql", "-f", &query, "-f", &id],
                 None,
             ) {
@@ -249,7 +236,8 @@ pub fn run(program: &str, root: &Path, job: Job) -> Outcome {
             // The diff decides which comments GitHub will take inline; a
             // failure to read it folds every comment into the summary rather
             // than risking a refused review.
-            let diff = gh(program, root, &["pr", "diff", &number], None).unwrap_or_default();
+            let diff =
+                gh(program, root, budget, &["pr", "diff", &number], None).unwrap_or_default();
             let mut lines: std::collections::HashMap<String, std::collections::HashSet<usize>> =
                 std::collections::HashMap::new();
             for c in &pending {
@@ -266,6 +254,7 @@ pub fn run(program: &str, root: &Path, job: Job) -> Outcome {
             match gh(
                 program,
                 root,
+                budget,
                 &["api", "-X", "POST", &endpoint, "--input", "-"],
                 Some(&payload.to_string()),
             ) {
@@ -278,13 +267,19 @@ pub fn run(program: &str, root: &Path, job: Job) -> Outcome {
             }
         }
         Job::LoadThreads { path, rel } => {
-            let number = match pr_number(program, root) {
+            let number = match pr_number(program, root, budget) {
                 Ok(Some(number)) => number,
                 Ok(None) => return Outcome::NoPr,
                 Err(why) => return Outcome::Failed(why),
             };
             let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments");
-            let json = match gh(program, root, &["api", &endpoint, "--paginate"], None) {
+            let json = match gh(
+                program,
+                root,
+                budget,
+                &["api", &endpoint, "--paginate"],
+                None,
+            ) {
                 Ok(j) => j,
                 Err(e) => return Outcome::Failed(format!("Could not read the PR's comments: {e}")),
             };
@@ -316,7 +311,7 @@ pub fn run(program: &str, root: &Path, job: Job) -> Outcome {
                     args.push(format!("after={cursor}"));
                 }
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                let Ok(page) = gh(program, root, &args, None) else {
+                let Ok(page) = gh(program, root, budget, &args, None) else {
                     break;
                 };
                 states.extend(crate::review_threads::parse_thread_states(&page));
@@ -337,14 +332,15 @@ pub fn run(program: &str, root: &Path, job: Job) -> Outcome {
             }
         }
         Job::ExportPreview { comments, notes } => {
-            let number = match pr_number(program, root) {
+            let number = match pr_number(program, root, budget) {
                 Ok(Some(number)) => number,
                 Ok(None) => return Outcome::NoPr,
                 Err(why) => return Outcome::Failed(why),
             };
             // Which comments GitHub will take inline, so one folded into the
             // summary is no surprise after posting.
-            let diff = gh(program, root, &["pr", "diff", &number], None).unwrap_or_default();
+            let diff =
+                gh(program, root, budget, &["pr", "diff", &number], None).unwrap_or_default();
             let inline = comments
                 .iter()
                 .filter(|c| {
@@ -365,7 +361,7 @@ pub fn run(program: &str, root: &Path, job: Job) -> Outcome {
 /// Run `job` on a thread; the outcome arrives on `tx`.
 pub fn spawn(program: String, root: PathBuf, job: Job, tx: std::sync::mpsc::Sender<Outcome>) {
     std::thread::spawn(move || {
-        let _ = tx.send(run(&program, &root, job));
+        let _ = tx.send(run(&program, &root, job, crate::pr_review::GH_TIMEOUT));
     });
 }
 
@@ -407,6 +403,7 @@ mod tests {
         // Exec of a file open for writing fails with ETXTBSY, as it does
         // for a stand-in script while a forked sibling holds its descriptor.
         use std::os::unix::fs::PermissionsExt as _;
+        use std::process::{Command, Stdio};
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("busy");
         std::fs::write(&path, "#!/bin/sh\necho ran\n").unwrap();
@@ -423,7 +420,7 @@ mod tests {
         });
         let mut cmd = Command::new(&path);
         cmd.stdout(Stdio::piped());
-        let out = spawn_retrying_busy(&mut cmd)
+        let out = crate::proc::spawn_retrying_busy(&mut cmd)
             .unwrap()
             .wait_with_output()
             .unwrap();
@@ -443,6 +440,7 @@ mod tests {
                 thread: 42,
                 text: "fixed".into(),
             },
+            crate::pr_review::GH_TIMEOUT,
         );
         assert_eq!(
             out,
@@ -485,6 +483,7 @@ mod tests {
                 ],
                 settles: Settles::default(),
             },
+            crate::pr_review::GH_TIMEOUT,
         );
         assert_eq!(
             out,
@@ -514,6 +513,7 @@ mod tests {
                 node: "PRRT_x".into(),
                 resolve: true,
             },
+            crate::pr_review::GH_TIMEOUT,
         );
         assert_eq!(
             out,
@@ -540,7 +540,7 @@ mod tests {
                 rel: "a.rs".into(),
             };
             assert_eq!(
-                run(&gh, tmp.path(), load),
+                run(&gh, tmp.path(), load, crate::pr_review::GH_TIMEOUT),
                 Outcome::Failed(format!("Could not find this branch's PR: {why}"))
             );
             let reply = Job::Reply {
@@ -549,9 +549,86 @@ mod tests {
                 text: "fixed".into(),
             };
             assert_eq!(
-                run(&gh, tmp.path(), reply),
+                run(&gh, tmp.path(), reply, crate::pr_review::GH_TIMEOUT),
                 Outcome::Failed(format!("Reply failed: {why}"))
             );
         }
+    }
+
+    /// #2787: a write that stalls ends at the limit and says so, so the
+    /// submit job finishes and the next one is not refused as running.
+    #[test]
+    fn a_review_submit_that_stalls_ends_at_the_limit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = tmp.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = gh.display().to_string();
+        let started = std::time::Instant::now();
+        let out = run(
+            &gh,
+            tmp.path(),
+            Job::Submit {
+                number: "7".into(),
+                event: ReviewEvent::Comment,
+                summary: "looks good".into(),
+                pending: Vec::new(),
+                settles: Settles::default(),
+            },
+            Duration::from_secs(1),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the submit waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            out,
+            Outcome::SubmitFailed(format!("Review not submitted: {gh} took longer than 1s"))
+        );
+    }
+
+    /// #2787: the submit's calls share its one limit. A diff read that
+    /// stalls through it leaves no time for the post, which is not started
+    /// with a fresh limit of its own, so the submit ends at its limit, not
+    /// twice that.
+    #[test]
+    fn a_review_submit_ends_at_its_one_limit_however_many_calls_it_makes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = tmp.path().join("calls");
+        let gh = tmp.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 30\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = gh.display().to_string();
+        let out = run(
+            &gh,
+            tmp.path(),
+            Job::Submit {
+                number: "7".into(),
+                event: ReviewEvent::Comment,
+                summary: "looks good".into(),
+                pending: Vec::new(),
+                settles: Settles::default(),
+            },
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            out,
+            Outcome::SubmitFailed(format!("Review not submitted: {gh} took longer than 1s"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "pr diff 7\n",
+            "only the diff read ran"
+        );
     }
 }
