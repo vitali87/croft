@@ -437,6 +437,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Cmd/Ctrl+K Shift+K",
+                description: "Toggle multi-cursor persistence (keep every caret through arrows and Enter)",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+D",
                 description: "Add Selection to Next Find Match (multi-cursor on repeats)",
                 handler: "is_select_next_occurrence_key",

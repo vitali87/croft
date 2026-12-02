@@ -570,6 +570,13 @@ commands! {
         title: "Add Cursor Below",
         hint: "Cmd+Opt+↓",
     }
+    /// Multi-cursor: keep every caret through moves and Enter instead of
+    /// collapsing to one (#1022). Off by default.
+    ToggleMultiCursorPersist {
+        id: "toggle_multi_cursor_persist",
+        title: "Toggle Multi-Cursor Persistence",
+        hint: "Cmd+K Shift+K",
+    }
     ColumnSelectUp {
         id: "column_select_up",
         title: "Column Select Up",

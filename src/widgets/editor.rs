@@ -76,6 +76,7 @@ pub use language::language_scope_id;
 pub use language::normalize_rulers;
 use language::*;
 use line_commands::*;
+pub use multi_cursor::CaretMotion;
 use multi_cursor::*;
 pub(crate) use navigation::is_word_char;
 #[cfg(test)]
@@ -525,6 +526,10 @@ pub struct Editor {
     /// the caret. It counts only while the caret is still on that `(row,
     /// col)`; anything that moved it since starts the goal afresh.
     pub(super) vertical_goal: Option<(usize, usize, usize)>,
+    /// Per-caret vertical goals for multi-cursor vertical moves, parallel to
+    /// `caret_selections()`, so one caret crossing a short line never leaks
+    /// its carried column to another caret.
+    pub(super) multi_vertical_goals: Vec<Option<(usize, usize, usize)>>,
     /// Cursor column as a CHARACTER index (not bytes), for the current line.
     pub cursor_row: usize,
     pub cursor_col: usize,
@@ -1207,6 +1212,7 @@ impl Editor {
             scroll_col: 0,
             caret_scroll_allowed: false,
             vertical_goal: None,
+            multi_vertical_goals: Vec::new(),
             cursor_row: 0,
             cursor_col: 0,
             focused: false,

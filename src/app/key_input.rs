@@ -518,6 +518,13 @@ impl App {
                 self.toggle_format_on_save();
                 true
             }
+            // Cmd+K Shift+K: toggle multi-cursor persistence (#1022). Matched
+            // case-insensitively for the CSI-u reason given at Shift+W, and
+            // before the plain K arm below.
+            KeyCode::Char(c) if shifted && plain && !cmd_held && c.eq_ignore_ascii_case(&'k') => {
+                self.toggle_multi_cursor_persist();
+                true
+            }
             // Cmd+K K: clear the active terminal (VS Code clears with Cmd+K).
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'k') => {
                 if !self.show_terminal {
