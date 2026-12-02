@@ -23052,3 +23052,143 @@ fn widening_the_pane_recomputes_the_caret_scroll_allowance() {
         "partial widen recomputes the end-of-line caret allowance for the new width"
     );
 }
+
+/// Up and Down carry the column over a line too short to hold it, as Vim
+/// does: through an empty line the caret comes back out on the column it
+/// went in on, wrapped or not.
+#[test]
+fn up_and_down_carry_the_column_through_empty_and_short_lines() {
+    for wrap in [false, true] {
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        let mut e = editor_with(&format!("{long}\n\nab\n{long}\n"));
+        e.wrap_override = Some(wrap);
+        render_at(&mut e, 60, 10);
+        e.cursor_col = 20;
+        e.move_down();
+        assert_eq!((e.cursor_row, e.cursor_col), (1, 0), "wrap {wrap}");
+        e.move_down();
+        assert_eq!((e.cursor_row, e.cursor_col), (2, 2), "wrap {wrap}");
+        e.move_down();
+        assert_eq!((e.cursor_row, e.cursor_col), (3, 20), "wrap {wrap}");
+        e.move_up();
+        e.move_up();
+        e.move_up();
+        assert_eq!(
+            (e.cursor_row, e.cursor_col),
+            (0, 20),
+            "wrap {wrap}: and back up"
+        );
+    }
+}
+
+/// The carried column is forgotten as soon as the caret moves any other way.
+#[test]
+fn a_horizontal_move_ends_the_carried_column() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    let mut e = editor_with(&format!("{long}\nabc\n{long}\n"));
+    render_at(&mut e, 60, 10);
+    e.cursor_col = 20;
+    e.move_down();
+    assert_eq!(e.cursor_col, 3);
+    e.move_left();
+    e.move_down();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (2, 2),
+        "from column 2, not 20"
+    );
+}
+
+/// Page Up/Down on a buffer with no lines (a fresh untitled tab) must not
+/// index past the end.
+#[test]
+fn page_keys_on_an_empty_buffer_do_not_panic() {
+    let mut e = editor_with("");
+    e.lines.clear();
+    render_at(&mut e, 60, 10);
+    e.wrap_override = Some(false);
+    e.page_down_one_screen();
+    e.page_up_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
+}
+
+/// Moving away and back to the very same spot (or typing and erasing) does
+/// not resurrect the old carried column.
+#[test]
+fn returning_to_the_same_spot_forgets_the_carried_column() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    let mut e = editor_with(&format!("{long}\nabc\n{long}\n"));
+    e.wrap_override = Some(false);
+    render_at(&mut e, 60, 10);
+    e.cursor_col = 20;
+    e.move_down();
+    assert_eq!((e.cursor_row, e.cursor_col), (1, 3));
+    e.move_left();
+    e.move_right();
+    e.move_down();
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 3));
+}
+
+/// In wrap mode a landing inside a non-final screen row stays on that row,
+/// so repeated Up keeps moving instead of sticking.
+#[test]
+fn wrapped_up_is_not_stuck_after_landing_in_a_non_final_row() {
+    let mut e = editor_with("abcdefghi\nab abcdefghij\n");
+    e.wrap_override = Some(true);
+    render_at(&mut e, 40, 10);
+    let gutter = 40 - e.visible_text_width() as u16;
+    render_at(&mut e, gutter + 10, 10);
+    assert_eq!(e.visible_text_width(), 10);
+    e.cursor_col = 7;
+    e.move_down();
+    assert_eq!(e.cursor_row, 1);
+    assert!(e.cursor_col < 3, "stays on the first screen row of line 1");
+    e.move_up();
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 7));
+}
+
+#[test]
+fn wrapped_page_down_and_up_carry_the_column_while_wheel_scroll_clears_it() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    // Viewport height 4 text rows (height 6 with borders), width 40 so each
+    // line is one wrapped segment and Page Down steps 4 rows at a time.
+    let mut e = editor_with(&format!(
+        "{long}\na\na\n{long}\nab\na\na\na\n{long}\na\na\na\n"
+    ));
+    e.wrap_override = Some(true);
+    render_at(&mut e, 40, 6);
+    assert_eq!(e.page_size(), 4);
+    e.cursor_col = 15;
+
+    e.page_down_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (4, 2));
+    e.page_down_one_screen();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (8, 15),
+        "wrapped Page Down must keep the carried column across a short line"
+    );
+    e.page_up_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (7, 1));
+    e.page_up_one_screen();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (3, 15),
+        "wrapped Page Up must keep the carried column across a short line"
+    );
+
+    // Negative check: wheel scrolling drops the carried column.
+    let mut e2 = editor_with(&format!("{long}\na\n{long}\na\na\na\n"));
+    e2.wrap_override = Some(true);
+    render_at(&mut e2, 40, 6);
+    e2.cursor_col = 15;
+    e2.move_down();
+    assert_eq!((e2.cursor_row, e2.cursor_col), (1, 1));
+    e2.scroll_down(1);
+    e2.move_down();
+    assert_eq!(
+        (e2.cursor_row, e2.cursor_col),
+        (2, 1),
+        "wheel scroll must clear the carried column"
+    );
+}

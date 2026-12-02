@@ -529,6 +529,68 @@ impl Editor {
             self.cursor_row = line;
             self.cursor_col = col.min(self.line_char_len(line));
         }
+        self.end_caret_action();
+    }
+
+    /// Land the caret inside the wrapped segment starting at `(line, seg_start)`
+    /// at visual column `goal_col`, staying inside a non-final segment so the
+    /// caret never hops onto the next screen row, and record `goal_col` as the
+    /// carried vertical goal.
+    fn wrap_land_on_goal(&mut self, line: usize, seg_start: usize, width: usize, goal_col: usize) {
+        let Some(text) = self.lines.get(line) else {
+            self.cursor_row = 0;
+            self.cursor_col = 0;
+            self.vertical_goal = Some((0, 0, goal_col));
+            return;
+        };
+        let (s, e) = self
+            .line_segments(line, width)
+            .into_iter()
+            .find(|&(s, _)| s == seg_start)
+            .unwrap_or((seg_start, seg_start));
+        self.cursor_row = line;
+        // A non-final segment ends where the next begins: stay on its last
+        // grapheme, or the caret would hop onto the next screen row.
+        let limit = if e < self.line_char_len(line) {
+            e.saturating_sub(1).max(s)
+        } else {
+            e
+        };
+        self.cursor_col = floor_grapheme_col(text, (s + goal_col).min(limit));
+        self.vertical_goal = Some((self.cursor_row, self.cursor_col, goal_col));
+    }
+
+    /// Page the wrap viewport to `top_target` while carrying the caret's
+    /// visual column (matching non-wrap Page Up / Page Down). Wheel and
+    /// scrollbar scrolling keep using [`Self::wrap_set_top`], which clears
+    /// the carried column.
+    pub(super) fn wrap_page_to(&mut self, top_target: usize) {
+        let width = self.visible_text_width();
+        let viewport = self.text_rows();
+        if width == 0 || viewport == 0 {
+            return;
+        }
+        let segs = self.line_segments(self.cursor_row, width);
+        let seg_idx = self.segment_index_of_col(self.cursor_row, self.cursor_col, width);
+        let seg_start = segs.get(seg_idx).map_or(0, |&(s, _)| s);
+        let goal_col = self.vertical_goal_from(self.cursor_col.saturating_sub(seg_start));
+        let total = self.total_visual_rows(width);
+        let new_top = top_target.min(total.saturating_sub(viewport));
+        self.set_top_to_visual_row(new_top, width);
+        let cursor_vrow = self.cursor_visual_row(width);
+        let target_row = if cursor_vrow < new_top {
+            Some(new_top)
+        } else if cursor_vrow >= new_top + viewport {
+            Some(new_top + viewport - 1)
+        } else {
+            None
+        };
+        if let Some(vrow) = target_row {
+            let (line, seg_start) = self.logical_pos_at_visual_row(vrow, width);
+            self.wrap_land_on_goal(line, seg_start, width, goal_col);
+        } else {
+            self.vertical_goal = Some((self.cursor_row, self.cursor_col, goal_col));
+        }
         self.last_edit_kind = None;
     }
 
@@ -540,7 +602,8 @@ impl Editor {
         let width = self.visible_text_width().max(1);
         let segs = self.line_segments(self.cursor_row, width);
         let seg_idx = self.segment_index_of_col(self.cursor_row, self.cursor_col, width);
-        let goal_col = self.cursor_col - segs[seg_idx].0;
+        let seg_start = segs.get(seg_idx).map_or(0, |&(s, _)| s);
+        let goal_col = self.vertical_goal_from(self.cursor_col.saturating_sub(seg_start));
         let current = self.cursor_visual_row(width) as isize;
         let total = self.total_visual_rows(width) as isize;
         let mut target = current + dir;
@@ -552,13 +615,7 @@ impl Editor {
             return;
         }
         let (line, seg_start) = self.logical_pos_at_visual_row(target as usize, width);
-        let (s, e) = self
-            .line_segments(line, width)
-            .into_iter()
-            .find(|&(s, _)| s == seg_start)
-            .unwrap_or((seg_start, seg_start));
-        self.cursor_row = line;
-        self.cursor_col = floor_grapheme_col(&self.lines[line], (s + goal_col).min(e));
+        self.wrap_land_on_goal(line, seg_start, width, goal_col);
     }
 
     /// VS Code "View: Toggle Word Wrap" (Alt+Z): flip this buffer's soft-wrap

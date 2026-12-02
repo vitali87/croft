@@ -1301,14 +1301,27 @@ impl App {
         }
     }
 
+    /// Close any open vim undo group while keeping the active editor's carried
+    /// vertical column when no group was open (for vertical Vim motions).
+    fn end_vim_undo_groups_keeping_goal(&mut self) {
+        self.editor.end_undo_group_keeping_goal();
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            group.end_open_undo_groups();
+        }
+    }
+
     /// Apply one resolved vim intent to the editor. The vim state machine has
     /// already advanced its own mode; this only mutates the buffer/cursor.
     pub(super) fn apply_vim_action(&mut self, action: crate::vim::VimAction) {
-        use crate::vim::{Op, Target, VimAction};
+        use crate::vim::{Motion, Op, Target, VimAction};
         // A change runs from the command that enters Insert to the next vim
         // command, the `Esc` that leaves it: the operator's delete, the line
         // `o` opens and the typed text undo as one step, as in Vim (#934).
-        self.end_vim_undo_groups();
+        if matches!(action, VimAction::Move(Motion::Up | Motion::Down, _)) {
+            self.end_vim_undo_groups_keeping_goal();
+        } else {
+            self.end_vim_undo_groups();
+        }
         if matches!(
             action,
             VimAction::Insert(_)
