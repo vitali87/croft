@@ -317,9 +317,13 @@ impl Cli {
                 );
                 Ok(())
             }
-            Some(CliCommand::Devcontainer { path, rebuild }) => {
+            Some(CliCommand::Devcontainer {
+                path,
+                config,
+                rebuild,
+            }) => {
                 let root = path.unwrap_or_else(|| std::path::PathBuf::from("."));
-                crate::devcontainer::up_and_attach(&root, rebuild)
+                crate::devcontainer::up_and_attach(&root, config.as_deref(), rebuild)
             }
             Some(CliCommand::Pair {
                 workspace,

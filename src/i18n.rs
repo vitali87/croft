@@ -378,6 +378,7 @@ pub const TRANSLATABLE: &[&str] = &[
     "Untitled",
     "Any key dismisses. D, don't show again",
     "Enter or Y, replace. Escape, cancel",
+    "Escape closes. C copies",
     "Escape, cancel",
     "Every keystroke and paste will go to",
     "Files are rewritten on disk",
