@@ -3948,3 +3948,33 @@ fn shortcuts_view_filter_flow() {
     key(&mut app, KeyCode::Esc);
     assert!(app.shortcuts_modal.is_none());
 }
+
+#[test]
+fn shortcuts_filter_ignores_super_chords_and_accepts_paste_only_while_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.open_shortcuts_modal();
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER))
+        .unwrap();
+    assert_eq!(
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "",
+        "Super chords must not type characters into the filter"
+    );
+    app.handle_paste("term\n");
+    assert_eq!(
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "term",
+        "pasting while editing appends to the filter without newlines"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_paste("extra");
+    assert_eq!(
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "term",
+        "pasting after leaving filter edit mode is ignored"
+    );
+}

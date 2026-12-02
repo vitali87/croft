@@ -746,7 +746,9 @@ impl App {
                 }
                 (KeyCode::Char('u'), KeyModifiers::CONTROL) => modal.set_filter(String::new()),
                 (KeyCode::Char(c), m)
-                    if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    if !m.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
                 {
                     let mut f = modal.filter.clone();
                     f.push(c);
