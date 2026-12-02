@@ -19854,6 +19854,50 @@ fn scan_color_swatches_recognizes_rgb_and_hsl() {
 }
 
 #[test]
+fn scan_color_swatches_recognizes_code_level_rgb_constructors() {
+    let line = "const C: Color = Color::Rgb(0xeb, 0xcb, 0x8b);";
+    let out = scan_color_swatches(&[String::from(line)], false);
+    assert_eq!(out[0].len(), 1, "found: {:?}", out[0]);
+    let (from, to, bg, fg) = out[0][0];
+    let start = line.find("Color::Rgb").unwrap();
+    assert_eq!((from, to), (start, line.find(')').unwrap() + 1));
+    assert_eq!(bg, Color::Rgb(0xeb, 0xcb, 0x8b));
+    assert_eq!(fg, Color::Black, "dark ink on a light colour");
+    for (text, rgb) in [
+        ("Rgb(235, 203, 139)", (235, 203, 139)),
+        ("Color::Rgb(0x1E, 0xFF_u8, 7,)", (0x1e, 0xff, 7)),
+        ("Color::from_rgb(1, 2, 3)", (1, 2, 3)),
+        ("x = from_rgb(0, 0, 0x80)", (0, 0, 0x80)),
+    ] {
+        let out = scan_color_swatches(&[String::from(text)], false);
+        assert_eq!(out[0].len(), 1, "{text}: {:?}", out[0]);
+        assert_eq!(out[0][0].2, Color::Rgb(rgb.0, rgb.1, rgb.2), "{text}");
+    }
+    // The alpha forms, and the `image` crate's array form.
+    for (text, rgb) in [
+        ("Rgba([0xe9, 0x7c, 0x41, 0xff])", (0xe9, 0x7c, 0x41)),
+        ("Rgba([0xff, 0xff, 0xff, 0xff]));", (255, 255, 255)),
+        ("Color::Rgba(1, 2, 3, 128)", (1, 2, 3)),
+        ("Rgb([1, 2, 3])", (1, 2, 3)),
+    ] {
+        let out = scan_color_swatches(&[String::from(text)], false);
+        assert_eq!(out[0].len(), 1, "{text}: {:?}", out[0]);
+        assert_eq!(out[0][0].2, Color::Rgb(rgb.0, rgb.1, rgb.2), "{text}");
+        assert_eq!(out[0][0].0, 0, "{text}: from the constructor's name");
+        assert_eq!(out[0][0].1, text.find(')').unwrap() + 1, "{text}");
+    }
+    // Not a colour: a number out of range.
+    for text in [
+        "Color::Rgb(256, 0, 0)",
+        "Color::Rgb(r, g, b)",
+        "Color::Rgb(1, 2)",
+    ] {
+        let out = scan_color_swatches(&[String::from(text)], false);
+        assert!(out[0].is_empty(), "{text}: {:?}", out[0]);
+    }
+}
+
+#[test]
 fn scan_color_swatches_ignores_hex_like_identifiers() {
     // A hex digit run of invalid CSS length (12 digits, immediately
     // followed by another hex digit) must not match as any color form.
@@ -19928,6 +19972,106 @@ fn plain_text_color_swatch_scan_is_gated_by_buffer_size() {
     assert!(
         e.color_swatches.iter().all(Vec::is_empty),
         "an oversized buffer opts out of the color-swatch scan"
+    );
+}
+
+#[test]
+fn a_big_buffer_still_tints_the_literals_it_draws() {
+    let mut e = editor_with("");
+    e.lines = vec![String::from("x = Color::Rgb(0xff, 0, 0);")];
+    e.lines.extend(vec![
+        "y".repeat(64 * 1024);
+        COLOR_SWATCH_SCAN_MAX_BYTES / (64 * 1024) + 2
+    ]);
+    e.recompute_highlights();
+    assert!(e.color_swatches.is_empty(), "no whole-buffer table");
+    let buf = guide_buf(&mut e, 60, 6);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let y0 = e.last_inner.y;
+    assert_eq!(buf[(text_x + 4, y0)].bg, Color::Rgb(255, 0, 0));
+    assert_ne!(buf[(text_x, y0)].bg, Color::Rgb(255, 0, 0));
+}
+
+#[test]
+fn scan_color_swatches_in_window_bounds_scan_and_handles_split_utf8_and_boundaries() {
+    // Multi-byte UTF-8 prefix before the window + a literal split across the
+    // visible slice edge + a far off-screen literal past 1 MB + an unclosed
+    // constructor that must not scan past the window end.
+    let prefix = "é".repeat(200); // 400 bytes, 200 chars
+    let visible = "x = Color::Rgb(0xff, 0x00, 0x00); Color::Rgb(";
+    let line = format!(
+        "{prefix}{visible}{} #00ff00",
+        "z".repeat(COLOR_SWATCH_SCAN_MAX_BYTES)
+    );
+    let prefix_bytes = prefix.len();
+    let prefix_chars = 200;
+    // Slice right through the middle of `Color::Rgb(0xff, 0x00, 0x00)`:
+    // first half ends inside the call, second half starts inside it.
+    let split = prefix_bytes + "x = Color::Rgb(".len();
+    let first_half = scan_color_swatches_in_window(&line, prefix_bytes, split, prefix_chars, false);
+    assert_eq!(first_half.len(), 1, "first half sees the split literal");
+    assert_eq!(first_half[0].0, prefix_chars + 4);
+    assert_eq!(
+        first_half[0].1,
+        prefix_chars + "x = Color::Rgb(0xff, 0x00, 0x00)".len()
+    );
+    assert_eq!(first_half[0].2, Color::Rgb(255, 0, 0));
+
+    let second_half = scan_color_swatches_in_window(
+        &line,
+        split,
+        prefix_bytes + visible.len(),
+        prefix_chars + "x = Color::Rgb(".len(),
+        false,
+    );
+    assert_eq!(
+        second_half, first_half,
+        "second half sees the exact same char span and ignores off-screen #00ff00"
+    );
+
+    // Empty visible slice returns nothing.
+    assert!(scan_color_swatches_in_window(&line, split, split, prefix_chars, false).is_empty());
+
+    // Negative check: window slicing keeps left-boundary rejection intact
+    // (`x::Rgb(...)` and `foo#aabbcc` right at the window start stay rejected).
+    let glued = format!("{}x::Rgb(1, 2, 3) foo#aabbcc", "a".repeat(200));
+    let glued_start = 200 + 3; // right at `Rgb(`
+    assert!(
+        scan_color_swatches_in_window(&glued, glued_start, glued.len(), glued_start, false)
+            .is_empty(),
+        "left-glued constructors and hex fragments must stay rejected across a window boundary"
+    );
+}
+
+#[test]
+fn a_big_wrapped_single_line_tints_split_swatch_on_both_rows() {
+    let mut e = editor_with("");
+    // One >1 MB line with a literal wider than the wrapped text column so it
+    // splits across row 0 and row 1.
+    let tail = "z".repeat(COLOR_SWATCH_SCAN_MAX_BYTES + 1024);
+    e.lines = vec![format!("Color::Rgb(0xff, 0, 0) {tail}")];
+    e.wrap_override = Some(true);
+    e.recompute_highlights();
+    assert!(e.color_swatches.is_empty(), "no whole-buffer table");
+    let buf = guide_buf(&mut e, 24, 8);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let y0 = e.last_inner.y;
+    let y1 = y0 + 1;
+    let tinted_on_row = |y: u16| {
+        (text_x..e.last_inner.x + e.last_inner.width)
+            .filter(|&x| buf[(x, y)].bg == Color::Rgb(255, 0, 0))
+            .count()
+    };
+    let r0 = tinted_on_row(y0);
+    let r1 = tinted_on_row(y1);
+    assert!(
+        r0 > 0 && r1 > 0,
+        "split swatch must tint on both wrapped rows (row0={r0}, row1={r1})"
+    );
+    assert_eq!(
+        r0 + r1,
+        "Color::Rgb(0xff, 0, 0)".len(),
+        "every character of the split literal is tinted exactly once"
     );
 }
 
