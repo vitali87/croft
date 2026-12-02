@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use crate::widgets::command_palette::Command;
+use crate::command_registry::Command;
 
 pub fn menu_path() -> PathBuf {
     crate::paths::config_dir().join("menu.json")
