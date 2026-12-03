@@ -1,0 +1,1 @@
+refactor: editor rendering formats line numbers on the stack, borrows test-function names and unchanged highlight spans, paints row spans directly and reuses visual-row scratch buffers (#2062). Nothing changes in use.

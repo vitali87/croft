@@ -364,7 +364,7 @@ mod budget {
     /// A redraw of the welcome page, with two release notes.
     pub(super) const FRAME_WELCOME: u64 = 280;
     /// A redraw with a 2,000-line file open.
-    pub(super) const FRAME_WITH_FILE: u64 = 348;
+    pub(super) const FRAME_WITH_FILE: u64 = 154;
 }
 
 /// Hold a measured count to its budget: over it fails, and so does a count

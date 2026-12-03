@@ -210,6 +210,41 @@ pub(super) fn shift_spans_for_view(spans: &[HiSpan], byte_start: usize) -> Vec<H
     out
 }
 
+/// Shift `spans` left by `byte_start` and clip to `seg_bytes`, borrowing
+/// `spans` directly when `byte_start == 0` and every span already fits within
+/// `seg_bytes`, and otherwise reusing `scratch` in one pass.
+fn shift_and_clip_spans_into<'a>(
+    spans: &'a [HiSpan],
+    byte_start: usize,
+    seg_bytes: usize,
+    scratch: &'a mut Vec<HiSpan>,
+) -> &'a [HiSpan] {
+    if byte_start == 0
+        && spans.iter().all(|sp| {
+            let r = sp.range();
+            r.start < seg_bytes && r.end <= seg_bytes && r.start < r.end
+        })
+    {
+        return spans;
+    }
+    scratch.clear();
+    for sp in spans {
+        let range = sp.range();
+        if range.end <= byte_start {
+            continue;
+        }
+        let shifted = HiSpan::new(
+            range.start.saturating_sub(byte_start),
+            range.end - byte_start,
+            sp.style,
+        );
+        if let Some(clipped) = shifted.clipped(seg_bytes) {
+            scratch.push(clipped);
+        }
+    }
+    scratch.as_slice()
+}
+
 /// Overlay `over` onto `base` (both sorted, non-overlapping, byte offsets
 /// within one line) and return a sorted, non-overlapping span list. Where
 /// the two cover the same bytes, `over` wins; `base` shows through in the
@@ -229,13 +264,29 @@ pub(super) fn merge_overlay(base: &[HiSpan], over: &[HiSpan]) -> Vec<HiSpan> {
     if over.is_empty() {
         return base.to_vec();
     }
-    let mut out: Vec<HiSpan> = Vec::with_capacity(base.len() + over.len());
+    let mut out = Vec::new();
+    merge_overlay_into(base, over, &mut out);
+    out
+}
+
+/// [`merge_overlay`] borrowing `base` directly when `over` is empty and
+/// writing into `scratch` otherwise so the row loop avoids per-line copies.
+fn merge_overlay_into<'a>(
+    base: &'a [HiSpan],
+    over: &[HiSpan],
+    scratch: &'a mut Vec<HiSpan>,
+) -> &'a [HiSpan] {
+    if over.is_empty() {
+        return base;
+    }
+    scratch.clear();
+    scratch.reserve(base.len() + over.len());
     for b in base {
         // Emit the parts of this base span not covered by any overlay span.
         let mut cur = b.start;
         for o in over.iter().filter(|o| o.end > b.start && o.start < b.end) {
             if o.start > cur {
-                out.push(HiSpan {
+                scratch.push(HiSpan {
                     start: cur,
                     end: o.start,
                     style: b.style,
@@ -247,7 +298,7 @@ pub(super) fn merge_overlay(base: &[HiSpan], over: &[HiSpan]) -> Vec<HiSpan> {
             }
         }
         if cur < b.end {
-            out.push(HiSpan {
+            scratch.push(HiSpan {
                 start: cur,
                 end: b.end,
                 style: b.style,
@@ -261,21 +312,21 @@ pub(super) fn merge_overlay(base: &[HiSpan], over: &[HiSpan]) -> Vec<HiSpan> {
     // would silently stop the moment an LSP attached. Carve those ranges out
     // of each overlay span instead. Keywords are BOLD as well, so the tag
     // test is the tag hue, not BOLD alone.
-    let keep: Vec<&HiSpan> = base
-        .iter()
-        .filter(|b| crate::highlight::is_comment_tag_style(b.style))
-        .collect();
     for o in over {
         let mut cur = o.start;
-        for k in keep.iter().filter(|k| k.end > o.start && k.start < o.end) {
+        for k in base
+            .iter()
+            .filter(|b| crate::highlight::is_comment_tag_style(b.style))
+            .filter(|k| k.end > o.start && k.start < o.end)
+        {
             if k.start > cur {
-                out.push(HiSpan {
+                scratch.push(HiSpan {
                     start: cur,
                     end: k.start,
                     style: o.style,
                 });
             }
-            out.push(HiSpan {
+            scratch.push(HiSpan {
                 start: k.start.max(o.start),
                 end: k.end.min(o.end),
                 style: k.style,
@@ -286,15 +337,15 @@ pub(super) fn merge_overlay(base: &[HiSpan], over: &[HiSpan]) -> Vec<HiSpan> {
             }
         }
         if cur < o.end {
-            out.push(HiSpan {
+            scratch.push(HiSpan {
                 start: cur,
                 end: o.end,
                 style: o.style,
             });
         }
     }
-    out.sort_by_key(|s| s.start);
-    out
+    scratch.sort_by_key(|s| s.start);
+    scratch.as_slice()
 }
 
 /// `origin` is the display cell `line` starts at in its row (tab stops).
@@ -337,6 +388,121 @@ pub(super) fn build_line_spans<'a>(
         push(&mut out, &line[cursor..], None);
     }
     out
+}
+
+/// Paint `line` with highlight `spans` directly into `buf` at `(x, y)` within
+/// `max_width` cells, matching `build_line_spans` + `buf.set_line` without
+/// allocating a `Vec<Span>` per row.
+fn paint_line_spans(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    max_width: u16,
+    line: &str,
+    spans: &[HiSpan],
+    origin: usize,
+) {
+    let mut cur_x = x;
+    let end_x = x.saturating_add(max_width);
+    let mut col = origin;
+    let mut paint = |text: &str, style: Option<Style>| {
+        if cur_x >= end_x {
+            return;
+        }
+        let shown = blank_tabs_from(text, col);
+        col += cells_from(text, col);
+        let span = match style {
+            Some(st) => Span::styled(shown, st),
+            None => Span::raw(shown),
+        };
+        let (next_x, _) = buf.set_span(cur_x, y, &span, end_x - cur_x);
+        cur_x = next_x;
+    };
+    if spans.is_empty() {
+        paint(line, None);
+        return;
+    }
+    let mut cursor = 0usize;
+    for sp in spans {
+        let range = sp.range();
+        if range.start > cursor && range.start <= line.len() {
+            let slice = &line[cursor..range.start];
+            if !slice.is_empty() {
+                paint(slice, None);
+            }
+        }
+        let s = range.start.min(line.len());
+        let e = range.end.min(line.len());
+        if e > s {
+            paint(&line[s..e], Some(sp.style));
+            cursor = e;
+        }
+    }
+    if cursor < line.len() {
+        paint(&line[cursor..], None);
+    }
+}
+
+/// Paint a right-aligned gutter line number followed by a trailing space into
+/// `buf` at `(x, y)` within `width` cells, clipped to `max_x` and `buf.area`,
+/// without heap allocation.
+fn paint_gutter_number(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    width: u16,
+    max_x: u16,
+    num: Option<usize>,
+    style: Style,
+) {
+    let total = usize::from(width);
+    if total == 0 || y < buf.area.y || y >= buf.area.bottom() {
+        return;
+    }
+    let limit_x = max_x.min(buf.area.right());
+    if x >= limit_x {
+        return;
+    }
+    let vis_total = total.min(usize::from(limit_x - x));
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    if let Some(mut n) = num {
+        loop {
+            digits[len] = b'0' + (n % 10) as u8;
+            len += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    let num_w = total.saturating_sub(1);
+    let pad = num_w.saturating_sub(len);
+    let mut col = 0usize;
+    while col < pad && col < vis_total {
+        buf[(x + col as u16, y)].set_symbol(" ").set_style(style);
+        col += 1;
+    }
+    for i in (0..len).rev() {
+        if col >= vis_total {
+            break;
+        }
+        let ch = [digits[i]];
+        let s = std::str::from_utf8(&ch).unwrap_or(" ");
+        buf[(x + col as u16, y)].set_symbol(s).set_style(style);
+        col += 1;
+    }
+    while col < vis_total {
+        buf[(x + col as u16, y)].set_symbol(" ").set_style(style);
+        col += 1;
+    }
+}
+
+/// Reusable scratch vectors hoisted across one [`Editor::render`] pass.
+#[derive(Default)]
+struct SpanScratch {
+    merged: Vec<HiSpan>,
+    shifted: Vec<HiSpan>,
 }
 
 /// What every visual row shares in one frame of [`Editor::render`]: the
@@ -781,7 +947,8 @@ impl Widget for &mut Editor {
         // char_end). Non-wrap: one row per visible line, range [scroll_col,
         // scroll_col + text_width). Wrap: the wrapped segments from
         // (scroll, scroll_sub) down, capped at the viewport height.
-        let mut visual_rows: Vec<VisRow> = Vec::with_capacity(text_height);
+        let mut visual_rows: Vec<VisRow> = std::mem::take(&mut self.last_wrap_rows);
+        visual_rows.clear();
         // The boxes hanging under a line, emitted right after its last
         // segment. `group_pos` is the row's index within the line's whole
         // group (segments first, then box rows) so a wrap viewport top that
@@ -888,8 +1055,6 @@ impl Widget for &mut Editor {
                 line += 1;
             }
         }
-        self.last_wrap_rows = visual_rows.clone();
-
         let sel_norm = self
             .selection
             .filter(|s| s.has_area())
@@ -940,8 +1105,9 @@ impl Widget for &mut Editor {
             surfaces,
             gutter_hovered,
         };
-        // Each text row's geometry, refilled per row (#873).
-        let mut row_cells = RowCells::default();
+        // Each text row's geometry and span scratch, refilled per row (#873).
+        let mut row_cells = RowCells::with_capacity(text_width as usize + 1);
+        let mut span_scratch = SpanScratch::default();
 
         for (row_idx, vis_row) in visual_rows.iter().enumerate() {
             let y = inner.y + row_idx as u16;
@@ -976,8 +1142,16 @@ impl Widget for &mut Editor {
             };
             self.paint_row_gutter(buf, &frame, y, line_idx, !wrap || row_start == 0);
 
-            let (line_len, row_width) =
-                self.paint_row_text(buf, &frame, &mut row_cells, y, line_idx, row_start, row_end);
+            let (line_len, row_width) = self.paint_row_text(
+                buf,
+                &frame,
+                &mut row_cells,
+                &mut span_scratch,
+                y,
+                line_idx,
+                row_start,
+                row_end,
+            );
 
             self.paint_row_overlays(
                 buf, &frame, &row_cells, y, line_idx, row_start, row_end, line_len, row_width,
@@ -988,6 +1162,9 @@ impl Widget for &mut Editor {
             // `frame.set_cursor_position(...)` so the blink/overlay never
             // hides the underlying character.
         }
+        // Return the reused visual-row table to `self` before post-loop
+        // passes (rulers, ghost caret labels, sticky scroll) read it.
+        self.last_wrap_rows = visual_rows;
 
         // Rulers (#1524, VS Code `editor.rulers`): a dim │ at each ruler
         // column down the whole text area, past the end of the file too.
@@ -999,7 +1176,7 @@ impl Widget for &mut Editor {
             let ruler_fg = self.theme.ruler();
             let shift = if wrap { 0 } else { self.scroll_col };
             for row in 0..text_height {
-                if matches!(visual_rows.get(row), Some(VisRow::Box { .. })) {
+                if matches!(self.last_wrap_rows.get(row), Some(VisRow::Box { .. })) {
                     continue;
                 }
                 let y = inner.y + row as u16;
@@ -1028,7 +1205,7 @@ impl Widget for &mut Editor {
         // the row loop (a tag overlays a neighbouring row's content) but
         // before sticky scroll, which floats above everything.
         for (cl, cc, name, color) in &self.ghost_caret_labels {
-            let Some(caret_vidx) = visual_rows.iter().position(|r| {
+            let Some(caret_vidx) = self.last_wrap_rows.iter().position(|r| {
                 matches!(r, VisRow::Text { line: li, start: s, end: e }
                     if *li == *cl && *cc >= *s
                         && (*cc < *e || (*cc == *e && *e == self.line_char_len(*li))))
@@ -1040,7 +1217,7 @@ impl Widget for &mut Editor {
             } else {
                 caret_vidx + 1
             };
-            if label_vidx >= visual_rows.len() {
+            if label_vidx >= self.last_wrap_rows.len() {
                 continue;
             }
             // The caret's on-screen column: translate through the caret row's
@@ -1049,7 +1226,7 @@ impl Widget for &mut Editor {
                 start: caret_start,
                 end: caret_end,
                 ..
-            } = visual_rows[caret_vidx]
+            } = self.last_wrap_rows[caret_vidx]
             else {
                 continue;
             };
@@ -1119,17 +1296,13 @@ impl Widget for &mut Editor {
                     buf[(x, y)].set_symbol(" ");
                     buf[(x, y)].set_style(Style::default().bg(bg));
                 }
-                let line_no = format!(
-                    "{:>width$} ",
-                    self.gutter_number(line as usize)
-                        .map(|n| n.to_string())
-                        .unwrap_or_default(),
-                    width = gutter_width.saturating_sub(1) as usize
-                );
-                buf.set_string(
+                paint_gutter_number(
+                    buf,
                     inner.x,
                     y,
-                    &line_no,
+                    gutter_width,
+                    inner.right(),
+                    self.gutter_number(line as usize),
                     Style::default().fg(self.theme.line_number_fg()).bg(bg),
                 );
                 self.paint_highlighted_line(buf, text_x, y, text_w, line as usize);
@@ -1197,13 +1370,6 @@ impl Editor {
         // The line number shows once per logical line - on its first visual
         // row; wrapped continuation rows get a blank gutter, like VS Code.
         if first_row {
-            let line_no = format!(
-                "{:>width$} ",
-                self.gutter_number(line_idx)
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-                width = frame.gutter_width as usize - 1
-            );
             // Live Run coverage tints the number: green for a statement
             // that ran, a muted red for one that never did. Otherwise a
             // caret's line is brighter than the rest (VS Code's
@@ -1220,15 +1386,25 @@ impl Editor {
                 None if self.is_caret_line(line_idx) => self.theme.line_number_active(),
                 None => self.theme.line_number_fg(),
             };
-            let gutter = Line::from(Span::styled(line_no, Style::default().fg(number_fg)));
-            buf.set_line(frame.inner.x, y, &gutter, frame.gutter_width);
-        } else {
-            buf.set_line(
+            paint_gutter_number(
+                buf,
                 frame.inner.x,
                 y,
-                &Line::from(" ".repeat(frame.gutter_width as usize)),
                 frame.gutter_width,
+                frame.inner.right(),
+                self.gutter_number(line_idx),
+                Style::default().fg(number_fg),
             );
+        } else if y >= buf.area.y && y < buf.area.bottom() {
+            let clear_end = frame
+                .inner
+                .x
+                .saturating_add(frame.gutter_width)
+                .min(frame.inner.right())
+                .min(buf.area.right());
+            for cx in frame.inner.x..clear_end {
+                buf[(cx, y)].set_symbol(" ");
+            }
         }
 
         // The sign cell: the dedicated glyph margin at the far left
@@ -1382,6 +1558,7 @@ impl Editor {
         buf: &mut Buffer,
         frame: &RowFrame<'_>,
         row_cells: &mut RowCells,
+        span_scratch: &mut SpanScratch,
         y: u16,
         line_idx: usize,
         row_start: usize,
@@ -1407,13 +1584,15 @@ impl Editor {
         };
         let visible_raw = &raw[byte_start..byte_end];
         let seg_bytes = byte_end - byte_start;
-        let empty: Vec<HiSpan> = Vec::new();
-        let line_spans = self.highlights.get(line_idx).unwrap_or(&empty);
+        let line_spans = self.highlights.get(line_idx).map_or(&[][..], Vec::as_slice);
         // Paint the LSP semantic overlay over the tree-sitter base so
         // resolved symbols (parameters, etc.) win wherever the server
         // has an opinion, syntax fills the gaps (the "combined" model).
-        let sem_spans = self.semantic_overlay.get(line_idx).unwrap_or(&empty);
-        let merged = merge_overlay(line_spans, sem_spans);
+        let sem_spans = self
+            .semantic_overlay
+            .get(line_idx)
+            .map_or(&[][..], Vec::as_slice);
+        let merged = merge_overlay_into(line_spans, sem_spans, &mut span_scratch.merged);
         // The row's geometry: its text by display width (#873) and the
         // inlay hints anchored inside its window, as (anchor col,
         // display cells) pairs. A hint's label is spliced into the row
@@ -1434,13 +1613,18 @@ impl Editor {
         );
         if row_cells.hints.is_empty() {
             // Shift highlight spans to the row origin and clip them to the
-            // segment so build_line_spans never slices past `visible_raw`.
-            let shifted: Vec<HiSpan> = shift_spans_for_view(&merged, byte_start)
-                .into_iter()
-                .filter_map(|sp| sp.clipped(seg_bytes))
-                .collect();
-            let spans = build_line_spans(visible_raw, &shifted, row_origin);
-            buf.set_line(frame.text_x, y, &Line::from(spans), row_width);
+            // segment so paint_line_spans never slices past `visible_raw`.
+            let shifted =
+                shift_and_clip_spans_into(merged, byte_start, seg_bytes, &mut span_scratch.shifted);
+            paint_line_spans(
+                buf,
+                frame.text_x,
+                y,
+                row_width,
+                visible_raw,
+                shifted,
+                row_origin,
+            );
         } else {
             // Splice each hint label between the text segments it splits.
             // Style A (Zed's look): dim italic text, one shade quieter
@@ -1458,7 +1642,7 @@ impl Editor {
                 if *hcol > from {
                     out.extend(inlay_text_segment(
                         raw,
-                        &merged,
+                        merged,
                         (row_start, row_origin),
                         from,
                         *hcol,
@@ -1476,7 +1660,7 @@ impl Editor {
             if row_end > from {
                 out.extend(inlay_text_segment(
                     raw,
-                    &merged,
+                    merged,
                     (row_start, row_origin),
                     from,
                     row_end,
@@ -2114,17 +2298,16 @@ impl Editor {
         let Some(raw) = self.lines.get(line_idx) else {
             return;
         };
-        let empty: Vec<HiSpan> = Vec::new();
-        let line_spans = self.highlights.get(line_idx).unwrap_or(&empty);
-        let sem_spans = self.semantic_overlay.get(line_idx).unwrap_or(&empty);
-        let merged = merge_overlay(line_spans, sem_spans);
-        let raw_bytes = raw.len();
-        let clamped: Vec<HiSpan> = merged
-            .into_iter()
-            .filter_map(|sp| sp.clipped(raw_bytes))
-            .collect();
-        let spans = build_line_spans(raw, &clamped, 0);
-        buf.set_line(text_x, y, &Line::from(spans), width);
+        let line_spans = self.highlights.get(line_idx).map_or(&[][..], Vec::as_slice);
+        let sem_spans = self
+            .semantic_overlay
+            .get(line_idx)
+            .map_or(&[][..], Vec::as_slice);
+        let mut merged_scratch = Vec::new();
+        let mut shifted_scratch = Vec::new();
+        let merged = merge_overlay_into(line_spans, sem_spans, &mut merged_scratch);
+        let clamped = shift_and_clip_spans_into(merged, 0, raw.len(), &mut shifted_scratch);
+        paint_line_spans(buf, text_x, y, width, raw, clamped, 0);
     }
 
     /// If `(col, row)` lands on a pinned sticky-scroll header, return the
@@ -2273,6 +2456,16 @@ pub(super) struct RowCells {
 }
 
 impl RowCells {
+    /// Empty geometry pre-sized for a row of up to `cap` characters so filling
+    /// the first row does not double the backing buffer repeatedly.
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        Self {
+            start: 0,
+            before: Vec::with_capacity(cap),
+            hints: Vec::new(),
+        }
+    }
+
     /// The geometry of a row showing `line` from buffer column `start`, with
     /// no inlay hints.
     pub(super) fn of_line(line: &str, start: usize) -> Self {

@@ -23724,3 +23724,71 @@ fn wrapped_page_down_and_up_carry_the_column_while_wheel_scroll_clears_it() {
         "wheel scroll must clear the carried column"
     );
 }
+
+#[test]
+fn rendering_highlighted_rust_lines_avoids_per_line_heap_allocations() {
+    use ratatui::widgets::Widget;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sample.rs");
+    let mut text = String::new();
+    for i in 0..40 {
+        if i == 3 {
+            text.push_str("#[test]\n");
+        }
+        text.push_str(&format!(
+            "fn f{i}(x: u32) -> u32 {{ x + {i} }} // line {i}\n"
+        ));
+    }
+    std::fs::write(&path, &text).unwrap();
+    let mut ed = Editor::new();
+    ed.open(&path).unwrap();
+    let area = Rect::new(0, 0, 100, 30);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    // Warm up caches and scratch buffers once.
+    (&mut ed).render(area, &mut buf);
+
+    let ((), made) = crate::alloc_count::allocations_in(|| {
+        (&mut ed).render(area, &mut buf);
+    });
+    assert!(
+        made <= 5,
+        "steady-state editor redraw should not allocate per visible line, made {made}"
+    );
+    // Positive: the #[test] function on line 4 still gets its play glyph and
+    // line numbers stay right-aligned.
+    let sign_x = ed.last_inner.x;
+    assert_eq!(
+        buf[(sign_x, ed.last_inner.y + 4)].symbol(),
+        "\u{eb2c}",
+        "#[test] line must keep its gutter play glyph"
+    );
+    // Negative: non-test `fn` lines must not get a play glyph.
+    assert_eq!(
+        buf[(sign_x, ed.last_inner.y)].symbol(),
+        " ",
+        "non-test fn line must not get a play glyph"
+    );
+    let gutter: String = (0..ed.last_gutter_width)
+        .map(|dx| buf[(ed.last_inner.x + dx, ed.last_inner.y)].symbol())
+        .collect();
+    assert!(
+        gutter.ends_with("1 "),
+        "first line number must stay right-aligned with trailing space: {gutter:?}"
+    );
+}
+
+#[test]
+fn narrow_viewport_clips_gutter_and_wrapped_continuation_without_panicking() {
+    use ratatui::widgets::Widget;
+    let mut ed = editor_with("abcdefghijklmnop\nsecond\n");
+    ed.wrap_override = Some(true);
+    for width in 1..=6 {
+        let area = Rect::new(0, 0, width, 6);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        (&mut ed).render(area, &mut buf);
+    }
+    ed.sticky_lines = vec![0];
+    let area = Rect::new(0, 0, 3, 6);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    (&mut ed).render(area, &mut buf);
+}
