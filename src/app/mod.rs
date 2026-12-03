@@ -4848,28 +4848,13 @@ impl App {
     /// `open_url_for_user`, returning false when the browser could not be
     /// started.
     fn try_open_url_for_user(&mut self, url: &str) -> bool {
-        if self.session.is_remote {
-            let relayed = self.drop_relay_active();
-            self.open_detected_url(url);
-            return relayed;
-        }
-        if self.session.is_relay_session() {
-            self.open_detected_url(url);
-            return true;
-        }
-        if cfg!(test) {
-            // Tests never start a browser, and an ambient CROFT_RELAY_KEY from
-            // `with_relay_home` must not divert unrelated local tests.
-            self.status = format!("Open {url}");
-            return true;
-        }
-        let opened = open_url(url);
-        let ok = opened.is_ok();
-        self.status = match opened {
-            Ok(()) => format!("Opened {url}"),
-            Err(e) => format!("Could not open a browser ({e}): {url}"),
-        };
-        ok
+        self.open_web_url(
+            url,
+            WebOpenOpts {
+                inert_in_tests: true,
+                ..WebOpenOpts::default()
+            },
+        )
     }
 
     /// A path as typed: `~` expanded, relative to the workspace root.

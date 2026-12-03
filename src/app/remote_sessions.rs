@@ -29,6 +29,20 @@ pub enum RemotePullKind {
 
 pub(super) const REMOTE_PULL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Options for [`App::open_web_url`].
+#[derive(Default)]
+pub(in crate::app) struct WebOpenOpts {
+    /// Human-readable label substituted for the URL in the relay
+    /// `"Opening … on your local Mac"` status line (e.g. `"ssh_config(5)"`).
+    pub(in crate::app) relay_label: Option<&'static str>,
+    /// Override for the local `"Opened …"` status line (e.g.
+    /// `"Opened ssh_config(5) docs"`).
+    pub(in crate::app) local_opened_status: Option<&'static str>,
+    /// When `true`, `cfg!(test)` records `"Open <url>"` instead of launching
+    /// the host browser so unit tests exercising UI link commands stay inert.
+    pub(in crate::app) inert_in_tests: bool,
+}
+
 /// Where this croft session is running and which host capabilities its
 /// launcher exported, read once from the process environment at startup
 /// (#2062).
@@ -809,25 +823,90 @@ impl App {
         }
     }
 
-    pub(super) fn open_ssh_learn_more(&mut self) {
-        let url = "https://man.openbsd.org/ssh_config";
-        if self.drop_relay_active() {
-            if self.trust_local_browser {
-                self.request_remote_url_open(url.to_string());
-                self.status = String::from("Opening ssh_config(5) on your local Mac");
+    /// Single web-URL opener for every link path in `src/app/` (terminal
+    /// hyperlinks, LSP document links and `window/showDocument`, Markdown /
+    /// PDF external links, and UI help links).
+    ///
+    /// Enforces one validation and transport rule everywhere:
+    /// 1. Trim surrounding whitespace, reject control characters, and admit
+    ///    only `http://` and `https://` schemes.
+    /// 2. When the remote drop relay is active, forward loopback URLs home or
+    ///    ask the local machine to open the URL (honouring
+    ///    `trust_local_browser`).
+    /// 3. On a plain-SSH remote session without a relay, refuse rather than
+    ///    launching a headless browser on the remote host.
+    /// 4. Locally, open via the platform launcher (or stay inert under
+    ///    `cfg!(test)` when `opts.inert_in_tests` is set).
+    ///
+    /// Returns `true` when the URL was accepted for opening or queued for
+    /// relay confirmation, and `false` on refusal or local launch error.
+    pub(in crate::app) fn open_web_url(&mut self, url: &str, opts: WebOpenOpts) -> bool {
+        let trimmed = url.trim();
+        if trimmed.chars().any(char::is_control) {
+            self.status = format!("Refused to open malformed link: {trimmed:?}");
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            self.status = format!("Refused to open non-web link: {trimmed}");
+            return false;
+        }
+        // Under `cfg!(test)`, `with_relay_home` sets the process-wide
+        // `CROFT_RELAY_KEY` env var (also used by non-remote tests purely to
+        // isolate `croft_cache_dir`). For `inert_in_tests` callers
+        // (`try_open_url_for_user`), route through the relay only when this
+        // `App` itself is remote or explicitly opted into a relay, so local
+        // tests are never hijacked by an ambient `CROFT_RELAY_KEY`.
+        let use_relay = if opts.inert_in_tests && cfg!(test) {
+            (self.session.is_remote || self.session.is_relay_session()) && self.drop_relay_active()
+        } else {
+            self.drop_relay_active()
+        };
+        if use_relay {
+            if let Some(target) = crate::port_detect::loopback_url_target(trimmed) {
+                self.request_remote_forward_for_url(target, trimmed);
+            } else if self.trust_local_browser {
+                self.request_remote_url_open(trimmed.to_string());
+                let label = opts.relay_label.unwrap_or(trimmed);
+                self.status = format!("Opening {label} on your local Mac");
             } else {
-                self.pending_local_open = Some(url.to_string());
+                self.pending_local_open = Some(trimmed.to_string());
             }
-            return;
+            return true;
         }
         if self.session.is_remote {
-            self.status = format!("Running remotely without a browser relay: {url}");
-            return;
+            self.status = format!("Running remotely without a browser relay: {trimmed}");
+            return false;
         }
-        match open_url(url) {
-            Ok(()) => self.status = String::from("Opened ssh_config(5) docs"),
-            Err(e) => self.status = format!("Open link failed: {e}"),
+        if opts.inert_in_tests && cfg!(test) {
+            // Tests never start a browser.
+            self.status = format!("Open {trimmed}");
+            return true;
         }
+        match open_url(trimmed) {
+            Ok(()) => {
+                self.status = match opts.local_opened_status {
+                    Some(status) => status.to_string(),
+                    None => format!("Opened {trimmed}"),
+                };
+                true
+            }
+            Err(e) => {
+                self.status = format!("Could not open {trimmed}: {e}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn open_ssh_learn_more(&mut self) {
+        self.open_web_url(
+            "https://man.openbsd.org/ssh_config",
+            WebOpenOpts {
+                relay_label: Some("ssh_config(5)"),
+                local_opened_status: Some("Opened ssh_config(5) docs"),
+                inert_in_tests: false,
+            },
+        );
     }
 
     pub(super) fn refresh_remote_if_config_changed(&mut self) -> bool {

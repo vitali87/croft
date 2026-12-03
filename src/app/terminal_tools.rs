@@ -1269,39 +1269,7 @@ impl App {
                 return;
             }
         }
-        let trimmed = url.trim();
-        if trimmed.chars().any(char::is_control) {
-            self.status = format!("Refused to open malformed link: {url}");
-            return;
-        }
-        let scheme_ok = {
-            let l = trimmed.to_ascii_lowercase();
-            l.starts_with("http://") || l.starts_with("https://")
-        };
-        if !scheme_ok {
-            self.status = format!("Refused to open non-web link: {url}");
-            return;
-        }
-        let loopback = crate::port_detect::loopback_url_port(trimmed);
-        if self.drop_relay_active() {
-            if let Some(port) = loopback {
-                self.request_remote_forward(port, true);
-            } else if self.trust_local_browser {
-                self.request_remote_url_open(trimmed.to_string());
-                self.status = format!("Opening {trimmed} on your local Mac");
-            } else {
-                self.pending_local_open = Some(trimmed.to_string());
-            }
-            return;
-        }
-        if self.session.is_remote {
-            self.status = format!("Running remotely without a browser relay: {trimmed}");
-            return;
-        }
-        match open_url(trimmed) {
-            Ok(()) => self.status = format!("Opened {trimmed}"),
-            Err(e) => self.status = format!("Open link failed: {e}"),
-        }
+        self.open_web_url(url, WebOpenOpts::default());
     }
 
     pub(super) fn render_command_history_popup(&mut self, frame: &mut ratatui::Frame) {

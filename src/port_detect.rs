@@ -162,6 +162,7 @@ pub fn loopback_url_target(url: &str) -> Option<LoopbackTarget> {
 /// URL (`http://localhost:3000/...`), else `None`. Lets a click decide whether
 /// a URL is a remote port to forward or an ordinary link to open. Defaults to
 /// the scheme's port when none is spelled out.
+#[cfg(test)]
 pub fn loopback_url_port(url: &str) -> Option<u16> {
     loopback_url_target(url).map(|t| t.port)
 }

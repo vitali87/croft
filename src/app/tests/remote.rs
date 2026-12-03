@@ -2170,3 +2170,157 @@ fn host_session_drives_remote_media_and_update_refusals() {
     );
     assert!(app.manual_update_check.is_none());
 }
+
+/// #2062: every web-URL opener in `src/app/` must go through
+/// `App::open_web_url` in `src/app/remote_sessions.rs` rather than calling
+/// `open_url(...)` directly and drifting on scheme or remote-session checks.
+#[test]
+fn web_links_route_through_one_opener() {
+    let app_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+    let mut violations = Vec::new();
+
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "tests") {
+                    continue;
+                }
+                walk(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(&app_dir, &mut files);
+    files.sort();
+    for file in files {
+        // Allowed outside remote_sessions.rs: the local media-file player
+        // (commands.rs) and the planned port opener (bottom_panel.rs).
+        if file.ends_with("src/app/commands.rs") || file.ends_with("src/app/bottom_panel.rs") {
+            continue;
+        }
+        let in_remote_sessions = file.ends_with("src/app/remote_sessions.rs");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut current_fn = String::new();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed
+                .find("fn ")
+                .map(|pos| &trimmed[pos + 3..])
+                .filter(|_| !trimmed.starts_with("//"))
+            {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    current_fn = name;
+                }
+            }
+            if trimmed.starts_with("//") || trimmed.starts_with("fn open_url(") {
+                continue;
+            }
+            if trimmed.contains("open_url(") && !trimmed.contains(".open_url(") {
+                // Inside remote_sessions.rs only the unified opener itself and
+                // the local port-toast button may call `open_url`.
+                if in_remote_sessions
+                    && matches!(
+                        current_fn.as_str(),
+                        "open_web_url" | "handle_port_toast_click"
+                    )
+                {
+                    continue;
+                }
+                violations.push(format!(
+                    "{}:{} (in fn {}): {}",
+                    file.display(),
+                    idx + 1,
+                    current_fn,
+                    trimmed
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "web URL opens must go through App::open_web_url in src/app/remote_sessions.rs:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn open_web_url_validates_and_routes_consistently_across_callers() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Non-web and control-char URLs are refused everywhere, even via
+    // try_open_url_for_user on a local session (returning false).
+    assert!(!app.try_open_url_for_user("javascript:alert(1)"));
+    assert_eq!(
+        app.status,
+        "Refused to open non-web link: javascript:alert(1)"
+    );
+    assert!(!app.try_open_url_for_user("https://example.com/\nboom"));
+    assert!(
+        app.status.starts_with("Refused to open malformed link:"),
+        "got {:?}",
+        app.status
+    );
+
+    // Valid web URL stays inert in tests when called via try_open_url_for_user.
+    assert!(app.try_open_url_for_user("  https://example.com/docs  "));
+    assert_eq!(app.status, "Open https://example.com/docs");
+
+    // Relay active: non-web URL still returns false; trusted web URL routes
+    // through the relay with custom label preserved; loopback forwards port.
+    with_relay_home(home.path(), || {
+        // Local App inside `with_relay_home` must remain inert on
+        // `try_open_url_for_user` despite ambient `CROFT_RELAY_KEY`.
+        let mut local_app = App::new(tmp.path().to_path_buf()).unwrap();
+        assert!(local_app.try_open_url_for_user("https://example.com/local"));
+        assert_eq!(local_app.status, "Open https://example.com/local");
+        assert!(local_app.pending_local_open.is_none());
+
+        app.session.is_remote = true;
+        app.session.relay_key = Some(String::from("web-opener-test"));
+        app.trust_local_browser = true;
+        let log_path = app.relay_log_path().unwrap();
+
+        assert!(!app.try_open_url_for_user("file:///etc/passwd"));
+        assert_eq!(
+            app.status,
+            "Refused to open non-web link: file:///etc/passwd"
+        );
+
+        app.pending_remote_pulls.clear();
+        app.open_ssh_learn_more();
+        assert_eq!(app.status, "Opening ssh_config(5) on your local Mac");
+        assert!(
+            app.pending_remote_pulls.iter().any(|p| {
+                p.kind == RemotePullKind::Open
+                    && p.src_display == "https://man.openbsd.org/ssh_config"
+            }),
+            "ssh_config docs should queue one relay open"
+        );
+        let relay_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            relay_log.contains("open\t")
+                && relay_log.contains("https://man.openbsd.org/ssh_config"),
+            "relay log should record the open request, got {relay_log:?}"
+        );
+
+        app.pending_remote_pulls.clear();
+        assert!(app.try_open_url_for_user("http://127.0.0.1:4321/app"));
+        assert!(
+            app.pending_remote_pulls
+                .iter()
+                .any(|p| matches!(p.kind, RemotePullKind::Forward { remote_port: 4321 })),
+            "loopback URL should forward port 4321 via relay"
+        );
+    });
+}

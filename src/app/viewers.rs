@@ -752,35 +752,7 @@ impl App {
     pub(super) fn follow_pdf_link(&mut self, target: crate::pdf::LinkTarget) {
         match target {
             crate::pdf::LinkTarget::Url(url) => {
-                let trimmed = url.trim();
-                if trimmed.chars().any(char::is_control) {
-                    self.status = format!("Refused to open malformed link: {url}");
-                    return;
-                }
-                let lower = trimmed.to_ascii_lowercase();
-                if !lower.starts_with("http://") && !lower.starts_with("https://") {
-                    self.status = format!("Refused to open non-web link: {url}");
-                    return;
-                }
-                if self.drop_relay_active() {
-                    if let Some(target) = crate::port_detect::loopback_url_target(trimmed) {
-                        self.request_remote_forward_for_url(target, trimmed);
-                    } else if self.trust_local_browser {
-                        self.request_remote_url_open(trimmed.to_string());
-                        self.status = format!("Opening {trimmed} on your local Mac");
-                    } else {
-                        self.pending_local_open = Some(trimmed.to_string());
-                    }
-                    return;
-                }
-                if self.session.is_remote {
-                    self.status = format!("Running remotely without a browser relay: {trimmed}");
-                    return;
-                }
-                self.status = match open_url(trimmed) {
-                    Ok(()) => format!("Opened {trimmed}"),
-                    Err(e) => format!("Could not open {trimmed}: {e}"),
-                };
+                self.open_web_url(&url, WebOpenOpts::default());
             }
             crate::pdf::LinkTarget::Page(page) => self.jump_pdf_page(page),
         }
