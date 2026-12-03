@@ -11,8 +11,13 @@ pub enum RemotePullKind {
     /// inbox; on completion the relay file is moved into `dest_dir`.
     File,
     /// Local-Mac clipboard contents staged at `<inbox>/<id>/clipboard.txt`;
-    /// on completion the bytes are pasted into the focused terminal.
-    Clipboard,
+    /// on completion the bytes are pasted into the requesting terminal pane.
+    Clipboard {
+        /// Stable [`PtyTerminal::uid`] of the pane that requested the paste
+        /// (#2967), so switching panes before the relay responds cannot paste
+        /// into a different shell.
+        terminal_uid: Option<u64>,
+    },
     /// URL handed to the user's local Mac `open(1)`; on completion croft
     /// just surfaces a status confirmation. No payload is shipped back.
     Open,
@@ -904,7 +909,7 @@ impl App {
         let mut errors: Vec<String> = Vec::new();
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         let pulls = std::mem::take(&mut self.pending_remote_pulls);
-        let mut clipboard_payload: Option<Vec<u8>> = None;
+        let mut clipboard_payloads: Vec<(Option<u64>, Vec<u8>)> = Vec::new();
         for pull in pulls {
             let request_dir = inbox.join(&pull.request_id);
             let ok = request_dir.join(".ok");
@@ -919,10 +924,10 @@ impl App {
                             Err(e) => errors.push(format!("{}: {e}", pull.src_display)),
                         }
                     }
-                    RemotePullKind::Clipboard => {
+                    RemotePullKind::Clipboard { terminal_uid } => {
                         let staged = request_dir.join("clipboard.txt");
                         match std::fs::read(&staged) {
-                            Ok(bytes) => clipboard_payload = Some(bytes),
+                            Ok(bytes) => clipboard_payloads.push((terminal_uid, bytes)),
                             Err(e) => errors.push(format!("clipboard relay: {e}")),
                         }
                     }
@@ -952,11 +957,6 @@ impl App {
             } else {
                 still_pending.push(pull);
             }
-        }
-        if let Some(bytes) = clipboard_payload
-            && !bytes.is_empty()
-        {
-            self.paste_terminal_input(&bytes);
         }
         let resolved_any = !placed.is_empty()
             || !opened_urls.is_empty()
@@ -1023,7 +1023,13 @@ impl App {
         for url in deferred_opens {
             self.request_remote_url_open(url);
         }
-        resolved_any
+        let delivered_clipboard = !clipboard_payloads.is_empty();
+        for (terminal_uid, bytes) in clipboard_payloads {
+            if !bytes.is_empty() {
+                self.paste_terminal_input_for_uid(terminal_uid, &bytes);
+            }
+        }
+        resolved_any || delivered_clipboard
     }
 
     pub fn report_scp_results(

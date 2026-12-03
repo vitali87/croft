@@ -3000,6 +3000,10 @@ pub struct App {
     /// A multi-line paste waiting on its confirm popup (#1274): written to
     /// the pane only once the user picks Paste or Paste as one line.
     pub pending_terminal_paste: Option<Vec<u8>>,
+    /// Stable [`PtyTerminal::uid`] that requested `pending_terminal_paste`
+    /// when it arrived asynchronously over the remote relay (#2967), so
+    /// confirming after switching panes still writes to the requesting pane.
+    pending_terminal_paste_target: Option<u64>,
     /// The `terminal_multiline_paste_warning` setting (#1274).
     pub multiline_paste_warning: crate::prefs::MultilinePasteWarning,
     /// A runnable fence waiting on the confirm popup (#353): destructive-
@@ -4228,6 +4232,7 @@ impl App {
             broadcast_input: false,
             pending_broadcast_enable: false,
             pending_terminal_paste: None,
+            pending_terminal_paste_target: None,
             multiline_paste_warning: built.terminal_multiline_paste_warning,
             pending_run_block: None,
             pending_captures: Vec::new(),

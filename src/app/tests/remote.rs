@@ -1917,3 +1917,154 @@ fn plain_remote_session_refuses_browser_open_across_all_link_paths() {
         assert!(local_app.pending_local_open.is_none());
     });
 }
+
+/// #2967: terminal paste on a relay session must request the user's local
+/// clipboard through the relay first instead of reading the remote host's
+/// clipboard, and local terminal paste must read through `clipboard_reader`.
+#[test]
+fn terminal_paste_requests_relay_clipboard_before_remote_host_clipboard() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(workspace.path().to_path_buf()).unwrap();
+    app.focus_pane(Pane::Terminal);
+
+    // Local session (no relay): reads through `clipboard_reader`, and falls
+    // back to `last_copy()` when the host clipboard cannot be read.
+    app.clipboard_reader = || Some(String::from("local-one\nlocal-two"));
+    app.paste_clipboard_into_terminal();
+    let pending = app
+        .pending_terminal_paste
+        .take()
+        .expect("local terminal paste should read from clipboard_reader");
+    assert_eq!(pending, b"local-one\nlocal-two");
+
+    crate::clipboard::remember_copy("copied-a\ncopied-b");
+    app.clipboard_reader = || None;
+    app.paste_clipboard_into_terminal();
+    let fallback = app
+        .pending_terminal_paste
+        .take()
+        .expect("local terminal paste should fall back to last_copy()");
+    assert_eq!(fallback, b"copied-a\ncopied-b");
+
+    // Relay session: even when the remote host's clipboard returns stale text,
+    // terminal paste must ask the relay for the user's local clipboard instead.
+    // Opt in explicitly via `is_relay_session` (inert under cfg(test)) so
+    // ambient `CROFT_RELAY_KEY` from `with_relay_home` never diverts parallel
+    // local terminal-paste tests.
+    app.clipboard_reader = || Some(String::from("stale-remote-one\nstale-remote-two"));
+    with_relay_home(home.path(), || {
+        // Without opting into a relay session, a local App inside
+        // `with_relay_home` still pastes via `clipboard_reader`.
+        app.paste_clipboard_into_terminal();
+        assert_eq!(
+            app.pending_terminal_paste.take().as_deref(),
+            Some(b"stale-remote-one\nstale-remote-two".as_slice())
+        );
+
+        app.is_relay_session = true;
+        let pane_uid = app.terminals[app.active_terminal].uid();
+        let log = app.relay_log_path().expect("relay log path derivable");
+        app.paste_clipboard_into_terminal();
+        assert!(
+            app.pending_terminal_paste.is_none(),
+            "relay terminal paste must not paste stale remote clipboard"
+        );
+        assert!(
+            app.pending_remote_pulls.iter().any(|p| matches!(
+                p.kind,
+                RemotePullKind::Clipboard { terminal_uid } if terminal_uid == Some(pane_uid)
+            )),
+            "relay terminal paste must queue a clipboard pull targeting the requesting pane"
+        );
+        let written = std::fs::read_to_string(&log).expect("relay log written");
+        assert!(
+            written.contains("clipboard\t"),
+            "relay log must contain clipboard request, got {written:?}"
+        );
+    });
+}
+
+/// #2967: an asynchronous relay clipboard reply must land only in the terminal
+/// pane that requested it, even if the user switched panes (or opened the
+/// multiline confirm popup) before the reply arrived, and must cancel cleanly
+/// if the requesting pane was closed.
+#[test]
+fn relay_terminal_paste_targets_requesting_pane_and_cancels_when_closed() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(workspace.path().to_path_buf()).unwrap();
+    app.split_terminal().unwrap();
+    app.focus_pane(Pane::Terminal);
+    app.is_relay_session = true;
+
+    let stage_reply = |inbox: &std::path::Path, req_id: &str, payload: &[u8]| {
+        let dir = inbox.join(req_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clipboard.txt"), payload).unwrap();
+        std::fs::write(dir.join(".ok"), b"").unwrap();
+    };
+
+    with_relay_home(home.path(), || {
+        let inbox = app.relay_inbox_path().expect("relay inbox path derivable");
+
+        // 1. Single-line relay paste requested in pane 0, user switches to
+        //    pane 1 before reply lands: bytes go ONLY to pane 0.
+        app.active_terminal = 0;
+        let pane0_uid = app.terminals[0].uid();
+        app.paste_clipboard_into_terminal();
+        let req_id = app.pending_remote_pulls.last().unwrap().request_id.clone();
+        app.active_terminal = 1;
+        stage_reply(&inbox, &req_id, b"hello-pane-0");
+        assert!(app.drain_remote_pulls());
+        assert_eq!(app.terminals[0].written_bytes_for_test(), b"hello-pane-0");
+        assert!(
+            app.terminals[1].written_bytes_for_test().is_empty(),
+            "pane 1 must not receive pane 0's relay paste"
+        );
+
+        // 2. Multi-line relay paste requested in pane 0, user switches to
+        //    pane 1 before reply lands and before confirming: confirmed bytes
+        //    still land ONLY in pane 0.
+        app.active_terminal = 0;
+        app.paste_clipboard_into_terminal();
+        let req_id = app.pending_remote_pulls.last().unwrap().request_id.clone();
+        app.active_terminal = 1;
+        stage_reply(&inbox, &req_id, b"line-one\nline-two");
+        assert!(app.drain_remote_pulls());
+        assert_eq!(
+            app.pending_terminal_paste.as_deref(),
+            Some(b"line-one\nline-two".as_slice())
+        );
+        app.confirm_pending_terminal_paste(false);
+        assert_eq!(
+            app.terminals[0].written_bytes_for_test(),
+            b"hello-pane-0line-one\nline-two"
+        );
+        assert!(
+            app.terminals[1].written_bytes_for_test().is_empty(),
+            "pane 1 must not receive pane 0's confirmed multiline paste"
+        );
+
+        // 3. Requesting pane closed before reply lands: paste is cancelled and
+        //    pane 1 receives nothing.
+        app.active_terminal = 0;
+        app.paste_clipboard_into_terminal();
+        let req_id = app.pending_remote_pulls.last().unwrap().request_id.clone();
+        app.terminals.retain(|t| t.uid() != pane0_uid);
+        app.active_terminal = 0; // remaining pane is old pane 1
+        stage_reply(&inbox, &req_id, b"must-not-paste");
+        assert!(app.drain_remote_pulls());
+        assert!(
+            app.terminals[0].written_bytes_for_test().is_empty(),
+            "remaining pane must not receive a closed pane's paste"
+        );
+        assert!(
+            app.status.contains("requesting terminal closed"),
+            "expected closed-terminal status, got {:?}",
+            app.status
+        );
+    });
+}

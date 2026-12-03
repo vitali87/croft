@@ -2280,14 +2280,13 @@ impl App {
     /// no Cmd+V in it, and a status line quoting a key the user never pressed
     /// reads as a bug report about the wrong thing.
     pub(super) fn paste_clipboard_into_terminal(&mut self) {
-        let text = crate::clipboard::read_string();
-        if text.is_none() && self.drop_relay_active() {
+        if self.is_relay_session && self.drop_relay_active() {
             self.request_remote_clipboard();
             return;
         }
-        // Without a relay, what croft last copied, as for any other paste
-        // inside croft (#933).
-        match text.or_else(crate::clipboard::last_copy) {
+        // Without a relay, read the host clipboard and fall back to what croft
+        // last copied, as for any other paste inside croft (#933).
+        match (self.clipboard_reader)().or_else(crate::clipboard::last_copy) {
             Some(text) if !text.is_empty() => {
                 self.paste_terminal_input(text.as_bytes());
             }
@@ -2626,6 +2625,7 @@ impl App {
         let mut line = String::from("clipboard\t");
         line.push_str(&request_id);
         line.push('\n');
+        let terminal_uid = self.terminals.get(self.active_terminal).map(|t| t.uid());
         match append_to_relay_log(&log_path, &line) {
             Ok(()) => {
                 self.pending_remote_pulls.push(PendingRemotePull {
@@ -2634,7 +2634,7 @@ impl App {
                     basename: String::from("clipboard.txt"),
                     dest_dir: PathBuf::new(),
                     started_at: std::time::Instant::now(),
-                    kind: RemotePullKind::Clipboard,
+                    kind: RemotePullKind::Clipboard { terminal_uid },
                     open_after_forward: None,
                     remote_ipv6: false,
                 });

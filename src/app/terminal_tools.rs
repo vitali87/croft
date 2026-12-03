@@ -206,15 +206,31 @@ impl App {
     ///
     /// A multi-line paste a pane would run line by line asks first (#1274).
     pub(super) fn paste_terminal_input(&mut self, payload: &[u8]) {
+        self.paste_terminal_input_to(self.active_terminal, None, payload);
+    }
+
+    /// Deliver an asynchronous relay clipboard paste only to the terminal pane
+    /// (`uid`) that requested it (#2967), so switching panes before the relay
+    /// responds cannot paste into another shell.
+    pub(super) fn paste_terminal_input_for_uid(&mut self, uid: Option<u64>, payload: &[u8]) {
+        let Some(target) = uid.and_then(|id| self.terminals.iter().position(|t| t.uid() == id))
+        else {
+            self.status = String::from("Paste cancelled: requesting terminal closed");
+            return;
+        };
+        self.paste_terminal_input_to(target, uid, payload);
+    }
+
+    fn paste_terminal_input_to(&mut self, target: usize, target_uid: Option<u64>, payload: &[u8]) {
         // A paste is input, so on a pane whose shell exited it does what a
         // typed key does (#912): close the pane, or start a new shell in the
         // last one, instead of going to a shell that is gone.
-        if self
-            .terminals
-            .get(self.active_terminal)
-            .is_some_and(|t| t.has_exited())
-        {
-            self.dismiss_exited_terminal();
+        if self.terminals.get(target).is_some_and(|t| t.has_exited()) {
+            if target == self.active_terminal {
+                self.dismiss_exited_terminal();
+            } else {
+                self.status = String::from("Paste cancelled: requesting terminal exited");
+            }
             return;
         }
         // A paste while the popup asks about another would replace the
@@ -223,21 +239,22 @@ impl App {
             self.status = String::from("Resolve the pending paste before pasting again");
             return;
         }
-        if self.multiline_paste_needs_confirm(payload) {
+        if self.multiline_paste_needs_confirm(target, payload) {
             self.pending_terminal_paste = Some(payload.to_vec());
+            self.pending_terminal_paste_target = target_uid;
             // An armed Cmd+K chord would take the popup's next key (Cmd+K I
             // turning broadcast on behind it), so the popup disarms it.
             self.cmd_k_leader = None;
             return;
         }
-        self.paste_terminal_input_now(payload);
+        self.paste_terminal_input_to_now(target, payload);
     }
 
     /// Whether `payload` waits on the confirm popup: it holds a line break,
     /// and per `terminal_multiline_paste_warning` either always, or (`auto`)
     /// when a pane it goes to has not turned on bracketed paste, where every
     /// line break is an Enter (sh/dash, an old Python REPL, psql).
-    pub(super) fn multiline_paste_needs_confirm(&self, payload: &[u8]) -> bool {
+    pub(super) fn multiline_paste_needs_confirm(&self, target: usize, payload: &[u8]) -> bool {
         use crate::prefs::MultilinePasteWarning;
         if !payload.iter().any(|&b| b == b'\n' || b == b'\r') {
             return false;
@@ -245,20 +262,34 @@ impl App {
         match self.multiline_paste_warning {
             MultilinePasteWarning::Never => false,
             MultilinePasteWarning::Always => true,
-            MultilinePasteWarning::Auto => {
-                let active = self.active_terminal;
-                self.terminals.iter().enumerate().any(|(i, t)| {
-                    let receives = i == active || (self.broadcast_input && !t.broadcast_excluded);
-                    receives && !t.bracketed_paste()
-                })
-            }
+            MultilinePasteWarning::Auto => self.terminals.iter().enumerate().any(|(i, t)| {
+                let receives = i == target || (self.broadcast_input && !t.broadcast_excluded);
+                receives && !t.bracketed_paste()
+            }),
         }
     }
 
     /// The confirm popup's Paste (`one_line` false) or Paste as one line.
     pub(super) fn confirm_pending_terminal_paste(&mut self, one_line: bool) {
         let Some(payload) = self.pending_terminal_paste.take() else {
+            self.pending_terminal_paste_target = None;
             return;
+        };
+        let target = match self.pending_terminal_paste_target.take() {
+            Some(uid) => match self.terminals.iter().position(|t| t.uid() == uid) {
+                Some(idx) => {
+                    if self.terminals[idx].has_exited() {
+                        self.status = String::from("Paste cancelled: requesting terminal exited");
+                        return;
+                    }
+                    idx
+                }
+                None => {
+                    self.status = String::from("Paste cancelled: requesting terminal closed");
+                    return;
+                }
+            },
+            None => self.active_terminal,
         };
         let lines = pasted_lines(&payload);
         self.status = if one_line {
@@ -267,24 +298,28 @@ impl App {
             format!("Pasted {} lines", lines.len())
         };
         let payload = if one_line { lines.join(&b' ') } else { payload };
-        self.paste_terminal_input_now(&payload);
+        self.paste_terminal_input_to_now(target, &payload);
     }
 
     pub(super) fn cancel_pending_terminal_paste(&mut self) {
         self.pending_terminal_paste = None;
+        self.pending_terminal_paste_target = None;
         self.status = String::from("Paste cancelled");
     }
 
     pub(super) fn paste_terminal_input_now(&mut self, payload: &[u8]) {
+        self.paste_terminal_input_to_now(self.active_terminal, payload);
+    }
+
+    fn paste_terminal_input_to_now(&mut self, target: usize, payload: &[u8]) {
         if self.broadcast_input {
-            let active = self.active_terminal;
             for (i, t) in self.terminals.iter_mut().enumerate() {
-                if i == active || !t.broadcast_excluded {
+                if i == target || !t.broadcast_excluded {
                     t.paste_input(payload);
                 }
             }
-        } else {
-            self.terminal_mut().paste_input(payload);
+        } else if let Some(t) = self.terminals.get_mut(target) {
+            t.paste_input(payload);
         }
     }
 
