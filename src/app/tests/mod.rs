@@ -1208,7 +1208,7 @@ fn own_settings(app: &mut App) -> tempfile::TempDir {
 /// clipboard, or `None` when nothing went over the relay.
 fn relay_copied(app: &mut App, copy: impl FnOnce(&mut App)) -> Option<String> {
     let home = tempfile::tempdir().unwrap();
-    app.is_relay_session = true;
+    app.session.relay_key = Some(String::from("testrelay"));
     let (log, inbox) = with_relay_home(home.path(), || {
         let log = app.relay_log_path().expect("relay log path derivable");
         let inbox = app.relay_inbox_path().expect("relay inbox path derivable");

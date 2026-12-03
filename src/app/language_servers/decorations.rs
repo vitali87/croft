@@ -85,7 +85,7 @@ impl App {
         }
         // Web link on a remote session: the relay can put it in front of the
         // user's own browser, exactly like a terminal link.
-        if self.drop_relay_active() || self.is_remote || is_remote_session() {
+        if self.drop_relay_active() || self.session.is_remote {
             self.open_detected_url(target);
             return;
         }

@@ -547,7 +547,7 @@ impl App {
         // any tab backed by a real path (text, diff, sheet, image), so it sits
         // above the text-only guards. Local-macOS only, matching the Explorer
         // chord and the tab-menu entry; withheld on remote/headless sessions.
-        if !self.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
+        if !self.session.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
             if let Some(path) = self.editor.path.clone() {
                 self.reveal_in_finder(path);
             }
@@ -2191,7 +2191,7 @@ impl App {
     /// over the SSH session as it did before the copy went home.
     pub(super) fn copy_where_pasted(&mut self, text: &str) -> CopyLanding {
         crate::clipboard::remember_copy(text);
-        if self.is_relay_session
+        if self.session.is_relay_session()
             && let Some(request_id) = self.push_clipboard_via_relay(text)
         {
             self.pending_relay_copies.push(PendingRelayCopy {
@@ -2280,7 +2280,7 @@ impl App {
     /// no Cmd+V in it, and a status line quoting a key the user never pressed
     /// reads as a bug report about the wrong thing.
     pub(super) fn paste_clipboard_into_terminal(&mut self) {
-        if self.is_relay_session && self.drop_relay_active() {
+        if self.session.is_relay_session() {
             self.request_remote_clipboard();
             return;
         }
@@ -2428,7 +2428,7 @@ impl App {
     /// nothing copied in croft: reading it first made a Cut then Paste, or
     /// vim's `d` then `p`, put back whatever was on it before.
     pub(super) fn clipboard_text(&self) -> Option<String> {
-        if self.is_relay_session {
+        if self.session.is_relay_session() {
             return crate::clipboard::last_copy().or_else(self.clipboard_reader);
         }
         (self.clipboard_reader)().or_else(crate::clipboard::last_copy)

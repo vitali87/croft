@@ -164,7 +164,7 @@ fn a_tab_strip_binding_opens_the_clicked_tab_in_a_new_window() {
         let f = tmp.path().join("a.py");
         std::fs::write(&f, "a\n").unwrap();
         app.editor.open_pinned(&f).unwrap();
-        app.is_remote = true;
+        app.session.is_remote = true;
         app.keymap = crate::keymap::Keymap::from_json(&format!(
             r#"[{{"key": "middle_click", "command": "{command}", "when": "tab_strip"}}]"#
         ));

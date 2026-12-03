@@ -1719,7 +1719,7 @@ impl App {
     /// about unsaved edits as a quit does. A local croft has nothing to
     /// leave, and says so rather than doing nothing.
     pub(super) fn drop_to_local_if_remote(&mut self) {
-        if self.is_remote {
+        if self.session.is_remote {
             self.guard_unsaved(UnsavedExit::DropToLocal);
         } else {
             self.status = String::from("Drop to Local: this croft is not a remote session");

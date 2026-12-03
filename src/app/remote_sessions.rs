@@ -29,6 +29,82 @@ pub enum RemotePullKind {
 
 pub(super) const REMOTE_PULL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Where this croft session is running and which host capabilities its
+/// launcher exported, read once from the process environment at startup
+/// (#2062).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct HostSession {
+    /// True when croft was invoked over an SSH login (`SSH_CONNECTION`,
+    /// `SSH_TTY` or `SSH_CLIENT`).
+    pub(super) is_remote: bool,
+    /// Deterministic relay id exported by `croft remote` (`CROFT_RELAY_KEY`),
+    /// empty filtered out. Inert under `cfg!(test)` so tests opt in directly
+    /// without being steered by another test's environment.
+    pub(super) relay_key: Option<String>,
+    /// True when running inside a persistent session wrapper (`session-host`
+    /// or `dtach`), exported as `CROFT_SESSION_PERSISTENT`.
+    pub(super) persistent: bool,
+    /// True when launched by `croft remote` with remote self-update watching
+    /// enabled (`CROFT_REMOTE_AUTOUPDATE`).
+    pub(super) remote_autoupdate: bool,
+    /// True when release-availability checks are disabled
+    /// (`CROFT_NO_UPDATE_CHECK`).
+    pub(super) no_update_check: bool,
+}
+
+impl HostSession {
+    /// Read the session origin and capabilities from the process environment
+    /// once at startup.
+    pub(super) fn from_env() -> Self {
+        let relay_key = if cfg!(test) {
+            None
+        } else {
+            std::env::var("CROFT_RELAY_KEY")
+                .ok()
+                .filter(|s| !s.is_empty())
+        };
+        Self {
+            is_remote: crate::remote::running_over_ssh(),
+            relay_key,
+            persistent: std::env::var_os("CROFT_SESSION_PERSISTENT").is_some(),
+            remote_autoupdate: std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_some(),
+            no_update_check: std::env::var_os("CROFT_NO_UPDATE_CHECK").is_some(),
+        }
+    }
+
+    /// Whether this session uses the remote relay for clipboard copies and
+    /// pastes (opted into via `relay_key`).
+    pub(super) fn is_relay_session(&self) -> bool {
+        self.relay_key.is_some()
+    }
+
+    /// Active relay id: the startup-resolved `relay_key`, or in tests the
+    /// thread-serialized `CROFT_RELAY_KEY` used by `with_relay_home`.
+    pub(super) fn effective_relay_key(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(id) = self.relay_key.as_deref() {
+            return Some(std::borrow::Cow::Borrowed(id));
+        }
+        #[cfg(test)]
+        {
+            std::env::var("CROFT_RELAY_KEY")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(std::borrow::Cow::Owned)
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    /// `$HOME/.cache/croft/relay-<CROFT_RELAY_KEY>/` on this remote box, or
+    /// `None` when no relay is attached.
+    pub(super) fn relay_dir(&self) -> Option<PathBuf> {
+        let id = self.effective_relay_key()?;
+        Some(croft_cache_dir().join(format!("relay-{id}")))
+    }
+}
+
 impl App {
     pub(super) fn render_local_open_confirm(&self, frame: &mut ratatui::Frame) {
         let Some(url) = &self.pending_local_open else {
@@ -744,7 +820,7 @@ impl App {
             }
             return;
         }
-        if self.is_remote || is_remote_session() {
+        if self.session.is_remote {
             self.status = format!("Running remotely without a browser relay: {url}");
             return;
         }
@@ -807,7 +883,7 @@ impl App {
     /// session predating this var (an old long-lived dtach session) simply has
     /// no key and reports the relay unavailable rather than timing out.
     pub(super) fn drop_relay_active(&self) -> bool {
-        self.relay_dir().is_some()
+        self.session.effective_relay_key().is_some()
     }
 
     /// `$HOME/.cache/croft/relay-<CROFT_RELAY_KEY>/` on this remote box. The key
@@ -819,10 +895,7 @@ impl App {
     /// lands.
     /// `None` when no `CROFT_RELAY_KEY` is set (not a relay-capable session).
     pub(super) fn relay_dir(&self) -> Option<PathBuf> {
-        let id = std::env::var("CROFT_RELAY_KEY")
-            .ok()
-            .filter(|s| !s.is_empty())?;
-        Some(croft_cache_dir().join(format!("relay-{id}")))
+        self.session.relay_dir()
     }
 
     pub(super) fn relay_log_path(&self) -> Option<PathBuf> {

@@ -642,7 +642,7 @@ fn hermetic(app: &mut App, depth: crate::color_depth::ColorDepth) {
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
     app.sixel_supported = false;
     app.cell_pixel = None;
-    app.is_remote = false;
+    app.session.is_remote = false;
     app.persistence_warning = None;
     app.osk_auto = false;
 }

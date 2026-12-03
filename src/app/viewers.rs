@@ -773,7 +773,7 @@ impl App {
                     }
                     return;
                 }
-                if self.is_remote {
+                if self.session.is_remote {
                     self.status = format!("Running remotely without a browser relay: {trimmed}");
                     return;
                 }

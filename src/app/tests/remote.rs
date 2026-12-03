@@ -19,7 +19,7 @@ fn persistence_advisory_only_for_nonpersistent_remote_sessions() {
 fn drop_to_local_with_unsaved_edits_asks_first() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, a) = app_with_unsaved_file(tmp.path());
-    app.is_remote = true;
+    app.session.is_remote = true;
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
@@ -242,7 +242,7 @@ fn cmd_shift_r_jumps_to_remote_from_any_pane() {
 #[test]
 fn cmd_k_l_on_remote_requests_drop_to_local() {
     let mut app = editor_app_with_lines(&["x"]);
-    app.is_remote = true;
+    app.session.is_remote = true;
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
@@ -252,7 +252,7 @@ fn cmd_k_l_on_remote_requests_drop_to_local() {
         "Cmd+K L on a remote-launched croft must request a clean hand-back to the local croft"
     );
     let mut app = editor_app_with_lines(&["x"]);
-    app.is_remote = true;
+    app.session.is_remote = true;
     app.run_command(crate::widgets::command_palette::Command::DropToLocal);
     assert!(
         app.drop_to_local && app.quit,
@@ -267,7 +267,7 @@ fn cmd_k_l_on_remote_requests_drop_to_local() {
 fn cmd_shift_l_selects_all_occurrences_on_remote_too() {
     for remote in [false, true] {
         let mut app = editor_app_with_lines(&["foo bar foo", "foo"]);
-        app.is_remote = remote;
+        app.session.is_remote = remote;
         app.handle_key(key(
             KeyCode::Char('l'),
             KeyModifiers::SUPER | KeyModifiers::SHIFT,
@@ -286,7 +286,7 @@ fn cmd_shift_l_selects_all_occurrences_on_remote_too() {
 #[test]
 fn drop_to_local_on_local_says_there_is_nothing_to_leave() {
     let mut app = editor_app_with_lines(&["x"]);
-    app.is_remote = false;
+    app.session.is_remote = false;
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
@@ -372,7 +372,7 @@ fn copying_on_a_relay_session_pushes_the_text_to_the_local_clipboard() {
 
     // Opt in explicitly. The flag is inert under cfg(test) precisely so that
     // this test's CROFT_RELAY_KEY cannot reroute a concurrent test's copy.
-    app.is_relay_session = true;
+    app.session.relay_key = Some(String::from("testrelay"));
     let (log, inbox_for_assert) = with_relay_home(home.path(), || {
         let log = app.relay_log_path().expect("relay log path derivable");
         let inbox = app.relay_inbox_path().expect("relay inbox path derivable");
@@ -1550,7 +1550,7 @@ fn a_relay_copy_the_local_machine_could_not_take_goes_by_osc52() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.is_relay_session = true;
+    app.session.relay_key = Some(String::from("testrelay"));
     let _ = crate::clipboard::test_clip::take_osc52_sent();
     with_relay_home(home.path(), || {
         let inbox = app.relay_inbox_path().expect("relay inbox derivable");
@@ -1631,7 +1631,7 @@ fn pdf_external_links_route_through_relay_and_refuse_plain_remote() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.is_remote = true;
+    app.session.is_remote = true;
 
     // Without a relay, a remote session refuses rather than invoking the OS opener.
     app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
@@ -1844,7 +1844,7 @@ fn plain_remote_session_refuses_browser_open_across_all_link_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.is_remote = true;
+    app.session.is_remote = true;
 
     app.open_detected_url("https://example.com/term");
     assert!(
@@ -1950,7 +1950,7 @@ fn terminal_paste_requests_relay_clipboard_before_remote_host_clipboard() {
 
     // Relay session: even when the remote host's clipboard returns stale text,
     // terminal paste must ask the relay for the user's local clipboard instead.
-    // Opt in explicitly via `is_relay_session` (inert under cfg(test)) so
+    // Opt in explicitly via `session.relay_key` (inert under cfg(test)) so
     // ambient `CROFT_RELAY_KEY` from `with_relay_home` never diverts parallel
     // local terminal-paste tests.
     app.clipboard_reader = || Some(String::from("stale-remote-one\nstale-remote-two"));
@@ -1963,7 +1963,7 @@ fn terminal_paste_requests_relay_clipboard_before_remote_host_clipboard() {
             Some(b"stale-remote-one\nstale-remote-two".as_slice())
         );
 
-        app.is_relay_session = true;
+        app.session.relay_key = Some(String::from("testrelay"));
         let pane_uid = app.terminals[app.active_terminal].uid();
         let log = app.relay_log_path().expect("relay log path derivable");
         app.paste_clipboard_into_terminal();
@@ -1998,7 +1998,7 @@ fn relay_terminal_paste_targets_requesting_pane_and_cancels_when_closed() {
     let mut app = App::new(workspace.path().to_path_buf()).unwrap();
     app.split_terminal().unwrap();
     app.focus_pane(Pane::Terminal);
-    app.is_relay_session = true;
+    app.session.relay_key = Some(String::from("testrelay"));
 
     let stage_reply = |inbox: &std::path::Path, req_id: &str, payload: &[u8]| {
         let dir = inbox.join(req_id);
@@ -2067,4 +2067,106 @@ fn relay_terminal_paste_targets_requesting_pane_and_cancels_when_closed() {
             app.status
         );
     });
+}
+
+/// #2062: local/remote session origin, relay key, persistence and update-check
+/// environment variables must be read once through `HostSession::from_env` in
+/// `src/app/remote_sessions.rs`, never scattered across feature files.
+#[test]
+fn session_origin_env_vars_are_read_only_in_host_session() {
+    let app_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+    let mut violations = Vec::new();
+
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "tests") {
+                    continue;
+                }
+                walk(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(&app_dir, &mut files);
+    files.sort();
+    assert!(!files.is_empty());
+
+    let env_keys = [
+        "CROFT_RELAY_KEY",
+        "CROFT_SESSION_PERSISTENT",
+        "CROFT_REMOTE_AUTOUPDATE",
+        "CROFT_NO_UPDATE_CHECK",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+        "SSH_CLIENT",
+    ];
+    for file in files {
+        if file.ends_with("src/app/remote_sessions.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let calls_env =
+                trimmed.contains("env::var") && env_keys.iter().any(|k| trimmed.contains(k));
+            let calls_remote_fn =
+                trimmed.contains("running_over_ssh") || trimmed.contains("is_remote_session");
+            if calls_env || calls_remote_fn {
+                violations.push(format!("{}:{}: {}", file.display(), idx + 1, trimmed));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "session-origin env reads must live in HostSession (src/app/remote_sessions.rs):\n{}",
+        violations.join("\n")
+    );
+}
+
+/// #2062: setting `app.session` directly drives remote media-open refusal and
+/// update-check refusals without touching process environment variables.
+#[test]
+fn host_session_drives_remote_media_and_update_refusals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let media = tmp.path().join("clip.md");
+    std::fs::write(&media, "# clip\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.session.is_remote = true;
+    app.editor.open_pinned(&media).unwrap();
+    app.toggle_markdown_preview();
+    app.editor.markdown_preview.as_mut().unwrap().media = true;
+
+    app.run_command(crate::widgets::command_palette::Command::MediaOpenExternal);
+    assert!(
+        app.status.contains("Running remotely: copy"),
+        "MediaOpenExternal should read app.session.is_remote, got {:?}",
+        app.status
+    );
+
+    app.session.remote_autoupdate = true;
+    app.update_croft();
+    assert!(
+        app.status.contains("updated by the croft that launched it"),
+        "update_croft should read app.session.remote_autoupdate, got {:?}",
+        app.status
+    );
+    assert!(app.manual_update_check.is_none());
+
+    app.session.remote_autoupdate = false;
+    app.session.no_update_check = true;
+    app.update_croft();
+    assert!(
+        app.status.contains("CROFT_NO_UPDATE_CHECK"),
+        "update_croft should read app.session.no_update_check, got {:?}",
+        app.status
+    );
+    assert!(app.manual_update_check.is_none());
 }

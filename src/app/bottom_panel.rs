@@ -1574,7 +1574,7 @@ impl App {
     /// reachable.
     pub(super) fn port_origin(&self) -> crate::widgets::ports::PortOrigin {
         use crate::widgets::ports::PortOrigin;
-        if self.is_remote {
+        if self.session.is_remote {
             PortOrigin::Remote(remote_host_label())
         } else {
             PortOrigin::Local
@@ -1696,7 +1696,7 @@ impl App {
         self.port_toast = Some(PortToast {
             port,
             process,
-            origin_remote: self.is_remote,
+            origin_remote: self.session.is_remote,
             shown_at: std::time::Instant::now(),
             buttons: Vec::new(),
         });

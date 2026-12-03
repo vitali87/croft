@@ -499,7 +499,10 @@ impl App {
                 let mut request = configs::js_request(&rc);
                 // A browser croft has no screen for would open where no one
                 // sees it (#1410): it runs headless, and the status says so.
-                if browser && rc.request == RequestKind::Launch && no_display_for_a_browser() {
+                if browser
+                    && rc.request == RequestKind::Launch
+                    && no_display_for_a_browser(self.session.is_remote)
+                {
                     request = configs::with_headless_browser(request);
                     launch_note = Some(String::from(
                         "(no display here, so the browser runs headless)",
@@ -566,12 +569,10 @@ impl App {
 /// Whether a browser croft launches would have no screen to open on
 /// (#1410): croft is reached over SSH, or on Linux no X or Wayland display
 /// is set. macOS and Windows always have one locally.
-pub(in crate::app) fn no_display_for_a_browser() -> bool {
-    no_display(
-        crate::remote::running_over_ssh(),
-        cfg!(target_os = "linux"),
-        |k| std::env::var_os(k).is_some_and(|v| !v.is_empty()),
-    )
+pub(in crate::app) fn no_display_for_a_browser(is_remote: bool) -> bool {
+    no_display(is_remote, cfg!(target_os = "linux"), |k| {
+        std::env::var_os(k).is_some_and(|v| !v.is_empty())
+    })
 }
 
 /// Whether there is no display, given whether croft runs over SSH, whether
