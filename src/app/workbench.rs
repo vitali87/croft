@@ -1491,7 +1491,8 @@ impl App {
                 let chip = Rect::new(x, y, w, 1).intersection(buf.area);
                 buf.set_style(chip, style);
             }
-            buf.set_string(x + w / 2, y, glyph.to_string(), style);
+            let mut utf8 = [0u8; 4];
+            buf.set_string(x + w / 2, y, glyph.encode_utf8(&mut utf8), style);
         };
         let side_glyph = if self.show_tree {
             crate::icons::LAYOUT_SIDEBAR_ON

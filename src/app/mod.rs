@@ -4944,15 +4944,17 @@ fn elide_middle(s: &str, max: usize) -> String {
 /// the spaces around it, becomes one space. Drawn as is, the control
 /// characters were dropped and the words either side ran together
 /// ("…switch branches.Aborting"). The Messages channel keeps the lines.
-fn one_line(text: String) -> String {
+fn one_line<'a>(text: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
     if !text.contains(char::is_control) {
         return text;
     }
     let pieces = text.split(char::is_control).map(str::trim);
-    pieces
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    std::borrow::Cow::Owned(
+        pieces
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 /// `text` with each absolute path under `root` written relative to it, for
@@ -4960,13 +4962,17 @@ fn one_line(text: String) -> String {
 /// src/main.rs`. A path only counts where it starts a word (after the start,
 /// a space, a quote or a bracket), so `root` found inside some other
 /// absolute path is left alone; the root on its own is kept as is.
-fn workspace_relative(text: &str, root: &Path) -> String {
+fn workspace_relative<'a>(text: &'a str, root: &Path) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
     let root = root.to_string_lossy();
     let root = root.trim_end_matches('/');
-    if root.is_empty() {
-        return text.to_string();
+    if root.is_empty() || !text.contains(root) {
+        return Cow::Borrowed(text);
     }
     let needle = format!("{root}/");
+    if !text.contains(&needle) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find(&needle) {
@@ -4982,7 +4988,7 @@ fn workspace_relative(text: &str, root: &Path) -> String {
         rest = &rest[i + needle.len()..];
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// Milliseconds since the Unix epoch, for stamping local-history snapshots

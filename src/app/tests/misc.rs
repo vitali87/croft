@@ -199,6 +199,14 @@ fn workspace_relative_shortens_paths_inside_the_workspace() {
     ] {
         assert_eq!(workspace_relative(kept, root), kept);
     }
+    // Steady-state status messages without the root path borrow without
+    // allocating on the heap (#2062).
+    let (borrowed, made) = crate::alloc_count::allocations_in(|| workspace_relative("Ready", root));
+    assert_eq!(borrowed, "Ready");
+    assert_eq!(
+        made, 0,
+        "workspace_relative should not allocate when root is absent, made {made}"
+    );
 }
 
 #[test]
