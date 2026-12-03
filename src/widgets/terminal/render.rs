@@ -259,20 +259,38 @@ impl Widget for &mut PtyTerminal {
                 });
             // Trigger highlights on this row: per-cell fg/bg from the first
             // matching highlight trigger. Painted under the find highlight
-            // and quick-select labels, which both win.
-            let trig_paint: Option<TrigRowPaint> = trigger_set.has_highlights().then(|| {
-                let (text, colmap) = row_text_and_cols(&term, row_line_idx);
-                let mut paint: TrigRowPaint = vec![None; cols as usize];
-                for s in crate::triggers::highlight_spans(&text, &trigger_set) {
-                    let fg = s.fg.map(|(r, g, b)| Color::Rgb(r, g, b));
-                    let bg = s.bg.map(|(r, g, b)| Color::Rgb(r, g, b));
-                    for k in s.start..s.start + s.len {
-                        if let Some(&col) = colmap.get(k) {
-                            paint[col] = Some(TrigCell {
-                                fg,
-                                bg,
-                                mask: false,
-                            });
+            // and quick-select labels, which both win. Scratch buffers on
+            // `self.render_scratch` are reused across rows and frames, and
+            // `trig_paint` is filled only on rows with an actual match.
+            let mut has_trig_paint = false;
+            if trigger_set.has_highlights() {
+                let scratch = &mut self.render_scratch;
+                row_text_and_cols_into(
+                    &term,
+                    row_line_idx,
+                    &mut scratch.row_text,
+                    &mut scratch.colmap,
+                );
+                crate::triggers::highlight_spans_into(
+                    &scratch.row_text,
+                    &trigger_set,
+                    &mut scratch.hi_spans,
+                );
+                if !scratch.hi_spans.is_empty() {
+                    scratch.trig_paint.clear();
+                    scratch.trig_paint.resize(cols as usize, None);
+                    has_trig_paint = true;
+                    for s in &scratch.hi_spans {
+                        let fg = s.fg.map(|(r, g, b)| Color::Rgb(r, g, b));
+                        let bg = s.bg.map(|(r, g, b)| Color::Rgb(r, g, b));
+                        for k in s.start..s.start + s.len {
+                            if let Some(&col) = scratch.colmap.get(k) {
+                                scratch.trig_paint[col] = Some(TrigCell {
+                                    fg,
+                                    bg,
+                                    mask: false,
+                                });
+                            }
                         }
                     }
                 }
@@ -282,32 +300,48 @@ impl Widget for &mut PtyTerminal {
                 if !reveal_redactions {
                     // Over the logical line: a secret the soft wrap cut in
                     // two matches on neither row alone.
-                    let (logical, offset) = logical_row_text(&term, row_line_idx);
-                    let row_len = text.chars().count();
-                    for s in crate::triggers::redact_spans(&logical, &trigger_set) {
-                        let (lo, hi) =
-                            (s.start.max(offset), (s.start + s.len).min(offset + row_len));
-                        if lo >= hi {
-                            continue;
-                        }
-                        // Counted on the row it starts on, once.
-                        if s.start >= offset {
-                            redacted_spans += 1;
-                        }
-                        for k in lo - offset..hi - offset {
-                            if let Some(&col) = colmap.get(k) {
-                                let cell = paint[col].get_or_insert(TrigCell {
-                                    fg: None,
-                                    bg: None,
-                                    mask: false,
-                                });
-                                cell.mask = true;
+                    let (logical, offset) = logical_row_text_into(
+                        &term,
+                        row_line_idx,
+                        &scratch.row_text,
+                        &mut scratch.logical,
+                    );
+                    crate::triggers::redact_spans_into(
+                        logical,
+                        &trigger_set,
+                        &mut scratch.redact_spans,
+                    );
+                    if !scratch.redact_spans.is_empty() {
+                        let row_len = scratch.row_text.chars().count();
+                        for s in &scratch.redact_spans {
+                            let (lo, hi) =
+                                (s.start.max(offset), (s.start + s.len).min(offset + row_len));
+                            if lo >= hi {
+                                continue;
+                            }
+                            // Counted on the row it starts on, once.
+                            if s.start >= offset {
+                                redacted_spans += 1;
+                            }
+                            if !has_trig_paint {
+                                scratch.trig_paint.clear();
+                                scratch.trig_paint.resize(cols as usize, None);
+                                has_trig_paint = true;
+                            }
+                            for k in lo - offset..hi - offset {
+                                if let Some(&col) = scratch.colmap.get(k) {
+                                    let cell = scratch.trig_paint[col].get_or_insert(TrigCell {
+                                        fg: None,
+                                        bg: None,
+                                        mask: false,
+                                    });
+                                    cell.mask = true;
+                                }
                             }
                         }
                     }
                 }
-                paint
-            });
+            }
             for x in 0..cols {
                 let line_idx = (y as i32) - (display_offset as i32);
                 let p = Point::new(Line(line_idx), Column(x as usize));
@@ -353,8 +387,8 @@ impl Widget for &mut PtyTerminal {
                 // Trigger highlight: the user's per-trigger colours over the
                 // matched span. Cursor / selection / find / quick-select all
                 // paint after this, so they stay visible on top.
-                if let Some(paint) = trig_paint.as_ref()
-                    && let Some(Some(cell)) = paint.get(x as usize)
+                if has_trig_paint
+                    && let Some(Some(cell)) = self.render_scratch.trig_paint.get(x as usize)
                 {
                     if let Some(c) = cell.fg {
                         style = style.fg(c);
