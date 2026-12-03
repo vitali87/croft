@@ -19,7 +19,8 @@ use crate::theme::Theme;
 /// VS Code's title-bar layout controls). Every field carries its own
 /// `#[serde(default)]` so a config written before this block existed still
 /// parses straight into these defaults. The primary side bar (⌘B) and panel
-/// (⌃J) visibility stay ephemeral per launch and so are NOT stored here.
+/// (⌃J) visibility stay ephemeral per launch and so are NOT stored here;
+/// `hide_terminal_on_start` only chooses how the panel starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutPrefs {
     #[serde(default = "default_true")]
@@ -49,6 +50,11 @@ pub struct LayoutPrefs {
     /// How wide the centred editor is, in columns (#1585).
     #[serde(default = "default_centered_layout_width")]
     pub centered_layout_width: u16,
+    /// Start with the terminal panel hidden (#2951), as if `Ctrl+J` had been
+    /// pressed once the window opened. Off by default: croft opens with the
+    /// terminal showing. `Ctrl+J` brings it back for the session.
+    #[serde(default)]
+    pub hide_terminal_on_start: bool,
 }
 
 fn default_centered_layout_width() -> u16 {
@@ -68,6 +74,7 @@ impl Default for LayoutPrefs {
             centered_layout: false,
             zen_center_layout: true,
             centered_layout_width: default_centered_layout_width(),
+            hide_terminal_on_start: false,
         }
     }
 }
@@ -1987,6 +1994,7 @@ mod tests {
                 centered_layout: true,
                 zen_center_layout: false,
                 centered_layout_width: 100,
+                hide_terminal_on_start: true,
             },
             ..Prefs::default()
         };
@@ -2007,6 +2015,7 @@ mod tests {
         assert_eq!(old.quick_input_position, QuickInputPosition::Top);
         // #1585: no centred layout outside Zen, a centred Zen, 120 columns.
         assert!(!old.centered_layout && old.zen_center_layout);
+        assert!(!old.hide_terminal_on_start, "an older config opens with the terminal");
         assert_eq!(old.centered_layout_width, 120);
         let _ = std::fs::remove_dir_all(&dir);
     }

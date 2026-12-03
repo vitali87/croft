@@ -1876,6 +1876,9 @@ pub struct App {
     zen_centered: bool,
     /// The centred editor's width in columns (#1585).
     centered_layout_width: u16,
+    /// `layout.hide_terminal_on_start` (#2951), read once at launch. Kept
+    /// only so saving the Customize Layout prefs writes it back unchanged.
+    hide_terminal_on_start: bool,
     /// When the last Esc in Zen Mode that did nothing else landed: a
     /// second such Esc inside [`ZEN_ESC_WINDOW`] leaves Zen (#1585).
     zen_esc_at: Option<std::time::Instant>,
@@ -3865,7 +3868,7 @@ impl App {
             },
             focus: Pane::Tree,
             show_tree: true,
-            show_terminal: true,
+            show_terminal: !layout_prefs.hide_terminal_on_start,
             terminal_maximized: false,
             activity_bar_visible: layout_prefs.activity_bar,
             status_bar_visible: layout_prefs.status_bar,
@@ -3877,6 +3880,7 @@ impl App {
             zen_center_layout: layout_prefs.zen_center_layout,
             zen_centered: false,
             centered_layout_width: layout_prefs.centered_layout_width,
+            hide_terminal_on_start: layout_prefs.hide_terminal_on_start,
             zen_esc_at: None,
             zen_hint_until: None,
             sidebar_auto_hide: built.sidebar_auto_hide,

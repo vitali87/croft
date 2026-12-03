@@ -1074,6 +1074,7 @@ impl App {
             centered_layout: self.centered_layout,
             zen_center_layout: self.zen_center_layout,
             centered_layout_width: self.centered_layout_width,
+            hide_terminal_on_start: self.hide_terminal_on_start,
         });
         self.report_unsaved_setting(saved);
     }
