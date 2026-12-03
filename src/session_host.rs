@@ -52,7 +52,10 @@ use identity::*;
 pub use launch::attach_or_create;
 #[cfg(test)]
 use launch::*;
-use outbox::*;
+#[cfg(test)]
+use outbox::CLIENT_QUEUE_LIMIT;
+pub(crate) use outbox::shutdown_now;
+pub(crate) use outbox::spawn_writer;
 pub use protocol::Control;
 pub use protocol::Frame;
 pub use protocol::FrameReader;
@@ -98,7 +101,7 @@ struct HandoffFds {
 /// else. When the queue exceeds [`CLIENT_QUEUE_LIMIT`] the client is marked
 /// dead and its queue dropped; the writer thread then exits and the client
 /// thread deregisters it, exactly as for a peer that closed the connection.
-struct Outbox {
+pub(crate) struct Outbox {
     queue: Mutex<OutboxState>,
     wake: std::sync::Condvar,
 }
