@@ -178,25 +178,91 @@ pub fn keycap_spans(hint: &str, t: Tones, row: Color, selected: bool) -> Vec<Spa
     out
 }
 
-/// The keys of one chord: `Ctrl+Shift+P` is Ctrl, Shift and P, and a `+`
-/// that is itself the key (`Ctrl++`) stays a key.
-pub fn chord_keys(chord: &str) -> Vec<&str> {
-    let mut keys = Vec::new();
+/// Iterator over the keys of one chord without allocating (`Ctrl+Shift+P` →
+/// `Ctrl`, `Shift`, `P`; `Ctrl++` → `Ctrl`, `+`).
+fn chord_key_iter(chord: &str) -> impl Iterator<Item = &str> {
     let mut rest = chord;
-    while let Some(first) = rest.chars().next() {
+    std::iter::from_fn(move || {
+        let first = rest.chars().next()?;
         let skip = first.len_utf8();
         match rest[skip..].find('+') {
             Some(k) => {
-                keys.push(&rest[..skip + k]);
+                let key = &rest[..skip + k];
                 rest = &rest[skip + k + 1..];
+                Some(key)
             }
             None => {
-                keys.push(rest);
-                break;
+                let key = rest;
+                rest = "";
+                Some(key)
             }
         }
+    })
+}
+
+/// The keys of one chord: `Ctrl+Shift+P` is Ctrl, Shift and P, and a `+`
+/// that is itself the key (`Ctrl++`) stays a key.
+pub fn chord_keys(chord: &str) -> Vec<&str> {
+    chord_key_iter(chord).collect()
+}
+
+/// Display width in terminal cells that [`keycap_spans`] / [`paint_keycaps`]
+/// take for `hint`, without allocating (#2062).
+pub fn keycap_width(hint: &str) -> u16 {
+    let mut width = 0usize;
+    for (i, chord) in hint.split(' ').filter(|c| !c.is_empty()).enumerate() {
+        if i > 0 {
+            width += 1;
+        }
+        for (j, key) in chord_key_iter(chord).enumerate() {
+            if j > 0 {
+                width += 1;
+            }
+            width += unicode_width::UnicodeWidthStr::width(key) + 2;
+        }
     }
-    keys
+    width as u16
+}
+
+/// Paint [`keycap_spans`] directly into `buf` at `(x, y)` without allocating
+/// `Span`s or `String`s (#2062).
+pub fn paint_keycaps(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    hint: &str,
+    t: Tones,
+    row: Color,
+    selected: bool,
+) {
+    if y < buf.area.top() || y >= buf.area.bottom() {
+        return;
+    }
+    let cap = Style::default()
+        .bg(t.keycap_on(row))
+        .fg(if selected { t.text() } else { t.muted() });
+    let sep = Style::default().fg(t.muted()).bg(row);
+    let right = buf.area.right();
+    let mut cx = x;
+    let mut put = |s: &str, style: Style| {
+        if cx < right {
+            let (nx, _) = buf.set_stringn(cx, y, s, usize::from(right - cx), style);
+            cx = nx;
+        }
+    };
+    for (i, chord) in hint.split(' ').filter(|c| !c.is_empty()).enumerate() {
+        if i > 0 {
+            put(" ", sep);
+        }
+        for (j, key) in chord_key_iter(chord).enumerate() {
+            if j > 0 {
+                put("+", sep);
+            }
+            put(" ", cap);
+            put(key, cap);
+            put(" ", cap);
+        }
+    }
 }
 
 /// A cell colour as bytes for blending: RGB as is, the named and indexed
@@ -985,6 +1051,25 @@ mod tests {
         assert_eq!(spans[0].style.bg, Some(t.keycap_on(t.raised())));
         assert_eq!(spans[1].style.fg, Some(t.muted()));
         assert_eq!(chord_keys("Ctrl++"), ["Ctrl", "+"]);
+    }
+
+    #[test]
+    fn paint_keycaps_matches_keycap_spans_without_allocating() {
+        let t = tones(loch()).unwrap();
+        let area = Rect::new(0, 0, 32, 1);
+        for hint in ["Ctrl+K Z", "Ctrl++", "Cmd+Shift+P", ""] {
+            let line = ratatui::text::Line::from(keycap_spans(hint, t, t.raised(), false));
+            assert_eq!(keycap_width(hint) as usize, line.width(), "{hint}");
+            let mut expected = Buffer::empty(area);
+            expected.set_line(0, 0, &line, area.width);
+            let mut actual = Buffer::empty(area);
+            let ((), made) = crate::alloc_count::allocations_in(|| {
+                let _ = keycap_width(hint);
+                paint_keycaps(&mut actual, 0, 0, hint, t, t.raised(), false);
+            });
+            assert_eq!(made, 0, "{hint} should paint without allocating");
+            assert_eq!(actual, expected, "{hint} cell-for-cell match");
+        }
     }
 
     /// Croft Loch: on the selected row's band a chord still reads as one

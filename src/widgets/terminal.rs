@@ -471,12 +471,28 @@ pub struct PtyTerminal {
     /// (#357). Written by the reader thread as chunks arrive; bounded by
     /// bytes, so a `yes`-style flood evicts rather than grows.
     rewind: Arc<std::sync::Mutex<crate::rewind::RewindBuffer>>,
+    /// Reusable per-row scratch buffers for `Widget::render` (#2062), so
+    /// redrawing a pane allocates nothing for row text, colmaps, soft-wrap
+    /// joins or trigger spans.
+    render_scratch: RenderScratch,
     /// Test-only capture of every byte written toward the child's stdin.
     #[cfg(test)]
     written_for_test: Arc<std::sync::Mutex<Vec<u8>>>,
     /// Test-only sender into `finished_rx`, as the reader thread holds.
     #[cfg(test)]
     finished_tx_for_test: std::sync::mpsc::Sender<FinishedCommand>,
+}
+
+/// Reusable scratch buffers held by [`PtyTerminal`] for its per-row trigger
+/// and redaction pass during [`Widget::render`].
+#[derive(Default)]
+struct RenderScratch {
+    row_text: String,
+    colmap: Vec<usize>,
+    logical: String,
+    trig_paint: render::TrigRowPaint,
+    hi_spans: Vec<crate::triggers::HighlightSpan>,
+    redact_spans: Vec<crate::triggers::RedactSpan>,
 }
 
 /// One captured inline image at its recording-time anchor, keyed on the

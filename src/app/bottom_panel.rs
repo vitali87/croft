@@ -1119,33 +1119,42 @@ impl App {
         // on the terminal's first text column below it. The tab still starts
         // a column in: the panel's edge column belongs to the splitter.
         let flush_first = tones.is_some();
-        let tabs = BottomPanelTab::ALL.map(|tab| {
-            let pad = if flush_first && tab == BottomPanelTab::ALL[0] {
-                ""
-            } else {
-                " "
-            };
-            (tab, format!("{pad}{} ", crate::i18n::tr(tab.label())))
-        });
-
-        // Lay each tab out left to right, recording its hit rect (which, for
-        // PROBLEMS, spans the label and the pill together).
-        let mut placed: Vec<(BottomPanelTab, String, Rect, u16)> = Vec::with_capacity(tabs.len());
+        let buf = frame.buffer_mut();
         let mut x = strip.x + 1;
-        for (tab, label) in tabs {
+        let mut last_right = strip.x;
+        let mut count_digits = [0u8; 20];
+        let count_str = {
+            let mut i = count_digits.len();
+            let mut v = count;
+            loop {
+                i -= 1;
+                count_digits[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            // SAFETY: count_digits[i..] contains only ASCII '0'..='9'.
+            unsafe { std::str::from_utf8_unchecked(&count_digits[i..]) }
+        };
+        for tab in BottomPanelTab::ALL {
             if x >= right {
                 break;
             }
+            let text = crate::i18n::tr(tab.label());
+            let leading = u16::from(!(flush_first && tab == BottomPanelTab::ALL[0]));
+            let text_w = unicode_width::UnicodeWidthStr::width(text.as_ref()) as u16;
+            let label_w = leading + text_w + 1;
             let badge_w = if tab == BottomPanelTab::Problems && count > 0 {
                 if images {
                     crate::iterm2_inline::count_badge_cells_w(count)
                 } else {
-                    format!("{count}").chars().count() as u16 + 2
+                    count_str.len() as u16 + 2
                 }
             } else {
                 0
             };
-            let w = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16 + badge_w;
+            let w = label_w + badge_w;
             let rect = Rect {
                 x,
                 y: strip.y,
@@ -1159,13 +1168,7 @@ impl App {
                 BottomPanelTab::Captures => self.panel_hits.captures_tab = rect,
                 BottomPanelTab::Terminal => self.panel_hits.terminal_tab = rect,
             }
-            placed.push((tab, label, rect, badge_w));
-            x = x.saturating_add(w + 1);
-        }
-
-        let buf = frame.buffer_mut();
-        for (tab, label, rect, badge_w) in &placed {
-            let is_active = *tab == active;
+            let is_active = tab == active;
             // Active tab: brand fg + bold (and underlined below). Hover brightens
             // an inactive tab; the rest stay dim.
             let style = if is_active {
@@ -1173,42 +1176,46 @@ impl App {
                     .fg(active_fg)
                     .bg(strip_bg)
                     .add_modifier(active_mods)
-            } else if crate::widgets::hover::row_hover_bg(*rect, pointer, self.theme).is_some() {
+            } else if crate::widgets::hover::row_hover_bg(rect, pointer, self.theme).is_some() {
                 Style::default().fg(hover_fg).bg(strip_bg)
             } else {
                 Style::default().fg(inactive_fg).bg(strip_bg)
             };
-            if rect.x < right {
-                buf.set_stringn(
-                    rect.x,
-                    rect.y,
-                    label,
-                    right.saturating_sub(rect.x) as usize,
-                    style,
-                );
+            let mut px = rect.x;
+            if leading > 0 && px < right {
+                let (nx, _) = buf.set_stringn(px, rect.y, " ", usize::from(right - px), style);
+                px = nx;
+            }
+            if px < right {
+                let (nx, _) =
+                    buf.set_stringn(px, rect.y, text.as_ref(), usize::from(right - px), style);
+                px = nx;
+            }
+            if px < right {
+                buf.set_stringn(px, rect.y, " ", usize::from(right - px), style);
             }
             // Orange count badge after PROBLEMS. In images mode it's a raster
             // circle (matching the activity-bar badges) emitted post-frame, so
             // the cells stay blank strip_bg and we just record the anchor.
             // Otherwise the powerline-cap pill is drawn as text.
-            if *badge_w > 0 {
-                let bx = rect.x + unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+            if badge_w > 0 {
+                let bx = rect.x + label_w;
                 if let Some((fill, ink)) = badge_tint {
-                    if bx < right {
-                        buf.set_stringn(
-                            bx,
-                            rect.y,
-                            format!(" {count} "),
-                            right.saturating_sub(bx) as usize,
-                            Style::default().fg(ink).bg(fill),
-                        );
+                    let bstyle = Style::default().fg(ink).bg(fill);
+                    let mut cx = bx;
+                    for piece in [" ", count_str, " "] {
+                        if cx >= right {
+                            break;
+                        }
+                        let (nx, _) =
+                            buf.set_stringn(cx, rect.y, piece, usize::from(right - cx), bstyle);
+                        cx = nx;
                     }
                 } else if images {
                     if bx < right {
                         self.problems_badge_cell = Some((bx, rect.y));
                     }
                 } else {
-                    let badge_text = format!("{count}");
                     let cap_style = Style::default().fg(orange).bg(strip_bg);
                     if bx < right {
                         buf.set_string(bx, rect.y, "\u{e0b6}", cap_style);
@@ -1218,7 +1225,7 @@ impl App {
                         buf.set_stringn(
                             inner_start,
                             rect.y,
-                            &badge_text,
+                            count_str,
                             right.saturating_sub(inner_start) as usize,
                             Style::default()
                                 .fg(badge_fg)
@@ -1226,7 +1233,7 @@ impl App {
                                 .add_modifier(Modifier::BOLD),
                         );
                     }
-                    let cap_r = inner_start + badge_text.chars().count() as u16;
+                    let cap_r = inner_start + count_str.len() as u16;
                     if cap_r < right {
                         buf.set_string(cap_r, rect.y, "\u{e0b4}", cap_style);
                     }
@@ -1235,10 +1242,8 @@ impl App {
             // The active-tab underline (VS Code's indicator) hugs the word only,
             // stopping before the padding spaces and the pill.
             if is_active {
-                let leading = label.chars().take_while(|c| *c == ' ').count() as u16;
-                let word_len = unicode_width::UnicodeWidthStr::width(label.trim()) as u16;
                 let start = rect.x + leading;
-                for ux in start..(start + word_len).min(right) {
+                for ux in start..(start + text_w).min(right) {
                     let cell = &mut buf[(ux, rect.y)];
                     cell.modifier.insert(Modifier::UNDERLINED);
                     // VS Code's `panelTitle.activeBorder`: the accent.
@@ -1247,8 +1252,10 @@ impl App {
                     }
                 }
             }
+            last_right = rect.right();
+            x = x.saturating_add(w + 1);
         }
-        self.paint_panel_actions(buf, strip, placed.last().map_or(strip.x, |p| p.2.right()));
+        self.paint_panel_actions(buf, strip, last_right);
     }
 
     /// Croft Loch's top edge for a view sharing the panel (PROBLEMS, OUTPUT,

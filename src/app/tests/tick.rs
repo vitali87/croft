@@ -362,9 +362,9 @@ mod budget {
     /// An idle pass with a 2,000-line file open: nothing, likewise.
     pub(super) const IDLE_PASS_WITH_FILE: u64 = 0;
     /// A redraw of the welcome page, with two release notes.
-    pub(super) const FRAME_WELCOME: u64 = 372;
+    pub(super) const FRAME_WELCOME: u64 = 13;
     /// A redraw with a 2,000-line file open.
-    pub(super) const FRAME_WITH_FILE: u64 = 440;
+    pub(super) const FRAME_WITH_FILE: u64 = 45;
 }
 
 /// Hold a measured count to its budget: over it fails, and so does a count
@@ -463,6 +463,23 @@ fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
     ));
 
     app.editor.open_pinned(&file).unwrap();
+    // Wait for the background outline parse of the 2,000-line file to land
+    // before sampling steady-state frames: otherwise fast machines measure
+    // before the symbol breadcrumb appears while slower/CI runners measure
+    // after it lands, shifting the count by 5 allocations.
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "opened file's background outline to land",
+        || {
+            tick_background(&mut app);
+            app.outline.path() == Some(file.as_path())
+                && !app.outline.symbols().is_empty()
+                && app.outline_parse.is_none()
+        },
+    );
+    // Keep the status line independent of whether a local language server
+    // (such as rust-analyzer) happens to be installed on the test machine.
+    app.status = String::from("Ready");
     for _ in 0..10 {
         tick_background(&mut app);
         term.draw(|f| app.render_for_terminal(f)).unwrap();

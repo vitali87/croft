@@ -151,12 +151,30 @@ pub fn for_outline_kind(kind: OutlineKind) -> Icon {
     Icon { glyph, color }
 }
 
+/// ASCII-lowercases `s` into `buf` on the stack, returning `None` if `s` is
+/// longer than `buf` (no known icon filename or extension exceeds 24 bytes).
+fn ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8; 24]) -> Option<&'a str> {
+    if s.len() > buf.len() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    // SAFETY: ASCII case-folding only alters 0x41..=0x5A to 0x61..=0x7A,
+    // preserving UTF-8 validity.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[..s.len()]) })
+}
+
 pub fn for_path(name: &str, suffix: &str) -> Icon {
-    let n = name.to_ascii_lowercase();
-    if let Some(i) = name_icon(&n) {
+    let mut stack = [0u8; 24];
+    if let Some(n) = ascii_lower_stack(name, &mut stack)
+        && let Some(i) = name_icon(n)
+    {
         return i;
     }
-    ext_icon(&suffix.to_ascii_lowercase()).unwrap_or(DEFAULT_FILE)
+    ascii_lower_stack(suffix, &mut stack)
+        .and_then(ext_icon)
+        .unwrap_or(DEFAULT_FILE)
 }
 
 fn name_icon(n: &str) -> Option<Icon> {

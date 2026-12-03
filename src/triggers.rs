@@ -423,8 +423,62 @@ pub struct RedactSpan {
 /// whole match. Empty matches are skipped, and a span several rules match
 /// is reported once.
 pub fn redact_spans(line: &str, set: &TriggerSet) -> Vec<RedactSpan> {
-    let mut out: Vec<RedactSpan> = Vec::new();
+    let mut out = Vec::new();
+    redact_spans_into(line, set, &mut out);
+    out
+}
+
+/// [`redact_spans`] writing into a caller-supplied buffer so the render
+/// pass can reuse its capacity across rows and frames.
+pub fn redact_spans_into(line: &str, set: &TriggerSet, out: &mut Vec<RedactSpan>) {
+    out.clear();
+    let mut push_match = |t: &Trigger, m: regex::Match<'_>| {
+        // The entropy test applies to an UNLABELLED match only: `sk-` plus
+        // a body that is all lowercase letters is a hyphenated word, but
+        // `sk-ant-api03-…` is a key shape whatever its body looks like.
+        // Masking a rare `sk-word-word` costs a click to reveal; missing
+        // a real key costs the transcript and history it lands in.
+        let labelled = m.as_str().matches('-').count() > 1;
+        let body = m.as_str().rsplit('-').next().unwrap_or(m.as_str());
+        if m.as_str().is_empty()
+            || (t.needs_entropy
+                && !labelled
+                && !body
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase()))
+        {
+            return;
+        }
+        let (start, len) = (
+            line[..m.start()].chars().count(),
+            m.as_str().chars().count(),
+        );
+        // Two rules naming the same secret (a `glpat-` token that is
+        // also a URL password, a JWT that is also a bearer token) give
+        // one span: the status chip counts secrets, not rules.
+        if let Some(dup) = out.iter_mut().find(|s| s.start == start && s.len == len) {
+            dup.copy_masked |= t.copy_masked;
+            return;
+        }
+        out.push(RedactSpan {
+            start,
+            len,
+            copy_masked: t.copy_masked,
+        });
+    };
     for t in set.redact_rules(line) {
+        // Skip allocating `CaptureLocations` on non-matching lines (the
+        // common case on every terminal redraw) and on rules without capture
+        // group 1.
+        if t.regex.captures_len() == 1 {
+            for m in t.regex.find_iter(line) {
+                push_match(t, m);
+            }
+            continue;
+        }
+        if !t.regex.is_match(line) {
+            continue;
+        }
         for caps in t.regex.captures_iter(line) {
             let m = match caps.get(1) {
                 Some(g) => g,
@@ -433,41 +487,9 @@ pub fn redact_spans(line: &str, set: &TriggerSet) -> Vec<RedactSpan> {
                     None => continue,
                 },
             };
-            // The entropy test applies to an UNLABELLED match only: `sk-` plus
-            // a body that is all lowercase letters is a hyphenated word, but
-            // `sk-ant-api03-…` is a key shape whatever its body looks like.
-            // Masking a rare `sk-word-word` costs a click to reveal; missing
-            // a real key costs the transcript and history it lands in.
-            let labelled = m.as_str().matches('-').count() > 1;
-            let body = m.as_str().rsplit('-').next().unwrap_or(m.as_str());
-            if m.as_str().is_empty()
-                || (t.needs_entropy
-                    && !labelled
-                    && !body
-                        .chars()
-                        .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase()))
-            {
-                continue;
-            }
-            let (start, len) = (
-                line[..m.start()].chars().count(),
-                m.as_str().chars().count(),
-            );
-            // Two rules naming the same secret (a `glpat-` token that is
-            // also a URL password, a JWT that is also a bearer token) give
-            // one span: the status chip counts secrets, not rules.
-            if let Some(dup) = out.iter_mut().find(|s| s.start == start && s.len == len) {
-                dup.copy_masked |= t.copy_masked;
-                continue;
-            }
-            out.push(RedactSpan {
-                start,
-                len,
-                copy_masked: t.copy_masked,
-            });
+            push_match(t, m);
         }
     }
-    out
 }
 
 /// The redacted char ranges `(start, len)` on each of `rows`, matched over
@@ -563,8 +585,17 @@ pub fn mask_text(text: &str, set: &TriggerSet, copy_only: bool) -> String {
 }
 
 /// Every highlight-trigger match on `line`, as char-index spans.
+#[cfg(test)]
 pub fn highlight_spans(line: &str, set: &TriggerSet) -> Vec<HighlightSpan> {
     let mut out = Vec::new();
+    highlight_spans_into(line, set, &mut out);
+    out
+}
+
+/// [`highlight_spans`] writing into a caller-supplied buffer so the render
+/// pass can reuse its capacity across rows and frames.
+pub fn highlight_spans_into(line: &str, set: &TriggerSet, out: &mut Vec<HighlightSpan>) {
+    out.clear();
     for t in &set.triggers {
         if t.action != TriggerAction::Highlight {
             continue;
@@ -578,7 +609,6 @@ pub fn highlight_spans(line: &str, set: &TriggerSet) -> Vec<HighlightSpan> {
             });
         }
     }
-    out
 }
 
 /// Fill a notify/bell message from its template: `\0` = whole match,

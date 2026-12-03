@@ -1273,7 +1273,8 @@ impl App {
 
         // Requested rows per visible section, in stacking order. Folders is a
         // placeholder (0) here; it claims the leftover after the others.
-        let mut heights: Vec<(ExplorerView, u16)> = Vec::new();
+        let mut heights = [(ExplorerView::Folders, 0u16); ExplorerView::ALL.len()];
+        let mut n_heights = 0usize;
         for &v in &ExplorerView::ALL {
             if !self.explorer_views.is_visible(v) || !self.explorer_view_available(v) {
                 continue;
@@ -1291,8 +1292,10 @@ impl App {
                 ExplorerView::Dependencies => self.dependencies.desired_height(area.height),
                 ExplorerView::AgentLane => self.agent_lane_panel.desired_height(area.height),
             };
-            heights.push((v, h));
+            heights[n_heights] = (v, h);
+            n_heights += 1;
         }
+        let heights = &mut heights[..n_heights];
         if heights.is_empty() {
             return;
         }
@@ -1330,7 +1333,7 @@ impl App {
         }
 
         let mut y = area.y;
-        for (v, h) in heights {
+        for &(v, h) in heights.iter() {
             if h == 0 {
                 continue;
             }

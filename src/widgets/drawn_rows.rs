@@ -28,15 +28,32 @@ impl<K> DrawnRows<K> {
         self.rows.clear();
     }
 
-    /// Note the row drawn on the next line down.
-    pub fn push(&mut self, at: usize, key: K) {
-        self.rows.push((at, key));
-    }
-
     /// Note a frame's rows, top line first.
     pub fn record(&mut self, rows: impl IntoIterator<Item = (usize, K)>) {
         self.rows.clear();
         self.rows.extend(rows);
+    }
+
+    /// Update the frame's rows in place from borrowed keys, reusing existing
+    /// owned slots whenever a line already holds the same key (#2062).
+    pub fn record_borrowed<'a, Q>(&mut self, rows: impl IntoIterator<Item = (usize, &'a Q)>)
+    where
+        Q: ?Sized + PartialEq + ToOwned<Owned = K> + 'a,
+        K: std::borrow::Borrow<Q>,
+    {
+        let mut i = 0;
+        for (at, key) in rows {
+            if let Some(slot) = self.rows.get_mut(i) {
+                slot.0 = at;
+                if slot.1.borrow() != key {
+                    key.clone_into(&mut slot.1);
+                }
+            } else {
+                self.rows.push((at, key.to_owned()));
+            }
+            i += 1;
+        }
+        self.rows.truncate(i);
     }
 
     /// How many lines the frame drew.
@@ -103,5 +120,20 @@ mod tests {
         let d = drawn(&[(1, "b"), (2, "c")]);
         assert_eq!(d.now(0, list.len(), |i, k| list[i] == *k), None);
         assert_eq!(d.now(2, list.len(), |i, k| list[i] == *k), None);
+    }
+
+    #[test]
+    fn record_borrowed_reuses_unchanged_slots_without_allocating() {
+        let mut d: DrawnRows<String> = DrawnRows::default();
+        d.record_borrowed([(0, "alpha"), (1, "beta")]);
+        let ((), made) = crate::alloc_count::allocations_in(|| {
+            d.record_borrowed([(0, "alpha"), (1, "beta")]);
+        });
+        assert_eq!(made, 0, "unchanged rows should reuse owned slots");
+        // Negative: a replaced row updates in place and truncation drops lines.
+        d.record_borrowed([(0, "gamma")]);
+        let list = ["gamma", "beta"];
+        assert_eq!(d.now(0, list.len(), |i, k| list[i] == *k), Some(0));
+        assert_eq!(d.now(1, list.len(), |i, k| list[i] == *k), None);
     }
 }
