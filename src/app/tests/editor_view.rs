@@ -208,6 +208,54 @@ fn a_line_number_press_selects_the_line_and_a_drag_selects_lines() {
     }
 }
 
+#[test]
+fn dragging_line_numbers_into_the_explorer_does_not_change_the_tree_selection() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "l1\nl2\nl3\nl4\n").unwrap();
+    std::fs::write(tmp.path().join("b.txt"), "b").unwrap();
+    std::fs::write(tmp.path().join("c.txt"), "c").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    draw(&mut app, 120, 40);
+
+    app.tree.select(0);
+    let number = app.editor.last_inner.x + 2;
+    let y = app.editor.last_inner.y;
+    let tree_col = app.tree.last_inner.x + 2;
+    let tree_row = app.tree.last_inner.y + 2;
+    assert!(
+        app.tree.node_at_y(tree_row).is_some_and(|i| i != 0),
+        "precondition: target tree row must name a different node than index 0"
+    );
+
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        number,
+        y + 1,
+    ));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        tree_col,
+        tree_row,
+    ));
+    assert_eq!(
+        app.tree.selected, 0,
+        "an editor line-number drag crossing into Explorer must not move the tree selection"
+    );
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        tree_col,
+        tree_row,
+    ));
+    assert_eq!(
+        app.editor.selection.map(|s| s.normalised()),
+        Some(((1, 0), (2, 0)))
+    );
+    assert!(app.gesture.is_none());
+}
+
 /// #1570 negative: only the number's own columns select a line. A press on
 /// the blank chevron cell of a line with no fold, on the spacer before the
 /// change bar, or in a gutter with line numbers off still puts the caret at

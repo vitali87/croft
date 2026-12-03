@@ -24,10 +24,8 @@ pub(super) struct ScrubState {
     /// (#371), so it is recomputed once per step, and so leaving the
     /// scrubber knows to bring the live file's outline back.
     pub(super) outline_key: Option<(PathBuf, String)>,
-    /// The scrubber slider's track, from the last frame, and whether a
-    /// drag that started on it is under way (#371).
+    /// The scrubber slider's track, from the last frame (#371).
     pub(super) slider: Rect,
-    pub(super) dragging: bool,
     /// File text per (commit, workspace-relative path) for the scrubber;
     /// `None` records that the file did not exist there.
     pub(super) cache: std::collections::HashMap<(String, String), Option<std::sync::Arc<str>>>,
@@ -70,7 +68,6 @@ impl ScrubState {
             view_for: None,
             outline_key: None,
             slider: Rect::default(),
-            dragging: false,
             cache: std::collections::HashMap::new(),
             trees: std::collections::HashMap::new(),
             names: std::collections::HashMap::new(),

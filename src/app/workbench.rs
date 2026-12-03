@@ -573,6 +573,60 @@ pub(super) enum SplitterDrag {
     EditorSeam(editor_layout::Seam),
 }
 
+/// State for an in-progress drag inside the explorer pane. The drag is only
+/// "armed" once the pointer has actually moved off the original cell, so a
+/// stationary mouse-down → mouse-up still behaves like a click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExplorerDrag {
+    /// Paths the drag is moving (or copying, when Alt is held).
+    pub(super) paths: Vec<PathBuf>,
+    /// Tree row of the drop target under the pointer. `None` means the
+    /// pointer is over empty space or outside the tree.
+    pub(super) target_idx: Option<usize>,
+    /// True once we've seen a Drag event with a different cell from the
+    /// initial Down. Until then we treat the gesture as a still-pending click.
+    pub(super) armed: bool,
+    /// (instant, x, y) of the initiating mouse-down.
+    pub(super) started_at: (std::time::Instant, u16, u16),
+    /// Index of the row the user pressed on. Used as the toggle target if
+    /// the gesture turns out to be a stationary Alt-click rather than a drag.
+    pub(super) start_idx: usize,
+    /// True when the initiating mouse-down was an Alt/Ctrl click. A
+    /// non-armed release toggles the start row's mark; an armed release
+    /// performs a copy-drop instead of the default move-drop.
+    pub(super) toggle_on_release: bool,
+}
+
+/// A left press forwarded to a mouse-tracking child (#474): which pane got
+/// it, the host cell it landed on, and whether the drag since has become
+/// croft's own text selection (a child that asked only for clicks cannot use
+/// a drag, so croft keeps it). Held inside [`Gesture::TerminalForwarded`].
+///
+/// The pane is held by its stable `uid`, NOT its index in `App::terminals`:
+/// a pane closed while the button is held (the close chord, the header
+/// button) shifts every later pane one slot left, and an index would then
+/// deliver the release to the neighbour while the child that got the press
+/// keeps a button it thinks is still down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ForwardedPointer {
+    pub(super) pane: u64,
+    pub(super) press: (u16, u16),
+    pub(super) selecting: bool,
+}
+
+/// State for edge auto-scroll during a terminal drag-selection. `dir` is
+/// -1 (pointer above the top edge, scroll into history) or +1 (below the
+/// bottom edge, scroll toward live); `col` is the last drag column so the
+/// re-pinned selection head tracks the pointer horizontally; `last` rate-
+/// limits the scroll so it advances at a readable speed rather than once
+/// per main-loop wakeup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TerminalSelectAutoScroll {
+    pub(super) dir: i32,
+    pub(super) col: u16,
+    pub(super) last: std::time::Instant,
+}
+
 /// The drag a left press started, live until its release. One value, so two
 /// drags cannot be under way at once: a new press replaces it (#2859), and a
 /// new kind of drag is a new variant the drag handler must cover.
@@ -592,6 +646,34 @@ pub(super) enum Gesture {
     /// would anchor a selection at the caret and walk the caret to the
     /// clicked line, undoing the caret-preserving click.
     BreakpointLane,
+    /// The history scrubber's slider track (#371).
+    Scrub,
+    /// Drag-and-drop (or a stationary Alt/Ctrl toggle-on-release) inside the
+    /// Explorer tree.
+    Explorer(ExplorerDrag),
+    /// A triple-click or line-number press in the editor (#1570): drags extend
+    /// whole lines from the stored anchor line.
+    EditorLine(usize),
+    /// Live drag-reorder of an editor tab (#1565), tracking the tab's current
+    /// index as it moves.
+    EditorTab(usize),
+    /// Live drag-reorder of a terminal pane (by its label pill or maximize-rail
+    /// row), tracking the pane's current index as it moves.
+    TerminalPane(usize),
+    /// A left press forwarded to a mouse-tracking child in a terminal pane
+    /// (#474), live until its release. Under click-only mode (1000), a drag
+    /// becomes croft's own selection on the origin pane (`fp.selecting = true`)
+    /// and may arm edge auto-scroll.
+    TerminalForwarded {
+        fp: ForwardedPointer,
+        autoscroll: Option<TerminalSelectAutoScroll>,
+    },
+    /// A drag-selection in the active terminal pane, carrying its edge
+    /// auto-scroll state while the pointer is held past the top or bottom
+    /// border.
+    TerminalSelect {
+        autoscroll: Option<TerminalSelectAutoScroll>,
+    },
 }
 
 /// Which view's vertical scrollbar a [`Gesture::Scrollbar`] drags.
@@ -1776,21 +1858,19 @@ impl App {
         // "would this collapse otherwise fire?" precisely so it can decide
         // whether spending the pin is warranted. Checking the pin here made
         // that question unanswerable and the pin unspendable.
-        // Mid-drag on the sidebar seam: the pointer is over the editor by
-        // definition, and collapsing under the cursor is the flapping the
-        // issue calls out.
-        if matches!(self.gesture, Some(Gesture::Splitter(_))) {
+        // Mid-drag on a splitter seam or an Explorer drag: the pointer may
+        // cross over the editor while dragging from or resizing the sidebar,
+        // and collapsing under the cursor is the flapping the issue calls out.
+        if matches!(
+            self.gesture,
+            Some(Gesture::Splitter(_) | Gesture::Explorer(_))
+        ) {
             return false;
         }
         // Any pop-up may be anchored over sidebar space, and many ask about
         // something in it (the branch picker, Source Control's Discard
         // Changes): the one list of pop-ups names them all (#2679).
         if self.popup_open() || self.context_menu.is_some() {
-            return false;
-        }
-        // An Explorer drag is a drag over the sidebar the user is dragging
-        // FROM; a splitter gesture does not cover it.
-        if self.tree_drag.is_some() {
             return false;
         }
         // With no activity bar there is no on-screen way back to a collapsed
@@ -2037,7 +2117,7 @@ impl App {
     /// edge: dragging horizontally sets the sidebar width to (column −
     /// activity-bar width); dragging vertically sets the terminal height
     /// to (right-pane bottom − row).
-    pub(super) fn handle_splitter_drag(&mut self, kind: SplitterDrag, column: u16, row: u16) {
+    pub(super) fn handle_splitter_drag(&mut self, kind: &SplitterDrag, column: u16, row: u16) {
         match kind {
             SplitterDrag::Sidebar => {
                 let activity_w = if self.activity_bar_visible {
@@ -2109,7 +2189,7 @@ impl App {
                     editor_layout::SplitDir::Vertical => row,
                 };
                 self.editor_layout
-                    .drag_seam(&seam, pointer, EDITOR_SPLIT_MIN);
+                    .drag_seam(seam, pointer, EDITOR_SPLIT_MIN);
             }
         }
     }

@@ -6921,7 +6921,7 @@ fn the_scrubber_slider_seeks_on_click_and_drag() {
         crossterm::event::MouseEventKind::Up(MouseButton::Left),
         0,
     );
-    assert!(!app.scrub.dragging);
+    assert_ne!(app.gesture, Some(Gesture::Scrub));
     assert!(app.scrub.scrubber.is_some(), "the scrubber stays open");
 }
 

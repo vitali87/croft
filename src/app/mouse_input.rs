@@ -639,32 +639,34 @@ impl App {
     /// a program in a terminal pane asked for still gets its release there,
     /// so the program never sees the button held down.
     pub(super) fn abandon_mouse_gestures(&mut self, m: &MouseEvent) {
-        self.editor_tab_drag_from = None;
-        self.editor_line_drag = None;
-        if let Some(fp) = self.terminal_pointer_forwarded.take()
-            && let Some(idx) = self.forwarded_pane_index(fp)
-        {
-            let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
-            self.terminals[idx].report_mouse(
-                MouseButtonKind::Left,
-                MouseAction::Release,
-                col,
-                row,
-                mouse_mods(m),
-            );
-            if fp.selecting {
-                self.terminals[idx].end_drag();
+        match self.gesture.take() {
+            Some(Gesture::TerminalForwarded { fp, .. }) => {
+                if let Some(idx) = self.forwarded_pane_index(fp) {
+                    let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
+                    self.terminals[idx].report_mouse(
+                        MouseButtonKind::Left,
+                        MouseAction::Release,
+                        col,
+                        row,
+                        mouse_mods(m),
+                    );
+                    if fp.selecting {
+                        self.terminals[idx].end_drag();
+                    }
+                }
             }
+            Some(Gesture::TerminalSelect { .. }) => {
+                if self.active_terminal < self.terminals.len() {
+                    self.terminal_mut().end_drag();
+                }
+            }
+            Some(Gesture::Explorer(_)) => {
+                self.tree.drag_target = None;
+            }
+            _ => {}
         }
-        self.terminal_select_autoscroll = None;
-        self.terminal_drag_from = None;
         if self.editor.box_selecting() {
             self.editor.end_box_select();
-        }
-        self.gesture = None;
-        self.scrub.dragging = false;
-        if self.tree_drag.take().is_some() {
-            self.tree.drag_target = None;
         }
         // A selection being dragged in a rendered view keeps what it has
         // selected, but stops following the pointer: its views take a drag
@@ -678,19 +680,348 @@ impl App {
         }
     }
 
-    /// A drag while `gesture` is live: the splitter, scrollbar thumb or
-    /// minimap follows the pointer; a breakpoint-lane press drops it.
-    fn drag_gesture(&mut self, gesture: Gesture, column: u16, row: u16) {
+    /// Clear click trackers once a drag moves off the press cell. Some
+    /// terminals emit a Drag at the same cell as the Down even when the user
+    /// hasn't actually dragged, so stationary drags keep the trackers armed.
+    fn clear_click_trackers_if_moved(&mut self, column: u16, row: u16) {
+        self.editor_click.clear_if_moved(column, row);
+        self.tree_click.clear_if_moved(column, row);
+        self.terminal_click.clear_if_moved(column, row);
+        // The modified tracker gets the same cancellation so a bound
+        // `ctrl+double_click` never fires across a drag.
+        self.modified_click.clear_if_moved(column, row);
+    }
+
+    /// A drag while `gesture` is live: every variant updates itself without
+    /// leaking into unrelated panes and returns the gesture to keep live.
+    fn drag_gesture(
+        &mut self,
+        gesture: Gesture,
+        m: &MouseEvent,
+        in_editor: bool,
+        in_tree: bool,
+    ) -> Option<Gesture> {
+        let (column, row) = (m.column, m.row);
         match gesture {
-            Gesture::Splitter(kind) => self.handle_splitter_drag(kind, column, row),
-            Gesture::Minimap => self.minimap_scroll_to_row(row),
+            Gesture::Splitter(kind) => {
+                self.handle_splitter_drag(&kind, column, row);
+                Some(Gesture::Splitter(kind))
+            }
+            Gesture::Minimap => {
+                self.minimap_scroll_to_row(row);
+                Some(Gesture::Minimap)
+            }
             Gesture::EditorHScrollbar => {
                 self.editor.scroll_to_bar_x(column);
                 self.poke_cursor();
+                Some(Gesture::EditorHScrollbar)
             }
             // The lane press owns its gesture: no selection drag (#1544).
-            Gesture::BreakpointLane => {}
-            Gesture::Scrollbar(bar) => self.drag_scrollbar(bar, row),
+            Gesture::BreakpointLane => Some(Gesture::BreakpointLane),
+            Gesture::Scrollbar(bar) => {
+                self.drag_scrollbar(bar, row);
+                Some(Gesture::Scrollbar(bar))
+            }
+            Gesture::Scrub => {
+                if self.scrub.scrubber.is_some() {
+                    self.scrub_seek_column(column);
+                }
+                Some(Gesture::Scrub)
+            }
+            // Tab drag (#1565): live reorder, as the terminal panes below do.
+            // Crossing another tab of the same bar moves the dragged tab there;
+            // it stays active and the drag follows it.
+            Gesture::EditorTab(mut from) => {
+                if let Some(to) = self.editor.tab_at(column, row)
+                    && to != from
+                    && let Some(at) = self.editor.move_tab(from, to)
+                {
+                    from = at;
+                    self.poke_cursor();
+                }
+                Some(Gesture::EditorTab(from))
+            }
+            // Live reorder: the moment the pointer crosses another pane
+            // (side-by-side) or rail row (maximize mode), the dragged terminal
+            // moves there and the drag follows it. `move_terminal` keeps the
+            // dragged pane active.
+            Gesture::TerminalPane(mut from) => {
+                let target = if self.terminal_pane_maximized && self.terminals.len() > 1 {
+                    self.panel_hits
+                        .rail_rows
+                        .iter()
+                        .position(|r| rect_contains(*r, column, row))
+                } else {
+                    self.terminal_at_pos(column, row)
+                };
+                if let Some(to) = target
+                    && to != from
+                {
+                    self.move_terminal(from, to);
+                    from = to;
+                }
+                Some(Gesture::TerminalPane(from))
+            }
+            Gesture::EditorLine(anchor) => {
+                self.clear_click_trackers_if_moved(column, row);
+                if in_editor {
+                    self.editor.select_lines_at(Some(anchor), column, row);
+                    self.poke_cursor();
+                }
+                Some(Gesture::EditorLine(anchor))
+            }
+            Gesture::Explorer(mut drag) => {
+                self.clear_click_trackers_if_moved(column, row);
+                // Promote to a real drag-and-drop the moment the pointer leaves
+                // the initiating cell.
+                let (_, sx, sy) = drag.started_at;
+                if column != sx || row != sy {
+                    drag.armed = true;
+                }
+                if in_tree && self.sidebar_view == SidebarView::Explorer {
+                    if drag.armed {
+                        drag.target_idx = drag_target_index(&self.tree, row, &drag.paths);
+                        self.tree.drag_target = drag.target_idx;
+                    } else if self.tree.sticky_row_at(row).is_none()
+                        && let Some(idx) = self.tree.node_at_y(row)
+                    {
+                        // Never extend the selection onto rows the sticky band
+                        // covers — they are invisible under it (#126).
+                        self.tree.select(idx);
+                    }
+                } else {
+                    // Pointer dragged outside the Explorer: keep the drag alive
+                    // so dropping back inside lands, and clear the drop
+                    // highlight so releasing here cancels cleanly (#2947).
+                    drag.target_idx = None;
+                    self.tree.drag_target = None;
+                }
+                Some(Gesture::Explorer(drag))
+            }
+            // A drag after a press that went to a mouse-tracking child (#474)
+            // belongs to whoever can use it: motion reports under 1002/1003,
+            // or croft's own text selection anchored at `fp.press` on the
+            // origin pane under click-only 1000 (Claude Code). Edge
+            // auto-scroll is armed only while the origin is still the active
+            // pane, because the tick scrolls the active one. A gesture whose
+            // pane is gone ends here with nothing to deliver.
+            Gesture::TerminalForwarded { mut fp, .. } => {
+                self.clear_click_trackers_if_moved(column, row);
+                let idx = self.forwarded_pane_index(fp)?;
+                if self.terminals[idx].mouse_motion_reporting() {
+                    let (col, r) = self.terminals[idx].clamp_to_grid(column, row);
+                    // Motion reporting was just checked, so the verdict is
+                    // known; `let _` says "already decided", not "ignored".
+                    let _ = self.terminals[idx].report_mouse(
+                        MouseButtonKind::Left,
+                        MouseAction::Motion,
+                        col,
+                        r,
+                        mouse_mods(m),
+                    );
+                    return Some(Gesture::TerminalForwarded {
+                        fp,
+                        autoscroll: None,
+                    });
+                }
+                if !fp.selecting {
+                    self.terminals[idx].start_selection_at(fp.press.0, fp.press.1);
+                    fp.selecting = true;
+                }
+                let dir = self.terminals[idx].drag_select_to(column, row);
+                let autoscroll =
+                    (dir != 0 && idx == self.active_terminal).then_some(TerminalSelectAutoScroll {
+                        dir,
+                        col: column,
+                        last: std::time::Instant::now(),
+                    });
+                Some(Gesture::TerminalForwarded { fp, autoscroll })
+            }
+            // Terminal drag-selection keeps extending even when the pointer
+            // leaves the pane: dragging past the top or bottom edge grows the
+            // selection through scrollback via edge auto-scroll.
+            Gesture::TerminalSelect { .. } => {
+                self.clear_click_trackers_if_moved(column, row);
+                let autoscroll =
+                    if self.focus == Pane::Terminal && self.terminal().selection().is_some() {
+                        let dir = self.terminal_mut().drag_select_to(column, row);
+                        (dir != 0).then_some(TerminalSelectAutoScroll {
+                            dir,
+                            col: column,
+                            last: std::time::Instant::now(),
+                        })
+                    } else {
+                        None
+                    };
+                Some(Gesture::TerminalSelect { autoscroll })
+            }
+        }
+    }
+
+    /// Finish a terminal press/drag release on the active pane: finalize the
+    /// selection, copy-on-select if enabled, open secret/annotation popups or
+    /// walk the prompt cursor on a plain click, and drop a zero-area anchor.
+    fn finish_terminal_release(&mut self, m: &MouseEvent, in_terminal: bool) {
+        if self.focus == Pane::Terminal {
+            self.terminal_mut().end_drag();
+        }
+        // Copy-on-select (VS Code's terminal.integrated.copyOnSelection,
+        // iTerm2's default): a finished terminal drag-selection lands
+        // on the clipboard without the explicit Cmd+C. Silent — this
+        // fires on every selection, so no status churn.
+        if self.copy_on_select
+            && self.focus == Pane::Terminal
+            && self.terminal().selection().is_some_and(|s| s.has_area())
+        {
+            let text = self.terminal_text_for_copy(self.terminal().selection_text());
+            if !text.is_empty() {
+                self.copy_where_pasted(&text);
+            }
+        }
+        // A plain click on a redacted span shows the real value in
+        // a popup (#360): the mask is paint-only, so this is the
+        // one way to read it without a reveal window. Checked
+        // before click-to-move, like the annotation popup: on the
+        // prompt row a masked token yields its value rather than a
+        // caret move, which is the useful answer for a secret.
+        if self.focus == Pane::Terminal
+            && !self.terminal().selection().is_some_and(|s| s.has_area())
+            && let Some(secret) = self.terminal().redacted_at(m.column, m.row)
+        {
+            if self.terminal().selection().is_some() {
+                self.terminal_mut().clear_selection();
+            }
+            self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+                secret,
+                (m.column, m.row),
+            ));
+            return;
+        }
+        // A plain click on an annotated span pops its note (checked
+        // before click-to-move so a note near the prompt is still
+        // readable).
+        if self.focus == Pane::Terminal
+            && !self.terminal().selection().is_some_and(|s| s.has_area())
+            && let Some((_, note)) = self.terminal().annotation_at(m.column, m.row)
+        {
+            // This early return skips the shared mouse-up tail, so
+            // drop the zero-area selection the mouse-down planted, or
+            // the clicked cell stays painted as a one-cell highlight.
+            if self.terminal().selection().is_some() {
+                self.terminal_mut().clear_selection();
+            }
+            self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+                note,
+                (m.column, m.row),
+            ));
+            return;
+        }
+        // Ghostty's click-to-move-cursor: a plain click (no drag
+        // selection, no reordering, program not tracking the mouse)
+        // on the shell's prompt row walks its cursor to the clicked
+        // cell with synthesized arrow keys. Pane-local input: a
+        // click is not typing, so broadcast never mirrors it.
+        if self.focus == Pane::Terminal
+            && self.terminal_copy_mode.is_none()
+            && !self.terminal().selection().is_some_and(|s| s.has_area())
+            && !self.terminal().mouse_reporting()
+            && let Some(bytes) = self.terminal().prompt_click_arrows(m.column, m.row)
+        {
+            self.terminal_mut().write_input(&bytes);
+        }
+        // A click without drag (zero-area selection) is silently dropped.
+        if in_terminal
+            && let Some(sel) = self.terminal().selection()
+            && !sel.has_area()
+        {
+            self.terminal_mut().clear_selection();
+        }
+    }
+
+    /// Finish a live `gesture` on left mouse-up.
+    fn release_gesture(
+        &mut self,
+        gesture: Gesture,
+        m: &MouseEvent,
+        in_editor: bool,
+        in_terminal: bool,
+    ) {
+        match gesture {
+            Gesture::Explorer(drag) => {
+                self.tree.drag_target = None;
+                if drag.armed {
+                    // Drag while Alt/Ctrl is held copies; default is move.
+                    let copy = drag.toggle_on_release
+                        || m.modifiers.contains(KeyModifiers::ALT)
+                        || m.modifiers.contains(KeyModifiers::CONTROL);
+                    let mode = if copy {
+                        ExplorerClipMode::Copy
+                    } else {
+                        ExplorerClipMode::Cut
+                    };
+                    if let Some(target_idx) = drag.target_idx {
+                        let target_dir = drop_target_dir(&self.tree, target_idx);
+                        self.move_or_copy_in_explorer(&target_dir, &drag.paths, mode);
+                    } else {
+                        self.status = String::from("Drop cancelled");
+                    }
+                } else if drag.toggle_on_release {
+                    // Stationary Alt/Ctrl-click: now perform the toggle.
+                    self.tree.toggle_mark(drag.start_idx);
+                }
+            }
+            Gesture::EditorLine(_) => {
+                if in_editor
+                    && let Some(sel) = self.editor.selection
+                    && !sel.has_area()
+                {
+                    self.editor.clear_selection();
+                }
+            }
+            // The release of a press that was forwarded to a tracking child
+            // goes to the same pane (#474), clamped to its grid like the drag.
+            // Aimed at the ORIGIN pane and never the active one: a click or a
+            // child-owned drag gets no copy-on-select, click-to-move,
+            // annotation or secret popup; a click-only drag that became
+            // croft's selection finalises on that pane (`end_drag`, then
+            // copy-on-select).
+            Gesture::TerminalForwarded { fp, .. } => {
+                if let Some(idx) = self.forwarded_pane_index(fp) {
+                    let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
+                    self.terminals[idx].report_mouse(
+                        MouseButtonKind::Left,
+                        MouseAction::Release,
+                        col,
+                        row,
+                        mouse_mods(m),
+                    );
+                    if fp.selecting {
+                        self.terminals[idx].end_drag();
+                        if self.copy_on_select
+                            && self.terminals[idx]
+                                .selection()
+                                .is_some_and(|s| s.has_area())
+                        {
+                            let text =
+                                self.terminal_text_for_copy(self.terminals[idx].selection_text());
+                            if !text.is_empty() {
+                                self.copy_where_pasted(&text);
+                            }
+                        }
+                    }
+                }
+            }
+            Gesture::TerminalSelect { .. } => {
+                self.finish_terminal_release(m, in_terminal);
+            }
+            Gesture::Splitter(_)
+            | Gesture::Minimap
+            | Gesture::Scrollbar(_)
+            | Gesture::EditorHScrollbar
+            | Gesture::BreakpointLane
+            | Gesture::Scrub
+            | Gesture::EditorTab(_)
+            | Gesture::TerminalPane(_) => {}
         }
     }
 
@@ -869,16 +1200,20 @@ impl App {
             let on_track = rect_contains(self.scrub.slider, m.column, m.row);
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) if on_track => {
-                    self.scrub.dragging = true;
+                    self.gesture = Some(Gesture::Scrub);
                     self.scrub_seek_column(m.column);
                     return;
                 }
-                MouseEventKind::Drag(MouseButton::Left) if self.scrub.dragging => {
+                MouseEventKind::Drag(MouseButton::Left)
+                    if matches!(self.gesture, Some(Gesture::Scrub)) =>
+                {
                     self.scrub_seek_column(m.column);
                     return;
                 }
-                MouseEventKind::Up(MouseButton::Left) if self.scrub.dragging => {
-                    self.scrub.dragging = false;
+                MouseEventKind::Up(MouseButton::Left)
+                    if matches!(self.gesture, Some(Gesture::Scrub)) =>
+                {
+                    self.gesture = None;
                     return;
                 }
                 _ => {}
@@ -2089,7 +2424,7 @@ impl App {
                     self.focus_pane(Pane::Terminal);
                     // Holding the press arms a drag-reorder: crossing other
                     // rail rows live-moves this terminal between them.
-                    self.terminal_drag_from = Some(idx);
+                    self.gesture = Some(Gesture::TerminalPane(idx));
                     return;
                 }
                 if let Some(idx) = self
@@ -2104,7 +2439,7 @@ impl App {
                     // like a click into its body would.
                     self.active_terminal = idx;
                     self.focus_pane(Pane::Terminal);
-                    self.terminal_drag_from = Some(idx);
+                    self.gesture = Some(Gesture::TerminalPane(idx));
                     return;
                 }
                 if self
@@ -2624,7 +2959,6 @@ impl App {
                         if has_shift {
                             self.tree.extend_to(idx);
                             self.tree_click.clear();
-                            self.tree_drag = None;
                             return;
                         }
                         // Alt/Ctrl-click: defer the toggle until mouse-up so a
@@ -2639,14 +2973,14 @@ impl App {
                             if !drag_paths.iter().any(|p| p == &path_clicked) {
                                 drag_paths.push(path_clicked);
                             }
-                            self.tree_drag = Some(ExplorerDrag {
+                            self.gesture = Some(Gesture::Explorer(ExplorerDrag {
                                 paths: drag_paths,
                                 target_idx: None,
                                 armed: false,
                                 started_at: (now, m.column, m.row),
                                 start_idx: idx,
                                 toggle_on_release: true,
-                            });
+                            }));
                             return;
                         }
                         // Plain click: if the row is already in the marked set,
@@ -2664,7 +2998,6 @@ impl App {
                             self.tree.nodes.get(idx).is_some_and(|node| node.is_dir);
                         if clicked_is_dir && is_double {
                             self.tree_click.clear();
-                            self.tree_drag = None;
                             return;
                         }
                         // Arm a potential drag-source. Movement off this cell
@@ -2672,14 +3005,14 @@ impl App {
                         // a stationary release keeps the click semantics.
                         let drag_paths = self.tree.action_paths();
                         if !drag_paths.is_empty() {
-                            self.tree_drag = Some(ExplorerDrag {
+                            self.gesture = Some(Gesture::Explorer(ExplorerDrag {
                                 paths: drag_paths,
                                 target_idx: None,
                                 armed: false,
                                 started_at: (now, m.column, m.row),
                                 start_idx: idx,
                                 toggle_on_release: false,
-                            });
+                            }));
                         }
                         if let Some(path) = self.tree.activate() {
                             let result = if is_double {
@@ -2752,7 +3085,7 @@ impl App {
                             self.sync_open_file_poll_mtime();
                         }
                         // A drag from here reorders the tab (#1565).
-                        self.editor_tab_drag_from = Some(idx);
+                        self.gesture = Some(Gesture::EditorTab(idx));
                         self.poke_cursor();
                     }
                 } else if in_editor {
@@ -3013,8 +3346,9 @@ impl App {
                     if m.modifiers.is_empty()
                         && self.editor.line_number_line_at(m.column, m.row).is_some()
                     {
-                        self.editor_line_drag =
-                            Some(self.editor.select_lines_at(None, m.column, m.row));
+                        self.gesture = Some(Gesture::EditorLine(
+                            self.editor.select_lines_at(None, m.column, m.row),
+                        ));
                         self.editor_click.clear();
                         self.poke_cursor();
                         return;
@@ -3048,8 +3382,9 @@ impl App {
                     {
                         // A third click selects the whole line (#1570); a
                         // drag from it extends line by line.
-                        self.editor_line_drag =
-                            Some(self.editor.select_lines_at(None, m.column, m.row));
+                        self.gesture = Some(Gesture::EditorLine(
+                            self.editor.select_lines_at(None, m.column, m.row),
+                        ));
                         self.editor_click.clear();
                     } else if is_double {
                         self.editor.select_word_at(m.column, m.row);
@@ -3087,7 +3422,7 @@ impl App {
                     // itself (#474): an SGR/X10 press now, motion under
                     // 1002/1003 as the drag goes, and the release on
                     // mouse-up, all aimed at THIS pane via
-                    // `terminal_pointer_forwarded`. Shift is the bypass,
+                    // `Gesture::TerminalForwarded`. Shift is the bypass,
                     // the same one the wheel has: croft's own selection when
                     // held. `report_mouse` is the whole gate -- it declines
                     // when the child is not tracking or the cell is on the
@@ -3110,10 +3445,13 @@ impl App {
                     {
                         self.terminal_mut().clear_selection();
                         self.editor.clear_selection();
-                        self.terminal_pointer_forwarded = Some(ForwardedPointer {
-                            pane: self.terminals[idx].uid(),
-                            press: (m.column, m.row),
-                            selecting: false,
+                        self.gesture = Some(Gesture::TerminalForwarded {
+                            fp: ForwardedPointer {
+                                pane: self.terminals[idx].uid(),
+                                press: (m.column, m.row),
+                                selecting: false,
+                            },
+                            autoscroll: None,
                         });
                         self.terminal_click.clear();
                         return;
@@ -3125,6 +3463,7 @@ impl App {
                         && self.terminal().selection().is_some()
                     {
                         self.terminal_mut().extend_selection_to(m.column, m.row);
+                        self.gesture = Some(Gesture::TerminalSelect { autoscroll: None });
                         self.terminal_click.clear();
                         return;
                     }
@@ -3148,132 +3487,17 @@ impl App {
                         self.terminal_click
                             .record(now, m.column, m.row, m.modifiers);
                     }
+                    if self.terminal().selection().is_some() {
+                        self.gesture = Some(Gesture::TerminalSelect { autoscroll: None });
+                    }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                // Tab drag (#1565): live reorder, as the terminal panes below
-                // do. Crossing another tab of the same bar moves the dragged
-                // tab there; it stays active and the drag follows it.
-                if let Some(from) = self.editor_tab_drag_from {
-                    if let Some(to) = self.editor.tab_at(m.column, m.row)
-                        && to != from
-                        && let Some(at) = self.editor.move_tab(from, to)
-                    {
-                        self.editor_tab_drag_from = Some(at);
-                        self.poke_cursor();
-                    }
+                if let Some(gesture) = self.gesture.take() {
+                    self.gesture = self.drag_gesture(gesture, &m, in_editor, in_tree);
                     return;
                 }
-                if let Some(from) = self.terminal_drag_from {
-                    // Live reorder: the moment the pointer crosses another
-                    // pane (side-by-side) or rail row (maximize mode), the
-                    // dragged terminal moves there and the drag follows it.
-                    // No ghost or indicator needed - the panes themselves
-                    // rearrange under the pointer, and `move_terminal` keeps
-                    // the dragged pane active.
-                    let target = if self.terminal_pane_maximized && self.terminals.len() > 1 {
-                        self.panel_hits
-                            .rail_rows
-                            .iter()
-                            .position(|r| rect_contains(*r, m.column, m.row))
-                    } else {
-                        self.terminal_at_pos(m.column, m.row)
-                    };
-                    if let Some(to) = target
-                        && to != from
-                    {
-                        self.move_terminal(from, to);
-                        self.terminal_drag_from = Some(to);
-                    }
-                    return;
-                }
-                if let Some(gesture) = self.gesture.clone() {
-                    self.drag_gesture(gesture, m.column, m.row);
-                    return;
-                }
-                // Some terminals emit a Drag at the same cell as the Down even
-                // when the user hasn't actually dragged. Only forget the prior
-                // click when the pointer has truly moved off that cell.
-                self.editor_click.clear_if_moved(m.column, m.row);
-                self.tree_click.clear_if_moved(m.column, m.row);
-                self.terminal_click.clear_if_moved(m.column, m.row);
-                // The modified tracker gets the same cancellation. It was left
-                // out when it was added, so a bound `ctrl+double_click` fired
-                // across a drag where the built-in double correctly did not —
-                // the one tracker not on this list behaved differently from
-                // every other one for no reason a user could discover.
-                self.modified_click.clear_if_moved(m.column, m.row);
-                // A drag after a press that went to a mouse-tracking child
-                // (#474) belongs to whoever can use it. A child that asked
-                // for motion (1002/1003) gets it, at the pane that got the
-                // press, clamped to that pane's grid so a pointer that
-                // wanders out reports the edge cell instead of vanishing. A
-                // child that asked only for clicks (1000: Claude Code) has
-                // no use for a drag, so the drag is croft's text selection,
-                // anchored at the PRESS cell on its first motion so nothing
-                // is lost by the press having been forwarded, then extended
-                // here -- on the ORIGIN pane, found by uid, not through
-                // `terminal_mut()`: Cmd+] can move the active pane while the
-                // button is held, and the generic drag path below would then
-                // extend the wrong pane's selection and leave this one at its
-                // one-cell anchor. Edge auto-scroll is armed only while the
-                // origin is still the active pane, because the tick that
-                // services it scrolls the active one. The child still gets
-                // the release either way. A gesture whose pane is gone ends
-                // here with nothing to deliver.
-                if let Some(fp) = self.terminal_pointer_forwarded {
-                    let Some(idx) = self.forwarded_pane_index(fp) else {
-                        self.terminal_pointer_forwarded = None;
-                        self.terminal_select_autoscroll = None;
-                        return;
-                    };
-                    if self.terminals[idx].mouse_motion_reporting() {
-                        let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
-                        // Motion reporting was just checked, so the verdict
-                        // is known; `let _` says "already decided", not
-                        // "ignored". The encoder re-checks the same modes
-                        // as its own guard; the two are intentional.
-                        let _ = self.terminals[idx].report_mouse(
-                            MouseButtonKind::Left,
-                            MouseAction::Motion,
-                            col,
-                            row,
-                            mouse_mods(&m),
-                        );
-                        return;
-                    }
-                    if !fp.selecting {
-                        self.terminals[idx].start_selection_at(fp.press.0, fp.press.1);
-                        self.terminal_pointer_forwarded = Some(ForwardedPointer {
-                            selecting: true,
-                            ..fp
-                        });
-                    }
-                    let dir = self.terminals[idx].drag_select_to(m.column, m.row);
-                    self.terminal_select_autoscroll = (dir != 0 && idx == self.active_terminal)
-                        .then_some(TerminalSelectAutoScroll {
-                            dir,
-                            col: m.column,
-                            last: std::time::Instant::now(),
-                        });
-                    return;
-                }
-                // Terminal drag-selection is handled before the per-pane
-                // branches so it keeps extending even when the pointer
-                // leaves the pane: dragging past the bottom edge is how the
-                // user grows a selection down through scrollback. The
-                // returned direction arms edge auto-scroll (serviced each
-                // main-loop tick); a pointer back inside the pane disarms it.
-                if self.focus == Pane::Terminal && self.terminal().selection().is_some() {
-                    let dir = self.terminal_mut().drag_select_to(m.column, m.row);
-                    self.terminal_select_autoscroll =
-                        (dir != 0).then_some(TerminalSelectAutoScroll {
-                            dir,
-                            col: m.column,
-                            last: std::time::Instant::now(),
-                        });
-                    return;
-                }
+                self.clear_click_trackers_if_moved(m.column, m.row);
                 if in_editor {
                     if self.editor.diff.is_some() {
                         let last_inner = self.editor.last_inner;
@@ -3302,34 +3526,15 @@ impl App {
                         self.poke_cursor();
                         return;
                     }
-                    if let Some(anchor) = self.editor_line_drag {
-                        self.editor.select_lines_at(Some(anchor), m.column, m.row);
-                        self.poke_cursor();
-                        return;
-                    }
                     self.editor.mouse_drag(m.column, m.row);
                     self.poke_cursor();
                 } else if in_tree {
                     match self.sidebar_view {
                         SidebarView::Explorer => {
-                            // Promote to a real drag-and-drop the moment the
-                            // pointer leaves the initiating cell.
-                            if let Some(drag) = self.tree_drag.as_mut() {
-                                let (_, sx, sy) = drag.started_at;
-                                if m.column != sx || m.row != sy {
-                                    drag.armed = true;
-                                }
-                                if drag.armed {
-                                    drag.target_idx =
-                                        drag_target_index(&self.tree, m.row, &drag.paths);
-                                    self.tree.drag_target = drag.target_idx;
-                                }
-                            }
-                            // While not dragging, treat continued movement as a
-                            // range-extend from the initial anchor — just like
-                            // VS Code's drag-to-select.
-                            if self.tree_drag.as_ref().is_none_or(|d| !d.armed)
-                                && self.tree.sticky_row_at(m.row).is_none()
+                            // While not dragging a file, treat continued
+                            // movement as a range-extend from the initial
+                            // anchor — just like VS Code's drag-to-select.
+                            if self.tree.sticky_row_at(m.row).is_none()
                                 && let Some(idx) = self.tree.node_at_y(m.row)
                             {
                                 // Never extend the selection onto rows the
@@ -3350,185 +3555,25 @@ impl App {
                         | SidebarView::Testing
                         | SidebarView::CodeQL => {}
                     }
-                } else if in_terminal {
-                    self.terminal_mut().extend_selection_to(m.column, m.row);
-                } else if self.tree_drag.is_some() {
-                    // Pointer dragged outside the tree pane: still keep the drag
-                    // alive so dropping back inside lands; just clear the drop
-                    // highlight so the user knows nothing will happen here.
-                    if let Some(drag) = self.tree_drag.as_mut() {
-                        drag.target_idx = None;
-                    }
-                    self.tree.drag_target = None;
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.editor_tab_drag_from = None;
-                self.editor_line_drag = None;
-                // The release of a press that was forwarded to a tracking
-                // child goes to the same pane (#474), clamped to its grid
-                // like the drag. `report_mouse` may decline if the child
-                // dropped tracking mid-press, which is the child's own
-                // choice; there is nothing croft should do with the release
-                // instead. The pane is found by uid, so one closed under
-                // the held button is simply gone rather than mistaken for
-                // its neighbour. The whole gesture ends here, aimed at the
-                // ORIGIN pane and never the active one: a click, or a drag
-                // the child asked for, gets no copy-on-select, click-to-move,
-                // annotation or secret popup; a drag the Drag arm turned into
-                // croft's selection is finalised on that pane (`end_drag`,
-                // then copy-on-select), the same tail the ordinary mouse-up
-                // below runs for the active pane.
-                if let Some(fp) = self.terminal_pointer_forwarded.take() {
-                    if let Some(idx) = self.forwarded_pane_index(fp) {
-                        let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
-                        self.terminals[idx].report_mouse(
-                            MouseButtonKind::Left,
-                            MouseAction::Release,
-                            col,
-                            row,
-                            mouse_mods(&m),
-                        );
-                        if fp.selecting {
-                            self.terminals[idx].end_drag();
-                            if self.copy_on_select
-                                && self.terminals[idx]
-                                    .selection()
-                                    .is_some_and(|s| s.has_area())
-                            {
-                                let text = self
-                                    .terminal_text_for_copy(self.terminals[idx].selection_text());
-                                if !text.is_empty() {
-                                    self.copy_where_pasted(&text);
-                                }
-                            }
-                        }
-                    }
-                    self.terminal_select_autoscroll = None;
+                if let Some(gesture) = self.gesture.take() {
+                    self.release_gesture(gesture, &m, in_editor, in_terminal);
                     return;
                 }
-                // Releasing the button ends any terminal edge auto-scroll
-                // and finalizes a drag-selection (the alt-screen content
-                // anchor is captured at release).
-                self.terminal_select_autoscroll = None;
                 if self.focus == Pane::Terminal {
-                    self.terminal_mut().end_drag();
+                    self.finish_terminal_release(&m, in_terminal);
                 }
-                // Copy-on-select (VS Code's terminal.integrated.copyOnSelection,
-                // iTerm2's default): a finished terminal drag-selection lands
-                // on the clipboard without the explicit Cmd+C. Silent — this
-                // fires on every selection, so no status churn.
-                if self.copy_on_select
-                    && self.focus == Pane::Terminal
-                    && self.terminal().selection().is_some_and(|s| s.has_area())
-                {
-                    let text = self.terminal_text_for_copy(self.terminal().selection_text());
-                    if !text.is_empty() {
-                        self.copy_where_pasted(&text);
-                    }
-                }
-                // A plain click on a redacted span shows the real value in
-                // a popup (#360): the mask is paint-only, so this is the
-                // one way to read it without a reveal window. Checked
-                // before click-to-move, like the annotation popup: on the
-                // prompt row a masked token yields its value rather than a
-                // caret move, which is the useful answer for a secret.
-                if self.focus == Pane::Terminal
-                    && !self.terminal().selection().is_some_and(|s| s.has_area())
-                    && let Some(secret) = self.terminal().redacted_at(m.column, m.row)
-                {
-                    self.terminal_drag_from = None;
-                    if self.terminal().selection().is_some() {
-                        self.terminal_mut().clear_selection();
-                    }
-                    self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
-                        secret,
-                        (m.column, m.row),
-                    ));
-                    return;
-                }
-                // A plain click on an annotated span pops its note (checked
-                // before click-to-move so a note near the prompt is still
-                // readable).
-                if self.focus == Pane::Terminal
-                    && !self.terminal().selection().is_some_and(|s| s.has_area())
-                    && let Some((_, note)) = self.terminal().annotation_at(m.column, m.row)
-                {
-                    // This early return skips the shared mouse-up tail, so
-                    // run its cleanup here too: drop the pane-drag latch and
-                    // the zero-area selection the mouse-down planted, or the
-                    // clicked cell stays painted as a one-cell highlight.
-                    self.terminal_drag_from = None;
-                    if self.terminal().selection().is_some() {
-                        self.terminal_mut().clear_selection();
-                    }
-                    self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
-                        note,
-                        (m.column, m.row),
-                    ));
-                    return;
-                }
-                // Ghostty's click-to-move-cursor: a plain click (no drag
-                // selection, no reordering, program not tracking the mouse)
-                // on the shell's prompt row walks its cursor to the clicked
-                // cell with synthesized arrow keys. Pane-local input: a
-                // click is not typing, so broadcast never mirrors it.
-                if self.focus == Pane::Terminal
-                    && self.terminal_drag_from.is_none()
-                    && self.terminal_copy_mode.is_none()
-                    && !self.terminal().selection().is_some_and(|s| s.has_area())
-                    && !self.terminal().mouse_reporting()
-                    && let Some(bytes) = self.terminal().prompt_click_arrows(m.column, m.row)
-                {
-                    self.terminal_mut().write_input(&bytes);
-                }
-                // Releasing ends a pane drag-reorder; the order is already
-                // final because the reorder is live during the drag.
-                self.terminal_drag_from = None;
                 // Finish a column (box) selection, keeping the carets it built.
                 if self.editor.box_selecting() {
                     self.editor.end_box_select();
                     return;
                 }
-                if self.gesture.take().is_some() {
-                    return;
-                }
-                if let Some(drag) = self.tree_drag.take() {
-                    self.tree.drag_target = None;
-                    if drag.armed {
-                        // Drag while Alt/Ctrl is held copies; default is move.
-                        let copy = drag.toggle_on_release
-                            || m.modifiers.contains(KeyModifiers::ALT)
-                            || m.modifiers.contains(KeyModifiers::CONTROL);
-                        let mode = if copy {
-                            ExplorerClipMode::Copy
-                        } else {
-                            ExplorerClipMode::Cut
-                        };
-                        if let Some(target_idx) = drag.target_idx {
-                            let target_dir = drop_target_dir(&self.tree, target_idx);
-                            self.move_or_copy_in_explorer(&target_dir, &drag.paths, mode);
-                        } else {
-                            self.status = String::from("Drop cancelled");
-                        }
-                        return;
-                    }
-                    if drag.toggle_on_release {
-                        // Stationary Alt/Ctrl-click: now perform the toggle.
-                        self.tree.toggle_mark(drag.start_idx);
-                        return;
-                    }
-                }
                 // Mouse-up never auto-copies. The selection stays highlighted
                 // so the user can hit Cmd/Ctrl+C themselves; a click without
                 // drag (zero-area selection) is silently dropped.
-                if in_terminal {
-                    if let Some(sel) = self.terminal().selection()
-                        && !sel.has_area()
-                    {
-                        self.terminal_mut().clear_selection();
-                    }
-                } else if in_editor
+                if in_editor
                     && let Some(sel) = self.editor.selection
                     && !sel.has_area()
                 {

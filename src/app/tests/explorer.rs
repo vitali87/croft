@@ -1651,6 +1651,129 @@ fn alt_drag_copies_instead_of_moves() {
 }
 
 #[test]
+fn dragging_an_explorer_item_out_onto_the_editor_cancels_the_drop_and_does_not_select_text() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("src.txt");
+    std::fs::write(&f, "alpha\nbeta\ngamma\n").unwrap();
+    std::fs::create_dir(tmp.path().join("dest")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    draw(&mut app, 120, 40);
+
+    let src_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("src.txt"))
+        .unwrap();
+    let dest_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("dest"))
+        .unwrap();
+    let col = app.tree.last_inner.x + 2;
+    let src_row = app.tree.last_inner.y + src_idx as u16;
+    let dest_row = app.tree.last_inner.y + dest_idx as u16;
+    let ed_col = app.editor.last_inner.x + app.editor.last_gutter_width + 2;
+    let ed_row = app.editor.last_inner.y + 1;
+    assert!(
+        rect_contains(app.editor.last_inner, ed_col, ed_row)
+            && !rect_contains(app.tree.last_area, ed_col, ed_row),
+        "precondition: editor drop point must sit inside the editor and outside the tree"
+    );
+
+    // Start dragging `src.txt` over `dest/`.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, src_row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        dest_row,
+    ));
+    assert_eq!(
+        app.tree.drag_target,
+        Some(dest_idx),
+        "precondition: hovering dest/ highlights it as drop target"
+    );
+
+    // Drag out of Explorer into the editor and release there.
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        ed_col,
+        ed_row,
+    ));
+    assert_eq!(
+        app.tree.drag_target, None,
+        "leaving Explorer onto the editor must clear the drop target"
+    );
+    assert!(
+        app.editor.selection.is_none_or(|s| !s.has_area()),
+        "dragging an Explorer item over the editor must not start an editor selection"
+    );
+
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), ed_col, ed_row));
+    assert!(
+        tmp.path().join("src.txt").exists() && !tmp.path().join("dest/src.txt").exists(),
+        "dropping over the editor must cancel instead of moving into the last hovered folder"
+    );
+    assert_eq!(app.status, "Drop cancelled");
+    assert!(app.gesture.is_none());
+}
+
+#[test]
+fn a_lost_release_on_an_explorer_drag_is_abandoned_by_a_new_press_without_moving_files() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("src.txt");
+    std::fs::write(&f, "alpha\nbeta\n").unwrap();
+    std::fs::create_dir(tmp.path().join("dest")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    draw(&mut app, 120, 40);
+
+    let src_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("src.txt"))
+        .unwrap();
+    let dest_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("dest"))
+        .unwrap();
+    let col = app.tree.last_inner.x + 2;
+    let src_row = app.tree.last_inner.y + src_idx as u16;
+    let dest_row = app.tree.last_inner.y + dest_idx as u16;
+
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, src_row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        dest_row,
+    ));
+    assert_eq!(app.tree.drag_target, Some(dest_idx));
+
+    // Lost release: next press lands on the sidebar splitter instead.
+    let seam = app.sidebar_splitter_x.expect("sidebar splitter drawn");
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), seam, 5));
+    assert_eq!(
+        app.tree.drag_target, None,
+        "a new press abandons the Explorer drag and clears its target highlight"
+    );
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
+
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), seam, 5));
+    assert!(
+        tmp.path().join("src.txt").exists() && !tmp.path().join("dest/src.txt").exists(),
+        "releasing the replacement gesture must not drop the abandoned Explorer drag"
+    );
+    assert!(app.gesture.is_none());
+}
+
+#[test]
 fn shift_click_extends_marks_from_anchor() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("a.txt"), "").unwrap();

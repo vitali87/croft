@@ -1,0 +1,1 @@
+refactor: terminal pointer forwarding, drag-selection and edge auto-scroll now live in `App::gesture`, finishing the consolidation of all nineteen mouse-drag latches into one value (#2062). Nothing changes in use.
