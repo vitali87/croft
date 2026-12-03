@@ -18,7 +18,7 @@
 //! there with its unsaved edits.
 //!
 //! Supported keys: `image`, `build` (`dockerfile`, `context`, `args`),
-//! `mounts`, `forwardPorts`, `postCreateCommand`, plus `workspaceFolder`,
+//! `initializeCommand`, `mounts`, `forwardPorts`, `postCreateCommand`, plus `workspaceFolder`,
 //! `workspaceMount`, `containerEnv`, `containerUser`, `remoteUser` and
 //! `runArgs`. Features and
 //! Compose are not.
@@ -181,6 +181,8 @@ pub struct DevContainer {
     pub mounts: Vec<String>,
     /// `-p` values.
     pub ports: Vec<String>,
+    /// Host commands run before Docker on each invocation.
+    pub initialize: Vec<Vec<String>>,
     /// Commands run once after the container is created, each an argv.
     pub post_create: Vec<Vec<String>>,
     pub workspace_folder: String,
@@ -358,6 +360,13 @@ pub fn parse(
         source,
         mounts,
         ports,
+        initialize: v
+            .get("initializeCommand")
+            .map(commands)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|argv| argv.into_iter().map(|arg| sub(&arg)).collect())
+            .collect(),
         post_create: v.get("postCreateCommand").map(commands).unwrap_or_default(),
         env: v
             .get("containerEnv")
@@ -602,6 +611,31 @@ fn binary_for(arch: &str) -> Result<PathBuf> {
     std::env::current_exe().context("locating the croft executable")
 }
 
+fn initialize_workspace(root: &Path, commands: &[Vec<String>]) -> Result<()> {
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = commands
+            .iter()
+            .map(|argv| {
+                scope.spawn(|| -> Result<()> {
+                    let status = crate::proc::command(&argv[0])
+                        .args(&argv[1..])
+                        .current_dir(root)
+                        .status()
+                        .with_context(|| format!("running initializeCommand {}", argv[0]))?;
+                    if !status.success() {
+                        bail!("initializeCommand {} exited with {status}", argv[0]);
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for job in jobs {
+            job.join().expect("initializeCommand worker panicked")?;
+        }
+        Ok(())
+    })
+}
+
 /// Bring up `root`'s dev container and run croft in it on this terminal.
 /// `name` selects a config (`list_configs`). Leaving it off uses the only
 /// config, or lists them.
@@ -614,6 +648,7 @@ pub fn up_and_attach(root: &Path, name: Option<&str>, rebuild: bool) -> Result<(
     let text = std::fs::read_to_string(&config.path)
         .with_context(|| format!("reading {}", config.path.display()))?;
     let mut dc = parse(&text, &config.path, &root, &|k| std::env::var(k).ok())?;
+    initialize_workspace(&root, &dc.initialize)?;
     let config_hash = config_hash(&dc, &root, &id);
 
     let label = format!("label={WORKSPACE_LABEL}={}", root.display());
@@ -844,6 +879,32 @@ mod tests {
         );
         assert_eq!(dc.post_create.len(), 2);
         assert_eq!(dc.post_create[0], vec!["make", "deps"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_initializers_expand_variables_run_in_workspace_and_report_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let dc = parse_str(
+            r#"{
+            "image": "local:dev",
+            "initializeCommand": {
+                "prepare": "echo ready > marker",
+                "check": ["sh", "-c", "echo \"$1\" > argument", "sh", "${localWorkspaceFolder}/two words"]
+            }
+        }"#,
+        );
+        initialize_workspace(dir.path(), &dc.initialize).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("marker")).unwrap(),
+            "ready\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("argument")).unwrap(),
+            "/home/me/proj/two words\n"
+        );
+        let dc = parse_str(r#"{"image":"local:dev","initializeCommand":"exit 3"}"#);
+        assert!(initialize_workspace(dir.path(), &dc.initialize).is_err());
     }
 
     #[test]
