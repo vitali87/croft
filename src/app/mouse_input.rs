@@ -639,27 +639,34 @@ impl App {
     /// a program in a terminal pane asked for still gets its release there,
     /// so the program never sees the button held down.
     pub(super) fn abandon_mouse_gestures(&mut self, m: &MouseEvent) {
-        if let Some(fp) = self.terminal_pointer_forwarded.take()
-            && let Some(idx) = self.forwarded_pane_index(fp)
-        {
-            let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
-            self.terminals[idx].report_mouse(
-                MouseButtonKind::Left,
-                MouseAction::Release,
-                col,
-                row,
-                mouse_mods(m),
-            );
-            if fp.selecting {
-                self.terminals[idx].end_drag();
+        match self.gesture.take() {
+            Some(Gesture::TerminalForwarded { fp, .. }) => {
+                if let Some(idx) = self.forwarded_pane_index(fp) {
+                    let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
+                    self.terminals[idx].report_mouse(
+                        MouseButtonKind::Left,
+                        MouseAction::Release,
+                        col,
+                        row,
+                        mouse_mods(m),
+                    );
+                    if fp.selecting {
+                        self.terminals[idx].end_drag();
+                    }
+                }
             }
+            Some(Gesture::TerminalSelect { .. }) => {
+                if self.active_terminal < self.terminals.len() {
+                    self.terminal_mut().end_drag();
+                }
+            }
+            Some(Gesture::Explorer(_)) => {
+                self.tree.drag_target = None;
+            }
+            _ => {}
         }
-        self.terminal_select_autoscroll = None;
         if self.editor.box_selecting() {
             self.editor.end_box_select();
-        }
-        if matches!(self.gesture.take(), Some(Gesture::Explorer(_))) {
-            self.tree.drag_target = None;
         }
         // A selection being dragged in a rendered view keeps what it has
         // selected, but stops following the pointer: its views take a drag
@@ -690,11 +697,11 @@ impl App {
     fn drag_gesture(
         &mut self,
         gesture: Gesture,
-        column: u16,
-        row: u16,
+        m: &MouseEvent,
         in_editor: bool,
         in_tree: bool,
     ) -> Option<Gesture> {
+        let (column, row) = (m.column, m.row);
         match gesture {
             Gesture::Splitter(kind) => {
                 self.handle_splitter_drag(&kind, column, row);
@@ -791,11 +798,154 @@ impl App {
                 }
                 Some(Gesture::Explorer(drag))
             }
+            // A drag after a press that went to a mouse-tracking child (#474)
+            // belongs to whoever can use it: motion reports under 1002/1003,
+            // or croft's own text selection anchored at `fp.press` on the
+            // origin pane under click-only 1000 (Claude Code). Edge
+            // auto-scroll is armed only while the origin is still the active
+            // pane, because the tick scrolls the active one. A gesture whose
+            // pane is gone ends here with nothing to deliver.
+            Gesture::TerminalForwarded { mut fp, .. } => {
+                self.clear_click_trackers_if_moved(column, row);
+                let idx = self.forwarded_pane_index(fp)?;
+                if self.terminals[idx].mouse_motion_reporting() {
+                    let (col, r) = self.terminals[idx].clamp_to_grid(column, row);
+                    // Motion reporting was just checked, so the verdict is
+                    // known; `let _` says "already decided", not "ignored".
+                    let _ = self.terminals[idx].report_mouse(
+                        MouseButtonKind::Left,
+                        MouseAction::Motion,
+                        col,
+                        r,
+                        mouse_mods(m),
+                    );
+                    return Some(Gesture::TerminalForwarded {
+                        fp,
+                        autoscroll: None,
+                    });
+                }
+                if !fp.selecting {
+                    self.terminals[idx].start_selection_at(fp.press.0, fp.press.1);
+                    fp.selecting = true;
+                }
+                let dir = self.terminals[idx].drag_select_to(column, row);
+                let autoscroll =
+                    (dir != 0 && idx == self.active_terminal).then_some(TerminalSelectAutoScroll {
+                        dir,
+                        col: column,
+                        last: std::time::Instant::now(),
+                    });
+                Some(Gesture::TerminalForwarded { fp, autoscroll })
+            }
+            // Terminal drag-selection keeps extending even when the pointer
+            // leaves the pane: dragging past the top or bottom edge grows the
+            // selection through scrollback via edge auto-scroll.
+            Gesture::TerminalSelect { .. } => {
+                self.clear_click_trackers_if_moved(column, row);
+                let autoscroll =
+                    if self.focus == Pane::Terminal && self.terminal().selection().is_some() {
+                        let dir = self.terminal_mut().drag_select_to(column, row);
+                        (dir != 0).then_some(TerminalSelectAutoScroll {
+                            dir,
+                            col: column,
+                            last: std::time::Instant::now(),
+                        })
+                    } else {
+                        None
+                    };
+                Some(Gesture::TerminalSelect { autoscroll })
+            }
+        }
+    }
+
+    /// Finish a terminal press/drag release on the active pane: finalize the
+    /// selection, copy-on-select if enabled, open secret/annotation popups or
+    /// walk the prompt cursor on a plain click, and drop a zero-area anchor.
+    fn finish_terminal_release(&mut self, m: &MouseEvent, in_terminal: bool) {
+        if self.focus == Pane::Terminal {
+            self.terminal_mut().end_drag();
+        }
+        // Copy-on-select (VS Code's terminal.integrated.copyOnSelection,
+        // iTerm2's default): a finished terminal drag-selection lands
+        // on the clipboard without the explicit Cmd+C. Silent — this
+        // fires on every selection, so no status churn.
+        if self.copy_on_select
+            && self.focus == Pane::Terminal
+            && self.terminal().selection().is_some_and(|s| s.has_area())
+        {
+            let text = self.terminal_text_for_copy(self.terminal().selection_text());
+            if !text.is_empty() {
+                self.copy_where_pasted(&text);
+            }
+        }
+        // A plain click on a redacted span shows the real value in
+        // a popup (#360): the mask is paint-only, so this is the
+        // one way to read it without a reveal window. Checked
+        // before click-to-move, like the annotation popup: on the
+        // prompt row a masked token yields its value rather than a
+        // caret move, which is the useful answer for a secret.
+        if self.focus == Pane::Terminal
+            && !self.terminal().selection().is_some_and(|s| s.has_area())
+            && let Some(secret) = self.terminal().redacted_at(m.column, m.row)
+        {
+            if self.terminal().selection().is_some() {
+                self.terminal_mut().clear_selection();
+            }
+            self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+                secret,
+                (m.column, m.row),
+            ));
+            return;
+        }
+        // A plain click on an annotated span pops its note (checked
+        // before click-to-move so a note near the prompt is still
+        // readable).
+        if self.focus == Pane::Terminal
+            && !self.terminal().selection().is_some_and(|s| s.has_area())
+            && let Some((_, note)) = self.terminal().annotation_at(m.column, m.row)
+        {
+            // This early return skips the shared mouse-up tail, so
+            // drop the zero-area selection the mouse-down planted, or
+            // the clicked cell stays painted as a one-cell highlight.
+            if self.terminal().selection().is_some() {
+                self.terminal_mut().clear_selection();
+            }
+            self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+                note,
+                (m.column, m.row),
+            ));
+            return;
+        }
+        // Ghostty's click-to-move-cursor: a plain click (no drag
+        // selection, no reordering, program not tracking the mouse)
+        // on the shell's prompt row walks its cursor to the clicked
+        // cell with synthesized arrow keys. Pane-local input: a
+        // click is not typing, so broadcast never mirrors it.
+        if self.focus == Pane::Terminal
+            && self.terminal_copy_mode.is_none()
+            && !self.terminal().selection().is_some_and(|s| s.has_area())
+            && !self.terminal().mouse_reporting()
+            && let Some(bytes) = self.terminal().prompt_click_arrows(m.column, m.row)
+        {
+            self.terminal_mut().write_input(&bytes);
+        }
+        // A click without drag (zero-area selection) is silently dropped.
+        if in_terminal
+            && let Some(sel) = self.terminal().selection()
+            && !sel.has_area()
+        {
+            self.terminal_mut().clear_selection();
         }
     }
 
     /// Finish a live `gesture` on left mouse-up.
-    fn release_gesture(&mut self, gesture: Gesture, m: &MouseEvent, in_editor: bool) {
+    fn release_gesture(
+        &mut self,
+        gesture: Gesture,
+        m: &MouseEvent,
+        in_editor: bool,
+        in_terminal: bool,
+    ) {
         match gesture {
             Gesture::Explorer(drag) => {
                 self.tree.drag_target = None;
@@ -827,6 +977,42 @@ impl App {
                 {
                     self.editor.clear_selection();
                 }
+            }
+            // The release of a press that was forwarded to a tracking child
+            // goes to the same pane (#474), clamped to its grid like the drag.
+            // Aimed at the ORIGIN pane and never the active one: a click or a
+            // child-owned drag gets no copy-on-select, click-to-move,
+            // annotation or secret popup; a click-only drag that became
+            // croft's selection finalises on that pane (`end_drag`, then
+            // copy-on-select).
+            Gesture::TerminalForwarded { fp, .. } => {
+                if let Some(idx) = self.forwarded_pane_index(fp) {
+                    let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
+                    self.terminals[idx].report_mouse(
+                        MouseButtonKind::Left,
+                        MouseAction::Release,
+                        col,
+                        row,
+                        mouse_mods(m),
+                    );
+                    if fp.selecting {
+                        self.terminals[idx].end_drag();
+                        if self.copy_on_select
+                            && self.terminals[idx]
+                                .selection()
+                                .is_some_and(|s| s.has_area())
+                        {
+                            let text =
+                                self.terminal_text_for_copy(self.terminals[idx].selection_text());
+                            if !text.is_empty() {
+                                self.copy_where_pasted(&text);
+                            }
+                        }
+                    }
+                }
+            }
+            Gesture::TerminalSelect { .. } => {
+                self.finish_terminal_release(m, in_terminal);
             }
             Gesture::Splitter(_)
             | Gesture::Minimap
@@ -3236,7 +3422,7 @@ impl App {
                     // itself (#474): an SGR/X10 press now, motion under
                     // 1002/1003 as the drag goes, and the release on
                     // mouse-up, all aimed at THIS pane via
-                    // `terminal_pointer_forwarded`. Shift is the bypass,
+                    // `Gesture::TerminalForwarded`. Shift is the bypass,
                     // the same one the wheel has: croft's own selection when
                     // held. `report_mouse` is the whole gate -- it declines
                     // when the child is not tracking or the cell is on the
@@ -3259,10 +3445,13 @@ impl App {
                     {
                         self.terminal_mut().clear_selection();
                         self.editor.clear_selection();
-                        self.terminal_pointer_forwarded = Some(ForwardedPointer {
-                            pane: self.terminals[idx].uid(),
-                            press: (m.column, m.row),
-                            selecting: false,
+                        self.gesture = Some(Gesture::TerminalForwarded {
+                            fp: ForwardedPointer {
+                                pane: self.terminals[idx].uid(),
+                                press: (m.column, m.row),
+                                selecting: false,
+                            },
+                            autoscroll: None,
                         });
                         self.terminal_click.clear();
                         return;
@@ -3274,6 +3463,7 @@ impl App {
                         && self.terminal().selection().is_some()
                     {
                         self.terminal_mut().extend_selection_to(m.column, m.row);
+                        self.gesture = Some(Gesture::TerminalSelect { autoscroll: None });
                         self.terminal_click.clear();
                         return;
                     }
@@ -3297,85 +3487,17 @@ impl App {
                         self.terminal_click
                             .record(now, m.column, m.row, m.modifiers);
                     }
+                    if self.terminal().selection().is_some() {
+                        self.gesture = Some(Gesture::TerminalSelect { autoscroll: None });
+                    }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(gesture) = self.gesture.take() {
-                    self.gesture = self.drag_gesture(gesture, m.column, m.row, in_editor, in_tree);
+                    self.gesture = self.drag_gesture(gesture, &m, in_editor, in_tree);
                     return;
                 }
                 self.clear_click_trackers_if_moved(m.column, m.row);
-                // A drag after a press that went to a mouse-tracking child
-                // (#474) belongs to whoever can use it. A child that asked
-                // for motion (1002/1003) gets it, at the pane that got the
-                // press, clamped to that pane's grid so a pointer that
-                // wanders out reports the edge cell instead of vanishing. A
-                // child that asked only for clicks (1000: Claude Code) has
-                // no use for a drag, so the drag is croft's text selection,
-                // anchored at the PRESS cell on its first motion so nothing
-                // is lost by the press having been forwarded, then extended
-                // here -- on the ORIGIN pane, found by uid, not through
-                // `terminal_mut()`: Cmd+] can move the active pane while the
-                // button is held, and the generic drag path below would then
-                // extend the wrong pane's selection and leave this one at its
-                // one-cell anchor. Edge auto-scroll is armed only while the
-                // origin is still the active pane, because the tick that
-                // services it scrolls the active one. The child still gets
-                // the release either way. A gesture whose pane is gone ends
-                // here with nothing to deliver.
-                if let Some(fp) = self.terminal_pointer_forwarded {
-                    let Some(idx) = self.forwarded_pane_index(fp) else {
-                        self.terminal_pointer_forwarded = None;
-                        self.terminal_select_autoscroll = None;
-                        return;
-                    };
-                    if self.terminals[idx].mouse_motion_reporting() {
-                        let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
-                        // Motion reporting was just checked, so the verdict
-                        // is known; `let _` says "already decided", not
-                        // "ignored". The encoder re-checks the same modes
-                        // as its own guard; the two are intentional.
-                        let _ = self.terminals[idx].report_mouse(
-                            MouseButtonKind::Left,
-                            MouseAction::Motion,
-                            col,
-                            row,
-                            mouse_mods(&m),
-                        );
-                        return;
-                    }
-                    if !fp.selecting {
-                        self.terminals[idx].start_selection_at(fp.press.0, fp.press.1);
-                        self.terminal_pointer_forwarded = Some(ForwardedPointer {
-                            selecting: true,
-                            ..fp
-                        });
-                    }
-                    let dir = self.terminals[idx].drag_select_to(m.column, m.row);
-                    self.terminal_select_autoscroll = (dir != 0 && idx == self.active_terminal)
-                        .then_some(TerminalSelectAutoScroll {
-                            dir,
-                            col: m.column,
-                            last: std::time::Instant::now(),
-                        });
-                    return;
-                }
-                // Terminal drag-selection is handled before the per-pane
-                // branches so it keeps extending even when the pointer
-                // leaves the pane: dragging past the bottom edge is how the
-                // user grows a selection down through scrollback. The
-                // returned direction arms edge auto-scroll (serviced each
-                // main-loop tick); a pointer back inside the pane disarms it.
-                if self.focus == Pane::Terminal && self.terminal().selection().is_some() {
-                    let dir = self.terminal_mut().drag_select_to(m.column, m.row);
-                    self.terminal_select_autoscroll =
-                        (dir != 0).then_some(TerminalSelectAutoScroll {
-                            dir,
-                            col: m.column,
-                            last: std::time::Instant::now(),
-                        });
-                    return;
-                }
                 if in_editor {
                     if self.editor.diff.is_some() {
                         let last_inner = self.editor.last_inner;
@@ -3433,127 +3555,15 @@ impl App {
                         | SidebarView::Testing
                         | SidebarView::CodeQL => {}
                     }
-                } else if in_terminal {
-                    self.terminal_mut().extend_selection_to(m.column, m.row);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                // The release of a press that was forwarded to a tracking
-                // child goes to the same pane (#474), clamped to its grid
-                // like the drag. `report_mouse` may decline if the child
-                // dropped tracking mid-press, which is the child's own
-                // choice; there is nothing croft should do with the release
-                // instead. The pane is found by uid, so one closed under
-                // the held button is simply gone rather than mistaken for
-                // its neighbour. The whole gesture ends here, aimed at the
-                // ORIGIN pane and never the active one: a click, or a drag
-                // the child asked for, gets no copy-on-select, click-to-move,
-                // annotation or secret popup; a drag the Drag arm turned into
-                // croft's selection is finalised on that pane (`end_drag`,
-                // then copy-on-select), the same tail the ordinary mouse-up
-                // below runs for the active pane.
-                if let Some(fp) = self.terminal_pointer_forwarded.take() {
-                    if let Some(idx) = self.forwarded_pane_index(fp) {
-                        let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
-                        self.terminals[idx].report_mouse(
-                            MouseButtonKind::Left,
-                            MouseAction::Release,
-                            col,
-                            row,
-                            mouse_mods(&m),
-                        );
-                        if fp.selecting {
-                            self.terminals[idx].end_drag();
-                            if self.copy_on_select
-                                && self.terminals[idx]
-                                    .selection()
-                                    .is_some_and(|s| s.has_area())
-                            {
-                                let text = self
-                                    .terminal_text_for_copy(self.terminals[idx].selection_text());
-                                if !text.is_empty() {
-                                    self.copy_where_pasted(&text);
-                                }
-                            }
-                        }
-                    }
-                    self.terminal_select_autoscroll = None;
-                    return;
-                }
                 if let Some(gesture) = self.gesture.take() {
-                    self.release_gesture(gesture, &m, in_editor);
+                    self.release_gesture(gesture, &m, in_editor, in_terminal);
                     return;
                 }
-                // Releasing the button ends any terminal edge auto-scroll
-                // and finalizes a drag-selection (the alt-screen content
-                // anchor is captured at release).
-                self.terminal_select_autoscroll = None;
                 if self.focus == Pane::Terminal {
-                    self.terminal_mut().end_drag();
-                }
-                // Copy-on-select (VS Code's terminal.integrated.copyOnSelection,
-                // iTerm2's default): a finished terminal drag-selection lands
-                // on the clipboard without the explicit Cmd+C. Silent — this
-                // fires on every selection, so no status churn.
-                if self.copy_on_select
-                    && self.focus == Pane::Terminal
-                    && self.terminal().selection().is_some_and(|s| s.has_area())
-                {
-                    let text = self.terminal_text_for_copy(self.terminal().selection_text());
-                    if !text.is_empty() {
-                        self.copy_where_pasted(&text);
-                    }
-                }
-                // A plain click on a redacted span shows the real value in
-                // a popup (#360): the mask is paint-only, so this is the
-                // one way to read it without a reveal window. Checked
-                // before click-to-move, like the annotation popup: on the
-                // prompt row a masked token yields its value rather than a
-                // caret move, which is the useful answer for a secret.
-                if self.focus == Pane::Terminal
-                    && !self.terminal().selection().is_some_and(|s| s.has_area())
-                    && let Some(secret) = self.terminal().redacted_at(m.column, m.row)
-                {
-                    if self.terminal().selection().is_some() {
-                        self.terminal_mut().clear_selection();
-                    }
-                    self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
-                        secret,
-                        (m.column, m.row),
-                    ));
-                    return;
-                }
-                // A plain click on an annotated span pops its note (checked
-                // before click-to-move so a note near the prompt is still
-                // readable).
-                if self.focus == Pane::Terminal
-                    && !self.terminal().selection().is_some_and(|s| s.has_area())
-                    && let Some((_, note)) = self.terminal().annotation_at(m.column, m.row)
-                {
-                    // This early return skips the shared mouse-up tail, so
-                    // drop the zero-area selection the mouse-down planted, or
-                    // the clicked cell stays painted as a one-cell highlight.
-                    if self.terminal().selection().is_some() {
-                        self.terminal_mut().clear_selection();
-                    }
-                    self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
-                        note,
-                        (m.column, m.row),
-                    ));
-                    return;
-                }
-                // Ghostty's click-to-move-cursor: a plain click (no drag
-                // selection, no reordering, program not tracking the mouse)
-                // on the shell's prompt row walks its cursor to the clicked
-                // cell with synthesized arrow keys. Pane-local input: a
-                // click is not typing, so broadcast never mirrors it.
-                if self.focus == Pane::Terminal
-                    && self.terminal_copy_mode.is_none()
-                    && !self.terminal().selection().is_some_and(|s| s.has_area())
-                    && !self.terminal().mouse_reporting()
-                    && let Some(bytes) = self.terminal().prompt_click_arrows(m.column, m.row)
-                {
-                    self.terminal_mut().write_input(&bytes);
+                    self.finish_terminal_release(&m, in_terminal);
                 }
                 // Finish a column (box) selection, keeping the carets it built.
                 if self.editor.box_selecting() {
@@ -3563,13 +3573,7 @@ impl App {
                 // Mouse-up never auto-copies. The selection stays highlighted
                 // so the user can hit Cmd/Ctrl+C themselves; a click without
                 // drag (zero-area selection) is silently dropped.
-                if in_terminal {
-                    if let Some(sel) = self.terminal().selection()
-                        && !sel.has_area()
-                    {
-                        self.terminal_mut().clear_selection();
-                    }
-                } else if in_editor
+                if in_editor
                     && let Some(sel) = self.editor.selection
                     && !sel.has_area()
                 {

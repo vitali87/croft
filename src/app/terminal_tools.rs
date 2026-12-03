@@ -793,8 +793,15 @@ impl App {
     /// and re-pins the selection head to the new edge. Returns true when a
     /// scroll happened so the caller knows it owes a redraw.
     pub fn tick_terminal_autoscroll(&mut self) -> bool {
-        let Some(state) = self.terminal_select_autoscroll else {
-            return false;
+        let (state, forwarded) = match self.gesture {
+            Some(Gesture::TerminalForwarded {
+                fp,
+                autoscroll: Some(state),
+            }) => (state, Some(fp)),
+            Some(Gesture::TerminalSelect {
+                autoscroll: Some(state),
+            }) => (state, None),
+            _ => return false,
         };
         if state.last.elapsed() < std::time::Duration::from_millis(30) {
             return false;
@@ -807,13 +814,12 @@ impl App {
         // the parked pointer sends nothing to re-arm, so cycling back to the
         // origin pane must resume the scroll on its own (and the untouched
         // `last` stamp makes that first tick fire at once).
-        if let Some(fp) = self.terminal_pointer_forwarded {
+        if let Some(fp) = forwarded {
             let Some(idx) = self.forwarded_pane_index(fp) else {
                 // The origin pane is gone (closed by its button while the
                 // pointer was parked): nothing can ever resume this, so
                 // drop the gesture rather than hold it to the release.
-                self.terminal_pointer_forwarded = None;
-                self.terminal_select_autoscroll = None;
+                self.gesture = None;
                 return false;
             };
             if idx != self.active_terminal {
@@ -821,10 +827,15 @@ impl App {
             }
         }
         self.terminal_mut().autoscroll_select(state.dir, state.col);
-        self.terminal_select_autoscroll = Some(TerminalSelectAutoScroll {
+        let next = Some(TerminalSelectAutoScroll {
             last: std::time::Instant::now(),
             ..state
         });
+        match self.gesture.as_mut() {
+            Some(Gesture::TerminalForwarded { autoscroll, .. })
+            | Some(Gesture::TerminalSelect { autoscroll }) => *autoscroll = next,
+            _ => {}
+        }
         true
     }
 

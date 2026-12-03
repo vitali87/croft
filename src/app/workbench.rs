@@ -597,6 +597,36 @@ pub(super) struct ExplorerDrag {
     pub(super) toggle_on_release: bool,
 }
 
+/// A left press forwarded to a mouse-tracking child (#474): which pane got
+/// it, the host cell it landed on, and whether the drag since has become
+/// croft's own text selection (a child that asked only for clicks cannot use
+/// a drag, so croft keeps it). Held inside [`Gesture::TerminalForwarded`].
+///
+/// The pane is held by its stable `uid`, NOT its index in `App::terminals`:
+/// a pane closed while the button is held (the close chord, the header
+/// button) shifts every later pane one slot left, and an index would then
+/// deliver the release to the neighbour while the child that got the press
+/// keeps a button it thinks is still down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ForwardedPointer {
+    pub(super) pane: u64,
+    pub(super) press: (u16, u16),
+    pub(super) selecting: bool,
+}
+
+/// State for edge auto-scroll during a terminal drag-selection. `dir` is
+/// -1 (pointer above the top edge, scroll into history) or +1 (below the
+/// bottom edge, scroll toward live); `col` is the last drag column so the
+/// re-pinned selection head tracks the pointer horizontally; `last` rate-
+/// limits the scroll so it advances at a readable speed rather than once
+/// per main-loop wakeup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TerminalSelectAutoScroll {
+    pub(super) dir: i32,
+    pub(super) col: u16,
+    pub(super) last: std::time::Instant,
+}
+
 /// The drag a left press started, live until its release. One value, so two
 /// drags cannot be under way at once: a new press replaces it (#2859), and a
 /// new kind of drag is a new variant the drag handler must cover.
@@ -630,6 +660,20 @@ pub(super) enum Gesture {
     /// Live drag-reorder of a terminal pane (by its label pill or maximize-rail
     /// row), tracking the pane's current index as it moves.
     TerminalPane(usize),
+    /// A left press forwarded to a mouse-tracking child in a terminal pane
+    /// (#474), live until its release. Under click-only mode (1000), a drag
+    /// becomes croft's own selection on the origin pane (`fp.selecting = true`)
+    /// and may arm edge auto-scroll.
+    TerminalForwarded {
+        fp: ForwardedPointer,
+        autoscroll: Option<TerminalSelectAutoScroll>,
+    },
+    /// A drag-selection in the active terminal pane, carrying its edge
+    /// auto-scroll state while the pointer is held past the top or bottom
+    /// border.
+    TerminalSelect {
+        autoscroll: Option<TerminalSelectAutoScroll>,
+    },
 }
 
 /// Which view's vertical scrollbar a [`Gesture::Scrollbar`] drags.

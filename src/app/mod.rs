@@ -1359,36 +1359,6 @@ struct SshOffer {
     cwd_at_offer: Option<crate::remote::CwdReport>,
 }
 
-/// A left press forwarded to a mouse-tracking child (#474): which pane got
-/// it, the host cell it landed on, and whether the drag since has become
-/// croft's own text selection (a child that asked only for clicks cannot use
-/// a drag, so croft keeps it). See `App::terminal_pointer_forwarded`.
-///
-/// The pane is held by its stable `uid`, NOT its index in `App::terminals`:
-/// a pane closed while the button is held (the close chord, the header
-/// button) shifts every later pane one slot left, and an index would then
-/// deliver the release to the neighbour while the child that got the press
-/// keeps a button it thinks is still down.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ForwardedPointer {
-    pane: u64,
-    press: (u16, u16),
-    selecting: bool,
-}
-
-/// State for edge auto-scroll during a terminal drag-selection. `dir` is
-/// -1 (pointer above the top edge, scroll into history) or +1 (below the
-/// bottom edge, scroll toward live); `col` is the last drag column so the
-/// re-pinned selection head tracks the pointer horizontally; `last` rate-
-/// limits the scroll so it advances at a readable speed rather than once
-/// per main-loop wakeup.
-#[derive(Clone, Copy)]
-struct TerminalSelectAutoScroll {
-    dir: i32,
-    col: u16,
-    last: std::time::Instant,
-}
-
 /// Active quick-select session on the focused terminal pane: the labelled
 /// matches overlaid on the viewport, the label prefix typed so far, and
 /// whether any typed char was UPPERCASE (commit then pastes the match into
@@ -2015,16 +1985,11 @@ pub struct App {
     /// Double-click tracking for PORTS rows: a second click on the same row
     /// opens that port, the same as pressing Enter on it.
     ports_click: ClickTracker,
-    /// Active edge auto-scroll while drag-selecting in the terminal: set
-    /// when the drag pointer is pinned past the top/bottom edge, serviced
-    /// each main-loop tick to keep growing the selection through
-    /// scrollback. `None` whenever the pointer is inside the pane or the
-    /// button is released.
-    terminal_select_autoscroll: Option<TerminalSelectAutoScroll>,
     /// The drag a left press started (splitter, scrollbar, minimap,
-    /// breakpoint lane, scrubber, Explorer drag, editor line/tab drag, or
-    /// terminal pane drag), until its release. One value, so two cannot be
-    /// under way at once; a new press replaces it (#2859).
+    /// breakpoint lane, scrubber, Explorer drag, editor line/tab drag,
+    /// terminal pane reorder, forwarded terminal press, or terminal
+    /// drag-selection with edge auto-scroll), until its release. One value,
+    /// so two cannot be under way at once; a new press replaces it (#2859).
     gesture: Option<Gesture>,
     /// The secondary side bar's own view of the Outline (scroll and hit
     /// rects), swapped into `outline` around that bar's render and mouse
@@ -2421,24 +2386,6 @@ pub struct App {
     /// scrollback so the rendered log view can index it from disk (#257).
     /// `~/.cache/croft/scrollback` normally; a test points it at a temp dir.
     scrollback_dir: PathBuf,
-    /// A left press that was FORWARDED to a pane because its child tracks
-    /// the mouse (#474), live until the release. The release goes to the
-    /// same pane, clamped to its grid if the pointer left it. What the drag
-    /// in between does depends on what the child asked for: motion reports
-    /// under 1002/1003, croft's own text selection anchored at the press
-    /// cell under click-only 1000 (Claude Code's mode), since a child that
-    /// never asked for motion cannot use the drag and the user still needs
-    /// to copy text out of it. The pane is named by `uid`, so a pane closed
-    /// or reordered mid-press is found again (or found gone) rather than
-    /// confused with whichever pane now holds its old index. Every later
-    /// event of the gesture -- motion, selection extension, release,
-    /// copy-on-select -- is aimed at THAT pane, never at the active one:
-    /// the keyboard can move the active pane while the button is held.
-    ///
-    /// A modal that takes the screen while the button is held calls
-    /// `abandon_mouse_gestures` on the release so the child still gets its
-    /// release and the latch does not linger.
-    terminal_pointer_forwarded: Option<ForwardedPointer>,
     /// True while one terminal pane fills the panel's width and the others
     /// are listed in the right-side rail (the per-pane `⛶` button / Cmd+K M).
     /// Distinct from `terminal_maximized`, which grows the panel vertically
@@ -3976,7 +3923,6 @@ impl App {
             terminal_click: ClickTracker::default(),
             modified_click: ModifiedClickTracker::default(),
             ports_click: ClickTracker::default(),
-            terminal_select_autoscroll: None,
             gesture: None,
             secondary_outline: Default::default(),
             welcome,
@@ -4102,7 +4048,6 @@ impl App {
             scrollback_dir: crate::session_state::dirs_cache_croft().join("scrollback"),
             terminal_rail_scroll: 0,
             terminal_rail_revealed: None,
-            terminal_pointer_forwarded: None,
             terminal_pane_maximized: false,
             bottom_panel_tab: BottomPanelTab::Terminal,
             problems: crate::widgets::problems::ProblemsPanel::new(),
