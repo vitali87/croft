@@ -862,6 +862,8 @@ impl App {
                 dest_dir: dest_dir.clone(),
                 started_at: now,
                 kind: RemotePullKind::File,
+                open_after_forward: None,
+                remote_ipv6: false,
             });
         }
         match append_to_relay_log(&log_path, &lines) {
@@ -893,7 +895,8 @@ impl App {
         let mut still_pending: Vec<PendingRemotePull> = Vec::new();
         let mut placed: Vec<PathBuf> = Vec::new();
         let mut opened_urls: Vec<String> = Vec::new();
-        let mut forwarded: Vec<(u16, u16)> = Vec::new();
+        let mut forwarded: Vec<(u16, bool, u16)> = Vec::new();
+        let mut deferred_opens: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         let pulls = std::mem::take(&mut self.pending_remote_pulls);
@@ -927,7 +930,10 @@ impl App {
                             .ok()
                             .and_then(|s| s.trim().parse::<u16>().ok())
                             .unwrap_or(remote_port);
-                        forwarded.push((remote_port, local_port));
+                        forwarded.push((remote_port, pull.remote_ipv6, local_port));
+                        if let Some(orig_url) = pull.open_after_forward {
+                            deferred_opens.push(rewrite_loopback_url(&orig_url, local_port));
+                        }
                     }
                 }
                 let _ = std::fs::remove_dir_all(&request_dir);
@@ -952,8 +958,14 @@ impl App {
             || !opened_urls.is_empty()
             || !forwarded.is_empty()
             || !errors.is_empty();
-        for (remote_port, local_port) in &forwarded {
-            self.ports.mark_forwarded(*remote_port, *local_port);
+        let port_origin = self.port_origin();
+        for (remote_port, remote_ipv6, local_port) in &forwarded {
+            self.ports.record_forwarded(
+                *remote_port,
+                *remote_ipv6,
+                *local_port,
+                port_origin.clone(),
+            );
         }
         self.pending_remote_pulls = still_pending;
         for dir in &affected {
@@ -976,7 +988,7 @@ impl App {
         if resolved_any {
             self.status = if errors.is_empty() {
                 if !forwarded.is_empty() && placed.is_empty() && opened_urls.is_empty() {
-                    let (remote, local) = forwarded[0];
+                    let (remote, _, local) = forwarded[0];
                     if local == remote {
                         format!("Forwarded port {remote} to your machine")
                     } else {
@@ -1003,6 +1015,9 @@ impl App {
                     errors.join("; "),
                 )
             };
+        }
+        for url in deferred_opens {
+            self.request_remote_url_open(url);
         }
         resolved_any
     }
@@ -1075,14 +1090,27 @@ impl App {
         format!("{kind}-{}-{nonce:x}-{n}", std::process::id())
     }
 
-    /// Ask the local launcher (via the drop relay) to forward `port` home over
-    /// the live SSH master, optionally opening the local browser once it's up.
+    /// Ask the local launcher (via the drop relay) to forward IPv4 loopback
+    /// `port` home over the live SSH master, optionally opening the local
+    /// browser once it's up.
     pub(super) fn request_remote_forward(&mut self, port: u16, open: bool) {
+        self.request_remote_forward_target(port, false, open);
+    }
+
+    /// Ask the local launcher (via the drop relay) to forward loopback `port`
+    /// on `remote_ipv6` (`[::1]` when true, `127.0.0.1` when false) home over
+    /// the live SSH master, optionally opening the local browser once it's up.
+    pub(super) fn request_remote_forward_target(
+        &mut self,
+        port: u16,
+        remote_ipv6: bool,
+        open: bool,
+    ) {
         // Forwarded already: reuse the tunnel. Asking again found the remote
         // port held locally by croft's own first tunnel and fell back to a
         // random one, so every click on the same link opened one more tunnel
         // and one more browser tab at a new 127.0.0.1 address (#648).
-        if let Some(local) = self.ports.forwarded_local_port(port) {
+        if let Some(local) = self.ports.forwarded_local_port_for(port, remote_ipv6) {
             if open {
                 self.request_remote_url_open(format!("http://127.0.0.1:{local}/"));
                 self.status = format!("Opening port {port} (forwarded to {local})");
@@ -1091,11 +1119,12 @@ impl App {
             }
             return;
         }
-        // And one request per port at a time: a second click before the
-        // first forward answered sent a duplicate.
-        if self.pending_remote_pulls.iter().any(
-            |p| matches!(p.kind, RemotePullKind::Forward { remote_port } if remote_port == port),
-        ) {
+        // And one request per (port, family) at a time: a second click before
+        // the first forward answered sent a duplicate.
+        if self.pending_remote_pulls.iter().any(|p| {
+            matches!(p.kind, RemotePullKind::Forward { remote_port } if remote_port == port)
+                && p.remote_ipv6 == remote_ipv6
+        }) {
             self.status = format!("Port {port} is already being forwarded");
             return;
         }
@@ -1105,7 +1134,12 @@ impl App {
         };
         self.ensure_relay_dir();
         let request_id = Self::relay_request_id("forward");
-        let line = format!("forward\t{request_id}\t{port}\t{}\n", u8::from(open));
+        let open_flag = u8::from(open);
+        let line = if remote_ipv6 {
+            format!("forward\t{request_id}\t{port}\t{open_flag}\t[::1]\n")
+        } else {
+            format!("forward\t{request_id}\t{port}\t{open_flag}\n")
+        };
         match append_to_relay_log(&log_path, &line) {
             Ok(()) => {
                 self.pending_remote_pulls.push(PendingRemotePull {
@@ -1115,6 +1149,63 @@ impl App {
                     dest_dir: PathBuf::new(),
                     started_at: std::time::Instant::now(),
                     kind: RemotePullKind::Forward { remote_port: port },
+                    open_after_forward: None,
+                    remote_ipv6,
+                });
+                self.status = format!("Forwarding port {port}…");
+            }
+            Err(e) => self.status = format!("Forward port: relay write failed: {e}"),
+        }
+    }
+
+    /// Forward remote loopback `target` (preserving IPv4 vs IPv6 `[::1]`) home
+    /// and open `url` rewritten to the chosen local port
+    /// (`127.0.0.1:<local_port>`), preserving the original scheme
+    /// (`http`/`https`), path, query and fragment.
+    pub(super) fn request_remote_forward_for_url(
+        &mut self,
+        target: crate::port_detect::LoopbackTarget,
+        url: &str,
+    ) {
+        let port = target.port;
+        if let Some(local) = self.ports.forwarded_local_port_for(port, target.ipv6) {
+            let rewritten = rewrite_loopback_url(url, local);
+            self.request_remote_url_open(rewritten);
+            self.status = format!("Opening port {port} (forwarded to {local})");
+            return;
+        }
+        if let Some(existing) = self.pending_remote_pulls.iter_mut().find(|p| {
+            matches!(p.kind, RemotePullKind::Forward { remote_port } if remote_port == port)
+                && p.remote_ipv6 == target.ipv6
+        }) {
+            existing.open_after_forward = Some(url.to_string());
+            self.status = format!("Port {port} is already being forwarded");
+            return;
+        }
+        let Some(log_path) = self.relay_log_path() else {
+            self.status = String::from("Forward port: drop relay vanished");
+            return;
+        };
+        self.ensure_relay_dir();
+        let request_id = Self::relay_request_id("forward");
+        // Establish the SSH forward without auto-opening `http://127.0.0.1:<local>/`:
+        // `drain_remote_pulls` opens the full rewritten URL once the local port lands.
+        let line = if target.ipv6 {
+            format!("forward\t{request_id}\t{port}\t0\t[::1]\n")
+        } else {
+            format!("forward\t{request_id}\t{port}\t0\n")
+        };
+        match append_to_relay_log(&log_path, &line) {
+            Ok(()) => {
+                self.pending_remote_pulls.push(PendingRemotePull {
+                    request_id,
+                    src_display: format!("port {port}"),
+                    basename: String::new(),
+                    dest_dir: PathBuf::new(),
+                    started_at: std::time::Instant::now(),
+                    kind: RemotePullKind::Forward { remote_port: port },
+                    open_after_forward: Some(url.to_string()),
+                    remote_ipv6: target.ipv6,
                 });
                 self.status = format!("Forwarding port {port}…");
             }
@@ -1124,13 +1215,17 @@ impl App {
 
     /// Tear down a previously established forward. Fire and forget — the entry
     /// is already gone from the panel, so there's no completion to await.
-    pub(super) fn request_remote_unforward(&mut self, local: u16, remote: u16) {
+    pub(super) fn request_remote_unforward(&mut self, local: u16, remote: u16, remote_ipv6: bool) {
         let Some(log_path) = self.relay_log_path() else {
             return;
         };
         self.ensure_relay_dir();
         let request_id = Self::relay_request_id("unforward");
-        let line = format!("unforward\t{request_id}\t{local}\t{remote}\n");
+        let line = if remote_ipv6 {
+            format!("unforward\t{request_id}\t{local}\t{remote}\t[::1]\n")
+        } else {
+            format!("unforward\t{request_id}\t{local}\t{remote}\n")
+        };
         let _ = append_to_relay_log(&log_path, &line);
     }
 
@@ -1155,6 +1250,8 @@ impl App {
                     dest_dir: PathBuf::new(),
                     started_at: std::time::Instant::now(),
                     kind: RemotePullKind::Open,
+                    open_after_forward: None,
+                    remote_ipv6: false,
                 });
             }
             Err(e) => {
@@ -1235,6 +1332,18 @@ pub(super) fn append_to_relay_log(log_path: &Path, payload: &str) -> std::io::Re
     f.write_all(payload.as_bytes())?;
     f.sync_data().ok();
     Ok(())
+}
+
+/// Rewrite a loopback URL's host and port to `127.0.0.1:{local_port}`,
+/// preserving its scheme (`http`/`https`), path, query and fragment.
+pub(super) fn rewrite_loopback_url(url: &str, local_port: u16) -> String {
+    if let Ok(mut parsed) = url::Url::parse(url)
+        && parsed.set_host(Some("127.0.0.1")).is_ok()
+        && parsed.set_port(Some(local_port)).is_ok()
+    {
+        return parsed.into();
+    }
+    format!("http://127.0.0.1:{local_port}/")
 }
 
 /// Status-line advisory for a remote croft session that will not survive an

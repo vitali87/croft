@@ -3361,6 +3361,14 @@ pub struct PendingRemotePull {
     pub dest_dir: PathBuf,
     pub started_at: std::time::Instant,
     pub kind: RemotePullKind,
+    /// When a `Forward` pull was triggered by a loopback URL (e.g.
+    /// `https://localhost:8443/docs?x=1#sec`), open this original URL
+    /// rewritten to `127.0.0.1:<local_port>` once the tunnel comes up so the
+    /// scheme, path, query and fragment are preserved.
+    pub open_after_forward: Option<String>,
+    /// True when a `Forward` pull targets remote IPv6 loopback (`[::1]`)
+    /// rather than IPv4 (`127.0.0.1`).
+    pub remote_ipv6: bool,
 }
 
 struct RemoteLaunch {

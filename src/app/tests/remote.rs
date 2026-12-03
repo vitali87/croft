@@ -456,6 +456,8 @@ fn drain_remote_pulls_imports_file_when_relay_signals_ok() {
             dest_dir: workspace.path().to_path_buf(),
             started_at: std::time::Instant::now(),
             kind: RemotePullKind::File,
+            open_after_forward: None,
+            remote_ipv6: false,
         });
         let changed = app.drain_remote_pulls();
         assert!(changed);
@@ -490,6 +492,8 @@ fn drain_remote_pulls_surfaces_relay_error_message() {
             dest_dir: workspace.path().to_path_buf(),
             started_at: std::time::Instant::now(),
             kind: RemotePullKind::File,
+            open_after_forward: None,
+            remote_ipv6: false,
         });
         let changed = app.drain_remote_pulls();
         assert!(changed);
@@ -1581,5 +1585,252 @@ fn a_relay_copy_the_local_machine_could_not_take_goes_by_osc52() {
             "silence means it landed"
         );
         assert!(crate::clipboard::test_clip::take_osc52_sent().is_empty());
+    });
+}
+
+/// #2965: external links in a PDF must pass the same web-only scheme and
+/// control-character checks as LSP document links rather than handing
+/// arbitrary URIs straight to the OS opener.
+#[test]
+fn pdf_external_links_refuse_non_web_and_malformed_schemes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    for hostile in [
+        "file:///etc/hosts",
+        "vscode://file/etc/passwd",
+        "javascript:alert(1)",
+        "mailto:a@b.c",
+    ] {
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(hostile)));
+        assert!(
+            app.status.starts_with("Refused to open non-web link:"),
+            "{hostile} must be refused, got {:?}",
+            app.status
+        );
+    }
+    for malformed in [
+        "https://example.com\nopen\tevil",
+        "https://exa\u{0}mple.com",
+    ] {
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(malformed)));
+        assert!(
+            app.status.starts_with("Refused to open malformed link:"),
+            "{malformed:?} must be refused, got {:?}",
+            app.status
+        );
+    }
+}
+
+/// #2965: on a remote session, clicking a PDF web link routes through the drop
+/// relay (trust confirm, direct relay open, or loopback port forward) and
+/// refuses cleanly on a plain SSH session without a relay rather than trying
+/// to launch a browser on the headless remote host.
+#[test]
+fn pdf_external_links_route_through_relay_and_refuse_plain_remote() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.is_remote = true;
+
+    // Without a relay, a remote session refuses rather than invoking the OS opener.
+    app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+        "https://example.com/spec.pdf",
+    )));
+    assert!(
+        app.status.contains("Running remotely"),
+        "plain remote session must refuse browser open, got {:?}",
+        app.status
+    );
+    assert!(app.pending_local_open.is_none());
+
+    // With a relay active: untrusted prompts for confirmation; trusted queues
+    // an open request; a loopback URL queues a port forward.
+    with_relay_home(home.path(), || {
+        app.trust_local_browser = false;
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://example.com/spec.pdf",
+        )));
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://example.com/spec.pdf")
+        );
+
+        // Public lookalike hosts starting with "localhost" must NOT be treated
+        // as loopback forwards: they follow the external-link confirm path.
+        app.pending_local_open = None;
+        app.pending_remote_pulls.clear();
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://localhost.run/docs",
+        )));
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://localhost.run/docs")
+        );
+        assert!(
+            app.pending_remote_pulls.is_empty(),
+            "public lookalike host must not queue a port forward"
+        );
+
+        app.pending_local_open = None;
+        app.trust_local_browser = true;
+        let log = app.relay_log_path().expect("relay log path derivable");
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://example.com/manual",
+        )));
+        let written = std::fs::read_to_string(&log).expect("relay log written");
+        assert!(
+            written.contains("open\t") && written.contains("https://example.com/manual"),
+            "trusted relay open should queue open request, got {written:?}"
+        );
+
+        app.pending_remote_pulls.clear();
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://localhost:8443/docs/spec.pdf?download=1#page=3",
+        )));
+        let written = std::fs::read_to_string(&log).expect("relay log updated");
+        let fwd_req = app
+            .pending_remote_pulls
+            .iter()
+            .find(|p| matches!(p.kind, RemotePullKind::Forward { remote_port: 8443 }))
+            .expect("loopback PDF link should queue port 8443 forward")
+            .request_id
+            .clone();
+        assert!(
+            written.contains(&format!("forward\t{fwd_req}\t8443\t0\n")),
+            "loopback PDF link must forward without auto-opening bare http root, got {written:?}"
+        );
+
+        // Once the relay answers with the chosen local port, drain_remote_pulls
+        // registers the forwarded port in PORTS even when it was never scraped
+        // from a terminal pane, and opens the original HTTPS URL rewritten to
+        // 127.0.0.1:<local_port>, keeping scheme, path, query and fragment intact.
+        let inbox = app.relay_inbox_path().expect("relay inbox derivable");
+        let fwd_dir = inbox.join(&fwd_req);
+        std::fs::create_dir_all(&fwd_dir).unwrap();
+        std::fs::write(fwd_dir.join(".ok"), "51234").unwrap();
+        assert!(app.drain_remote_pulls());
+        assert_eq!(
+            app.ports.forwarded_local_port(8443),
+            Some(51234),
+            "completed PDF port forward must register in PORTS even without prior detection"
+        );
+        let written = std::fs::read_to_string(&log).expect("relay log updated after forward");
+        assert!(
+            written.contains("open\t")
+                && written.contains("https://127.0.0.1:51234/docs/spec.pdf?download=1#page=3"),
+            "forwarded PDF link must preserve scheme, path, query and fragment, got {written:?}"
+        );
+
+        // A second PDF link to the same port reuses the tunnel recorded above
+        // (no manual PORTS upsert) and immediately opens the rewritten URL.
+        let before_len = written.len();
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://localhost:8443/other?v=2#top",
+        )));
+        let written = std::fs::read_to_string(&log).expect("relay log updated on reuse");
+        let appended = &written[before_len..];
+        assert!(
+            !appended.contains("forward\t"),
+            "already-forwarded port must reuse existing tunnel, got {appended:?}"
+        );
+        assert!(
+            appended.contains("open\t")
+                && appended.contains("https://127.0.0.1:51234/other?v=2#top"),
+            "reused tunnel must open rewritten destination URL, got {appended:?}"
+        );
+        // An IPv6 loopback PDF link on the SAME port number carries `[::1]`
+        // and stays distinct from the IPv4 tunnel on port 8443.
+        let before_v6_len = written.len();
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "http://[::1]:8443/v6docs?k=1#top",
+        )));
+        let written = std::fs::read_to_string(&log).expect("relay log updated for ipv6");
+        let appended_v6 = &written[before_v6_len..];
+        let v6_req = app
+            .pending_remote_pulls
+            .iter()
+            .find(|p| {
+                matches!(p.kind, RemotePullKind::Forward { remote_port: 8443 }) && p.remote_ipv6
+            })
+            .expect("IPv6 loopback PDF link should queue its own [::1] forward")
+            .request_id
+            .clone();
+        assert!(
+            appended_v6.contains(&format!("forward\t{v6_req}\t8443\t0\t[::1]\n")),
+            "IPv6 forward request must name remote [::1], got {appended_v6:?}"
+        );
+        let v6_dir = inbox.join(&v6_req);
+        std::fs::create_dir_all(&v6_dir).unwrap();
+        std::fs::write(v6_dir.join(".ok"), "51235").unwrap();
+        assert!(app.drain_remote_pulls());
+        assert_eq!(app.ports.forwarded_local_port_for(8443, false), Some(51234));
+        assert_eq!(app.ports.forwarded_local_port_for(8443, true), Some(51235));
+        let written = std::fs::read_to_string(&log).expect("relay log updated after ipv6 open");
+        assert!(
+            written.contains("open\t") && written.contains("http://127.0.0.1:51235/v6docs?k=1#top"),
+            "completed IPv6 forward must open rewritten URL on its local port, got {written:?}"
+        );
+
+        // Stopping the IPv6 row via `x` leaves the IPv4 tunnel intact; pressing
+        // `f` or Enter on the stopped IPv6 row restarts it as IPv6 (`[::1]`),
+        // and dismissing the stopped IPv6 row via `x` removes only the IPv6 row.
+        app.ports.select_index(1);
+        assert!(app.ports.selected().is_some_and(|e| e.remote_ipv6));
+        let before_stop_len = written.len();
+        app.ports_stop_selected();
+        let written = std::fs::read_to_string(&log).expect("relay log updated after ipv6 stop");
+        assert!(
+            written[before_stop_len..].contains("\t51235\t8443\t[::1]\n"),
+            "stopping selected IPv6 row must send [::1] unforward, got {:?}",
+            &written[before_stop_len..]
+        );
+        assert_eq!(
+            app.ports.forwarded_local_port_for(8443, false),
+            Some(51234),
+            "stopping IPv6 row must keep IPv4 tunnel intact"
+        );
+        assert_eq!(app.ports.forwarded_local_port_for(8443, true), None);
+
+        // Restarting the stopped IPv6 row via `f` preserves `[::1]`.
+        let before_restart_len = written.len();
+        app.pending_remote_pulls.clear();
+        app.ports_forward_selected();
+        let written = std::fs::read_to_string(&log).expect("relay log updated after ipv6 restart");
+        assert!(
+            written[before_restart_len..].contains("\t8443\t0\t[::1]\n"),
+            "restarting stopped IPv6 row via `f` must forward [::1], got {:?}",
+            &written[before_restart_len..]
+        );
+        assert!(
+            app.pending_remote_pulls.iter().any(|p| matches!(
+                p.kind,
+                RemotePullKind::Forward { remote_port: 8443 }
+            ) && p.remote_ipv6),
+            "restarted IPv6 forward pull must carry remote_ipv6=true"
+        );
+
+        // Restarting the stopped IPv6 row via Enter (`ports_open_selected`)
+        // also preserves `[::1]`.
+        let before_open_len = written.len();
+        app.pending_remote_pulls.clear();
+        app.ports_open_selected();
+        let written = std::fs::read_to_string(&log).expect("relay log updated after ipv6 open");
+        assert!(
+            written[before_open_len..].contains("\t8443\t1\t[::1]\n"),
+            "restarting stopped IPv6 row via Enter must forward [::1], got {:?}",
+            &written[before_open_len..]
+        );
+
+        // Dismissing the unforwarded IPv6 row via `x` removes only the IPv6 row
+        // and keeps the live IPv4 tunnel on the same port untouched.
+        app.ports_stop_selected();
+        assert_eq!(app.ports.len(), 1);
+        assert_eq!(
+            app.ports.forwarded_local_port_for(8443, false),
+            Some(51234),
+            "dismissing IPv6 row must leave IPv4 tunnel on same port intact"
+        );
+        assert_eq!(app.ports.forwarded_local_port_for(8443, true), None);
     });
 }

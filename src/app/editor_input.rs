@@ -2635,6 +2635,8 @@ impl App {
                     dest_dir: PathBuf::new(),
                     started_at: std::time::Instant::now(),
                     kind: RemotePullKind::Clipboard,
+                    open_after_forward: None,
+                    remote_ipv6: false,
                 });
                 self.status = String::from("Cmd+V: fetching local Mac clipboard via croft relay");
             }
