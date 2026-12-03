@@ -96,7 +96,10 @@
 //!   pass that scene, which then fails at once saying so.
 //! * Host and user names: the hostname is drawn only beside a forwarded
 //!   port in PORTS and a shell's host only on a terminal tab; no scene
-//!   shows either, and `is_remote` is pinned to a local session.
+//!   shows either, and `is_remote` is pinned to a local session — except
+//!   during `every_core_scene_matches_its_local_golden_in_remote_mode`,
+//!   which flips [`hermetic`] to a persistent, relay-backed remote session
+//!   and compares the core scenes against the same saved local goldens.
 //! * Each scene is drawn until two frames in a row match, and the header
 //!   says how many frames that took. Every scene's first frame is final
 //!   today, so a change that leaves the first frame after an action wrong
@@ -633,6 +636,32 @@ const MAX_FRAMES: usize = 4;
 // keeps private.
 use super::CaretBackend as GoldenBackend;
 
+thread_local! {
+    /// When true on this thread, [`hermetic`] configures a persistent,
+    /// relay-backed remote session instead of a local one so the golden
+    /// suite can assert local and remote draw byte-identical frames (#2062).
+    static REMOTE_SESSION_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Guard that flips [`hermetic`] into remote-session mode for the current
+/// thread and restores it on drop.
+struct RemoteSessionMode {
+    before: bool,
+}
+
+impl RemoteSessionMode {
+    fn enter() -> Self {
+        let before = REMOTE_SESSION_MODE.with(|m| m.replace(true));
+        Self { before }
+    }
+}
+
+impl Drop for RemoteSessionMode {
+    fn drop(&mut self) {
+        REMOTE_SESSION_MODE.with(|m| m.set(self.before));
+    }
+}
+
 /// Pin every App field that startup reads from the terminal's environment,
 /// as the module doc lists. Run as soon as the App is built and again just
 /// before drawing, since a theme switch reads the environment again.
@@ -642,8 +671,22 @@ fn hermetic(app: &mut App, depth: crate::color_depth::ColorDepth) {
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
     app.sixel_supported = false;
     app.cell_pixel = None;
-    app.session.is_remote = false;
-    app.persistence_warning = None;
+    if REMOTE_SESSION_MODE.with(|m| m.get()) {
+        app.session = HostSession {
+            is_remote: true,
+            relay_key: Some(String::from("golden-relay")),
+            persistent: true,
+            remote_autoupdate: true,
+            no_update_check: false,
+        };
+        app.persistence_warning =
+            remote_persistence_status(app.session.is_remote, app.session.persistent);
+        app.terminal_restore_respawns = true;
+    } else {
+        app.session = HostSession::default();
+        app.persistence_warning = None;
+        app.terminal_restore_respawns = false;
+    }
     app.osk_auto = false;
 }
 
@@ -804,7 +847,8 @@ fn scene(
         settled,
     };
     let text = serialise(&header, &shot, &picked);
-    compare(&Dirs::repo(), name, &text, blessing())
+    let bless = blessing() && !REMOTE_SESSION_MODE.with(|m| m.get());
+    compare(&Dirs::repo(), name, &text, bless)
 }
 
 /// [`scene`], failing the test on a mismatch.
@@ -1784,4 +1828,66 @@ fn every_confirm_dialog_in_other_themes() {
         })
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// Run every core golden scene under a persistent, relay-backed remote
+/// session and assert it matches the saved local golden byte for byte
+/// (#2062). No separate remote golden files exist: local and remote draw
+/// through one code path.
+#[test]
+fn every_core_scene_matches_its_local_golden_in_remote_mode() {
+    // Blessing rewrites the shared local golden files in parallel tests;
+    // remote mode only verifies against already-blessed local goldens.
+    if blessing() {
+        return;
+    }
+    let _remote = RemoteSessionMode::enter();
+    workbench_default_theme();
+    welcome_page();
+    workbench_at_256_colours();
+    workbench_at_16_colours();
+    workbench_in_an_80x24_terminal();
+    command_palette_with_a_typed_query();
+    quick_open_with_a_typed_query();
+    unsaved_changes_prompt_on_closing_a_tab();
+    explorer_context_menu_on_a_file();
+    settings_editor();
+    search_view_with_results();
+    source_control_with_a_staged_and_an_unstaged_change();
+    every_confirm_dialog();
+}
+
+/// Negative check for the remote-mode golden run: a non-persistent remote
+/// session (no session host / dtach) must visibly differ from the local
+/// workbench golden by showing its persistence warning in the status bar.
+#[test]
+fn non_persistent_remote_differs_from_local_workbench_golden() {
+    let local_shot = {
+        let (_fixture, mut local_app) = workbench(crate::theme::Theme::default());
+        draw(&mut local_app, 120, 40).0
+    };
+
+    let remote_shot = {
+        let (_fixture, mut remote_app) = workbench(crate::theme::Theme::default());
+        remote_app.session = HostSession {
+            is_remote: true,
+            relay_key: Some(String::from("golden-relay")),
+            persistent: false,
+            remote_autoupdate: true,
+            no_update_check: false,
+        };
+        remote_app.persistence_warning =
+            remote_persistence_status(remote_app.session.is_remote, remote_app.session.persistent);
+        draw(&mut remote_app, 120, 40).0
+    };
+
+    assert_ne!(
+        remote_shot, local_shot,
+        "a non-persistent remote session must visibly differ from the local workbench"
+    );
+    let status_row = row_text(&remote_shot.buffer, 39, 0, 120);
+    assert!(
+        status_row.contains("Persistence off: install dtach"),
+        "expected persistence warning in status bar, got {status_row:?}"
+    );
 }

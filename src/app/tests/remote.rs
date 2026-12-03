@@ -2324,3 +2324,268 @@ fn open_web_url_validates_and_routes_consistently_across_callers() {
         );
     });
 }
+
+/// Cross-platform parity check (#2062): a persistent, relay-backed remote
+/// session and a local session must render cell-for-cell identical frames
+/// across core views (welcome, workbench with code open, command palette,
+/// quick open, settings editor), while a non-persistent remote session MUST
+/// visibly diverge by drawing its persistence warning in the status bar.
+#[test]
+fn local_and_remote_render_byte_identical_frames_across_core_views() {
+    struct PlainHostGuard;
+    impl PlainHostGuard {
+        fn enter() -> Self {
+            crate::iterm2_inline::PLAIN_HOST_FRAMES.with(|f| f.set(true));
+            Self
+        }
+    }
+    impl Drop for PlainHostGuard {
+        fn drop(&mut self) {
+            crate::iterm2_inline::PLAIN_HOST_FRAMES.with(|f| f.set(false));
+        }
+    }
+
+    fn make_app(root: &std::path::Path, session: HostSession) -> App {
+        let mut app = App::new(root.to_path_buf()).unwrap();
+        app.color_depth = crate::color_depth::ColorDepth::TrueColor;
+        app.underline_colors = true;
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
+        app.sixel_supported = false;
+        app.cell_pixel = None;
+        app.osk_auto = false;
+        app.status = String::from("Ready");
+        app.bottom_panel_tab = BottomPanelTab::Problems;
+        app.persistence_warning = remote_persistence_status(session.is_remote, session.persistent);
+        app.terminal_restore_respawns = session.is_remote;
+        app.session = session;
+        app.welcome
+            .set_test_notes(vec![crate::release_notes::ReleaseNote {
+                kind: crate::release_notes::NoteKind::Feature,
+                summary: "Local and remote share one renderer",
+            }]);
+        app
+    }
+
+    fn draw_buf(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        for _ in 0..8 {
+            let started = std::time::Instant::now();
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            app.cursor_blink.poke();
+            terminal.draw(|f| app.render_for_terminal(f)).unwrap();
+            if started.elapsed() < super::cursor_blink::HALF && app.cursor_visible_phase() {
+                return terminal.backend().buffer().clone();
+            }
+        }
+        panic!("frame did not draw inside the visible blink half-period");
+    }
+
+    fn remote_persistent() -> HostSession {
+        HostSession {
+            is_remote: true,
+            relay_key: Some(String::from("parity-relay")),
+            persistent: true,
+            remote_autoupdate: true,
+            no_update_check: false,
+        }
+    }
+
+    fn pair(root: &std::path::Path) -> (App, App) {
+        (
+            make_app(root, HostSession::default()),
+            make_app(root, remote_persistent()),
+        )
+    }
+
+    let _plain = PlainHostGuard::enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("parity");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let main_rs = root.join("src/main.rs");
+    std::fs::write(&main_rs, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+    std::fs::write(root.join("README.md"), "# parity\n").unwrap();
+
+    // 1. Welcome page
+    {
+        let (mut local, mut remote) = pair(&root);
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "welcome frame must match between local and persistent remote"
+        );
+    }
+
+    // 2. Workbench with file open
+    {
+        let (mut local, mut remote) = pair(&root);
+        assert!(local.open_file_at_launch(&main_rs));
+        assert!(remote.open_file_at_launch(&main_rs));
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "workbench frame must match between local and persistent remote"
+        );
+    }
+
+    // 3. Command palette with query
+    {
+        let (mut local, mut remote) = pair(&root);
+        assert!(local.open_file_at_launch(&main_rs));
+        assert!(remote.open_file_at_launch(&main_rs));
+        for app in [&mut local, &mut remote] {
+            app.open_command_palette();
+            for ch in "toggle side".chars() {
+                app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE))
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "command palette frame must match between local and persistent remote"
+        );
+    }
+
+    // 4. Quick Open with indexed query
+    {
+        let (mut local, mut remote) = pair(&root);
+        for app in [&mut local, &mut remote] {
+            crate::test_budget::await_spawned(
+                std::time::Duration::from_millis(500),
+                "the Go to File index to be built",
+                || {
+                    app.poll_file_finder_index();
+                    app.file_finder_index.is_some()
+                },
+            );
+            app.run_command(crate::widgets::command_palette::Command::QuickOpen);
+            for ch in "main".chars() {
+                app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE))
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "quick-open frame must match between local and persistent remote"
+        );
+    }
+
+    // 5. Settings Editor
+    {
+        let (mut local, mut remote) = pair(&root);
+        local.run_command(crate::widgets::command_palette::Command::OpenSettingsEditor);
+        remote.run_command(crate::widgets::command_palette::Command::OpenSettingsEditor);
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "settings editor frame must match between local and persistent remote"
+        );
+    }
+
+    // 6. Negative check: non-persistent remote MUST visibly diverge in status bar.
+    {
+        let (mut local, mut remote) = pair(&root);
+        assert!(local.open_file_at_launch(&main_rs));
+        assert!(remote.open_file_at_launch(&main_rs));
+        remote.session.persistent = false;
+        remote.persistence_warning =
+            remote_persistence_status(remote.session.is_remote, remote.session.persistent);
+        let local_buf = draw_buf(&mut local, 120, 40);
+        let remote_buf = draw_buf(&mut remote, 120, 40);
+        assert_ne!(
+            remote_buf, local_buf,
+            "non-persistent remote session must visibly differ from local workbench"
+        );
+        let status_row: String = (0..120).map(|x| remote_buf[(x, 39)].symbol()).collect();
+        assert!(
+            status_row.contains("Persistence off: install dtach"),
+            "status bar should show persistence warning, got {status_row:?}"
+        );
+    }
+}
+
+/// Contract test for every intentional behavioral difference between local and
+/// remote sessions (#2062). Any drift from this explicit list is a bug.
+#[test]
+fn intentional_remote_session_differences_follow_one_contract() {
+    use crate::widgets::ports::PortOrigin;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("note.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+
+    // 1. Persistence warning is only raised for non-persistent remote sessions.
+    assert_eq!(remote_persistence_status(false, false), None);
+    assert_eq!(remote_persistence_status(false, true), None);
+    assert_eq!(remote_persistence_status(true, true), None);
+    assert_eq!(
+        remote_persistence_status(true, false),
+        Some("Persistence off: install dtach")
+    );
+
+    // 2. Drop to Local: refused locally, sets drop_to_local + quit remotely.
+    let mut local = App::new(tmp.path().to_path_buf()).unwrap();
+    local.session = HostSession::default();
+    local.drop_to_local_if_remote();
+    assert!(!local.drop_to_local);
+    assert!(!local.quit);
+    assert_eq!(
+        local.status,
+        "Drop to Local: this croft is not a remote session"
+    );
+
+    let mut remote = App::new(tmp.path().to_path_buf()).unwrap();
+    remote.session = HostSession {
+        is_remote: true,
+        relay_key: Some(String::from("contract-relay")),
+        persistent: true,
+        remote_autoupdate: true,
+        no_update_check: false,
+    };
+    remote.drop_to_local_if_remote();
+    assert!(remote.drop_to_local);
+    assert!(remote.quit);
+
+    // 3. New Window: refused on remote sessions (no local window server).
+    remote.drop_to_local = false;
+    remote.quit = false;
+    assert!(remote.open_file_at_launch(&file));
+    assert!(!remote.open_tab_in_new_window(0));
+    assert_eq!(remote.status, "New Window: not available over SSH");
+
+    // 4. PORTS origin: Local vs Remote(host).
+    assert_eq!(local.port_origin(), PortOrigin::Local);
+    assert!(matches!(remote.port_origin(), PortOrigin::Remote(_)));
+
+    // 5. macOS Finder reveal menu item is shown locally and hidden remotely.
+    #[cfg(target_os = "macos")]
+    {
+        assert!(local.open_file_at_launch(&file));
+        let local_items = build_tab_context_menu_items(
+            0,
+            local.editor.tab_count(),
+            false,
+            Some(&file),
+            !local.session.is_remote && cfg!(target_os = "macos"),
+            false,
+            true,
+        );
+        let remote_items = build_tab_context_menu_items(
+            0,
+            remote.editor.tab_count(),
+            false,
+            Some(&file),
+            !remote.session.is_remote && cfg!(target_os = "macos"),
+            false,
+            true,
+        );
+        let has_finder = |items: &[MenuEntry]| {
+            items.iter().any(
+                |entry| matches!(entry, MenuEntry::Item { label, .. } if label.contains("Finder")),
+            )
+        };
+        assert!(has_finder(&local_items), "local macOS menu includes Finder");
+        assert!(!has_finder(&remote_items), "remote macOS menu omits Finder");
+    }
+}
