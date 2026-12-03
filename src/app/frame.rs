@@ -152,14 +152,14 @@ pub(super) const WORKSPACE_CAP_MAX: usize = 24;
 /// Fixed-capacity stack string that spills to the heap only if formatted text
 /// exceeds `N` bytes, keeping steady-state status-bar formatting allocation-free
 /// (#2062).
-struct StackFmt<const N: usize> {
+pub(super) struct StackFmt<const N: usize> {
     buf: [u8; N],
     len: usize,
     overflow: Option<String>,
 }
 
 impl<const N: usize> StackFmt<N> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             buf: [0; N],
             len: 0,
@@ -167,7 +167,7 @@ impl<const N: usize> StackFmt<N> {
         }
     }
 
-    fn as_str(&self) -> &str {
+    pub(super) fn as_str(&self) -> &str {
         if let Some(ref s) = self.overflow {
             s.as_str()
         } else {

@@ -1755,3 +1755,57 @@ fn esc_leaves_the_tour_from_a_picker_the_tour_opened() {
         assert!(!scratch.exists());
     });
 }
+
+/// Steady-state redraws of the Croft Loch welcome page allocate nothing
+/// (#2062): chords format on the stack, keycaps paint straight into the
+/// buffer, and wrapped release notes are cached by card inner width.
+#[test]
+fn redrawing_the_loch_welcome_panel_makes_no_heap_allocations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.theme = crate::theme::Theme::from_id("loch");
+    app.welcome.set_test_notes(vec![
+        crate::release_notes::ReleaseNote {
+            kind: crate::release_notes::NoteKind::Feature,
+            summary: "Allocation budgets hold **every frame** to a count",
+        },
+        crate::release_notes::ReleaseNote {
+            kind: crate::release_notes::NoteKind::Fix,
+            summary: "An idle pass makes `no` allocations",
+        },
+    ]);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    let area = Rect::new(0, 0, 120, 40);
+    // Warm the wrap cache and Start-row vec capacity on the first draw.
+    term.draw(|f| app.render_welcome(f, area)).unwrap();
+    let ((), made) = crate::alloc_count::allocations_in(|| {
+        term.draw(|f| app.render_welcome(f, area)).unwrap();
+    });
+    assert_eq!(
+        made, 0,
+        "steady-state render_welcome should make 0 heap allocations, made {made}"
+    );
+    let dump = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> String {
+        let buf = term.backend().buffer();
+        (buf.area.y..buf.area.bottom())
+            .flat_map(|y| (buf.area.x..buf.area.right()).map(move |x| buf[(x, y)].symbol()))
+            .collect()
+    };
+    let text = dump(&term);
+    assert!(text.contains("cr<>ft"));
+    assert!(text.contains("New File"));
+    assert!(text.contains("every frame"));
+    assert!(text.contains("no allocations"));
+    // Negative: replacing notes invalidates the wrap cache so stale text is
+    // never painted on the next frame.
+    app.welcome
+        .set_test_notes(vec![crate::release_notes::ReleaseNote {
+            kind: crate::release_notes::NoteKind::Feature,
+            summary: "Fresh **replacement** note",
+        }]);
+    term.draw(|f| app.render_welcome(f, Rect::new(0, 0, 80, 40)))
+        .unwrap();
+    let updated = dump(&term);
+    assert!(updated.contains("Fresh replacement note"));
+    assert!(!updated.contains("every frame"));
+}
