@@ -8,6 +8,7 @@ impl FileTree {
     /// since the Explorer no longer filters its rows. Kept as a method so the
     /// render's scroll machinery can keep mapping a node index to its on-screen
     /// position uniformly.
+    #[cfg(test)]
     pub fn visible_indices(&self) -> Vec<usize> {
         (0..self.nodes.len()).collect()
     }

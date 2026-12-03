@@ -70,8 +70,10 @@ pub fn render(
     theme: crate::theme::Theme,
     hovered: bool,
 ) {
+    let mut utf8 = [0u8; 4];
+    let glyph_str = glyph.encode_utf8(&mut utf8);
     if crate::theme::tones(theme).is_some() {
-        buf.set_string(x, y, glyph.to_string(), action_style(theme, hovered));
+        buf.set_string(x, y, glyph_str, action_style(theme, hovered));
         return;
     }
     let brand = theme.gradient();
@@ -95,7 +97,7 @@ pub fn render(
     } else {
         style.fg(theme.ui(HEADER_BTN_FG))
     };
-    buf.set_string(x, y, glyph.to_string(), style);
+    buf.set_string(x, y, glyph_str, style);
 }
 
 /// The shared style for a header *action* pill — the space-padded `" + "` /

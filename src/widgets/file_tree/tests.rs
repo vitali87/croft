@@ -2558,3 +2558,52 @@ fn a_click_after_a_folder_closes_above_meets_the_drawn_row() {
     );
     assert_eq!(tree.node_at_y(a2_y), None, "a2.txt left with its folder");
 }
+
+/// Steady-state redraws of the Explorer allocate nothing (#2062): rows are
+/// painted straight into the buffer and `DrawnRows` updates in place.
+#[test]
+fn redrawing_the_file_tree_makes_no_heap_allocations() {
+    let (_tmp, mut tree) = deep_fixture();
+    let area = Rect::new(0, 0, 32, 16);
+    let mut buf = Buffer::empty(area);
+    let cx = ViewCx {
+        theme: crate::theme::Theme::default(),
+        focused: true,
+        pointer: None,
+    };
+    // Warm the buffer and DrawnRows capacity on the first draw.
+    tree.draw(&cx, area, &mut buf);
+    let ((), made) = crate::alloc_count::allocations_in(|| {
+        buf.reset();
+        tree.draw(&cx, area, &mut buf);
+    });
+    assert_eq!(
+        made, 0,
+        "steady-state FileTree::draw should make 0 heap allocations, made {made}"
+    );
+    let row_text = |buf: &Buffer, y: u16| -> String {
+        (area.x..area.right())
+            .map(|x| buf[(x, y)].symbol())
+            .collect()
+    };
+    assert!(
+        (tree.last_inner.y..tree.last_inner.bottom()).any(|y| row_text(&buf, y).contains("f00.rs")),
+        "expanded child files still render into the buffer"
+    );
+    // Negative: collapsing a folder hides its children on the next redraw and
+    // updates DrawnRows so clicks on the vacated line no longer hit them.
+    let outer = tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("outer"))
+        .unwrap();
+    tree.select(outer);
+    tree.collapse_selected();
+    buf.reset();
+    tree.draw(&cx, area, &mut buf);
+    assert!(
+        !(tree.last_inner.y..tree.last_inner.bottom())
+            .any(|y| row_text(&buf, y).contains("f00.rs")),
+        "collapsed children must not remain painted"
+    );
+}

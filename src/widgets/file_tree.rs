@@ -6,7 +6,6 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
-    text::{Line, Span},
     widgets::Widget,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -30,7 +29,6 @@ pub use deletion::move_to_trash_bulk;
 #[cfg(test)]
 use drawing::*;
 pub use filter::subsequence_match;
-use filter::*;
 pub use listing::affected_dir_for_event;
 #[cfg(test)]
 use listing::*;
@@ -78,24 +76,45 @@ impl Node {
     /// The row's name: the entry's own, or a compact row's folder names
     /// joined by `/`, as VS Code labels one on every platform.
     pub fn label(&self) -> String {
-        let name = |p: &Path| {
+        self.label_cow().into_owned()
+    }
+
+    /// Borrowed form of [`Self::label`]: avoids allocating when the row is not
+    /// compacted and its file name is valid UTF-8 (#2062).
+    pub(super) fn label_cow(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        fn name(p: &Path) -> Cow<'_, str> {
             p.file_name().map_or_else(
-                || p.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
+                || Cow::Owned(p.display().to_string()),
+                |n| n.to_string_lossy(),
             )
-        };
+        }
         if self.folded == 0 {
             return name(&self.path);
         }
-        let shown: Vec<&Path> = self.shown_paths().collect();
+        let mut shown = [Path::new(""); 16];
+        let mut len = 0;
+        let mut overflow: Vec<&Path> = Vec::new();
+        for p in self.shown_paths() {
+            if len < shown.len() {
+                shown[len] = p;
+                len += 1;
+            } else {
+                overflow.push(p);
+            }
+        }
         let mut label = String::new();
-        for p in shown.into_iter().rev() {
+        for p in overflow
+            .into_iter()
+            .rev()
+            .chain(shown[..len].iter().rev().copied())
+        {
             if !label.is_empty() {
                 label.push('/');
             }
             label.push_str(&name(p));
         }
-        label
+        Cow::Owned(label)
     }
 }
 

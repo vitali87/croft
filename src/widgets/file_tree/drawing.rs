@@ -8,6 +8,82 @@ use super::*;
 /// with the file-type icon at the start of the row.
 pub(super) const AGENT_DOT: char = '\u{b7}';
 
+/// Paints styled text segments across one row of a [`Buffer`] within a fixed
+/// column budget, matching `Buffer::set_line` without allocating `Span`s or
+/// `String`s (#2062).
+struct RowPainter<'a> {
+    buf: &'a mut Buffer,
+    x: u16,
+    y: u16,
+    remaining: usize,
+}
+
+impl<'a> RowPainter<'a> {
+    fn new(buf: &'a mut Buffer, x: u16, y: u16, max_width: u16) -> Self {
+        Self {
+            buf,
+            x,
+            y,
+            remaining: usize::from(max_width),
+        }
+    }
+
+    fn put(&mut self, text: &str, style: Style) {
+        if self.remaining == 0 || text.is_empty() {
+            return;
+        }
+        let (new_x, _) = self
+            .buf
+            .set_stringn(self.x, self.y, text, self.remaining, style);
+        let written = usize::from(new_x.saturating_sub(self.x));
+        if unicode_width::UnicodeWidthStr::width(text) > self.remaining {
+            self.remaining = 0;
+        } else {
+            self.remaining = self.remaining.saturating_sub(written);
+        }
+        self.x = new_x;
+    }
+
+    fn put_char(&mut self, ch: char, style: Style) {
+        let mut utf8 = [0u8; 4];
+        self.put(ch.encode_utf8(&mut utf8), style);
+    }
+
+    fn put_usize(&mut self, n: usize, style: Style) {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        let mut v = n;
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        // SAFETY: digits[i..] contains only ASCII '0'..='9'.
+        let s = unsafe { std::str::from_utf8_unchecked(&digits[i..]) };
+        self.put(s, style);
+    }
+}
+
+/// Extension suffix (`".rs"`) borrowed from `name` when possible, matching
+/// `Path::extension` with zero heap allocations on valid UTF-8 filenames.
+fn borrowed_suffix<'a>(path: &Path, name: &'a str) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let Some(ext) = path.extension() else {
+        return Cow::Borrowed("");
+    };
+    if let Some(ext_str) = ext.to_str()
+        && let Some(dot) = name.len().checked_sub(ext_str.len() + 1)
+        && name.as_bytes().get(dot) == Some(&b'.')
+        && &name[dot + 1..] == ext_str
+    {
+        return Cow::Borrowed(&name[dot..]);
+    }
+    Cow::Owned(format!(".{}", ext.to_string_lossy()))
+}
+
 impl FileTree {
     /// Draw the view into `area` with this frame's [`ViewCx`].
     pub fn draw(&mut self, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
@@ -18,38 +94,52 @@ impl FileTree {
         };
         // Black theme: chipless brand header (panelTitle.activeForeground);
         // Croft Dark keeps the historical white-on-navy chip.
-        let label = format!(" {} ", crate::i18n::tr("EXPLORER"));
-        let label_width = unicode_width::UnicodeWidthStr::width(label.as_str());
+        let tr_label = crate::i18n::tr("EXPLORER");
+        let mut title_stack = [0u8; 64];
+        let title_owned: String;
+        let label: &str = if tr_label.len() + 2 <= title_stack.len() {
+            title_stack[0] = b' ';
+            title_stack[1..1 + tr_label.len()].copy_from_slice(tr_label.as_bytes());
+            title_stack[1 + tr_label.len()] = b' ';
+            // SAFETY: tr_label is valid UTF-8 and surrounded by ASCII spaces.
+            unsafe { std::str::from_utf8_unchecked(&title_stack[..tr_label.len() + 2]) }
+        } else {
+            title_owned = format!(" {tr_label} ");
+            &title_owned
+        };
+        let label_width = unicode_width::UnicodeWidthStr::width(label);
         let tones = crate::theme::tones(cx.theme);
         // Croft Loch: the view title is the one label in the side bar that
         // says where focus is, so it is the strong ink while the tree has
         // the keyboard and recedes to muted otherwise. Never bold: weight
         // is kept for the workspace root below it.
-        let title = if let Some(t) = tones {
-            Span::styled(
-                label,
-                Style::default().fg(if cx.focused { t.strong() } else { t.muted() }),
-            )
+        let title_style = if let Some(t) = tones {
+            Style::default().fg(if cx.focused { t.strong() } else { t.muted() })
         } else if cx.theme.gradient() {
-            Span::styled(
-                label,
-                Style::default()
-                    .fg(crate::gradient::rgb_color(crate::gradient::PANEL_TITLE_FG))
-                    .add_modifier(Modifier::BOLD),
-            )
+            Style::default()
+                .fg(crate::gradient::rgb_color(crate::gradient::PANEL_TITLE_FG))
+                .add_modifier(Modifier::BOLD)
         } else {
-            Span::styled(
-                label,
-                Style::default()
-                    .fg(cx.theme.ui(Color::White))
-                    .bg(cx.theme.ui(Color::Rgb(0x1e, 0x3a, 0x6e)))
-                    .add_modifier(Modifier::BOLD),
-            )
+            Style::default()
+                .fg(cx.theme.ui(Color::White))
+                .bg(cx.theme.ui(Color::Rgb(0x1e, 0x3a, 0x6e)))
+                .add_modifier(Modifier::BOLD)
         };
-        let block =
-            crate::widgets::surface::view_block(cx.theme, true, block_style).title(title.clone());
+        let block = crate::widgets::surface::view_block(cx.theme, true, block_style);
         let inner = block.inner(area);
         block.render(area, buf);
+        let stamp_title = |buf: &mut Buffer| {
+            if area.height > 0 && area.width > 2 {
+                buf.set_stringn(
+                    area.x + 1,
+                    area.y,
+                    label,
+                    usize::from(area.width - 2),
+                    title_style,
+                );
+            }
+        };
+        stamp_title(buf);
         // Black theme: replace the solid focus border with the orange→green
         // gradient (matching the welcome activity box), then re-stamp the
         // title the gradient top edge just overwrote. Croft Loch marks focus
@@ -80,7 +170,7 @@ impl FileTree {
             cx.focused,
             cx.theme.gradient(),
         ) {
-            buf.set_span(area.x + 1, area.y, &title, title.width() as u16);
+            stamp_title(buf);
         }
         // The New File / New Folder / Refresh / Collapse toolbar is painted
         // later, on the root folder row. The "Views and More Actions" (⋯)
@@ -94,8 +184,6 @@ impl FileTree {
         self.header_views_btn = Rect::default();
         self.last_area = area;
         self.last_scrollbar = Rect::default();
-        self.drawn.clear();
-        self.sticky.clear();
 
         // Paint the ⋯ button at the right end of the title border row. It is
         // always available (not focus-gated) so the view-toggle menu is one
@@ -122,20 +210,19 @@ impl FileTree {
 
         let visible_height = inner.height as usize;
         if visible_height == 0 {
+            self.drawn.clear();
+            self.sticky.clear();
             return;
         }
-        // Every node, in tree order — `visible` holds node indices.
-        let visible = self.visible_indices();
-        // Position of the selected node within the filtered list, so scroll and
-        // highlight track the cursor even when intermediate rows are hidden.
-        let sel_pos = visible
-            .iter()
-            .position(|&i| i == self.selected)
-            .unwrap_or(0);
-        // Scroll is tracked in filtered-row positions. Re-derive it each frame
-        // from `self.scroll` (a node index) by mapping to a position, then keep
-        // the selection on screen.
-        let mut scroll_pos = visible.iter().position(|&i| i >= self.scroll).unwrap_or(0);
+        // Every node is visible in tree order (`0..total`), so positions and
+        // node indices coincide without building a `Vec<usize>` per frame.
+        let total = self.nodes.len();
+        let sel_pos = if self.selected < total {
+            self.selected
+        } else {
+            0
+        };
+        let mut scroll_pos = if self.scroll < total { self.scroll } else { 0 };
         if sel_pos < scroll_pos {
             scroll_pos = sel_pos;
         } else if sel_pos >= scroll_pos + visible_height {
@@ -143,7 +230,7 @@ impl FileTree {
         }
         // Persist the node index at the top of the viewport so the next frame's
         // mapping is stable.
-        self.scroll = visible.get(scroll_pos).copied().unwrap_or(0);
+        self.scroll = if scroll_pos < total { scroll_pos } else { 0 };
         let scrollbar_area = Rect {
             x: inner.x + inner.width.saturating_sub(1),
             y: inner.y,
@@ -151,7 +238,7 @@ impl FileTree {
             height: inner.height,
         };
         let scrollbar_metrics =
-            scrollbar::vertical_metrics(scrollbar_area, visible.len(), visible_height, scroll_pos);
+            scrollbar::vertical_metrics(scrollbar_area, total, visible_height, scroll_pos);
         if let Some(metrics) = scrollbar_metrics {
             self.last_scrollbar = metrics.area;
         }
@@ -160,154 +247,29 @@ impl FileTree {
             .saturating_sub(u16::from(scrollbar_metrics.is_some()));
 
         let pointer = cx.pointer;
-        // No Explorer filter any more, so no characters are ever highlighted.
-        let query = String::new();
-        let end = (scroll_pos + visible_height).min(visible.len());
-        self.drawn.record(
-            visible[scroll_pos..end]
-                .iter()
-                .map(|&i| (i, self.nodes[i].path.clone())),
-        );
+        let end = (scroll_pos + visible_height).min(total);
+        self.drawn
+            .record_borrowed((scroll_pos..end).map(|i| (i, self.nodes[i].path.as_path())));
         // Croft Loch's indent guides: the guide of the selected row's parent
         // folder is drawn a step brighter down that folder's children (VS
         // Code's active indent guide), as `(level, first, end)` node indices.
         let active_guide = tones.and_then(|_| self.active_indent_guide());
-        for (row, &idx) in visible[scroll_pos..end].iter().enumerate() {
+        // Croft Loch's quiet layer: chevrons, the rolled-up dot, the
+        // root badge and note counts all in the muted ink.
+        let mark_fg = tones.map_or_else(|| cx.theme.ui(Color::Gray), |t| t.muted());
+        let drop_bg = cx.theme.ui(Color::Rgb(0x2c, 0x60, 0x2e));
+        for (row, idx) in (scroll_pos..end).enumerate() {
             let node = &self.nodes[idx];
             let is_selected = idx == self.selected;
             let is_marked = self.marked.contains(&node.path);
             let is_drop_target = self.drag_target == Some(idx);
             let y = inner.y + row as u16;
-
-            let mut spans: Vec<Span> = Vec::with_capacity(6);
-            match tones {
-                // Croft Loch: a thin guide under each ancestor folder's
-                // chevron, in the cells the indent already takes. The
-                // workspace root's level gets none: every row is under it,
-                // so its guide would only be a second left edge.
-                Some(t) if node.depth >= 2 => {
-                    spans.push(Span::raw("  "));
-                    for level in 1..node.depth {
-                        let active = active_guide.is_some_and(|(l, first, end)| {
-                            l == level && (first..end).contains(&idx)
-                        });
-                        spans.push(Span::styled(
-                            "\u{258f} ",
-                            Style::default().fg(if active { t.faint() } else { t.hairline() }),
-                        ));
-                    }
-                }
-                _ => spans.push(Span::raw("  ".repeat(node.depth))),
-            }
-
-            let name = node.label();
-
-            // Git-ignored and changed rows colour the *name* only — icons
-            // keep their color, matching VS Code's git decorations.
-            let name_fg = self.name_fg(cx, &node.path);
-            // Croft Loch's quiet layer: chevrons, the rolled-up dot, the
-            // root badge and note counts all in the muted ink.
-            let mark_fg = tones.map_or_else(|| cx.theme.ui(Color::Gray), |t| t.muted());
-
-            if node.is_dir {
-                let chev = crate::widgets::surface::chevron(cx.theme, node.expanded);
-                let icon = if node.expanded {
-                    icons::FOLDER_OPEN
-                } else {
-                    icons::FOLDER_CLOSED
-                };
-                spans.push(Span::styled(
-                    format!("{chev} "),
-                    Style::default().fg(mark_fg),
-                ));
-                spans.push(Span::styled(
-                    format!("{} ", icon.glyph),
-                    Style::default().fg(self.folder_icon_fg(cx, icon.color)),
-                ));
-                // Bold marks a folder on a boxed theme. Croft Loch keeps
-                // weight for the workspace root alone, so the tree reads as
-                // one calm list under a single heading.
-                let base = if tones.is_some() && node.depth > 0 {
-                    Style::default().fg(name_fg)
-                } else {
-                    Style::default().fg(name_fg).add_modifier(Modifier::BOLD)
-                };
-                push_name_spans(&mut spans, &name, &query, base, cx.theme);
-                // A collapsed folder hiding an unreviewed agent write shows a
-                // dimmer copy of the file dot (#345), so the lane's changes
-                // stay findable without expanding every folder. Only while
-                // collapsed: expanded, the file's own dot is on screen.
-                if !node.expanded && self.hides_agent_touched(&node.path) {
-                    spans.push(Span::styled(
-                        format!(" {AGENT_DOT}"),
-                        Style::default().fg(mark_fg),
-                    ));
-                }
-                // A lane root wears its branch and its agent after the name
-                // (#348), dim so the folder name stays the thing the eye
-                // lands on; trailing for the same reason as the agent dot.
-                if node.depth == 0
-                    && let Some(badge) = self.root_badges.get(&node.path)
-                {
-                    // `Gray`, the dim the theme maps for light grounds;
-                    // `DarkGray` is a named colour `Theme::ui` passes through.
-                    spans.push(Span::styled(
-                        format!("  {badge}"),
-                        Style::default().fg(mark_fg),
-                    ));
-                }
-            } else {
-                let suffix = node
-                    .path
-                    .extension()
-                    .map(|e| format!(".{}", e.to_string_lossy()))
-                    .unwrap_or_default();
-                let icon = icons::for_path(&name, &suffix);
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled(
-                    format!("{} ", icon.glyph),
-                    Style::default().fg(cx.theme.ui(icon.color)),
-                ));
-                push_name_spans(
-                    &mut spans,
-                    &name,
-                    &query,
-                    Style::default().fg(name_fg),
-                    cx.theme,
-                );
-                // The agent-lane dot (#345), AFTER the name rather than
-                // before it: a leading marker would shift every name in the
-                // tree by a column as writes land, so the eye loses the
-                // alignment it reads the tree by. Trailing, it appears and
-                // clears without moving anything.
-                if self.is_agent_touched(&node.path) {
-                    // Croft Loch takes its own palette's yellow rather than
-                    // the named colour, which follows the host terminal.
-                    let dot = match tones {
-                        Some(_) => crate::gradient::rgb_color(cx.theme.ansi()[3]),
-                        None => cx.theme.ui(Color::Yellow),
-                    };
-                    spans.push(Span::styled(
-                        format!(" {AGENT_DOT}"),
-                        Style::default().fg(dot),
-                    ));
-                }
-                if let Some(n) = self.note_counts.get(&node.path) {
-                    spans.push(Span::styled(
-                        format!(" \u{270e}{n}"),
-                        Style::default().fg(mark_fg),
-                    ));
-                }
-            }
-
-            let line = Line::from(spans);
             let row_rect = Rect {
                 x: inner.x,
                 y,
                 width: row_width,
                 height: 1,
             };
-            let drop_bg = cx.theme.ui(Color::Rgb(0x2c, 0x60, 0x2e));
             if let Some(t) = tones {
                 // Croft Loch: the one selected-row anatomy, the band with the
                 // accent bar standing in the pane's left padding column so
@@ -377,24 +339,128 @@ impl FileTree {
             let badge = self
                 .git_decoration(&node.path)
                 .filter(|_| row_width >= 8 && !self.is_ignored(&node.path));
-            match badge {
-                Some(dec) => {
-                    let glyph = if node.is_dir {
-                        '\u{25cf}'
-                    } else {
-                        dec.letter()
+            let text_width = if badge.is_some() {
+                row_width - 3
+            } else {
+                row_width
+            };
+            let mut painter = RowPainter::new(buf, inner.x, y, text_width);
+            match tones {
+                // Croft Loch: a thin guide under each ancestor folder's
+                // chevron, in the cells the indent already takes. The
+                // workspace root's level gets none: every row is under it,
+                // so its guide would only be a second left edge.
+                Some(t) if node.depth >= 2 => {
+                    painter.put("  ", Style::default());
+                    for level in 1..node.depth {
+                        let active = active_guide.is_some_and(|(l, first, end)| {
+                            l == level && (first..end).contains(&idx)
+                        });
+                        painter.put(
+                            "\u{258f} ",
+                            Style::default().fg(if active { t.faint() } else { t.hairline() }),
+                        );
+                    }
+                }
+                _ => {
+                    for _ in 0..node.depth {
+                        painter.put("  ", Style::default());
+                    }
+                }
+            }
+
+            let name = node.label_cow();
+            // Git-ignored and changed rows colour the *name* only — icons
+            // keep their color, matching VS Code's git decorations.
+            let name_fg = self.name_fg(cx, &node.path);
+
+            if node.is_dir {
+                let chev = crate::widgets::surface::chevron(cx.theme, node.expanded);
+                let icon = if node.expanded {
+                    icons::FOLDER_OPEN
+                } else {
+                    icons::FOLDER_CLOSED
+                };
+                let chev_style = Style::default().fg(mark_fg);
+                painter.put_char(chev, chev_style);
+                painter.put(" ", chev_style);
+                let icon_style = Style::default().fg(self.folder_icon_fg(cx, icon.color));
+                painter.put_char(icon.glyph, icon_style);
+                painter.put(" ", icon_style);
+                // Bold marks a folder on a boxed theme. Croft Loch keeps
+                // weight for the workspace root alone, so the tree reads as
+                // one calm list under a single heading.
+                let base = if tones.is_some() && node.depth > 0 {
+                    Style::default().fg(name_fg)
+                } else {
+                    Style::default().fg(name_fg).add_modifier(Modifier::BOLD)
+                };
+                painter.put(&name, base);
+                // A collapsed folder hiding an unreviewed agent write shows a
+                // dimmer copy of the file dot (#345), so the lane's changes
+                // stay findable without expanding every folder. Only while
+                // collapsed: expanded, the file's own dot is on screen.
+                if !node.expanded && self.hides_agent_touched(&node.path) {
+                    let dot_style = Style::default().fg(mark_fg);
+                    painter.put(" ", dot_style);
+                    painter.put_char(AGENT_DOT, dot_style);
+                }
+                // A lane root wears its branch and its agent after the name
+                // (#348), dim so the folder name stays the thing the eye
+                // lands on; trailing for the same reason as the agent dot.
+                if node.depth == 0
+                    && let Some(badge) = self.root_badges.get(&node.path)
+                {
+                    // `Gray`, the dim the theme maps for light grounds;
+                    // `DarkGray` is a named colour `Theme::ui` passes through.
+                    let badge_style = Style::default().fg(mark_fg);
+                    painter.put("  ", badge_style);
+                    painter.put(badge, badge_style);
+                }
+            } else {
+                let suffix = borrowed_suffix(&node.path, &name);
+                let icon = icons::for_path(&name, &suffix);
+                painter.put("  ", Style::default());
+                let icon_style = Style::default().fg(cx.theme.ui(icon.color));
+                painter.put_char(icon.glyph, icon_style);
+                painter.put(" ", icon_style);
+                painter.put(&name, Style::default().fg(name_fg));
+                // The agent-lane dot (#345), AFTER the name rather than
+                // before it: a leading marker would shift every name in the
+                // tree by a column as writes land, so the eye loses the
+                // alignment it reads the tree by. Trailing, it appears and
+                // clears without moving anything.
+                if self.is_agent_touched(&node.path) {
+                    // Croft Loch takes its own palette's yellow rather than
+                    // the named colour, which follows the host terminal.
+                    let dot = match tones {
+                        Some(_) => crate::gradient::rgb_color(cx.theme.ansi()[3]),
+                        None => cx.theme.ui(Color::Yellow),
                     };
-                    buf.set_line(inner.x, y, &line, row_width - 3);
-                    buf.set_string(
-                        inner.x + row_width - 2,
-                        y,
-                        glyph.to_string(),
-                        Style::default().fg(cx.theme.git_decoration_fg(dec)),
-                    );
+                    let dot_style = Style::default().fg(dot);
+                    painter.put(" ", dot_style);
+                    painter.put_char(AGENT_DOT, dot_style);
                 }
-                None => {
-                    buf.set_line(inner.x, y, &line, row_width);
+                if let Some(&n) = self.note_counts.get(&node.path) {
+                    let note_style = Style::default().fg(mark_fg);
+                    painter.put(" \u{270e}", note_style);
+                    painter.put_usize(n, note_style);
                 }
+            }
+
+            if let Some(dec) = badge {
+                let glyph = if node.is_dir {
+                    '\u{25cf}'
+                } else {
+                    dec.letter()
+                };
+                let mut utf8 = [0u8; 4];
+                buf.set_string(
+                    inner.x + row_width - 2,
+                    y,
+                    glyph.encode_utf8(&mut utf8),
+                    Style::default().fg(cx.theme.git_decoration_fg(dec)),
+                );
             }
         }
         // Explorer header toolbar: New File / New Folder / Refresh / Collapse
@@ -457,8 +523,7 @@ impl FileTree {
         // band-relative row bounds the band's height).
         if scroll_pos > 0 {
             const STICKY_MAX: usize = 3;
-            let top_idx = visible[scroll_pos];
-            let chain = sticky_ancestors(&self.nodes, top_idx, STICKY_MAX);
+            let chain = sticky_ancestors(&self.nodes, scroll_pos, STICKY_MAX);
             let sel_row = sel_pos.saturating_sub(scroll_pos);
             let band = chain
                 .len()
@@ -468,7 +533,6 @@ impl FileTree {
             // Croft Loch lifts the band onto the raised tone: the theme's
             // sticky tint is a hair off the chrome and vanished against it.
             let bg = tones.map_or_else(|| cx.theme.sticky_scroll_bg(), |t| t.raised());
-            let mark_fg = tones.map_or_else(|| cx.theme.ui(Color::Gray), |t| t.muted());
             for (i, &aidx) in shown.iter().enumerate() {
                 let y = inner.y + i as u16;
                 for x in inner.x..inner.x + row_width {
@@ -476,7 +540,7 @@ impl FileTree {
                     buf[(x, y)].set_style(Style::default().bg(bg));
                 }
                 let node = &self.nodes[aidx];
-                let name = node.label();
+                let name = node.label_cow();
                 let name_fg = self.name_fg(cx, &node.path);
                 let name_style = if tones.is_some() && node.depth > 0 {
                     Style::default().fg(name_fg).bg(bg)
@@ -486,23 +550,27 @@ impl FileTree {
                         .bg(bg)
                         .add_modifier(Modifier::BOLD)
                 };
-                let spans = vec![
-                    Span::raw("  ".repeat(node.depth)),
-                    Span::styled(
-                        format!("{} ", crate::widgets::surface::chevron(cx.theme, true)),
-                        Style::default().fg(mark_fg).bg(bg),
-                    ),
-                    Span::styled(
-                        format!("{} ", icons::FOLDER_OPEN.glyph),
-                        Style::default()
-                            .fg(self.folder_icon_fg(cx, icons::FOLDER_OPEN.color))
-                            .bg(bg),
-                    ),
-                    Span::styled(name, name_style),
-                ];
-                buf.set_line(inner.x, y, &Line::from(spans), row_width);
-                self.sticky.push(aidx, self.nodes[aidx].path.clone());
+                let mut painter = RowPainter::new(buf, inner.x, y, row_width);
+                for _ in 0..node.depth {
+                    painter.put("  ", Style::default());
+                }
+                let chev_style = Style::default().fg(mark_fg).bg(bg);
+                painter.put_char(crate::widgets::surface::chevron(cx.theme, true), chev_style);
+                painter.put(" ", chev_style);
+                let icon_style = Style::default()
+                    .fg(self.folder_icon_fg(cx, icons::FOLDER_OPEN.color))
+                    .bg(bg);
+                painter.put_char(icons::FOLDER_OPEN.glyph, icon_style);
+                painter.put(" ", icon_style);
+                painter.put(&name, name_style);
             }
+            self.sticky.record_borrowed(
+                shown
+                    .iter()
+                    .map(|&aidx| (aidx, self.nodes[aidx].path.as_path())),
+            );
+        } else {
+            self.sticky.clear();
         }
         if let Some(metrics) = scrollbar_metrics {
             scrollbar::render_vertical_on_chrome(buf, metrics, cx.focused, cx.theme);
