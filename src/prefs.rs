@@ -2015,7 +2015,10 @@ mod tests {
         assert_eq!(old.quick_input_position, QuickInputPosition::Top);
         // #1585: no centred layout outside Zen, a centred Zen, 120 columns.
         assert!(!old.centered_layout && old.zen_center_layout);
-        assert!(!old.hide_terminal_on_start, "an older config opens with the terminal");
+        assert!(
+            !old.hide_terminal_on_start,
+            "an older config opens with the terminal"
+        );
         assert_eq!(old.centered_layout_width, 120);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -221,6 +221,28 @@ fn ctrl_j_clears_maximize_when_hiding_terminal() {
     );
 }
 
+/// #2951: a `croft://` link that lands on the terminal shows a panel that
+/// started hidden (`layout.hide_terminal_on_start`, `--zen`), or every key
+/// would go to a shell nobody can see.
+#[test]
+fn a_link_landing_on_the_terminal_shows_a_hidden_panel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_terminal = false;
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    app.land_launch_focus("terminal");
+    assert!(app.show_terminal, "the panel is shown");
+    assert!(app.focus == Pane::Terminal, "the terminal has focus");
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+
+    // Landing on the editor leaves a hidden panel hidden.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_terminal = false;
+    app.land_launch_focus("editor");
+    assert!(!app.show_terminal);
+    assert!(app.focus == Pane::Editor, "the editor has focus");
+}
+
 #[test]
 fn status_bar_shows_document_facts_not_a_keyboard_cheat_sheet() {
     // The redesigned bar drops the `^q Quit / ^j Term / …` cheat-sheet for a

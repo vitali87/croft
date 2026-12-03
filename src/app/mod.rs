@@ -5402,19 +5402,8 @@ pub fn run(
         }
     }
     // A `croft://` link (#359) names what to land on.
-    match std::env::var("CROFT_FOCUS").as_deref() {
-        Ok("terminal") => app.focus_pane(Pane::Terminal),
-        Ok("editor") => app.focus_pane(Pane::Editor),
-        // The approval popup is modal and opens by itself for a waiting
-        // edit, so landing on it needs no focus change; say so when there
-        // is nothing to land on (answered or expired on the way here).
-        Ok("approval") => {
-            app.drain_hook_requests();
-            if app.approvals.is_empty() {
-                app.status = String::from("No agent edit is waiting for approval");
-            }
-        }
-        _ => {}
+    if let Ok(focus) = std::env::var("CROFT_FOCUS") {
+        app.land_launch_focus(&focus);
     }
     app.start_update_watch_if_remote();
     app.start_drift_probe_if_local();
