@@ -1,1 +1,0 @@
-refactor: the Explorer drag, history scrubber slider, editor line and tab drags, and terminal pane reorder now live in `App::gesture` alongside splitters and scrollbars (#2062). Nothing changes in use.
