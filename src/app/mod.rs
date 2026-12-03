@@ -4854,14 +4854,28 @@ impl App {
     /// `open_url_for_user`, returning false when the browser could not be
     /// started.
     fn try_open_url_for_user(&mut self, url: &str) -> bool {
+        if self.is_remote {
+            let relayed = self.drop_relay_active();
+            self.open_detected_url(url);
+            return relayed;
+        }
+        if self.is_relay_session && self.drop_relay_active() {
+            self.open_detected_url(url);
+            return true;
+        }
         if cfg!(test) {
-            // Tests never start a browser.
+            // Tests never start a browser, and an ambient CROFT_RELAY_KEY from
+            // `with_relay_home` must not divert unrelated local tests.
             self.status = format!("Open {url}");
             return true;
         }
-        if self.drop_relay_active() || is_remote_session() {
+        if self.drop_relay_active() {
             self.open_detected_url(url);
             return true;
+        }
+        if is_remote_session() {
+            self.open_detected_url(url);
+            return false;
         }
         let opened = open_url(url);
         let ok = opened.is_ok();

@@ -739,6 +739,10 @@ impl App {
             }
             return;
         }
+        if self.is_remote || is_remote_session() {
+            self.status = format!("Running remotely without a browser relay: {url}");
+            return;
+        }
         match open_url(url) {
             Ok(()) => self.status = String::from("Opened ssh_config(5) docs"),
             Err(e) => self.status = format!("Open link failed: {e}"),

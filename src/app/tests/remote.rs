@@ -1834,3 +1834,86 @@ fn pdf_external_links_route_through_relay_and_refuse_plain_remote() {
         assert_eq!(app.ports.forwarded_local_port_for(8443, true), None);
     });
 }
+
+/// #2966: in a plain SSH remote session without a drop relay, every web-link
+/// opener must refuse cleanly instead of trying to start a browser on the
+/// headless remote host; with a relay active, all of them route through it.
+#[test]
+fn plain_remote_session_refuses_browser_open_across_all_link_paths() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.is_remote = true;
+
+    app.open_detected_url("https://example.com/term");
+    assert!(
+        app.status.contains("Running remotely"),
+        "open_detected_url must refuse on plain remote, got {:?}",
+        app.status
+    );
+
+    app.open_ssh_learn_more();
+    assert!(
+        app.status.contains("Running remotely"),
+        "open_ssh_learn_more must refuse on plain remote, got {:?}",
+        app.status
+    );
+
+    app.open_document_link("https://example.com/doc");
+    assert!(
+        app.status.contains("Running remotely"),
+        "open_document_link must refuse on plain remote, got {:?}",
+        app.status
+    );
+
+    assert!(
+        !app.try_open_url_for_user("https://example.com/release"),
+        "try_open_url_for_user must report false on plain remote"
+    );
+    assert!(
+        app.status.contains("Running remotely"),
+        "try_open_url_for_user must explain refusal, got {:?}",
+        app.status
+    );
+
+    // Positive: once a relay is active, all four route to the local prompt.
+    with_relay_home(home.path(), || {
+        app.trust_local_browser = false;
+
+        app.pending_local_open = None;
+        app.open_detected_url("https://example.com/term");
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://example.com/term")
+        );
+
+        app.pending_local_open = None;
+        app.open_ssh_learn_more();
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://man.openbsd.org/ssh_config")
+        );
+
+        app.pending_local_open = None;
+        app.open_document_link("https://example.com/doc");
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://example.com/doc")
+        );
+
+        app.pending_local_open = None;
+        assert!(app.try_open_url_for_user("https://example.com/release"));
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://example.com/release")
+        );
+
+        // A local App must stay inert inside `with_relay_home` even while
+        // `CROFT_RELAY_KEY` is set in the process environment.
+        let mut local_app = App::new(tmp.path().to_path_buf()).unwrap();
+        assert!(local_app.try_open_url_for_user("https://example.com/local"));
+        assert_eq!(local_app.status, "Open https://example.com/local");
+        assert!(local_app.pending_local_open.is_none());
+    });
+}
