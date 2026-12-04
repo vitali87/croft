@@ -153,8 +153,18 @@ impl App {
             // Backspace, which edits the filter). Reaches the app on both iTerm2
             // and Ghostty as a plain key, so no chord forwarder is needed.
             KeyCode::Delete => self.uninstall_selected_extension(),
+            KeyCode::Left => self.extensions.move_filter_caret(|t, c| {
+                crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+            }),
+            KeyCode::Right => self.extensions.move_filter_caret(|t, c| {
+                crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+            }),
+            KeyCode::Home => self.extensions.move_filter_caret(|_, _| 0),
+            KeyCode::End => self
+                .extensions
+                .move_filter_caret(|t, _| crate::widgets::line_edit::char_len(t)),
             KeyCode::Backspace if !self.extensions.filter_is_empty() => {
-                self.extensions.pop_filter_char()
+                self.extensions.backspace_filter(key_walks_by_word(key))
             }
             KeyCode::Char(c) if !has_mod => self.extensions.push_filter_char(c),
             // Esc clears an active filter first; a second Esc leaves the view.

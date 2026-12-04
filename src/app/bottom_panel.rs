@@ -1525,8 +1525,28 @@ impl App {
             KeyCode::Down => self.problems.scroll_down(1),
             KeyCode::PageUp => self.problems.scroll_up(10),
             KeyCode::PageDown => self.problems.scroll_down(10),
+            KeyCode::Left if !self.problems.text_filter.is_empty() => {
+                self.problems.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                });
+            }
+            KeyCode::Right if !self.problems.text_filter.is_empty() => {
+                self.problems.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                });
+            }
+            KeyCode::Home if !self.problems.text_filter.is_empty() => {
+                self.problems.move_filter_caret(|_, _| 0);
+            }
+            KeyCode::End if !self.problems.text_filter.is_empty() => {
+                self.problems
+                    .move_filter_caret(|t, _| crate::widgets::line_edit::char_len(t));
+            }
+            KeyCode::Delete if !self.problems.text_filter.is_empty() => {
+                self.problems.delete_filter(key_walks_by_word(key));
+            }
             KeyCode::Backspace if !self.problems.text_filter.is_empty() => {
-                self.problems.pop_filter_char();
+                self.problems.backspace_filter(key_walks_by_word(key));
             }
             KeyCode::Char(c)
                 if !key.modifiers.intersects(
