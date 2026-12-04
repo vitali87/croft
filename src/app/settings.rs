@@ -1595,6 +1595,9 @@ impl App {
         if old.screen_reader != p.screen_reader {
             self.set_screen_reader(p.screen_reader);
         }
+        if old.software_cursor_blink != p.software_cursor_blink {
+            self.software_cursor_blink = p.software_cursor_blink;
+        }
         if old.screen_reader_command != p.screen_reader_command {
             self.screen_reader_command = p.screen_reader_command.clone();
         }

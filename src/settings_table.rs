@@ -180,6 +180,7 @@ pub static SETTINGS: &[Setting] = &[
     user("review_ai_prefix").values(Values::OptionalText),
     user("screen_reader"),
     user("screen_reader_command").values(Values::OptionalText),
+    user("software_cursor_blink"),
     user("codeql_cli_path").values(Values::OptionalText),
     user("locale")
         .applies(Applies::NextStart)
