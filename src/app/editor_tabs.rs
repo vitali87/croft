@@ -978,7 +978,7 @@ impl App {
         };
         // A new OS window only exists where croft can talk to a window server:
         // the local machine. Over SSH croft runs on the headless host.
-        if self.is_remote {
+        if self.session.is_remote {
             self.status = String::from("New Window: not available over SSH");
             return false;
         }

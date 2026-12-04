@@ -1916,7 +1916,9 @@ pub struct App {
     persistence_warning: Option<&'static str>,
     quit: bool,
     drop_to_local: bool,
-    is_remote: bool,
+    /// Session origin and launcher-exported capabilities (remote SSH, relay
+    /// key, persistent wrapper, update-check flags), resolved once at startup.
+    session: HostSession,
     context_menu: Option<ContextMenu>,
     /// The type-to-filter state of an open breadcrumb picker: the typed text
     /// and the picker's full, unfiltered rows. Reset whenever a picker opens
@@ -2082,18 +2084,6 @@ pub struct App {
     /// Clipboard read entrypoint. Production uses the host clipboard; tests
     /// can swap in a deterministic reader for Cmd+V routing assertions.
     clipboard_reader: fn() -> Option<String>,
-    /// Whether this croft is a relay session: a `croft remote` child whose
-    /// LOCAL launcher runs the drop pump, so the clipboard the user pastes
-    /// from lives on the other machine (#538).
-    ///
-    /// Resolved ONCE here rather than read per copy. `CROFT_RELAY_KEY` is
-    /// process-global, and `deliver_copied_text` asks this question on every
-    /// copy: a relay test that sets the variable would otherwise reroute the
-    /// copy of every test running beside it, which is exactly what it did
-    /// (three suites broke). Inert under `cfg(test)` for the same reason the
-    /// collab channel's read is — a test opts in by setting the field — so no
-    /// test can be steered by another's environment.
-    is_relay_session: bool,
     remote_launch: Option<RemoteLaunch>,
     pending_remote_launch_host: Option<String>,
     pending_remote_launch_path: Option<String>,
@@ -3000,6 +2990,10 @@ pub struct App {
     /// A multi-line paste waiting on its confirm popup (#1274): written to
     /// the pane only once the user picks Paste or Paste as one line.
     pub pending_terminal_paste: Option<Vec<u8>>,
+    /// Stable [`PtyTerminal::uid`] that requested `pending_terminal_paste`
+    /// when it arrived asynchronously over the remote relay (#2967), so
+    /// confirming after switching panes still writes to the requesting pane.
+    pending_terminal_paste_target: Option<u64>,
     /// The `terminal_multiline_paste_warning` setting (#1274).
     pub multiline_paste_warning: crate::prefs::MultilinePasteWarning,
     /// A runnable fence waiting on the confirm popup (#353): destructive-
@@ -3361,6 +3355,14 @@ pub struct PendingRemotePull {
     pub dest_dir: PathBuf,
     pub started_at: std::time::Instant,
     pub kind: RemotePullKind,
+    /// When a `Forward` pull was triggered by a loopback URL (e.g.
+    /// `https://localhost:8443/docs?x=1#sec`), open this original URL
+    /// rewritten to `127.0.0.1:<local_port>` once the tunnel comes up so the
+    /// scheme, path, query and fragment are preserved.
+    pub open_after_forward: Option<String>,
+    /// True when a `Forward` pull targets remote IPv6 loopback (`[::1]`)
+    /// rather than IPv4 (`127.0.0.1`).
+    pub remote_ipv6: bool,
 }
 
 struct RemoteLaunch {
@@ -3700,6 +3702,9 @@ impl App {
         } else {
             loaded_prefs.layout
         };
+        let session = HostSession::from_env();
+        let persistence_warning = remote_persistence_status(session.is_remote, session.persistent);
+        let terminal_restore_respawns = session.is_remote;
         let mut app = Self {
             tree,
             search,
@@ -3893,13 +3898,10 @@ impl App {
                 (None, Some(hook)) if view_bind_error.is_none() => hook,
                 _ => view_status(view_bind_error.as_deref()),
             },
-            persistence_warning: remote_persistence_status(
-                is_remote_session(),
-                std::env::var_os("CROFT_SESSION_PERSISTENT").is_some(),
-            ),
+            persistence_warning,
             quit: false,
             drop_to_local: false,
-            is_remote: is_remote_session(),
+            session,
             context_menu: None,
             crumb_filter: (String::new(), Vec::new()),
             prompt: None,
@@ -3948,7 +3950,6 @@ impl App {
             chrome_sent: std::collections::HashMap::new(),
             chrome_seen: std::collections::HashSet::new(),
             clipboard_reader: read_system_clipboard,
-            is_relay_session: !cfg!(test) && std::env::var_os("CROFT_RELAY_KEY").is_some(),
             remote_launch: None,
             pending_remote_launch_host: None,
             pending_remote_launch_path: None,
@@ -4186,7 +4187,7 @@ impl App {
             command_history_popup: None,
             terminal_session_dirty: false,
             terminal_store_error: None,
-            terminal_restore_respawns: crate::remote::running_over_ssh(),
+            terminal_restore_respawns,
             terminal_session_path: if cfg!(test) {
                 std::env::temp_dir().join(format!(
                     "croft-test-terminal-sessions-{}.json",
@@ -4220,6 +4221,7 @@ impl App {
             broadcast_input: false,
             pending_broadcast_enable: false,
             pending_terminal_paste: None,
+            pending_terminal_paste_target: None,
             multiline_paste_warning: built.terminal_multiline_paste_warning,
             pending_run_block: None,
             pending_captures: Vec::new(),
@@ -4846,22 +4848,13 @@ impl App {
     /// `open_url_for_user`, returning false when the browser could not be
     /// started.
     fn try_open_url_for_user(&mut self, url: &str) -> bool {
-        if cfg!(test) {
-            // Tests never start a browser.
-            self.status = format!("Open {url}");
-            return true;
-        }
-        if self.drop_relay_active() || is_remote_session() {
-            self.open_detected_url(url);
-            return true;
-        }
-        let opened = open_url(url);
-        let ok = opened.is_ok();
-        self.status = match opened {
-            Ok(()) => format!("Opened {url}"),
-            Err(e) => format!("Could not open a browser ({e}): {url}"),
-        };
-        ok
+        self.open_web_url(
+            url,
+            WebOpenOpts {
+                inert_in_tests: true,
+                ..WebOpenOpts::default()
+            },
+        )
     }
 
     /// A path as typed: `~` expanded, relative to the workspace root.
@@ -5120,13 +5113,6 @@ pub struct RunSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
-}
-
-/// True when croft was invoked over an SSH login (or otherwise inside a
-/// remote shell). Used to throttle PTY-driven redraws further so the SSH
-/// pipe never saturates and starves input handling on the same thread.
-fn is_remote_session() -> bool {
-    crate::remote::running_over_ssh()
 }
 
 /// What the `.http` worker hands back (#370): the file it ran from, the
@@ -5741,7 +5727,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
     // signals always bypass the cap, so clicks and keystrokes stay at 0ms.
     // Over SSH the user's link is the bottleneck, so we drop further to
     // ~20 Hz; locally ~30 Hz is plenty for shell text.
-    let pty_min_interval = if is_remote_session() {
+    let pty_min_interval = if app.session.is_remote {
         Duration::from_millis(50)
     } else {
         Duration::from_millis(33)
@@ -6093,7 +6079,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                         // this re-assert the mouse (and bracketed paste, kitty
                         // keyboard flags, alt screen) stays dead until the next
                         // updater relaunch happens to re-exec croft.
-                        if std::env::var_os("CROFT_SESSION_PERSISTENT").is_some() {
+                        if app.session.persistent {
                             use std::io::Write;
                             let out = terminal.backend_mut();
                             let _ = out.write_all(&reattach_reassert_seq(app.theme));

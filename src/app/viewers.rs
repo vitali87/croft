@@ -747,15 +747,12 @@ impl App {
         changed
     }
 
-    /// Follow a PDF link: an external URL opens in the browser, an internal
-    /// target flips to its page.
+    /// Follow a PDF link: an external URL opens in the browser (via the drop
+    /// relay on a remote session), an internal target flips to its page.
     pub(super) fn follow_pdf_link(&mut self, target: crate::pdf::LinkTarget) {
         match target {
             crate::pdf::LinkTarget::Url(url) => {
-                self.status = match open_url(&url) {
-                    Ok(()) => format!("Opened {url}"),
-                    Err(e) => format!("Could not open {url}: {e}"),
-                };
+                self.open_web_url(&url, WebOpenOpts::default());
             }
             crate::pdf::LinkTarget::Page(page) => self.jump_pdf_page(page),
         }

@@ -264,7 +264,7 @@ impl App {
                     self.editor.tab_count(),
                     self.editor_layout.is_split(),
                     tab_path.as_deref(),
-                    !self.is_remote && cfg!(target_os = "macos"),
+                    !self.session.is_remote && cfg!(target_os = "macos"),
                     self.editor.is_preview(tab_idx),
                     self.editor.is_pinned(tab_idx),
                 );
@@ -596,7 +596,7 @@ impl App {
         maybe_add_reveal_in_finder(
             &mut items,
             clicked.as_deref(),
-            !self.is_remote && cfg!(target_os = "macos"),
+            !self.session.is_remote && cfg!(target_os = "macos"),
         );
         self.context_menu = Some(ContextMenu::flat(at, items, target_dir));
     }

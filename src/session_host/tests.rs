@@ -2336,3 +2336,28 @@ fn a_client_removes_underline_colours_only_for_a_terminal_that_cannot_read_them(
     ScreenWriter::new(true).write(&mut rich, frame).unwrap();
     assert_eq!(rich, frame);
 }
+
+/// #2968: a large frame sent to a blocking socket whose peer stops draining
+/// must still honor `deadline` instead of parking inside a blocking kernel
+/// `write()`, while keeping `O_NONBLOCK` clear for the sibling reader thread.
+#[test]
+fn write_frame_bounded_times_out_on_large_frame_against_stalled_blocking_socket() {
+    use std::os::fd::AsRawFd;
+    let (mut tx, _rx) = UnixStream::pair().unwrap();
+    // Large enough to exceed the kernel Unix-socket buffer on both macOS and Linux.
+    let big_frame = vec![b'X'; 2 * 1024 * 1024];
+    let started = Instant::now();
+    let ok = write_frame_bounded(&mut tx, &big_frame, started + Duration::from_millis(200));
+    let elapsed = started.elapsed();
+    assert!(!ok, "stalled peer must time out rather than succeed");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "write_frame_bounded blocked past its 200ms deadline ({elapsed:?})"
+    );
+    let flags = unsafe { libc::fcntl(tx.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(
+        flags & libc::O_NONBLOCK,
+        0,
+        "shared socket file description must stay blocking for the reader thread"
+    );
+}

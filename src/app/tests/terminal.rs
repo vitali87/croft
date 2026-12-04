@@ -3092,7 +3092,7 @@ fn copy_output_off_a_relay_session_writes_this_machines_clipboard() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let (mut app, deco) = app_with_one_finished_command(tmp.path());
-    assert!(!app.is_relay_session);
+    assert!(!app.session.is_relay_session());
     let log = with_relay_home(home.path(), || {
         app.copy_command_output(0, deco);
         app.relay_log_path().expect("relay log path derivable")

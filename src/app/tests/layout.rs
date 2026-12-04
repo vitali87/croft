@@ -1064,7 +1064,7 @@ fn new_window_is_refused_over_ssh_and_leaves_the_tab_in_place() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "a.txt", "hello");
     // Over SSH croft runs on the headless host: there is no local window server.
-    app.is_remote = true;
+    app.session.is_remote = true;
     let before = app.editor.tab_count();
 
     app.move_into_new_window(app.editor.active_index());

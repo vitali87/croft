@@ -2377,7 +2377,7 @@ impl App {
         // Reveal in Finder is a local-macOS-only host bridge: on a remote SSH
         // session croft runs on a headless host with no Finder, so the chord
         // falls through there exactly as the menu entry is withheld.
-        if !self.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
+        if !self.session.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
             if let Some(path) = self.explorer_selected_path() {
                 self.reveal_in_finder(path);
             }

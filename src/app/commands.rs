@@ -1755,7 +1755,7 @@ impl App {
                     // A remote session has no display to hand the file
                     // to (#202 review): the opener would run on the
                     // headless host and claim success.
-                    if is_remote_session() {
+                    if self.session.is_remote {
                         self.status = format!(
                             "Running remotely: copy {} to your machine to play it",
                             p.display()

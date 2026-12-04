@@ -423,7 +423,7 @@ impl App {
     /// No-op unless `CROFT_REMOTE_AUTOUPDATE` is set (it is, by the remote
     /// launch command) and an install-stamp exists to compare against.
     pub(super) fn start_update_watch_if_remote(&mut self) {
-        if std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_none() {
+        if !self.session.remote_autoupdate {
             return;
         }
         let cache_dir = croft_cache_dir();
@@ -553,7 +553,7 @@ impl App {
     /// the launching machine on every connect, and its baked manifest dir
     /// points at a tree on another box anyway.
     pub(super) fn start_drift_probe_if_local(&mut self) {
-        if std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_some() {
+        if self.session.remote_autoupdate {
             return;
         }
         self.drift_probe = Some(crate::update_watch::DriftProbe::start(
@@ -566,9 +566,7 @@ impl App {
     /// croft. A remote-launched croft is shipped by its launcher; a build
     /// with `CROFT_NO_UPDATE_CHECK` set in the environment never asks.
     pub(super) fn start_update_check_if_local(&mut self) {
-        if std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_some()
-            || std::env::var_os("CROFT_NO_UPDATE_CHECK").is_some()
-        {
+        if self.session.remote_autoupdate || self.session.no_update_check {
             return;
         }
         self.update_check = Some(crate::update_check::UpdateCheck::start(
@@ -748,8 +746,8 @@ impl App {
         } else if self.manual_update_check.is_some() {
             self.status = String::from("Already checking for croft updates");
         } else if let Some(why) = manual_update_check_refusal(
-            std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_some(),
-            std::env::var_os("CROFT_NO_UPDATE_CHECK").is_some(),
+            self.session.remote_autoupdate,
+            self.session.no_update_check,
         ) {
             self.status = String::from(why);
         } else {

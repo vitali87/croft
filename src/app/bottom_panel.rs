@@ -1574,7 +1574,7 @@ impl App {
     /// reachable.
     pub(super) fn port_origin(&self) -> crate::widgets::ports::PortOrigin {
         use crate::widgets::ports::PortOrigin;
-        if self.is_remote {
+        if self.session.is_remote {
             PortOrigin::Remote(remote_host_label())
         } else {
             PortOrigin::Local
@@ -1652,8 +1652,8 @@ impl App {
                     changed = true;
                 }
                 // A dropped forward's tunnel is no longer needed — cancel it.
-                for (local, remote) in outcome.torn_down {
-                    self.request_remote_unforward(local, remote);
+                for (local, remote, remote_ipv6) in outcome.torn_down {
+                    self.request_remote_unforward(local, remote, remote_ipv6);
                 }
             }
         }
@@ -1696,7 +1696,7 @@ impl App {
         self.port_toast = Some(PortToast {
             port,
             process,
-            origin_remote: self.is_remote,
+            origin_remote: self.session.is_remote,
             shown_at: std::time::Instant::now(),
             buttons: Vec::new(),
         });
@@ -1709,8 +1709,11 @@ impl App {
         let Some(entry) = self.ports.selected() else {
             return;
         };
+        let remote_ipv6 = entry.remote_ipv6;
         match plan_port_open(entry, self.drop_relay_active()) {
-            PortOpenAction::Forward(port) => self.request_remote_forward(port, true),
+            PortOpenAction::Forward(port) => {
+                self.request_remote_forward_target(port, remote_ipv6, true);
+            }
             PortOpenAction::OpenViaRelay(url) => {
                 self.request_remote_url_open(url.clone());
                 self.status = format!("Opening {url} in your local browser");
@@ -1733,16 +1736,21 @@ impl App {
             return;
         }
         let port = entry.port;
-        self.request_remote_forward(port, false);
+        let remote_ipv6 = entry.remote_ipv6;
+        self.request_remote_forward_target(port, remote_ipv6, false);
     }
 
     pub(super) fn ports_copy_selected(&mut self) {
         let Some(entry) = self.ports.selected() else {
             return;
         };
-        let addr = entry
-            .open_url()
-            .unwrap_or_else(|| format!("localhost:{}", entry.port));
+        let addr = entry.open_url().unwrap_or_else(|| {
+            if entry.remote_ipv6 {
+                format!("[::1]:{}", entry.port)
+            } else {
+                format!("localhost:{}", entry.port)
+            }
+        });
         let landing = self.copy_where_pasted(&addr);
         self.status = format!("Copied {addr}{}", landing.note());
     }
@@ -1753,6 +1761,7 @@ impl App {
             return;
         };
         let port = entry.port;
+        let remote_ipv6 = entry.remote_ipv6;
         let forwarded = matches!(
             (&entry.origin, entry.forwarded, entry.local_port),
             (PortOrigin::Remote(_), true, Some(_))
@@ -1761,12 +1770,12 @@ impl App {
         // server running and the row in place, so the port must stay
         // detectable; dismissing the row is the one that suppresses it.
         if forwarded {
-            if let Some((local, remote)) = self.ports.stop_forwarding(port) {
-                self.request_remote_unforward(local, remote);
+            if let Some((local, remote)) = self.ports.stop_forwarding_target(port, remote_ipv6) {
+                self.request_remote_unforward(local, remote, remote_ipv6);
             }
             self.status = format!("Stopped forwarding port {port} (the server keeps running)");
         } else {
-            self.ports.remove(port);
+            self.ports.remove_target(port, remote_ipv6);
             self.status = format!("Dismissed port {port} from the list (the server keeps running)");
         }
     }
