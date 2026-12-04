@@ -419,6 +419,11 @@ pub struct OverlayManager {
     /// The main loop only asks whether any of them fired, so one latch
     /// serves them all.
     pub popup_clear: ClearLatch,
+    /// Whether any listed modal pop-up (`App::popup_open`) was open on the last
+    /// image-clear check (#2419). Detecting transitions here guarantees every
+    /// modal in `Popup::ALL` evicts Kitty-layer graphics on open and re-arms
+    /// them on close without each opener remembering to touch `popup_clear`.
+    pub last_popup_open: bool,
     /// Inline-image overlay state, one slot per editor split column
     /// (`[0]` = left pane, `[1]` = right pane). When the editor is not
     /// split only `[0]` is used and `[1]` stays disabled. Keyed by
