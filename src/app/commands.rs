@@ -341,7 +341,9 @@ impl App {
     /// Developer: Show Memory Usage (#694): what each subsystem holds, as a
     /// tab. Running it again refreshes the same tab.
     pub(super) fn show_memory_usage(&mut self) {
-        use memory_report::{BufferMem, ChannelMem, MemoryReport, ServerMem, TerminalMem};
+        use memory_report::{
+            BufferMem, ChannelMem, MemoryReport, RunningServerMem, ServerMem, TerminalMem,
+        };
         let live = self.terminals.iter().map(|t| (t, false));
         let closed = self.closed_terminals.iter().map(|c| (&c.term, true));
         let terminals = live
@@ -394,6 +396,19 @@ impl App {
                 entry.diagnostics += diags.len();
             }
         }
+        let running_servers = self
+            .lsp
+            .manager
+            .as_ref()
+            .map(|m| m.running_servers())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, pid)| RunningServerMem {
+                name,
+                pid,
+                rss_kb: pid.and_then(crate::proc::info::process_rss_kb),
+            })
+            .collect();
         let report = MemoryReport {
             rss_kb: perf_hud::read_rss_kb(),
             rewind_budget: crate::rewind::budget().total(),
@@ -401,6 +416,7 @@ impl App {
             terminals,
             buffers,
             channels,
+            running_servers,
             servers: servers.into_values().collect(),
         }
         .format();

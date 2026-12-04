@@ -6117,3 +6117,47 @@ fn a_provider_sent_as_false_is_unsupported() {
         assert!(!on, "{name} must be off");
     }
 }
+
+/// #694: a server whose process exits while the editor is idle drops out of
+/// `running_servers()` immediately, without waiting for another LSP command.
+#[test]
+fn running_servers_omits_server_once_its_exit_flag_flips() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = LspManager::new(dir.path().to_path_buf()).unwrap();
+    let alive_flag = Arc::new(AtomicBool::new(false));
+    let crashing_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut support = manager.capability_support.lock().unwrap();
+        support.running_servers.insert(
+            (Language::RUST, dir.path().to_path_buf()),
+            vec![
+                RunningServerEntry {
+                    name: "rust-analyzer".to_string(),
+                    pid: Some(1001),
+                    exited: alive_flag.clone(),
+                },
+                RunningServerEntry {
+                    name: "ty".to_string(),
+                    pid: Some(1002),
+                    exited: crashing_flag.clone(),
+                },
+            ],
+        );
+    }
+
+    assert_eq!(
+        manager.running_servers(),
+        vec![
+            ("rust-analyzer".to_string(), Some(1001)),
+            ("ty".to_string(), Some(1002)),
+        ]
+    );
+
+    // Simulate the main-loop task observing EOF on `ty` while idle.
+    crashing_flag.store(true, Ordering::Release);
+
+    assert_eq!(
+        manager.running_servers(),
+        vec![("rust-analyzer".to_string(), Some(1001))]
+    );
+}

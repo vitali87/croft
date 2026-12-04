@@ -23,7 +23,7 @@ pub struct PerfHud {
 /// One reading of where croft's memory is, for the HUD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MemorySample {
-    /// `VmRSS` in KiB, where the platform has `/proc` to read it from.
+    /// Live resident set size in KiB, where the platform exposes it.
     rss_kb: Option<u64>,
     rewind_held: usize,
     rewind_total: usize,
@@ -56,23 +56,10 @@ impl MemorySample {
     }
 }
 
-/// The `VmRSS:` figure from a `/proc/<pid>/status` document, in KiB.
-fn parse_vm_rss_kb(status: &str) -> Option<u64> {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
-
-/// croft's own resident set in KiB, or `None` off Linux (no `/proc`).
+/// croft's own resident set in KiB on Linux (`/proc`) and macOS
+/// (`proc_pidinfo`), or `None` on unsupported platforms.
 pub(super) fn read_rss_kb() -> Option<u64> {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .as_deref()
-        .and_then(parse_vm_rss_kb)
+    crate::proc::info::process_rss_kb(std::process::id())
 }
 
 impl PerfHud {
@@ -136,8 +123,8 @@ mod tests {
     #[test]
     fn vm_rss_is_read_from_a_status_document() {
         let status = "Name:\tcroft\nVmPeak:\t 900000 kB\nVmRSS:\t  812345 kB\nThreads:\t9\n";
-        assert_eq!(parse_vm_rss_kb(status), Some(812_345));
-        assert_eq!(parse_vm_rss_kb("Name:\tcroft\n"), None);
+        assert_eq!(crate::proc::info::parse_vm_rss_kb(status), Some(812_345));
+        assert_eq!(crate::proc::info::parse_vm_rss_kb("Name:\tcroft\n"), None);
     }
 
     /// #694: the HUD attributes memory to rewind without a profiler.
