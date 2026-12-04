@@ -424,6 +424,15 @@ enum Cmd {
     },
 }
 
+/// One published language server entry in [`LangCapabilitySupport`], carrying
+/// the client's shared exit flag so `Developer: Show Memory Usage` drops a
+/// server as soon as its process exits even while the editor is idle (#694).
+struct RunningServerEntry {
+    name: String,
+    pid: Option<u32>,
+    exited: Arc<AtomicBool>,
+}
+
 /// Per-language support for the optional, capability-gated navigation methods,
 /// published by the worker once a server has spawned and read synchronously by
 /// the app at menu-build time. The app only shows "Go to Declaration" /
@@ -467,9 +476,9 @@ struct LangCapabilitySupport {
     /// lapse still answers other requests, so this, not
     /// `document_servers`, says whether it serves the file.
     document_clients: HashMap<PathBuf, Vec<String>>,
-    /// Live language server processes by `(language, project_root)`, as
-    /// `(name, pid)` pairs for `Developer: Show Memory Usage` (#694).
-    running_servers: HashMap<ClientKey, Vec<(String, Option<u32>)>>,
+    /// Live language server processes by `(language, project_root)` for
+    /// `Developer: Show Memory Usage` (#694).
+    running_servers: HashMap<ClientKey, Vec<RunningServerEntry>>,
 }
 type CapabilitySupport = Arc<StdMutex<LangCapabilitySupport>>;
 
@@ -640,6 +649,9 @@ struct ManagedClient {
     name: String,
     /// Child process id captured at spawn for live RSS reporting (#694).
     pid: Option<u32>,
+    /// Shared with [`LspClient`]'s main-loop task; flipped to `true` when the
+    /// server exits (#694).
+    exited: Arc<AtomicBool>,
     client: Arc<TokioMutex<LspClient>>,
     supports_completion: bool,
     /// Its completion `triggerCharacters` (#929), as one string.
@@ -790,9 +802,11 @@ impl ManagedClient {
             did_rename,
         } = support;
         let pid = client.pid();
+        let exited = client.exited_flag();
         Self {
             name,
             pid,
+            exited,
             client: Arc::new(TokioMutex::new(client)),
             supports_completion,
             completion_triggers,

@@ -156,7 +156,9 @@ impl LspManager {
     }
 
     /// Currently running language servers across all open project roots, as
-    /// `(name, pid)` pairs sorted for deterministic display (#694).
+    /// `(name, pid)` pairs sorted for deterministic display (#694). Entries
+    /// whose live exit flag has flipped to `true` are excluded immediately,
+    /// even if no worker command has run since the server exited.
     pub fn running_servers(&self) -> Vec<(String, Option<u32>)> {
         let Ok(support) = self.capability_support.lock() else {
             return Vec::new();
@@ -165,7 +167,8 @@ impl LspManager {
             .running_servers
             .values()
             .flatten()
-            .cloned()
+            .filter(|entry| !entry.exited.load(Ordering::Acquire))
+            .map(|entry| (entry.name.clone(), entry.pid))
             .collect();
         out.sort();
         out
@@ -178,9 +181,17 @@ impl LspManager {
         if let Ok(mut support) = self.capability_support.lock() {
             support.running_servers.clear();
             if !servers.is_empty() {
+                let entries = servers
+                    .into_iter()
+                    .map(|(name, pid)| RunningServerEntry {
+                        name,
+                        pid,
+                        exited: Arc::new(AtomicBool::new(false)),
+                    })
+                    .collect();
                 support
                     .running_servers
-                    .insert((Language::RUST, PathBuf::new()), servers);
+                    .insert((Language::RUST, PathBuf::new()), entries);
             }
         }
     }
@@ -216,19 +227,23 @@ impl ServerRestarts {
 }
 
 impl WorkerState {
-    /// Mirror `self.clients`' live `(name, pid)` entries into the shared
-    /// capability snapshot so the UI thread can list running language servers
-    /// without blocking on the worker loop (#694).
+    /// Mirror `self.clients`' live `(name, pid, exited)` entries into the
+    /// shared capability snapshot so the UI thread can list running language
+    /// servers without blocking on the worker loop (#694).
     pub(super) fn publish_running_servers(&self) {
         let Ok(mut support) = self.capability_support.lock() else {
             return;
         };
         support.running_servers.clear();
         for (key, clients) in &self.clients {
-            let live: Vec<(String, Option<u32>)> = clients
+            let live: Vec<RunningServerEntry> = clients
                 .iter()
-                .filter(|m| m.client.try_lock().map_or(true, |c| !c.has_exited()))
-                .map(|m| (m.name.clone(), m.pid))
+                .filter(|m| !m.exited.load(Ordering::Acquire))
+                .map(|m| RunningServerEntry {
+                    name: m.name.clone(),
+                    pid: m.pid,
+                    exited: m.exited.clone(),
+                })
                 .collect();
             if !live.is_empty() {
                 support.running_servers.insert(key.clone(), live);
