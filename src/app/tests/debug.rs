@@ -7086,3 +7086,100 @@ fn the_debuggee_python_passes_over_a_python3_that_cannot_run() {
         Some(second.join("python3"))
     );
 }
+
+/// #2943: a non-runnable file still shows the workspace's launch.json config
+/// count row in Run and Debug, and clicking that row opens the config picker.
+#[test]
+fn run_debug_keeps_launch_config_row_clickable_on_non_runnable_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".croft")).unwrap();
+    std::fs::write(
+        tmp.path().join(".croft/launch.json"),
+        r#"{"configurations":[
+            {"name":"API","type":"python","program":"api.py"},
+            {"name":"Worker","type":"python","program":"worker.py"}
+        ]}"#,
+    )
+    .unwrap();
+    let readme = tmp.path().join("README.md");
+    std::fs::write(&readme, "# hello\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&readme).unwrap();
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::RunDebug);
+    assert!(!app.run_debug.runnable);
+    assert_eq!(app.run_debug.config_count, 2);
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = screen_text(&term);
+    assert!(
+        screen.contains("2 debug entries"),
+        "config row must stay visible on non-runnable file:\n{screen}"
+    );
+    assert_eq!(
+        app.run_debug.last_button_area,
+        ratatui::layout::Rect::default()
+    );
+    let cfg = app.run_debug.last_config_area;
+    assert!(cfg.width > 0, "config row must record its clickable rect");
+
+    left_click(&mut app, cfg.x + 1, cfg.y);
+    assert!(
+        app.list_picker.is_some(),
+        "clicking the config row on a non-runnable file opens the debug config picker"
+    );
+}
+
+/// #2943: opening or switching editor files while Run and Debug stays open
+/// refreshes the panel without reopening the view, while staying on the same
+/// file preserves launch feedback.
+#[test]
+fn run_debug_refreshes_when_opening_or_switching_files_while_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let readme = tmp.path().join("README.md");
+    let script = tmp.path().join("hello.py");
+    std::fs::write(&readme, "# docs\n").unwrap();
+    std::fs::write(&script, "print('hi')\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&readme).unwrap();
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::RunDebug);
+    assert_eq!(app.run_debug.active_file.as_deref(), Some(readme.as_path()));
+    assert!(!app.run_debug.runnable);
+
+    // Open a runnable Python file while Run & Debug stays open (through the
+    // app's normal open path, which syncs open-file poll state).
+    app.editor.open_pinned(&script).unwrap();
+    app.sync_open_file_poll_mtime();
+    assert_eq!(app.run_debug.active_file.as_deref(), Some(script.as_path()));
+    assert!(
+        app.run_debug.runnable,
+        "switching to hello.py refreshes runnability"
+    );
+
+    // Staying on the same file does not clear launch feedback on redraw.
+    app.run_debug.feedback = Some(String::from("launch note"));
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.run_debug.feedback.as_deref(),
+        Some("launch note"),
+        "same-file render must not clear feedback"
+    );
+    assert!(
+        screen_text(&term).contains("Run hello.py"),
+        "Run button reflects the newly active file"
+    );
+
+    // Switching back via direct tab selection refreshes on the next render too.
+    app.editor.select(0);
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.run_debug.active_file.as_deref(), Some(readme.as_path()));
+    assert!(
+        !app.run_debug.runnable,
+        "switching back to README.md clears runnability"
+    );
+}

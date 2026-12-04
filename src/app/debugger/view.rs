@@ -174,6 +174,19 @@ impl App {
         self.run_debug.settle_row_cursor();
     }
 
+    /// Keep the idle Run & Debug panel in step with the active editor file while
+    /// the view stays open (#2943). Compares paths first so staying on the same
+    /// file never re-reads `launch.json` or clears launch feedback, and skips
+    /// while a debug session is live so stepping across files keeps session status.
+    pub(in crate::app) fn sync_run_debug_if_file_changed(&mut self) {
+        if self.sidebar_view == SidebarView::RunDebug
+            && !self.run_debug.debug_active
+            && self.run_debug.active_file != self.editor.path
+        {
+            self.refresh_run_debug();
+        }
+    }
+
     pub(in crate::app) fn refresh_run_debug(&mut self) {
         let path = self.editor.path.clone();
         // Decide the button: scripts and executables are "Run" (terminal);
