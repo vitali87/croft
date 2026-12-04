@@ -467,6 +467,9 @@ struct LangCapabilitySupport {
     /// lapse still answers other requests, so this, not
     /// `document_servers`, says whether it serves the file.
     document_clients: HashMap<PathBuf, Vec<String>>,
+    /// Live language server processes by `(language, project_root)`, as
+    /// `(name, pid)` pairs for `Developer: Show Memory Usage` (#694).
+    running_servers: HashMap<ClientKey, Vec<(String, Option<u32>)>>,
 }
 type CapabilitySupport = Arc<StdMutex<LangCapabilitySupport>>;
 
@@ -635,6 +638,8 @@ impl LspManager {
 
 struct ManagedClient {
     name: String,
+    /// Child process id captured at spawn for live RSS reporting (#694).
+    pid: Option<u32>,
     client: Arc<TokioMutex<LspClient>>,
     supports_completion: bool,
     /// Its completion `triggerCharacters` (#929), as one string.
@@ -784,8 +789,10 @@ impl ManagedClient {
             will_rename,
             did_rename,
         } = support;
+        let pid = client.pid();
         Self {
             name,
+            pid,
             client: Arc::new(TokioMutex::new(client)),
             supports_completion,
             completion_triggers,

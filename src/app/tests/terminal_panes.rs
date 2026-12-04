@@ -1900,7 +1900,7 @@ fn a_local_launch_focuses_the_first_pane_when_the_active_one_is_left_out() {
     assert_eq!(app.active_terminal, 0, "focus falls back to the first pane");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_local_launch_reattaches_a_shell_still_running_in_its_pane_host() {
     // croft was killed, not quit: the shell is still running in its pane

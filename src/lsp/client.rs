@@ -519,6 +519,11 @@ impl LspClient {
         self.exited.load(Ordering::Acquire)
     }
 
+    /// OS process id of the language server child, while it is still live.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     // Spawn wiring: each channel/flag is an independent router input;
     // bundling them into a struct would add indirection without clarity.
     #[allow(clippy::too_many_arguments)]

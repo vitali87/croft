@@ -852,6 +852,46 @@ fn show_memory_usage_renders_in_the_active_theme() {
     );
 }
 
+/// #694: a running language server (with PID and live RSS on Linux/macOS) is
+/// reported by Developer: Show Memory Usage even when it holds no diagnostics.
+#[test]
+fn show_memory_usage_lists_running_language_servers_even_without_diagnostics() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let pid = std::process::id();
+    app.lsp
+        .manager
+        .as_ref()
+        .expect("LSP manager available")
+        .set_running_servers_for_test(vec![(String::from("rust-analyzer"), Some(pid))]);
+    app.run_command(Command::DeveloperShowMemoryUsage);
+    let text = app.editor.lines.join("\n");
+    assert!(
+        text.contains("## Running language servers (1)"),
+        "running server section must count live servers:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("`rust-analyzer` (pid {pid})")),
+        "running server must list name and PID:\n{text}"
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(
+            !text.contains("Process RSS: unavailable"),
+            "Process RSS must be reported on Linux and macOS:\n{text}"
+        );
+        assert!(
+            text.contains("RSS\n"),
+            "live server RSS must be reported on Linux and macOS:\n{text}"
+        );
+    }
+    assert!(
+        text.contains("## Language server diagnostics (0 servers)\n\nNone held."),
+        "zero diagnostics stays distinct from zero running servers:\n{text}"
+    );
+}
+
 /// #2609: the crash notice of a task croft recovers from (a job, stream or
 /// worker) says croft carried on, instead of asking for a restart the task
 /// does not need; the record's place is still named.

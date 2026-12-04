@@ -284,7 +284,17 @@ impl PaneLink {
                 }
             }
         }
-        rd.set_read_timeout(None)?;
+        // On macOS, clearing SO_RCVTIMEO on a Unix socket whose peer already
+        // closed returns EINVAL (os error 22). Skip it once an Exit arrived in
+        // the greeting (the demux thread never reads again), and tolerate
+        // InvalidInput if the peer closed in the narrow window right before
+        // this call so the demux thread still flushes `pending` and hits EOF.
+        if greeting_exit.is_none()
+            && let Err(e) = rd.set_read_timeout(None)
+            && e.kind() != std::io::ErrorKind::InvalidInput
+        {
+            return Err(e.into());
+        }
         let (pipe_r, mut pipe_w) = std::io::pipe().context("pane host pipe")?;
         let exited = greeting_exit.is_some();
         let exit = Arc::new(std::sync::Mutex::new(greeting_exit));
