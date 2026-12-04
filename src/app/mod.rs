@@ -4526,6 +4526,7 @@ impl App {
     fn sync_open_file_poll_mtime(&mut self) {
         let paths = self.polled_open_file_paths();
         self.fs_watch.sync_open_file_mtime(&paths);
+        self.sync_run_debug_if_file_changed();
     }
 
     /// The repository toplevel owning the workspace, from the git worker's

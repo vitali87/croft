@@ -1537,6 +1537,12 @@ impl RunDebugPanel {
         const GAP_AFTER_BODY: u16 = 2;
         const BUTTON_H: u16 = 3;
 
+        let show_button = self.active_file.is_none() || self.runnable;
+        let action_h = if show_button {
+            BUTTON_H
+        } else {
+            u16::from(self.config_row_label().is_some())
+        };
         let icon_w = RUN_DEBUG_ICON_CELLS_W.min(inner.width);
         let icon_h_full = RUN_DEBUG_ICON_CELLS_H;
         let cluster_full = icon_h_full
@@ -1545,7 +1551,7 @@ impl RunDebugPanel {
             + GAP_AFTER_TITLE
             + BODY_MAX_H
             + GAP_AFTER_BODY
-            + BUTTON_H;
+            + action_h;
 
         // If the panel is too short for the full cluster, drop the icon
         // first (it's decorative) before sacrificing the body or button.
@@ -1555,7 +1561,7 @@ impl RunDebugPanel {
             (
                 0,
                 0,
-                TITLE_H + GAP_AFTER_TITLE + BODY_MAX_H + GAP_AFTER_BODY + BUTTON_H,
+                TITLE_H + GAP_AFTER_TITLE + BODY_MAX_H + GAP_AFTER_BODY + action_h,
             )
         };
 
@@ -1645,49 +1651,50 @@ impl RunDebugPanel {
         body.render(body_area, buf);
         y += BODY_MAX_H + GAP_AFTER_BODY;
 
-        // A file is open but croft can't run/debug it: show only the note, no
-        // actionable button. (`last_button_area` stays default, so a click in
-        // the panel does nothing.) The no-file case still shows the generic
-        // "Run and Debug" button.
-        if self.active_file.is_some() && !self.runnable {
-            return;
+        // A file is open but croft can't run/debug it directly: omit the
+        // primary Run/Debug button (`last_button_area` stays default), while
+        // still rendering the workspace's launch.json config row, feedback,
+        // breakpoints, and any retained session console below (#2943).
+        let mut next_y = y;
+        if show_button {
+            if y + BUTTON_H > inner.y + inner.height {
+                return;
+            }
+            let label = self.button_label();
+            let label_chars = label.chars().count() as u16;
+            // Pin the button to the panel's interior so it can never be wider
+            // than the available space; without this clamp `inner.width -
+            // button_w` underflowed at narrow sidebar widths and ratatui
+            // panicked indexing the buffer at a wrapped-u16 column.
+            let button_w = (label_chars + 8).min(inner.width.saturating_sub(2));
+            if button_w < 4 {
+                return;
+            }
+            let button_x = inner.x + inner.width.saturating_sub(button_w) / 2;
+            let button_area = Rect {
+                x: button_x,
+                y,
+                width: button_w,
+                height: BUTTON_H,
+            };
+            self.last_button_area = button_area;
+            // Black theme: brand-teal button fill; Croft Dark keeps VS Code blue;
+            // Croft Loch draws the shared pill, lifted under the pointer.
+            let (button_bg, button_fg) = crate::widgets::source_control::primary_button_colors(
+                cx.theme,
+                cx.theme.gradient(),
+            );
+            crate::widgets::source_control::render_button(
+                buf,
+                button_area,
+                label.as_str(),
+                button_bg,
+                button_fg,
+                cx.theme,
+                crate::widgets::hover::contains(button_area, cx.pointer),
+            );
+            next_y = button_area.y + button_area.height + 1;
         }
-        if y + BUTTON_H > inner.y + inner.height {
-            return;
-        }
-        let label = self.button_label();
-        let label_chars = label.chars().count() as u16;
-        // Pin the button to the panel's interior so it can never be wider
-        // than the available space; without this clamp `inner.width -
-        // button_w` underflowed at narrow sidebar widths and ratatui
-        // panicked indexing the buffer at a wrapped-u16 column.
-        let button_w = (label_chars + 8).min(inner.width.saturating_sub(2));
-        if button_w < 4 {
-            return;
-        }
-        let button_x = inner.x + inner.width.saturating_sub(button_w) / 2;
-        let button_area = Rect {
-            x: button_x,
-            y,
-            width: button_w,
-            height: BUTTON_H,
-        };
-        self.last_button_area = button_area;
-        // Black theme: brand-teal button fill; Croft Dark keeps VS Code blue;
-        // Croft Loch draws the shared pill, lifted under the pointer.
-        let (button_bg, button_fg) =
-            crate::widgets::source_control::primary_button_colors(cx.theme, cx.theme.gradient());
-        crate::widgets::source_control::render_button(
-            buf,
-            button_area,
-            label.as_str(),
-            button_bg,
-            button_fg,
-            cx.theme,
-            crate::widgets::hover::contains(button_area, cx.pointer),
-        );
-
-        let mut next_y = button_area.y + button_area.height + 1;
         // The launch.json config row (#250): which configuration F5 starts,
         // clickable to open the Debug Configuration picker.
         if let Some(label) = self.config_row_label()
@@ -2545,6 +2552,41 @@ mod tests {
         assert!(
             dump.contains("can't be run") && dump.contains("debugged"),
             "must explain why there's no button: {dump:?}"
+        );
+    }
+
+    #[test]
+    fn non_runnable_file_still_renders_launch_config_row_and_hit_rect() {
+        let mut panel = RunDebugPanel::new();
+        panel.set_active_file(Some(PathBuf::from("/repo/README.md")));
+        panel.runnable = false;
+        panel.config_count = 2;
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 24,
+        };
+        let mut buf = Buffer::empty(area);
+        panel.draw(&ViewCx::default(), area, &mut buf);
+        assert_eq!(
+            panel.last_button_area,
+            Rect::default(),
+            "primary Run button stays hidden for a non-runnable file"
+        );
+        assert!(
+            panel.last_config_area.width > 0 && panel.last_config_area.height == 1,
+            "launch.json config row must still lay out a clickable area"
+        );
+        let mut dump = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                dump.push_str(buf[(x, y)].symbol());
+            }
+        }
+        assert!(
+            dump.contains("2 debug entries"),
+            "config count row must stay visible on non-runnable files: {dump:?}"
         );
     }
 

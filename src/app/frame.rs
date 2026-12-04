@@ -875,9 +875,10 @@ impl App {
                 }
                 SidebarView::Remote => self.remote.draw(&side_cx, usable_area, frame.buffer_mut()),
                 SidebarView::RunDebug => {
-                    // Breakpoints change from many places (F9, the gutter,
-                    // the condition and logpoint editors); syncing here keeps
-                    // the list current without a refresh at each of them.
+                    // Keep active file / runnability / launch.json count synced
+                    // whenever the focused file changes while Run & Debug stays
+                    // open (#2943), and refresh breakpoints before drawing.
+                    self.sync_run_debug_if_file_changed();
                     self.sync_breakpoint_list();
                     self.run_debug
                         .draw(&side_cx, usable_area, frame.buffer_mut())
