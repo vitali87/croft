@@ -218,6 +218,13 @@ Inside the editor:
   - right-click the gutter ("Ask Navigator");
   - right-click a selection ("Ask Navigator About Selection");
   - or press `Cmd+K Q`.
+  - With a selection, only the selected lines (numbered by their real file rows)
+    go to the model, not the whole file: handy for local models and big files.
+    Set `CROFT_PAIR_CONTEXT=buffer` to send the whole buffer as before.
+  - A selection in a file OUTSIDE the workspace (a system header, a dependency)
+    can be asked about too: it goes out read-only, the model answers in plain
+    prose, and the answer appears in the OUTPUT panel (there is no buffer to pin
+    a comment box to).
   - From the CAPTURES panel, `n` on a captured line asks about that line with
     the pane rows around it.
   - From the PROBLEMS panel, right-click a diagnostic → **Fix with Navigator**
