@@ -3473,12 +3473,13 @@ fn settings_editor_query_navigates_with_arrows_and_preserves_delete_reset() {
     assert_eq!(app.settings_editor.as_ref().unwrap().query, "auto");
     assert_eq!(app.settings_editor.as_ref().unwrap().query_caret(), 2);
 
-    // Bracketed paste lands at the caret, not at the end.
-    app.handle_paste("_");
-    assert_eq!(app.settings_editor.as_ref().unwrap().query, "au_to");
-
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
-        .unwrap();
+    // Bracketed paste lands at the caret in one bulk edit, not at the end.
+    app.handle_paste("_save");
+    assert_eq!(app.settings_editor.as_ref().unwrap().query, "au_saveto");
+    for _ in 0..5 {
+        app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+            .unwrap();
+    }
     assert_eq!(app.settings_editor.as_ref().unwrap().query, "auto");
     app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
         .unwrap();
@@ -3539,8 +3540,8 @@ fn shortcuts_modal_filter_navigates_with_left_right_and_moves_caret_glyph() {
     assert_eq!(app.shortcuts_modal.as_ref().unwrap().filter, "ab");
     app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
         .unwrap();
-    app.handle_paste("X");
-    assert_eq!(app.shortcuts_modal.as_ref().unwrap().filter, "aXb");
+    app.handle_paste("XY");
+    assert_eq!(app.shortcuts_modal.as_ref().unwrap().filter, "aXYb");
 }
 
 /// #2009: the SSH Connect dialog navigates with arrows in both plain and
@@ -3594,6 +3595,10 @@ fn connect_dialog_navigates_with_arrows_in_plain_and_secret_inputs() {
     app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.connect_dialog.as_ref().unwrap().input, "abc");
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_paste("12");
+    assert_eq!(app.connect_dialog.as_ref().unwrap().input, "a12bc");
 }
 
 /// #2009: Extensions, Remote, Problems, Debug REPL, SARIF query and Approval

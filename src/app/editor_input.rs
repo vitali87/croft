@@ -141,19 +141,19 @@ impl App {
         }
         if let Some(dialog) = self.connect_dialog.as_mut() {
             // A password, passphrase or code; ignored while none is asked.
-            text.chars().for_each(|c| dialog.push_input_char(c));
+            dialog.push_input_str(&text);
             return true;
         }
         if let Some(modal) = self.shortcuts_modal.as_mut() {
             if modal.editing {
-                text.chars().for_each(|c| modal.type_filter_char(c));
+                modal.type_filter_text(&text);
             }
             return true;
         }
         if self.input_prompt.is_none()
             && let Some(ed) = self.settings_editor.as_mut()
         {
-            text.chars().for_each(|c| ed.type_query_char(c));
+            ed.type_query_text(&text);
             return true;
         }
         if let Some(prompt) = self.input_prompt.as_mut() {

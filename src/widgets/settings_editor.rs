@@ -73,16 +73,20 @@ impl SettingsEditor {
         crate::widgets::line_edit::walk_opt(&self.query, &mut self.query_caret, step);
     }
 
-    /// Insert `c` at the query caret; resets selection when the query changes.
-    pub fn type_query_char(&mut self, c: char) {
-        let mut buf = [0u8; 4];
-        let s = c.encode_utf8(&mut buf);
+    /// Insert `s` at the query caret in a single edit; resets selection when the query changes.
+    pub fn type_query_text(&mut self, s: &str) {
         if crate::widgets::line_edit::edit_opt(&mut self.query, &mut self.query_caret, |t, at| {
             crate::widgets::line_edit::insert_at(t, at, s)
         }) {
             self.selected = 0;
             self.scroll = 0;
         }
+    }
+
+    /// Insert `c` at the query caret; resets selection when the query changes.
+    pub fn type_query_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.type_query_text(c.encode_utf8(&mut buf));
     }
 
     /// Delete one cluster (or word) before the query caret.

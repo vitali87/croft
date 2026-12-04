@@ -227,15 +227,18 @@ impl ConnectDialog {
         crate::widgets::line_edit::walk_opt(&self.input, &mut self.input_caret, step);
     }
 
-    pub fn push_input_char(&mut self, c: char) {
+    pub fn push_input_str(&mut self, s: &str) {
         if !self.phase.awaits_input() {
             return;
         }
-        let mut buf = [0u8; 4];
-        let s = c.encode_utf8(&mut buf);
         crate::widgets::line_edit::edit_opt(&mut self.input, &mut self.input_caret, |t, at| {
             crate::widgets::line_edit::insert_at(t, at, s)
         });
+    }
+
+    pub fn push_input_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.push_input_str(c.encode_utf8(&mut buf));
     }
 
     #[cfg(test)]

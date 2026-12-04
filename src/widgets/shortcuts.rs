@@ -1547,14 +1547,18 @@ impl ShortcutsModal {
         crate::widgets::line_edit::walk_opt(&self.filter, &mut self.filter_caret, step);
     }
 
-    pub fn type_filter_char(&mut self, c: char) {
-        let mut buf = [0u8; 4];
-        let s = c.encode_utf8(&mut buf);
+    /// Insert `s` at the filter caret in a single edit; resets scroll when changed.
+    pub fn type_filter_text(&mut self, s: &str) {
         if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
             crate::widgets::line_edit::insert_at(t, at, s)
         }) {
             self.scroll = 0;
         }
+    }
+
+    pub fn type_filter_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.type_filter_text(c.encode_utf8(&mut buf));
     }
 
     pub fn backspace_filter(&mut self, word: bool) {
