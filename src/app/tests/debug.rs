@@ -7182,4 +7182,27 @@ fn run_debug_refreshes_when_opening_or_switching_files_while_shown() {
         !app.run_debug.runnable,
         "switching back to README.md clears runnability"
     );
+
+    // A deferred sync after a debug session ends (file changed while active)
+    // updates active_file / runnability without wiping session-end feedback.
+    app.run_debug.debug_active = true;
+    app.editor.select(1);
+    app.sync_open_file_poll_mtime();
+    assert_eq!(
+        app.run_debug.active_file.as_deref(),
+        Some(readme.as_path()),
+        "live session defers idle panel refresh"
+    );
+    app.run_debug.debug_active = false;
+    app.run_debug.session_ended = true;
+    app.run_debug.feedback = Some(String::from("Program exited"));
+    app.run_debug.feedback_is_error = false;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.run_debug.active_file.as_deref(), Some(script.as_path()));
+    assert!(app.run_debug.runnable);
+    assert_eq!(
+        app.run_debug.feedback.as_deref(),
+        Some("Program exited"),
+        "deferred post-session sync preserves session-end feedback"
+    );
 }

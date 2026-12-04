@@ -176,18 +176,32 @@ impl App {
 
     /// Keep the idle Run & Debug panel in step with the active editor file while
     /// the view stays open (#2943). Compares paths first so staying on the same
-    /// file never re-reads `launch.json` or clears launch feedback, and skips
-    /// while a debug session is live so stepping across files keeps session status.
+    /// file never re-reads `launch.json` or clears launch feedback, skips while
+    /// a debug session is live so stepping across files keeps session status,
+    /// and preserves session-end feedback when applying a deferred sync after a
+    /// session terminates.
     pub(in crate::app) fn sync_run_debug_if_file_changed(&mut self) {
         if self.sidebar_view == SidebarView::RunDebug
             && !self.run_debug.debug_active
             && self.run_debug.active_file != self.editor.path
         {
-            self.refresh_run_debug();
+            if self.run_debug.session_ended {
+                self.refresh_run_debug_metadata();
+            } else {
+                self.refresh_run_debug();
+            }
         }
     }
 
     pub(in crate::app) fn refresh_run_debug(&mut self) {
+        self.refresh_run_debug_metadata();
+        self.run_debug.feedback = None;
+        self.run_debug.feedback_is_error = false;
+    }
+
+    /// Update `run_debug`'s active file, runnability, and `launch.json` config
+    /// summary without clearing `feedback`.
+    fn refresh_run_debug_metadata(&mut self) {
         let path = self.editor.path.clone();
         // Decide the button: scripts and executables are "Run" (terminal);
         // compiled source (no script runner, but a debug adapter) is "Debug"
@@ -221,8 +235,6 @@ impl App {
         self.run_debug.runnable = runnable;
         self.run_debug.run_is_debug = is_debug;
         self.run_debug.set_active_file(path);
-        self.run_debug.feedback = None;
-        self.run_debug.feedback_is_error = false;
         // The launch.json config row (#250): count + F5 selection. Discovery
         // re-reads the same two small files once per helper — four reads — and
         // this only runs on active-file changes.
