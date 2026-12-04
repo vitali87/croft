@@ -13,7 +13,7 @@
 //! - A single step (Left, Right, Backspace, Delete) moves by an extended
 //!   grapheme cluster, so `é` written as two code points, an emoji with a
 //!   skin-tone modifier or a Hangul syllable is one step. A word step walks
-//!   word and non-word runs ([`crate::widgets::editor::is_word_char`]) and
+//!   word and non-word runs ([`is_word_char`]) and
 //!   lands on a cluster boundary too.
 //! - Editing functions return the new text and the new caret. They never
 //!   touch a selection: a field with one deletes it first and edits at the
@@ -94,19 +94,25 @@ fn cluster_floor(text: &str, at: usize) -> usize {
     start
 }
 
+/// Whether `c` belongs to an identifier/word run for single-line and editor
+/// word motions.
+pub(crate) fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Whether each char of `text` is part of a word. A combining mark or
 /// variation selector takes the class of the char it follows, as in the
 /// editor's `word_char_at`, so a word walk never stops between `e` and its
 /// accent. One forward pass: asking `word_char_at` char by char rescans a run
 /// of marks back to its base each time, which a long pasted run of them makes
 /// quadratic.
-fn word_flags(text: &str) -> Vec<bool> {
+pub(crate) fn word_flags(text: &str) -> Vec<bool> {
     let joins = |c: char| !c.is_control() && unicode_width::UnicodeWidthChar::width(c) == Some(0);
     let mut flags: Vec<bool> = Vec::with_capacity(text.len());
     for c in text.chars() {
         let flag = match flags.last() {
             Some(&prev) if joins(c) => prev,
-            _ => crate::widgets::editor::is_word_char(c),
+            _ => is_word_char(c),
         };
         flags.push(flag);
     }
@@ -459,16 +465,6 @@ mod tests {
         let t = "e\u{301}x y";
         assert_eq!(caret_right(t, 0, true), 3);
         assert_eq!(caret_left(t, 3, true), 0);
-    }
-
-    #[test]
-    fn word_flags_classify_as_the_editor_does() {
-        let t = "e\u{301}x \u{301}y-\u{FE0F}_z";
-        let chars: Vec<char> = t.chars().collect();
-        let want: Vec<bool> = (0..chars.len())
-            .map(|i| crate::widgets::editor::word_char_at(&chars, i))
-            .collect();
-        assert_eq!(word_flags(t), want);
     }
 
     #[test]

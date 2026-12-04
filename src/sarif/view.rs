@@ -1568,12 +1568,12 @@ impl SarifView {
 
     /// Caret position in `query_text`, as a char index.
     pub fn query_caret(&self) -> usize {
-        crate::widgets::line_edit::opt_caret(&self.query_text, self.query_caret)
+        crate::line_edit::opt_caret(&self.query_text, self.query_caret)
     }
 
     /// Move the query caret with `step(query, caret)`.
     pub fn move_query_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
-        crate::widgets::line_edit::walk_opt(&self.query_text, &mut self.query_caret, step);
+        crate::line_edit::walk_opt(&self.query_text, &mut self.query_caret, step);
     }
 
     /// Insert `c` at the query caret, keeping the selection on the same result
@@ -1582,11 +1582,9 @@ impl SarifView {
         let keep = self.selected_index();
         let mut buf = [0u8; 4];
         let s = c.encode_utf8(&mut buf);
-        if crate::widgets::line_edit::edit_opt(
-            &mut self.query_text,
-            &mut self.query_caret,
-            |t, at| crate::widgets::line_edit::insert_at(t, at, s),
-        ) {
+        if crate::line_edit::edit_opt(&mut self.query_text, &mut self.query_caret, |t, at| {
+            crate::line_edit::insert_at(t, at, s)
+        }) {
             self.reselect(keep);
         }
     }
@@ -1594,11 +1592,9 @@ impl SarifView {
     /// Delete one cluster (or word) before the query caret.
     pub fn backspace_query(&mut self, word: bool) {
         let keep = self.selected_index();
-        if crate::widgets::line_edit::edit_opt(
-            &mut self.query_text,
-            &mut self.query_caret,
-            |t, at| crate::widgets::line_edit::delete_before(t, at, word),
-        ) {
+        if crate::line_edit::edit_opt(&mut self.query_text, &mut self.query_caret, |t, at| {
+            crate::line_edit::delete_before(t, at, word)
+        }) {
             self.reselect(keep);
         }
     }
@@ -1606,11 +1602,9 @@ impl SarifView {
     /// Delete one cluster (or word) at the query caret.
     pub fn delete_query(&mut self, word: bool) {
         let keep = self.selected_index();
-        if crate::widgets::line_edit::edit_opt(
-            &mut self.query_text,
-            &mut self.query_caret,
-            |t, at| crate::widgets::line_edit::delete_at(t, at, word),
-        ) {
+        if crate::line_edit::edit_opt(&mut self.query_text, &mut self.query_caret, |t, at| {
+            crate::line_edit::delete_at(t, at, word)
+        }) {
             self.reselect(keep);
         }
     }

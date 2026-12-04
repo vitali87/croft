@@ -405,16 +405,16 @@ impl ApprovalUi {
 
     /// Caret position inside `reason`, as a char index.
     pub fn reason_caret(&self) -> usize {
-        self.reason.as_deref().map_or(0, |r| {
-            crate::widgets::line_edit::opt_caret(r, self.reason_caret)
-        })
+        self.reason
+            .as_deref()
+            .map_or(0, |r| crate::line_edit::opt_caret(r, self.reason_caret))
     }
 
     /// Insert pasted text at the deny-reason caret when a reason is open.
     pub fn paste_reason(&mut self, text: &str) {
         if let Some(reason) = self.reason.as_mut() {
-            crate::widgets::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
-                crate::widgets::line_edit::insert_at(t, at, text)
+            crate::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
+                crate::line_edit::insert_at(t, at, text)
             });
         }
     }
@@ -451,31 +451,31 @@ impl ApprovalUi {
                     self.reason_caret = None;
                 }
                 KeyCode::Left => {
-                    crate::widgets::line_edit::walk_opt(reason, &mut self.reason_caret, |t, c| {
-                        crate::widgets::line_edit::caret_left(t, c, word)
+                    crate::line_edit::walk_opt(reason, &mut self.reason_caret, |t, c| {
+                        crate::line_edit::caret_left(t, c, word)
                     });
                 }
                 KeyCode::Right => {
-                    crate::widgets::line_edit::walk_opt(reason, &mut self.reason_caret, |t, c| {
-                        crate::widgets::line_edit::caret_right(t, c, word)
+                    crate::line_edit::walk_opt(reason, &mut self.reason_caret, |t, c| {
+                        crate::line_edit::caret_right(t, c, word)
                     });
                 }
                 KeyCode::Home => {
-                    crate::widgets::line_edit::walk_opt(reason, &mut self.reason_caret, |_, _| 0);
+                    crate::line_edit::walk_opt(reason, &mut self.reason_caret, |_, _| 0);
                 }
                 KeyCode::End => {
-                    crate::widgets::line_edit::walk_opt(reason, &mut self.reason_caret, |t, _| {
-                        crate::widgets::line_edit::char_len(t)
+                    crate::line_edit::walk_opt(reason, &mut self.reason_caret, |t, _| {
+                        crate::line_edit::char_len(t)
                     });
                 }
                 KeyCode::Delete => {
-                    crate::widgets::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
-                        crate::widgets::line_edit::delete_at(t, at, word)
+                    crate::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
+                        crate::line_edit::delete_at(t, at, word)
                     });
                 }
                 KeyCode::Backspace => {
-                    crate::widgets::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
-                        crate::widgets::line_edit::delete_before(t, at, word)
+                    crate::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
+                        crate::line_edit::delete_before(t, at, word)
                     });
                 }
                 KeyCode::Char(c)
@@ -485,8 +485,8 @@ impl ApprovalUi {
                 {
                     let mut buf = [0u8; 4];
                     let s = c.encode_utf8(&mut buf);
-                    crate::widgets::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
-                        crate::widgets::line_edit::insert_at(t, at, s)
+                    crate::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
+                        crate::line_edit::insert_at(t, at, s)
                     });
                 }
                 _ => {}

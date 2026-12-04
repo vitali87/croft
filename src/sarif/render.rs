@@ -135,7 +135,7 @@ pub fn render(
         x += chip.chars().count() as u16 + 1;
     }
     let filter = if view.editing_query {
-        let at = crate::widgets::line_edit::byte_of(&view.query_text, view.query_caret());
+        let at = crate::line_edit::byte_of(&view.query_text, view.query_caret());
         format!("/ {}▏{}", &view.query_text[..at], &view.query_text[at..])
     } else if view.query_text.is_empty() {
         String::from("/ filter")
