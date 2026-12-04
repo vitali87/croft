@@ -373,6 +373,8 @@ pub struct ApprovalUi {
     pub scroll: usize,
     /// `Some` while a deny reason is being typed.
     pub reason: Option<String>,
+    /// Caret inside `reason` as a char index; `None` follows the end (#2009).
+    reason_caret: Option<usize>,
     pub shown_at: Instant,
     /// Set by `a`: the approval also covers this agent's next proposals
     /// for [`AUTO_APPROVE_FOR`].
@@ -393,10 +395,27 @@ impl ApprovalUi {
         Self {
             scroll: 0,
             reason: None,
+            reason_caret: None,
             shown_at: now,
             approve_all: false,
             edit_requested: false,
             target_dirty: false,
+        }
+    }
+
+    /// Caret position inside `reason`, as a char index.
+    pub fn reason_caret(&self) -> usize {
+        self.reason.as_deref().map_or(0, |r| {
+            crate::widgets::line_edit::opt_caret(r, self.reason_caret)
+        })
+    }
+
+    /// Insert pasted text at the deny-reason caret when a reason is open.
+    pub fn paste_reason(&mut self, text: &str) {
+        if let Some(reason) = self.reason.as_mut() {
+            crate::widgets::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
+                crate::widgets::line_edit::insert_at(t, at, text)
+            });
         }
     }
 
@@ -407,11 +426,14 @@ impl ApprovalUi {
         now: Instant,
         rows: usize,
     ) -> Option<Decision> {
-        use crossterm::event::KeyCode;
+        use crossterm::event::{KeyCode, KeyModifiers};
         if now.duration_since(self.shown_at) < ARM_DELAY {
             return None;
         }
         if let Some(reason) = self.reason.as_mut() {
+            let word = key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT);
             match key.code {
                 KeyCode::Enter => {
                     let reason = reason.trim();
@@ -424,11 +446,49 @@ impl ApprovalUi {
                         reason: reason.to_string(),
                     });
                 }
-                KeyCode::Esc => self.reason = None,
-                KeyCode::Backspace => {
-                    reason.pop();
+                KeyCode::Esc => {
+                    self.reason = None;
+                    self.reason_caret = None;
                 }
-                KeyCode::Char(c) => reason.push(c),
+                KeyCode::Left => {
+                    crate::widgets::line_edit::walk_opt(reason, &mut self.reason_caret, |t, c| {
+                        crate::widgets::line_edit::caret_left(t, c, word)
+                    });
+                }
+                KeyCode::Right => {
+                    crate::widgets::line_edit::walk_opt(reason, &mut self.reason_caret, |t, c| {
+                        crate::widgets::line_edit::caret_right(t, c, word)
+                    });
+                }
+                KeyCode::Home => {
+                    crate::widgets::line_edit::walk_opt(reason, &mut self.reason_caret, |_, _| 0);
+                }
+                KeyCode::End => {
+                    crate::widgets::line_edit::walk_opt(reason, &mut self.reason_caret, |t, _| {
+                        crate::widgets::line_edit::char_len(t)
+                    });
+                }
+                KeyCode::Delete => {
+                    crate::widgets::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
+                        crate::widgets::line_edit::delete_at(t, at, word)
+                    });
+                }
+                KeyCode::Backspace => {
+                    crate::widgets::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
+                        crate::widgets::line_edit::delete_before(t, at, word)
+                    });
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+                {
+                    let mut buf = [0u8; 4];
+                    let s = c.encode_utf8(&mut buf);
+                    crate::widgets::line_edit::edit_opt(reason, &mut self.reason_caret, |t, at| {
+                        crate::widgets::line_edit::insert_at(t, at, s)
+                    });
+                }
                 _ => {}
             }
             return None;
@@ -445,7 +505,10 @@ impl ApprovalUi {
                     reason: DEFAULT_DENY.into(),
                 });
             }
-            KeyCode::Char('r') => self.reason = Some(String::new()),
+            KeyCode::Char('r') => {
+                self.reason = Some(String::new());
+                self.reason_caret = None;
+            }
             KeyCode::Char('e') => self.edit_requested = true,
             KeyCode::Down | KeyCode::Char('j') => self.scroll = (self.scroll + 1).min(last),
             KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),

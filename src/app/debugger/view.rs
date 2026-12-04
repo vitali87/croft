@@ -59,11 +59,20 @@ impl App {
                     self.debug_repl_submit();
                     self.refresh_debug_panel();
                 }
-                KeyCode::Backspace => {
-                    self.run_debug.repl_input.pop();
-                }
+                KeyCode::Left => self.run_debug.move_repl_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                }),
+                KeyCode::Right => self.run_debug.move_repl_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                }),
+                KeyCode::Home => self.run_debug.move_repl_caret(|_, _| 0),
+                KeyCode::End => self
+                    .run_debug
+                    .move_repl_caret(|t, _| crate::widgets::line_edit::char_len(t)),
+                KeyCode::Delete => self.run_debug.delete_repl(key_walks_by_word(key)),
+                KeyCode::Backspace => self.run_debug.backspace_repl(key_walks_by_word(key)),
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.run_debug.repl_input.push(c);
+                    self.run_debug.push_repl_char(c);
                 }
                 _ => {}
             }
@@ -163,11 +172,11 @@ impl App {
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc => self.run_debug.row_cursor = None,
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.run_debug.row_cursor = None;
-                self.run_debug.repl_input.push(c);
+                self.run_debug.push_repl_char(c);
             }
             KeyCode::Backspace => {
                 self.run_debug.row_cursor = None;
-                self.run_debug.repl_input.pop();
+                self.run_debug.backspace_repl(false);
             }
             _ => {}
         }
@@ -263,7 +272,7 @@ impl App {
             self.run_debug.debug_rows.clear();
             self.run_debug.debug_scroll = 0;
             self.run_debug.row_cursor = None;
-            self.run_debug.repl_input.clear();
+            self.run_debug.clear_repl();
             // Retain the just-ended session's console output until the next run;
             // otherwise the idle Run panel shows nothing.
             if self.run_debug.session_ended && !self.debug.console.is_empty() {

@@ -568,6 +568,8 @@ pub struct RunDebugPanel {
     pub console_tail: Vec<crate::ansi_text::AnsiLine>,
     /// Current REPL input line, rendered as a `❯` prompt at the panel bottom.
     pub repl_input: String,
+    /// Caret inside `repl_input` as a char index; `None` follows the end (#2009).
+    repl_caret: Option<usize>,
     /// The `❯` prompt's row painted this frame (#2748): a click there gives
     /// the prompt the keys back from the rows. Default when none was drawn.
     pub last_prompt_area: Rect,
@@ -614,12 +616,52 @@ impl RunDebugPanel {
             replaced_debug_rows: None,
             console_tail: Vec::new(),
             repl_input: String::new(),
+            repl_caret: None,
             last_prompt_area: Rect::default(),
             last_icon_cell: None,
             feedback: None,
             feedback_is_error: false,
             session_ended: false,
         }
+    }
+
+    /// Caret position in `repl_input`, as a char index.
+    pub fn repl_caret(&self) -> usize {
+        crate::widgets::line_edit::opt_caret(&self.repl_input, self.repl_caret)
+    }
+
+    /// Move the REPL caret with `step(input, caret)`.
+    pub fn move_repl_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::widgets::line_edit::walk_opt(&self.repl_input, &mut self.repl_caret, step);
+    }
+
+    /// Insert `c` at the REPL caret.
+    pub fn push_repl_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        crate::widgets::line_edit::edit_opt(&mut self.repl_input, &mut self.repl_caret, |t, at| {
+            crate::widgets::line_edit::insert_at(t, at, s)
+        });
+    }
+
+    /// Delete one cluster (or word) before the REPL caret.
+    pub fn backspace_repl(&mut self, word: bool) {
+        crate::widgets::line_edit::edit_opt(&mut self.repl_input, &mut self.repl_caret, |t, at| {
+            crate::widgets::line_edit::delete_before(t, at, word)
+        });
+    }
+
+    /// Delete one cluster (or word) at the REPL caret.
+    pub fn delete_repl(&mut self, word: bool) {
+        crate::widgets::line_edit::edit_opt(&mut self.repl_input, &mut self.repl_caret, |t, at| {
+            crate::widgets::line_edit::delete_at(t, at, word)
+        });
+    }
+
+    /// Clear the REPL prompt and reset its caret.
+    pub fn clear_repl(&mut self) {
+        self.repl_input.clear();
+        self.repl_caret = None;
     }
 
     /// Map a click to the watch whose remove `✕` the last frame drew at
@@ -1398,15 +1440,32 @@ impl RunDebugPanel {
                 ),
             );
         } else {
-            let input_end = put_clipped(
-                buf,
-                caret_end,
-                field_y,
-                right,
-                &self.repl_input,
-                with_bg(Style::default().fg(cx.theme.ui(DBG_NAME)), bg),
-            );
-            put_clipped(buf, input_end, field_y, right, " ", caret);
+            let avail = usize::from(right.saturating_sub(caret_end));
+            if avail > 0 {
+                let caret_idx = self.repl_caret();
+                let win = crate::widgets::line_edit::window(&self.repl_input, caret_idx, avail);
+                let shown = crate::widgets::line_edit::visible_slice(&self.repl_input, win);
+                put_clipped(
+                    buf,
+                    caret_end,
+                    field_y,
+                    right,
+                    shown,
+                    with_bg(Style::default().fg(cx.theme.ui(DBG_NAME)), bg),
+                );
+                let cx_col = caret_end.saturating_add(win.caret_cell as u16);
+                if cx_col < right {
+                    if caret_idx >= crate::widgets::line_edit::char_len(&self.repl_input) {
+                        put_clipped(buf, cx_col, field_y, right, " ", caret);
+                    } else if self.row_cursor.is_none() {
+                        buf[(cx_col, field_y)].set_style(
+                            Style::default()
+                                .fg(cx.theme.ui(Color::Black))
+                                .bg(cx.theme.ui(DBG_ACCENT)),
+                        );
+                    }
+                }
+            }
         }
     }
 

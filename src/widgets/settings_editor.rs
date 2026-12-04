@@ -13,6 +13,8 @@ use ratatui::widgets::{Block, Borders, Clear, Widget};
 pub struct SettingsEditor {
     pub rows: Vec<Row>,
     pub query: String,
+    /// Caret inside `query` as a char index; `None` follows the end (#2009).
+    query_caret: Option<usize>,
     /// Index into [`Self::visible`].
     pub selected: usize,
     pub scroll: usize,
@@ -29,6 +31,7 @@ impl SettingsEditor {
         Self {
             rows,
             query: String::new(),
+            query_caret: None,
             selected: 0,
             scroll: 0,
             target: LayerKind::User,
@@ -60,9 +63,43 @@ impl SettingsEditor {
         self.selected = self.selected.saturating_add_signed(delta).min(len - 1);
     }
 
+    /// Caret position in `query`, as a char index.
+    pub fn query_caret(&self) -> usize {
+        crate::widgets::line_edit::opt_caret(&self.query, self.query_caret)
+    }
+
+    /// Move the query caret with `step(query, caret)`.
+    pub fn move_query_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::widgets::line_edit::walk_opt(&self.query, &mut self.query_caret, step);
+    }
+
+    /// Insert `c` at the query caret; resets selection when the query changes.
+    pub fn type_query_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        if crate::widgets::line_edit::edit_opt(&mut self.query, &mut self.query_caret, |t, at| {
+            crate::widgets::line_edit::insert_at(t, at, s)
+        }) {
+            self.selected = 0;
+            self.scroll = 0;
+        }
+    }
+
+    /// Delete one cluster (or word) before the query caret.
+    pub fn backspace_query(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(&mut self.query, &mut self.query_caret, |t, at| {
+            crate::widgets::line_edit::delete_before(t, at, word)
+        }) {
+            self.selected = 0;
+            self.scroll = 0;
+        }
+    }
+
     /// Replace the query; the selection returns to the top.
+    #[cfg(test)]
     pub fn set_query(&mut self, q: String) {
         self.query = q;
+        self.query_caret = None;
         self.selected = 0;
         self.scroll = 0;
     }
@@ -107,7 +144,22 @@ pub fn render(ed: &mut SettingsEditor, area: Rect, buf: &mut Buffer, theme: crat
         return;
     }
     let w = inner.width as usize;
-    buf.set_stringn(inner.x, inner.y, format!("> {}", ed.query), w, text);
+    if ed.query.is_empty() {
+        buf.set_stringn(inner.x, inner.y, "> ", w, text);
+    } else {
+        buf.set_stringn(inner.x, inner.y, "> ", w, text);
+        let avail = w.saturating_sub(2);
+        if avail > 0 {
+            let caret = ed.query_caret();
+            let win = crate::widgets::line_edit::window(&ed.query, caret, avail);
+            let shown = crate::widgets::line_edit::visible_slice(&ed.query, win);
+            buf.set_stringn(inner.x + 2, inner.y, shown, avail, text);
+            let cx = inner.x + 2 + win.caret_cell as u16;
+            if cx < inner.x + inner.width {
+                buf[(cx, inner.y)].set_style(text.add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
     let target = match (&ed.target, &ed.profile) {
         (LayerKind::Workspace, _) => String::from("workspace (.croft/config.json)"),
         (_, Some(profile)) => format!("user (profile {profile}, config.json)"),

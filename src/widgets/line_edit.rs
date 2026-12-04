@@ -316,6 +316,43 @@ pub fn char_at_cell(text: &str, start: usize, cell: usize) -> usize {
     char_len(text)
 }
 
+/// Resolved caret for a field that stores `Option<usize>` (`None` means "at
+/// the end of the text", so direct writes to the `String` stay at the end).
+pub fn opt_caret(text: &str, caret: Option<usize>) -> usize {
+    clamp(text, caret.unwrap_or(usize::MAX))
+}
+
+/// Record `at` in an `Option<usize>` caret, collapsing the end to `None`.
+pub fn store_opt_caret(text: &str, caret: &mut Option<usize>, at: usize) {
+    let at = clamp(text, at);
+    *caret = (at < char_len(text)).then_some(at);
+}
+
+/// Move an `Option<usize>` caret with `step(text, caret)`.
+pub fn walk_opt(text: &str, caret: &mut Option<usize>, step: impl FnOnce(&str, usize) -> usize) {
+    let at = step(text, opt_caret(text, *caret));
+    store_opt_caret(text, caret, at);
+}
+
+/// Edit `text` at an `Option<usize>` caret, updating the caret and returning
+/// whether `text` changed.
+pub fn edit_opt(
+    text: &mut String,
+    caret: &mut Option<usize>,
+    edit: impl FnOnce(&str, usize) -> (String, usize),
+) -> bool {
+    let (next, at) = edit(text, opt_caret(text, *caret));
+    let changed = next != *text;
+    *text = next;
+    store_opt_caret(text, caret, at);
+    changed
+}
+
+/// Visible substring of `text` named by `win`.
+pub fn visible_slice(text: &str, win: Window) -> &str {
+    &text[byte_of(text, win.start)..byte_of(text, win.end)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +493,23 @@ mod tests {
         assert_eq!(char_at_cell(t, 0, 3), 3);
         // A caret inside the cluster snaps to its start.
         assert_eq!(clamp(t, 2), 1);
+    }
+
+    #[test]
+    fn opt_caret_helpers_follow_the_end_and_edit_at_the_caret() {
+        let mut text = String::from("ac");
+        let mut caret = None;
+        assert_eq!(opt_caret(&text, caret), 2);
+        walk_opt(&text, &mut caret, |t, c| caret_left(t, c, false));
+        assert_eq!(caret, Some(1));
+        assert!(edit_opt(&mut text, &mut caret, |t, at| insert_at(
+            t, at, "b"
+        )));
+        assert_eq!(text, "abc");
+        assert_eq!(opt_caret(&text, caret), 2);
+        // Reaching the end collapses back to `None` so external writes stay at end.
+        walk_opt(&text, &mut caret, |t, c| caret_right(t, c, false));
+        assert_eq!(caret, None);
+        assert_eq!(visible_slice(&text, window(&text, 1, 10)), "abc");
     }
 }

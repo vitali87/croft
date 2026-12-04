@@ -617,15 +617,17 @@ impl App {
                     self.reset_setting(&key);
                 }
             }
-            (KeyCode::Backspace, _) => {
-                let mut q = ed.query.clone();
-                q.pop();
-                ed.set_query(q);
-            }
+            (KeyCode::Left, _) => ed.move_query_caret(|t, c| {
+                crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+            }),
+            (KeyCode::Right, _) => ed.move_query_caret(|t, c| {
+                crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+            }),
+            (KeyCode::Home, _) => ed.move_query_caret(|_, _| 0),
+            (KeyCode::End, _) => ed.move_query_caret(|t, _| crate::widgets::line_edit::char_len(t)),
+            (KeyCode::Backspace, _) => ed.backspace_query(key_walks_by_word(key)),
             (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
-                let mut q = ed.query.clone();
-                q.push(c);
-                ed.set_query(q);
+                ed.type_query_char(c);
             }
             _ => {}
         }
@@ -751,20 +753,21 @@ impl App {
                     modal.set_filter(String::new());
                 }
                 (KeyCode::Enter, _) => modal.editing = false,
-                (KeyCode::Backspace, _) => {
-                    let mut f = modal.filter.clone();
-                    f.pop();
-                    modal.set_filter(f);
-                }
+                (KeyCode::Left, _) => modal.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                }),
+                (KeyCode::Right, _) => modal.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                }),
+                (KeyCode::Delete, _) => modal.delete_filter(key_walks_by_word(key)),
+                (KeyCode::Backspace, _) => modal.backspace_filter(key_walks_by_word(key)),
                 (KeyCode::Char('u'), KeyModifiers::CONTROL) => modal.set_filter(String::new()),
                 (KeyCode::Char(c), m)
                     if !m.intersects(
                         KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
                     ) =>
                 {
-                    let mut f = modal.filter.clone();
-                    f.push(c);
-                    modal.set_filter(f);
+                    modal.type_filter_char(c);
                 }
                 (KeyCode::Down, _) => modal.scroll_down(1),
                 (KeyCode::Up, _) => modal.scroll_up(1),
