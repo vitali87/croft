@@ -1480,6 +1480,8 @@ Loopback-port detection behind the PORTS panel. A stateful output-stream scraper
 
 **The bare-announce regex needs a colon or the word `port`.** An announce verb followed by a plain count is ordinary output — `running 289 tests`, `Started 15 workers` — and fabricating a port from it offers to forward one nothing is listening on.
 
+**Idle polling.** The app backs unchanged socket snapshots off from 3 seconds to a maximum of 30 seconds. PTY output (including shell integration marks), terminal creation/removal, changed snapshots, failed/crashed scans, and the PORTS `r` refresh reset the cadence. The input loop and output scraper remain unchanged. A prompt does not prove that background descendants have exited, so polling never stops while terminals exist; silent delayed listeners remain discoverable within the capped interval.
+
 **Subtree scoping answers only one question.** It says what should be SURFACED, never what is still UP. `poll_all_listening` is the unscoped companion the reconciliation uses, and it returns `None` (no evidence) rather than an empty set when neither tool runs.
 
 **Probes own no tty.** Every `ps`/`lsof`/`ss` the poll spawns goes through `probe`, which `setsid`s the child. The kernel prints a hung-NFS notice ("nfs server X: not responding") on the controlling tty of the process waiting on the mount, and a probe that inherited croft's tty put that text on top of the UI every few seconds. `lsof` also runs with `-b -w`, which skips the `stat` of every mounted file system that stalls on an unreachable server.

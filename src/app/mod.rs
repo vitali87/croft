@@ -2417,9 +2417,15 @@ pub struct App {
     /// Transient click-only notification for a freshly detected browsable port,
     /// offering forward / open. `None` when nothing is pending.
     port_toast: Option<PortToast>,
-    /// Last time the socket poll was kicked off, so it fires on a low cadence
-    /// rather than every tick.
-    last_port_poll: std::time::Instant,
+    /// Adaptive socket scan cadence and the last complete observation.
+    /// Activity resets backoff; quiet background servers remain discoverable.
+    port_poll_cadence: crate::port_detect::PollCadence,
+    /// Last complete socket-poll snapshot, compared against the next one to
+    /// decide whether the cadence can back off.
+    port_poll_previous: Option<PortPoll>,
+    /// Cached shell PIDs across open terminals; changes reset the poll cadence
+    /// without allocating on steady-state idle passes.
+    port_poll_pids: Vec<i32>,
     /// The socket poll in flight, if one is: a one-shot background job (one
     /// complete listener set per cycle), so the blocking `lsof`/`ps` never
     /// runs on the event loop (keeps input at 0ms). A full set, not
@@ -3335,7 +3341,9 @@ pub struct MinimapLayout {
 /// One socket-poll result. `hits` is the pane-subtree scan that decides what to
 /// surface; `listening` is every loopback port on the box, the only set that can
 /// say a port has stopped. `None` when neither probe ran.
+#[derive(Clone, PartialEq, Eq)]
 struct PortPoll {
+    scoped_complete: bool,
     hits: Vec<crate::port_detect::PortHit>,
     listening: Option<std::collections::HashSet<u16>>,
 }
@@ -4079,7 +4087,9 @@ impl App {
             ports: crate::widgets::ports::PortsPanel::new(),
             captures: crate::widgets::captures::CapturesPanel::new(),
             port_toast: None,
-            last_port_poll: std::time::Instant::now(),
+            port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),
+            port_poll_previous: None,
+            port_poll_pids: Vec::new(),
             port_poll: None,
             fleet_run: None,
             fleet_command: String::new(),
