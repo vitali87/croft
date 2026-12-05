@@ -154,6 +154,47 @@ impl LspManager {
             );
         }
     }
+
+    /// Currently running language servers across all open project roots, as
+    /// `(name, pid)` pairs sorted for deterministic display (#694). Entries
+    /// whose live exit flag has flipped to `true` are excluded immediately,
+    /// even if no worker command has run since the server exited.
+    pub fn running_servers(&self) -> Vec<(String, Option<u32>)> {
+        let Ok(support) = self.capability_support.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, Option<u32>)> = support
+            .running_servers
+            .values()
+            .flatten()
+            .filter(|entry| !entry.exited.load(Ordering::Acquire))
+            .map(|entry| (entry.name.clone(), entry.pid))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Test hook: seed the running language servers snapshot without spawning
+    /// real child processes (#694).
+    #[cfg(test)]
+    pub fn set_running_servers_for_test(&self, servers: Vec<(String, Option<u32>)>) {
+        if let Ok(mut support) = self.capability_support.lock() {
+            support.running_servers.clear();
+            if !servers.is_empty() {
+                let entries = servers
+                    .into_iter()
+                    .map(|(name, pid)| RunningServerEntry {
+                        name,
+                        pid,
+                        exited: Arc::new(AtomicBool::new(false)),
+                    })
+                    .collect();
+                support
+                    .running_servers
+                    .insert((Language::RUST, PathBuf::new()), entries);
+            }
+        }
+    }
 }
 
 /// How often a (language, root)'s servers may be restarted after exiting,
@@ -186,6 +227,30 @@ impl ServerRestarts {
 }
 
 impl WorkerState {
+    /// Mirror `self.clients`' live `(name, pid, exited)` entries into the
+    /// shared capability snapshot so the UI thread can list running language
+    /// servers without blocking on the worker loop (#694).
+    pub(super) fn publish_running_servers(&self) {
+        let Ok(mut support) = self.capability_support.lock() else {
+            return;
+        };
+        support.running_servers.clear();
+        for (key, clients) in &self.clients {
+            let live: Vec<RunningServerEntry> = clients
+                .iter()
+                .filter(|m| !m.exited.load(Ordering::Acquire))
+                .map(|m| RunningServerEntry {
+                    name: m.name.clone(),
+                    pid: m.pid,
+                    exited: m.exited.clone(),
+                })
+                .collect();
+            if !live.is_empty() {
+                support.running_servers.insert(key.clone(), live);
+            }
+        }
+    }
+
     /// Tell the user a language server was given up on: in OUTPUT, and as an
     /// error on the status bar, where a server that quietly stays off
     /// otherwise looks like one that has nothing to say.
@@ -222,6 +287,9 @@ impl WorkerState {
         }
         for t in tasks {
             let _ = t.await;
+        }
+        if let Ok(mut support) = self.capability_support.lock() {
+            support.running_servers.clear();
         }
     }
 
@@ -290,6 +358,7 @@ impl WorkerState {
                 }
                 self.restarts.incomplete.remove(&key);
                 self.clients.insert(key, alive);
+                self.publish_running_servers();
                 continue;
             }
             let msg = format!("{} stopped; restarting", names.join(", "));
@@ -319,6 +388,7 @@ impl WorkerState {
             // Respawn as a re-probe, not a first attempt, so a set that comes
             // back short is marked incomplete and tried again.
             self.clients.insert(key.clone(), Vec::new());
+            self.publish_running_servers();
             self.restarts.respawn = Some(expected);
             self.ensure_clients(key.0, &key.1).await;
             self.restarts.restarted.store(true, Ordering::Relaxed);
@@ -424,6 +494,7 @@ impl WorkerState {
             .retain(|_, doc| (doc.language, doc.project_root.clone()) != *key);
         self.restarts.gave_up.remove(key);
         self.restarts.attempts.remove(key);
+        self.publish_running_servers();
         names
     }
 
@@ -678,6 +749,7 @@ impl WorkerState {
                 }
             }
             self.clients.insert(key.clone(), spawned);
+            self.publish_running_servers();
         }
         self.clients.get(&key).map(Vec::as_slice).unwrap_or(&[])
     }

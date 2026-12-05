@@ -1344,6 +1344,19 @@ pub struct TourRun {
     /// The current step opened a palette, Quick Open or a picker, whose Esc
     /// then leaves the tour rather than only closing it (#863).
     pub step_opened_modal: bool,
+    /// The active terminal pane the tour itself spawned in `scratch` for
+    /// `Terminal`, `Run` and `JumpToError`, so the tour never touches a user
+    /// pane (idle or running an interactive app).
+    terminal_uid: Option<u64>,
+    /// Every terminal pane the tour spawned (including an earlier one that
+    /// became busy before a later `Run` step), ended on exit so nothing is
+    /// left standing in the deleted scratch folder.
+    terminal_uids: Vec<u64>,
+    /// Terminal panel state captured before the tour started and restored
+    /// when the tour finishes or is left.
+    previous_active_terminal_uid: Option<u64>,
+    previous_show_terminal: bool,
+    previous_bottom_panel_tab: BottomPanelTab,
 }
 
 /// The live ssh-pane workspace offer (#364): which pane's foreground became
@@ -1876,6 +1889,9 @@ pub struct App {
     zen_centered: bool,
     /// The centred editor's width in columns (#1585).
     centered_layout_width: u16,
+    /// `layout.hide_terminal_on_start` (#2951), read once at launch. Kept
+    /// only so saving the Customize Layout prefs writes it back unchanged.
+    hide_terminal_on_start: bool,
     /// When the last Esc in Zen Mode that did nothing else landed: a
     /// second such Esc inside [`ZEN_ESC_WINDOW`] leaves Zen (#1585).
     zen_esc_at: Option<std::time::Instant>,
@@ -3870,7 +3886,7 @@ impl App {
             },
             focus: Pane::Tree,
             show_tree: true,
-            show_terminal: true,
+            show_terminal: !layout_prefs.hide_terminal_on_start,
             terminal_maximized: false,
             activity_bar_visible: layout_prefs.activity_bar,
             status_bar_visible: layout_prefs.status_bar,
@@ -3882,6 +3898,7 @@ impl App {
             zen_center_layout: layout_prefs.zen_center_layout,
             zen_centered: false,
             centered_layout_width: layout_prefs.centered_layout_width,
+            hide_terminal_on_start: layout_prefs.hide_terminal_on_start,
             zen_esc_at: None,
             zen_hint_until: None,
             sidebar_auto_hide: built.sidebar_auto_hide,
@@ -4526,6 +4543,7 @@ impl App {
     fn sync_open_file_poll_mtime(&mut self) {
         let paths = self.polled_open_file_paths();
         self.fs_watch.sync_open_file_mtime(&paths);
+        self.sync_run_debug_if_file_changed();
     }
 
     /// The repository toplevel owning the workspace, from the git worker's
@@ -5390,19 +5408,8 @@ pub fn run(
         }
     }
     // A `croft://` link (#359) names what to land on.
-    match std::env::var("CROFT_FOCUS").as_deref() {
-        Ok("terminal") => app.focus_pane(Pane::Terminal),
-        Ok("editor") => app.focus_pane(Pane::Editor),
-        // The approval popup is modal and opens by itself for a waiting
-        // edit, so landing on it needs no focus change; say so when there
-        // is nothing to land on (answered or expired on the way here).
-        Ok("approval") => {
-            app.drain_hook_requests();
-            if app.approvals.is_empty() {
-                app.status = String::from("No agent edit is waiting for approval");
-            }
-        }
-        _ => {}
+    if let Ok(focus) = std::env::var("CROFT_FOCUS") {
+        app.land_launch_focus(&focus);
     }
     app.start_update_watch_if_remote();
     app.start_drift_probe_if_local();

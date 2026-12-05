@@ -59,11 +59,20 @@ impl App {
                     self.debug_repl_submit();
                     self.refresh_debug_panel();
                 }
-                KeyCode::Backspace => {
-                    self.run_debug.repl_input.pop();
-                }
+                KeyCode::Left => self.run_debug.move_repl_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                }),
+                KeyCode::Right => self.run_debug.move_repl_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                }),
+                KeyCode::Home => self.run_debug.move_repl_caret(|_, _| 0),
+                KeyCode::End => self
+                    .run_debug
+                    .move_repl_caret(|t, _| crate::widgets::line_edit::char_len(t)),
+                KeyCode::Delete => self.run_debug.delete_repl(key_walks_by_word(key)),
+                KeyCode::Backspace => self.run_debug.backspace_repl(key_walks_by_word(key)),
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.run_debug.repl_input.push(c);
+                    self.run_debug.push_repl_char(c);
                 }
                 _ => {}
             }
@@ -163,18 +172,45 @@ impl App {
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc => self.run_debug.row_cursor = None,
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.run_debug.row_cursor = None;
-                self.run_debug.repl_input.push(c);
+                self.run_debug.push_repl_char(c);
             }
             KeyCode::Backspace => {
                 self.run_debug.row_cursor = None;
-                self.run_debug.repl_input.pop();
+                self.run_debug.backspace_repl(false);
             }
             _ => {}
         }
         self.run_debug.settle_row_cursor();
     }
 
+    /// Keep the idle Run & Debug panel in step with the active editor file while
+    /// the view stays open (#2943). Compares paths first so staying on the same
+    /// file never re-reads `launch.json` or clears launch feedback, skips while
+    /// a debug session is live so stepping across files keeps session status,
+    /// and preserves session-end feedback when applying a deferred sync after a
+    /// session terminates.
+    pub(in crate::app) fn sync_run_debug_if_file_changed(&mut self) {
+        if self.sidebar_view == SidebarView::RunDebug
+            && !self.run_debug.debug_active
+            && self.run_debug.active_file != self.editor.path
+        {
+            if self.run_debug.session_ended {
+                self.refresh_run_debug_metadata();
+            } else {
+                self.refresh_run_debug();
+            }
+        }
+    }
+
     pub(in crate::app) fn refresh_run_debug(&mut self) {
+        self.refresh_run_debug_metadata();
+        self.run_debug.feedback = None;
+        self.run_debug.feedback_is_error = false;
+    }
+
+    /// Update `run_debug`'s active file, runnability, and `launch.json` config
+    /// summary without clearing `feedback`.
+    fn refresh_run_debug_metadata(&mut self) {
         let path = self.editor.path.clone();
         // Decide the button: scripts and executables are "Run" (terminal);
         // compiled source (no script runner, but a debug adapter) is "Debug"
@@ -208,8 +244,6 @@ impl App {
         self.run_debug.runnable = runnable;
         self.run_debug.run_is_debug = is_debug;
         self.run_debug.set_active_file(path);
-        self.run_debug.feedback = None;
-        self.run_debug.feedback_is_error = false;
         // The launch.json config row (#250): count + F5 selection. Discovery
         // re-reads the same two small files once per helper — four reads — and
         // this only runs on active-file changes.
@@ -263,7 +297,7 @@ impl App {
             self.run_debug.debug_rows.clear();
             self.run_debug.debug_scroll = 0;
             self.run_debug.row_cursor = None;
-            self.run_debug.repl_input.clear();
+            self.run_debug.clear_repl();
             // Retain the just-ended session's console output until the next run;
             // otherwise the idle Run panel shows nothing.
             if self.run_debug.session_ended && !self.debug.console.is_empty() {

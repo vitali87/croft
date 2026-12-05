@@ -7990,7 +7990,7 @@ fn switching_the_offer_off_and_on_forgets_what_each_pane_was_last_seen_on() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_restore_reattaches_a_shell_still_running_in_its_pane_host() {
     // #694: croft was killed, not quit, so the pane's host still holds its

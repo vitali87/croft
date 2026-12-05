@@ -171,8 +171,27 @@ impl App {
             KeyCode::Down => self.remote.move_down(),
             KeyCode::PageUp => self.remote.scroll_up(10),
             KeyCode::PageDown => self.remote.scroll_down(10),
+            KeyCode::Left if !self.remote.filter.is_empty() => {
+                self.remote.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                })
+            }
+            KeyCode::Right if !self.remote.filter.is_empty() => {
+                self.remote.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                })
+            }
+            KeyCode::Home if !self.remote.filter.is_empty() => {
+                self.remote.move_filter_caret(|_, _| 0)
+            }
+            KeyCode::End if !self.remote.filter.is_empty() => self
+                .remote
+                .move_filter_caret(|t, _| crate::widgets::line_edit::char_len(t)),
+            KeyCode::Delete if !self.remote.filter.is_empty() => {
+                self.remote.delete_filter(key_walks_by_word(key));
+            }
             KeyCode::Backspace if !self.remote.filter.is_empty() => {
-                self.remote.pop_filter_char();
+                self.remote.backspace_filter(key_walks_by_word(key));
             }
             KeyCode::Char(' ') if has_mod => {}
             KeyCode::Char(c) if !has_mod => {
@@ -714,7 +733,24 @@ impl App {
                     auth.respond_to_prompt(&payload);
                 }
             }
-            KeyCode::Backspace => dialog.pop_input_char(),
+            KeyCode::Left => {
+                let word = !dialog.input_is_secret() && key_walks_by_word(key);
+                dialog.move_input_caret(|t, c| crate::widgets::line_edit::caret_left(t, c, word));
+            }
+            KeyCode::Right => {
+                let word = !dialog.input_is_secret() && key_walks_by_word(key);
+                dialog.move_input_caret(|t, c| crate::widgets::line_edit::caret_right(t, c, word));
+            }
+            KeyCode::Home => dialog.move_input_caret(|_, _| 0),
+            KeyCode::End => dialog.move_input_caret(|t, _| crate::widgets::line_edit::char_len(t)),
+            KeyCode::Delete => {
+                let word = !dialog.input_is_secret() && key_walks_by_word(key);
+                dialog.delete_input(word);
+            }
+            KeyCode::Backspace => {
+                let word = !dialog.input_is_secret() && key_walks_by_word(key);
+                dialog.backspace_input(word);
+            }
             KeyCode::Char('l') | KeyCode::Char('L') if has_mod || !dialog.phase.awaits_input() => {
                 dialog.toggle_logs();
             }
