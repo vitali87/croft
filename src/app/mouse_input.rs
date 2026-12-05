@@ -1486,6 +1486,7 @@ impl App {
             let current = std::mem::take(&mut self.editor);
             self.editor = self.editor_layout.refocus_to_dfs(current, target);
             self.focus_pane(Pane::Editor);
+            self.sync_run_debug_if_file_changed();
         }
 
         // Hit-test the side panel against the ACTIVE widget's last_area

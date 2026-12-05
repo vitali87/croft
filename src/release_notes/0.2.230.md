@@ -1,0 +1,1 @@
+fix: Left, Right, Home, End, Delete, and word-step keys now move and edit at the caret across every remaining single-line input box (Settings search, Shortcuts filter, SSH Connect dialog, Extensions filter, Remote host filter, Problems filter, Debug REPL prompt, SARIF query, and agent approval deny reason) (#2009).

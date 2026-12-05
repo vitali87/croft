@@ -135,6 +135,10 @@ impl App {
     /// the per-workspace session store. Called on structural changes and at
     /// quit; the default single-pane layout prunes the record instead.
     pub fn save_terminal_session(&mut self) {
+        // Never persist throwaway demo scratch paths into the session store.
+        if self.tour.is_some() {
+            return;
+        }
         let root = self.workspace_root().display().to_string();
         let triggers = self.triggers.clone();
         let panes = self

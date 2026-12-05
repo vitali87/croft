@@ -23,7 +23,7 @@ pub mod history_popup;
 pub mod hover;
 pub mod hover_popup;
 pub mod input_prompt;
-pub mod line_edit;
+pub(crate) use crate::line_edit;
 pub mod list_picker;
 pub mod message_card;
 pub mod open_editors;
@@ -56,3 +56,16 @@ pub mod update_popup;
 pub mod view_cx;
 pub mod workspace_symbols;
 pub mod zoxide_jump;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn line_edit_word_flags_classify_as_the_editor_does() {
+        let t = "e\u{301}x \u{301}y-\u{FE0F}_z";
+        let chars: Vec<char> = t.chars().collect();
+        let want: Vec<bool> = (0..chars.len())
+            .map(|i| crate::widgets::editor::word_char_at(&chars, i))
+            .collect();
+        assert_eq!(crate::line_edit::word_flags(t), want);
+    }
+}

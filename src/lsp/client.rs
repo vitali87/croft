@@ -440,6 +440,49 @@ impl lsp_types::request::Request for RawInitialize {
     const METHOD: &'static str = "initialize";
 }
 
+/// LSP `Color` with `f64` channels instead of `lsp-types` 0.95's `f32`, so
+/// JSON numbers like `0.6` or `0.5019607843137255` round-trip verbatim through
+/// `textDocument/documentColor` → `textDocument/colorPresentation` without
+/// `f32` widening noise (`0.6000000238418579`, #1082).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WireColor {
+    pub red: f64,
+    pub green: f64,
+    pub blue: f64,
+    pub alpha: f64,
+}
+
+/// `lsp_types::ColorInformation` with [`WireColor`] (`f64` channels, #1082).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WireColorInformation {
+    pub range: Range,
+    pub color: WireColor,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireColorPresentationParams {
+    text_document: TextDocumentIdentifier,
+    color: WireColor,
+    range: Range,
+}
+
+enum DocumentColorF64 {}
+
+impl lsp_types::request::Request for DocumentColorF64 {
+    type Params = lsp_types::DocumentColorParams;
+    type Result = Option<Vec<WireColorInformation>>;
+    const METHOD: &'static str = "textDocument/documentColor";
+}
+
+enum ColorPresentationF64 {}
+
+impl lsp_types::request::Request for ColorPresentationF64 {
+    type Params = WireColorPresentationParams;
+    type Result = Option<Vec<lsp_types::ColorPresentation>>;
+    const METHOD: &'static str = "textDocument/colorPresentation";
+}
+
 /// A request `lsp-types` has no type for, sent and answered as raw JSON.
 macro_rules! raw_request {
     ($name:ident, $method:literal) => {
@@ -517,6 +560,18 @@ impl LspClient {
     /// so nothing sent to this client will be answered.
     pub fn has_exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
+    }
+
+    /// Shared exit flag flipped to `true` as soon as the main loop finishes,
+    /// so snapshots can check live server status without locking the client
+    /// or waiting for the worker loop (#694).
+    pub fn exited_flag(&self) -> Arc<AtomicBool> {
+        self.exited.clone()
+    }
+
+    /// OS process id of the language server child, while it is still live.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
     }
 
     // Spawn wiring: each channel/flag is an independent router input;
@@ -1320,29 +1375,33 @@ impl LspRequests {
 
     /// `textDocument/documentColor`: every color value in the document
     /// (#254) — the swatch decoration's data source.
-    pub async fn document_color(&mut self, uri: Url) -> Result<Vec<lsp_types::ColorInformation>> {
+    /// `textDocument/documentColor` (#254, #1082): parses channels as `f64`
+    /// rather than `lsp-types`'s `f32` so alpha values survive the
+    /// `colorPresentation` round trip without float32 noise.
+    pub async fn document_color(&mut self, uri: Url) -> Result<Vec<WireColorInformation>> {
         self.server
-            .document_color(lsp_types::DocumentColorParams {
+            .request::<DocumentColorF64>(lsp_types::DocumentColorParams {
                 text_document: TextDocumentIdentifier { uri },
                 work_done_progress_params: WorkDoneProgressParams::default(),
                 partial_result_params: PartialResultParams::default(),
             })
             .await
+            .map(Option::unwrap_or_default)
             .context("document_color")
     }
 
     /// `textDocument/colorPresentation`: the alternative spellings of one
     /// color value (`#rrggbb`, `rgb()`, …), each carrying the edit that
-    /// rewrites the document to it (#254).
+    /// rewrites the document to it (#254, #1082).
     pub async fn color_presentations(
         &mut self,
         uri: Url,
-        color: lsp_types::Color,
+        color: WireColor,
         start: (u32, u32),
         end: (u32, u32),
     ) -> Result<Vec<lsp_types::ColorPresentation>> {
         self.server
-            .color_presentation(lsp_types::ColorPresentationParams {
+            .request::<ColorPresentationF64>(WireColorPresentationParams {
                 text_document: TextDocumentIdentifier { uri },
                 color,
                 range: Range {
@@ -1355,10 +1414,9 @@ impl LspRequests {
                         character: end.1,
                     },
                 },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
             })
             .await
+            .map(Option::unwrap_or_default)
             .context("color_presentation")
     }
 
@@ -1624,6 +1682,9 @@ impl std::ops::DerefMut for LspClient {
 
 impl Drop for LspClient {
     fn drop(&mut self) {
+        // Mark exited in case this client is dropped (e.g. force-killed after a
+        // shutdown timeout) before `mainloop_task` observes EOF.
+        self.exited.store(true, Ordering::Release);
         // Abort the MainLoop before `server` (its ServerSocket) drops below.
         // Otherwise the loop polls a closed event channel and panics with
         // "Sender is alive" (async-lsp lib.rs:553). Graceful shutdown() leaves
@@ -2569,5 +2630,35 @@ mod tests {
             return;
         }
         run_initialize_shutdown(ServerConfig::ruff());
+    }
+
+    /// #1082: `documentColor` → `colorPresentation` must preserve `f64`
+    /// channels verbatim instead of truncating through `lsp-types`'s `f32`
+    /// (which turned `0.6` into `0.6000000238418579`).
+    #[test]
+    fn color_presentation_round_trips_f64_channels_without_f32_noise() {
+        for alpha in ["0.6", "0.9", "0.5019607843137255"] {
+            let incoming = format!(
+                r#"[{{"range":{{"start":{{"line":1,"character":12}},"end":{{"line":1,"character":33}}}},"color":{{"red":0.058823529411764705,"green":0.09019607843137255,"blue":0.16470588235294117,"alpha":{alpha}}}}}]"#
+            );
+            let parsed: Vec<WireColorInformation> = serde_json::from_str(&incoming).unwrap();
+            assert_eq!(parsed.len(), 1);
+            let params = WireColorPresentationParams {
+                text_document: TextDocumentIdentifier {
+                    uri: Url::parse("file:///style.css").unwrap(),
+                },
+                color: parsed[0].color,
+                range: parsed[0].range,
+            };
+            let outgoing = serde_json::to_string(&params).unwrap();
+            assert!(
+                outgoing.contains(&format!(r#""alpha":{alpha}"#)),
+                "expected exact alpha {alpha} in {outgoing}"
+            );
+            assert!(
+                !outgoing.contains("0.6000000238418579"),
+                "f32 widening noise leaked into {outgoing}"
+            );
+        }
     }
 }

@@ -680,9 +680,10 @@ impl App {
         let sidebar_w = self
             .sidebar_width
             .clamp(SIDEBAR_WIDTH_MIN, max_sidebar.max(SIDEBAR_WIDTH_MIN));
-        // Persist the clamped value so subsequent drags start from where
-        // the user can actually see the splitter.
-        self.sidebar_width = sidebar_w;
+        // Clamp only this frame's rendered width, not `self.sidebar_width`: a
+        // transient narrow terminal (tmux split, resize drag, portrait phone)
+        // must not permanently collapse the user's preferred sidebar width
+        // (#1139).
 
         // Panel Alignment = Justify spans the panel across the full content
         // width (under the side bar): carve it off the bottom of `main` BEFORE
@@ -880,9 +881,10 @@ impl App {
                 }
                 SidebarView::Remote => self.remote.draw(&side_cx, usable_area, frame.buffer_mut()),
                 SidebarView::RunDebug => {
-                    // Breakpoints change from many places (F9, the gutter,
-                    // the condition and logpoint editors); syncing here keeps
-                    // the list current without a refresh at each of them.
+                    // Keep active file / runnability / launch.json count synced
+                    // whenever the focused file changes while Run & Debug stays
+                    // open (#2943), and refresh breakpoints before drawing.
+                    self.sync_run_debug_if_file_changed();
                     self.sync_breakpoint_list();
                     self.run_debug
                         .draw(&side_cx, usable_area, frame.buffer_mut())

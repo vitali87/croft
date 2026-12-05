@@ -1,0 +1,1 @@
+fix: Report live Process RSS on macOS as well as Linux (in both the F8 HUD and `Developer: Show Memory Usage`), list running language servers with their PIDs and live RSS even when holding zero diagnostics, and fix a macOS `EINVAL` failure in persistent terminal pane attach when a hosted shell exits during the greeting (#694).

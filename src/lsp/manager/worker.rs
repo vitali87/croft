@@ -100,6 +100,7 @@ pub(super) async fn worker_loop(
                             }
                         }
                     }
+                    state.publish_running_servers();
                 }
                 state.extra_roots = roots;
             }

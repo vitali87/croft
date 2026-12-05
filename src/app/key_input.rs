@@ -2420,7 +2420,7 @@ pub(super) fn is_extensions_jump_key(key: KeyEvent) -> bool {
 
 /// Whether a caret or delete key walks by a word rather than a character:
 /// Ctrl, Cmd or Alt held (#1729).
-pub(super) fn key_walks_by_word(key: KeyEvent) -> bool {
+pub(in crate::app) fn key_walks_by_word(key: KeyEvent) -> bool {
     key.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT)
 }

@@ -1,0 +1,1 @@
+fix: Opening the Settings editor or any other modal (or covering overlay) over the Welcome screen on Kitty-graphics terminals (such as Ghostty) now evicts the Welcome logo from the graphics layer and restores it cleanly on close (#2419).

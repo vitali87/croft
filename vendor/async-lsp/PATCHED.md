@@ -1,7 +1,7 @@
 # async-lsp 0.2.4, patched for croft
 
 This is the crates.io release of [async-lsp](https://github.com/oxalica/async-lsp)
-0.2.4, MIT OR Apache-2.0, with one change. croft builds it from here through
+0.2.4, MIT OR Apache-2.0, with two changes. croft builds it from here through
 `[patch.crates-io]` in its own `Cargo.toml`.
 
 Its `Cargo.toml` is the published one without the example, test and bench
@@ -32,6 +32,16 @@ Now:
 
 Requests and notifications from the peer keep their `params` as a `Value`, as
 published: that type is public (`AnyRequest`, `AnyNotification`).
+
+## Second change: `AsyncFd::register_with_interest` for `tokio` >= 1.54
+
+Tokio deprecated `AsyncFd::with_interest` as unsound due to missing I/O safety
+guarantees (`tokio#8587` / RUSTSEC-2026-0386) and replaced it with
+`unsafe fn AsyncFd::register_with_interest`. `PipeStdin::try_into_tokio` and
+`PipeStdout::try_into_tokio` in `src/stdio.rs` now call
+`AsyncFd::register_with_interest`, upholding the same lifetime fd invariant
+already documented on `PipeStdin`/`PipeStdout`'s `IoSafe` impls, and `Cargo.toml`
+requires `tokio >= 1.54.0`.
 
 `cargo test -p async-lsp --lib` runs this crate's tests, the patch's among
 them; croft's CI runs them beside its own.

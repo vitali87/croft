@@ -977,10 +977,20 @@ impl App {
         self.overlays.ssh.mark_displayed();
     }
 
-    /// Whether a pop-up that pictures make way for opened or closed since
-    /// the last check (see [`super::overlay::OverlayManager::popup_clear`]).
+    /// Whether a pop-up or covering overlay that pictures make way for opened
+    /// or closed since the last check (#2419; see
+    /// [`super::overlay::OverlayManager::popup_clear`]).
     pub fn consume_popup_image_clear(&mut self) -> bool {
-        self.overlays.popup_clear.consume()
+        let latch = self.overlays.popup_clear.consume();
+        let popup_open = self.popup_open();
+        let popup_changed = popup_open != self.overlays.last_popup_open;
+        self.overlays.last_popup_open = popup_open;
+        let cover_changed = if self.inline_images_enabled() {
+            self.picture_cover.take_cover_changed(popup_open)
+        } else {
+            false
+        };
+        latch || popup_changed || cover_changed
     }
 
     /// One-shot consumer paired with `flush_ssh_empty_state_overlay`. The

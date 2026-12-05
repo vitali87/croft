@@ -946,7 +946,7 @@ pub(super) fn floor_grapheme_col(line: &str, col: usize) -> usize {
 }
 
 pub(crate) fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    crate::line_edit::is_word_char(c)
 }
 
 /// Whether `chars[i]` belongs to a word for the word motions and deletes
