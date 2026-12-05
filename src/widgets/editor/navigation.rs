@@ -733,7 +733,8 @@ impl Editor {
                 .find(|b| b.id == focus.id)
                 .map(|b| b.line);
             if anchor.is_none_or(|l| l < self.scroll || l > last_visible) {
-                self.comment_focus = None;
+                // The unsent draft stays with its box.
+                self.release_comment_focus();
             }
         }
         if self.cursor_row < floor {

@@ -1266,15 +1266,20 @@ impl App {
                             })
                         });
                         // A reply's answer continues the thread it answers.
-                        let landed_id = if let (Some(id), Some(h)) = (reply_note, &self.pair.host) {
-                            h.append_to_note(id, prose.trim());
-                            Some(id)
-                        } else {
-                            anchor.as_ref().and_then(|(f, row)| {
+                        // When the append fails (the shared lock stayed busy, or
+                        // the box was ignored meanwhile) the answer is not lost:
+                        // it falls through to OUTPUT below.
+                        let mut appended = false;
+                        let landed_id = match (reply_note, &self.pair.host) {
+                            (Some(id), Some(h)) if h.append_to_note(id, prose.trim()) => {
+                                appended = true;
+                                Some(id)
+                            }
+                            _ => anchor.as_ref().and_then(|(f, row)| {
                                 self.pair.host
                                     .as_ref()
                                     .and_then(|h| h.add_note_now(f, *row, prose.trim()))
-                            })
+                            }),
                         };
                         // Scroll the answer into view: it lands below the
                         // caret and sat off screen until the caret moved.
@@ -1283,6 +1288,7 @@ impl App {
                         }
                         let landed = landed_id;
                         match (landed, anchor) {
+                            (Some(_), None) if appended => {}
                             (Some(_), Some((f, _))) => {
                                 notes += 1;
                                 files.insert(f);

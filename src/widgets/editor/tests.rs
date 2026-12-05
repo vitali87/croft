@@ -23937,6 +23937,40 @@ fn wheeling_a_focused_box_out_of_sight_releases_its_reply_field() {
     assert!(e.comment_focus.is_none(), "focus released once off screen");
 }
 
+/// Wheeling the box away releases the field but keeps what was typed: the
+/// draft comes back when the box is focused again.
+#[test]
+fn wheeling_a_box_out_of_sight_keeps_the_unsent_draft() {
+    let text: String = (0..60).map(|i| format!("line {i}\n")).collect();
+    let mut e = editor_with(&text);
+    e.wrap_override = Some(false);
+    e.comment_boxes = vec![CommentBox {
+        id: 1,
+        line: 5,
+        author: "navigator".into(),
+        body: "a\nb\nc".into(),
+    }];
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 12,
+    };
+    render_once(&mut e, area);
+    e.cursor_row = 5;
+    e.comment_focus = Some(CommentFocus {
+        id: 1,
+        reply: "half a thought".into(),
+        cursor: 14,
+    });
+    for _ in 0..40 {
+        e.scroll_down(1);
+        render_once(&mut e, area);
+    }
+    assert!(e.comment_focus.is_none());
+    assert_eq!(e.focus_for_comment(1).reply, "half a thought");
+}
+
 /// With a reply field focused, the terminal caret sits in the field (after
 /// the typed text), not in the buffer text.
 #[test]
