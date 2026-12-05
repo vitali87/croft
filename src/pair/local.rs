@@ -13,8 +13,8 @@
 //! on the spot and remembered for the session, and `CROFT_PAIR_API=openai`
 //! (or `anthropic`) pins the choice.
 
-use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ use super::{FenceMachine, PairState, TurnEnd, apply_fence_event};
 
 /// Ceiling for one turn's reply; fenced edits are short, and local servers
 /// reject nothing under their context limit.
-const MAX_TOKENS: u64 = 8192;
+pub(crate) const MAX_TOKENS: u64 = 8192;
 
 /// The cap the user chose (environment, else the record); None = unset.
 /// `CROFT_PAIR_MAX_TOKENS` raises it for reasoning models, whose hidden
@@ -59,7 +59,12 @@ fn pinned_api() -> Option<Api> {
     std::env::var("CROFT_PAIR_API")
         .ok()
         .and_then(|v| spelled(&v))
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.api.as_deref().and_then(spelled)))
+        .or_else(|| {
+            TUNING
+                .lock()
+                .ok()
+                .and_then(|t| t.api.as_deref().and_then(spelled))
+        })
 }
 
 /// The workspace record's wire, reply cap and reasoning effort, set when the
@@ -177,7 +182,9 @@ pub(crate) fn endpoint_url(base_url: &str, path: &str) -> String {
                     let digits = rest.trim_end_matches(|c: char| c.is_ascii_alphabetic());
                     !digits.is_empty()
                         && digits.chars().all(|c| c.is_ascii_digit())
-                        && rest[digits.len()..].chars().all(|c| c.is_ascii_alphabetic())
+                        && rest[digits.len()..]
+                            .chars()
+                            .all(|c| c.is_ascii_alphabetic())
                 })
             })
         })
@@ -242,6 +249,7 @@ pub(crate) fn credential_allowed(base_url: &str) -> bool {
 /// reset and a [`TurnEnd`] sent, error or not. A cancel that landed
 /// mid-stream keeps draining the HTTP body (no mid-request abort) but
 /// applies nothing — the shared `cancelled` flag gates the apply path.
+#[cfg(test)]
 pub(crate) fn stream_turn(
     base_url: &str,
     model: &str,
@@ -250,7 +258,22 @@ pub(crate) fn stream_turn(
     state: &Mutex<PairState>,
     turn_tx: &Sender<TurnEnd>,
 ) {
-    stream_turn_until(
+    stream_turn_capped(base_url, model, system, messages, state, turn_tx, u64::MAX);
+}
+
+/// [`stream_turn`] with the reply cap the caller reserved: a small declared
+/// context window leaves the answer less room than [`MAX_TOKENS`], and the
+/// request must not ask for more than the window can hold.
+pub(crate) fn stream_turn_capped(
+    base_url: &str,
+    model: &str,
+    system: &str,
+    messages: &mut Vec<Value>,
+    state: &Mutex<PairState>,
+    turn_tx: &Sender<TurnEnd>,
+    ceiling: u64,
+) {
+    stream_turn_with(
         base_url,
         model,
         system,
@@ -258,12 +281,13 @@ pub(crate) fn stream_turn(
         state,
         turn_tx,
         std::time::Instant::now() + turn_timeout(),
+        ceiling,
     );
 }
 
 /// [`stream_turn`] with an explicit wall-clock deadline, so tests can prove
 /// the ceiling interrupts a trickling stream without waiting ten minutes.
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn stream_turn_until(
     base_url: &str,
     model: &str,
@@ -272,6 +296,29 @@ pub(crate) fn stream_turn_until(
     state: &Mutex<PairState>,
     turn_tx: &Sender<TurnEnd>,
     deadline: std::time::Instant,
+) {
+    stream_turn_with(
+        base_url,
+        model,
+        system,
+        messages,
+        state,
+        turn_tx,
+        deadline,
+        u64::MAX,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_turn_with(
+    base_url: &str,
+    model: &str,
+    system: &str,
+    messages: &mut Vec<Value>,
+    state: &Mutex<PairState>,
+    turn_tx: &Sender<TurnEnd>,
+    deadline: std::time::Instant,
+    ceiling: u64,
 ) {
     // ureq 3 here, not the tree-wide ureq 2: version 3's phased timeouts
     // check the remaining budget before EVERY socket operation, so the
@@ -327,7 +374,9 @@ pub(crate) fn stream_turn_until(
         }
     }
     let base_url = plan.base_url.as_str();
-    let max_tok = plan.max_tokens;
+    // The model's own room and any explicit cap, never above what a small
+    // declared window kept for the answer.
+    let max_tok = plan.max_tokens.min(ceiling);
     let token = std::env::var("ANTHROPIC_AUTH_TOKEN").ok();
     let (api_key, bearer) = auth_for(base_url, token.as_deref());
     let send = |api: Api| {
@@ -694,7 +743,11 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let outcome = failure.unwrap_or("ok");
-    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
         return;
     };
     if !SYSTEM_LOGGED.swap(true, Ordering::Relaxed) {
@@ -727,7 +780,7 @@ fn turn_timeout() -> Duration {
 /// reuses it; those tests assert the outcome, not the wording.)
 fn ceiling_msg() -> String {
     let secs = turn_timeout().as_secs();
-    let span = if secs % 60 == 0 {
+    let span = if secs.is_multiple_of(60) {
         format!("{} minute", secs / 60)
     } else {
         format!("{secs} second")
@@ -801,6 +854,32 @@ fn end_turn(state: &Mutex<PairState>, turn_tx: &Sender<TurnEnd>, is_error: bool,
     });
 }
 
+/// Test view of [`plan`]: (base, wire spelled, max_tokens, unsupported wire).
+#[cfg(test)]
+pub(crate) fn plan_for_test(
+    info: Option<&super::models::ModelInfo>,
+    base_url: &str,
+    pinned: Option<&str>,
+    explicit_max: Option<u64>,
+) -> (String, Option<&'static str>, u64, Option<String>) {
+    let pinned = pinned.map(|p| {
+        if p == "openai" {
+            Api::OpenAi
+        } else {
+            Api::Anthropic
+        }
+    });
+    let p = plan(info, base_url, pinned, explicit_max);
+    let wire = p.api.map(|a| {
+        if a == Api::OpenAi {
+            "openai"
+        } else {
+            "anthropic"
+        }
+    });
+    (p.base_url, wire, p.max_tokens, p.unsupported)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,18 +904,4 @@ mod tests {
             "the ceiling text names the enforced duration: {global}"
         );
     }
-}
-
-/// Test view of [`plan`]: (base, wire spelled, max_tokens, unsupported wire).
-#[cfg(test)]
-pub(crate) fn plan_for_test(
-    info: Option<&super::models::ModelInfo>,
-    base_url: &str,
-    pinned: Option<&str>,
-    explicit_max: Option<u64>,
-) -> (String, Option<&'static str>, u64, Option<String>) {
-    let pinned = pinned.map(|p| if p == "openai" { Api::OpenAi } else { Api::Anthropic });
-    let p = plan(info, base_url, pinned, explicit_max);
-    let wire = p.api.map(|a| if a == Api::OpenAi { "openai" } else { "anthropic" });
-    (p.base_url, wire, p.max_tokens, p.unsupported)
 }

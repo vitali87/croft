@@ -1082,9 +1082,13 @@ impl App {
 
     /// The picker over `models` (chat models croft can speak to), the seat's
     /// current one marked and pre-selected.
-    pub(super) fn open_navigator_model_picker(&mut self, models: &[crate::pair::models::ModelInfo]) {
+    pub(super) fn open_navigator_model_picker(
+        &mut self,
+        models: &[crate::pair::models::ModelInfo],
+    ) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
-        let current = crate::session::read_pair_record(&self.pair.record_path).and_then(|r| r.model);
+        let current =
+            crate::session::read_pair_record(&self.pair.record_path).and_then(|r| r.model);
         let usable: Vec<_> = models.iter().filter(|m| m.usable()).collect();
         let labels = crate::pair::models::aligned_labels(&usable);
         let rows: Vec<ListRow> = usable
@@ -1094,7 +1098,11 @@ impl App {
                 id: m.id.clone(),
                 label: format!(
                     "{}{label}",
-                    if current.as_deref() == Some(m.id.as_str()) { "● " } else { "  " },
+                    if current.as_deref() == Some(m.id.as_str()) {
+                        "● "
+                    } else {
+                        "  "
+                    },
                 ),
             })
             .collect();
@@ -1103,7 +1111,10 @@ impl App {
             .iter()
             .position(|m| current.as_deref() == Some(m.id.as_str()))
             .unwrap_or(0);
-        self.open_list_picker(picker, "Navigator: the endpoint lists no usable chat models");
+        self.open_list_picker(
+            picker,
+            "Navigator: the endpoint lists no usable chat models",
+        );
     }
 
     /// Record `model` as the navigator's and reseat it on the new one.
@@ -1136,6 +1147,11 @@ impl App {
     /// owner answers the pilot's snapshot requests. Solo guests never host:
     /// the owner's croft does.
     pub(super) fn maybe_seat_navigator(&mut self) -> bool {
+        // Seating reads the conversation history and spawns the CLI: none of
+        // it belongs before the first frame.
+        if crate::startup_gate::first_frame_pending() {
+            return false;
+        }
         let due = self
             .pair
             .last_check
@@ -1617,7 +1633,9 @@ impl App {
             // CLI - with a model name claude does not even have.
             provider: current.as_ref().and_then(|r| r.provider.clone()),
             base_url: current.as_ref().and_then(|r| r.base_url.clone()),
-            context: None,
+            // The declared window survives too: without it a toggled seat
+            // stops trimming and refusing oversized turns.
+            context: current.as_ref().and_then(|r| r.context),
             tuning: current
                 .as_ref()
                 .map(|r| r.tuning.clone())

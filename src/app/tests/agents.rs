@@ -686,7 +686,7 @@ fn toggling_the_navigator_preserves_its_provider() {
             task: None,
             provider: Some(String::from("ollama")),
             base_url: Some(String::from("http://localhost:11434")),
-            context: None,
+            context: Some(4096),
             tuning: Default::default(),
         },
     )
@@ -705,6 +705,11 @@ fn toggling_the_navigator_preserves_its_provider() {
     assert_eq!(r.base_url.as_deref(), Some("http://localhost:11434"));
     assert_eq!(r.model.as_deref(), Some("qwen3-coder:30b"));
     assert_eq!(r.name, "navigator", "the seat keeps its name too");
+    assert_eq!(
+        r.context,
+        Some(4096),
+        "the declared context window survives"
+    );
 }
 
 /// Only one croft self-appoints the navigator owner per workspace: a second
@@ -4509,15 +4514,31 @@ fn choosing_a_navigator_model_records_it_in_the_pair_record() {
         m("resp", true, Some(Wire::Unsupported("responses".into()))),
     ]);
     let picker = app.list_picker.as_ref().expect("picker opens");
-    assert_eq!(picker.rows.len(), 2, "embeddings and unsupported wires are left out");
-    assert!(picker.rows[0].label.starts_with("● old"), "{}", picker.rows[0].label);
-    assert!(picker.rows[1].label.starts_with("  new"), "{}", picker.rows[1].label);
+    assert_eq!(
+        picker.rows.len(),
+        2,
+        "embeddings and unsupported wires are left out"
+    );
+    assert!(
+        picker.rows[0].label.starts_with("● old"),
+        "{}",
+        picker.rows[0].label
+    );
+    assert!(
+        picker.rows[1].label.starts_with("  new"),
+        "{}",
+        picker.rows[1].label
+    );
     // Columns line up: the context column ends at the same offset in both rows.
     let end = |l: &str| l[..l.find("1M").unwrap()].chars().count() + 2;
     assert_eq!(end(&picker.rows[0].label), end(&picker.rows[1].label));
     app.set_navigator_model("new");
     let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert_eq!(record.model.as_deref(), Some("new"));
-    assert_eq!(record.base_url.as_deref(), Some("http://localhost:1"), "the rest is kept");
+    assert_eq!(
+        record.base_url.as_deref(),
+        Some("http://localhost:1"),
+        "the rest is kept"
+    );
     assert!(app.status.contains("new"), "{}", app.status);
 }
