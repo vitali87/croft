@@ -1,5 +1,14 @@
 <div align="center">
   <img src="docs/images/logo.png" alt="croft" width="180">
+
+  <p>
+    <a href="https://github.com/vitali87/croft/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/vitali87/croft/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+    <a href="https://github.com/vitali87/croft/actions/workflows/macos.yml"><img src="https://img.shields.io/github/actions/workflow/status/vitali87/croft/macos.yml?branch=main&style=flat-square&label=macOS" alt="macOS CI"></a>
+    <a href="https://crates.io/crates/croft-software"><img src="https://img.shields.io/crates/v/croft-software?style=flat-square&color=E58545" alt="crates.io"></a>
+    <a href="https://github.com/vitali87/croft/releases"><img src="https://img.shields.io/github/downloads/vitali87/croft/total?style=flat-square&color=14B8A6" alt="GitHub downloads"></a>
+    <a href="https://github.com/vitali87/croft/stargazers"><img src="https://img.shields.io/github/stars/vitali87/croft?style=flat-square&color=4B5563" alt="GitHub stars"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/vitali87/croft?style=flat-square&color=4B5563" alt="MIT license"></a>
+  </p>
 </div>
 
 # croft
