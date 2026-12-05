@@ -19,7 +19,8 @@ use crate::theme::Theme;
 /// VS Code's title-bar layout controls). Every field carries its own
 /// `#[serde(default)]` so a config written before this block existed still
 /// parses straight into these defaults. The primary side bar (⌘B) and panel
-/// (⌃J) visibility stay ephemeral per launch and so are NOT stored here.
+/// (⌃J) visibility stay ephemeral per launch and so are NOT stored here;
+/// `hide_terminal_on_start` only chooses how the panel starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutPrefs {
     #[serde(default = "default_true")]
@@ -49,6 +50,11 @@ pub struct LayoutPrefs {
     /// How wide the centred editor is, in columns (#1585).
     #[serde(default = "default_centered_layout_width")]
     pub centered_layout_width: u16,
+    /// Start with the terminal panel hidden (#2951), as if `Ctrl+J` had been
+    /// pressed once the window opened. Off by default: croft opens with the
+    /// terminal showing. `Ctrl+J` brings it back for the session.
+    #[serde(default)]
+    pub hide_terminal_on_start: bool,
 }
 
 fn default_centered_layout_width() -> u16 {
@@ -68,6 +74,7 @@ impl Default for LayoutPrefs {
             centered_layout: false,
             zen_center_layout: true,
             centered_layout_width: default_centered_layout_width(),
+            hide_terminal_on_start: false,
         }
     }
 }
@@ -226,6 +233,15 @@ pub const LANGUAGE_KEYS: &[&str] = &[
     "disable_inlay_hints",
     "disable_auto_close_pairs",
 ];
+
+/// What the user sets for one language server (`lsp.<server>` in
+/// `config.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LspServerPrefs {
+    /// Extra command-line arguments, after croft's own.
+    #[serde(default)]
+    pub args: Vec<String>,
+}
 
 /// The on-disk preferences document. New fields must default so an older
 /// config still parses; `#[serde(default)]` covers that.
@@ -456,6 +472,13 @@ pub struct Prefs {
     /// a folder's match hides everything inside it.
     #[serde(default)]
     pub files_exclude: Vec<String>,
+    /// Per language server settings, by server name (`"clangd"`, `"gopls"`):
+    /// `"lsp": { "clangd": { "args": ["--background-index"] } }`. `args` are
+    /// added after the arguments croft starts the server with, the next time
+    /// the server starts. User layers only: a repository cannot choose what a
+    /// server is run with.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lsp: std::collections::BTreeMap<String, LspServerPrefs>,
     /// Globs kept out of Search, Replace All and Go to File, on top of
     /// `files_exclude` (VS Code's `search.exclude`, #1345).
     #[serde(default)]
@@ -2009,6 +2032,7 @@ mod tests {
                 centered_layout: true,
                 zen_center_layout: false,
                 centered_layout_width: 100,
+                hide_terminal_on_start: true,
             },
             ..Prefs::default()
         };
@@ -2029,6 +2053,10 @@ mod tests {
         assert_eq!(old.quick_input_position, QuickInputPosition::Top);
         // #1585: no centred layout outside Zen, a centred Zen, 120 columns.
         assert!(!old.centered_layout && old.zen_center_layout);
+        assert!(
+            !old.hide_terminal_on_start,
+            "an older config opens with the terminal"
+        );
         assert_eq!(old.centered_layout_width, 120);
         let _ = std::fs::remove_dir_all(&dir);
     }

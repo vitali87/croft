@@ -290,6 +290,11 @@ pub(super) enum PictureSpot {
 pub(super) struct PictureCover {
     before: Vec<(PictureSpot, Rect, u64)>,
     covered: Vec<PictureSpot>,
+    /// Spots covered on the last image-clear check (#2419), preserved across
+    /// `start_frame` so covering or uncovering a picture with a non-modal
+    /// overlay triggers one Kitty eviction / re-emit cycle without flickering
+    /// on steady-state frames.
+    last_covered: Vec<PictureSpot>,
 }
 
 impl PictureCover {
@@ -298,6 +303,21 @@ impl PictureCover {
     pub(super) fn start_frame(&mut self) {
         self.before.clear();
         self.covered.clear();
+    }
+
+    /// Whether the set of covered picture spots changed since the last check
+    /// (#2419). While a modal popup already holds every picture back
+    /// (`suppressed`), treat the non-modal cover set as empty so opening a
+    /// modal does not trigger a redundant post-draw redraw after its pre-draw
+    /// eviction.
+    pub(super) fn take_cover_changed(&mut self, suppressed: bool) -> bool {
+        let effective: &[PictureSpot] = if suppressed { &[] } else { &self.covered };
+        if self.last_covered.as_slice() == effective {
+            return false;
+        }
+        self.last_covered.clear();
+        self.last_covered.extend_from_slice(effective);
+        true
     }
 
     fn note_before(&mut self, buf: &Buffer, spots: Vec<(PictureSpot, Rect)>) {

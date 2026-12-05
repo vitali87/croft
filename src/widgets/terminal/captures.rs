@@ -19,87 +19,85 @@ use super::*;
 /// history yet. The scan is POSITIONAL: it tracks alt-screen entry/exit
 /// (DECSET/DECRST 47/1047/1049) through the stream, so a wipe counts only
 /// where it landed — `clear && vim` wipes the primary screen even though
-/// the same chunk ends inside the alt screen. An unterminated trailing
-/// sequence (bounded) carries to the next read; consumed bytes are never
-/// rescanned, which keeps the alt tracking single-shot.
+/// the same chunk ends inside the alt screen. CSI state streams across reads
+/// in O(1) memory via [`crate::triggers::CsiTracker`], so arbitrarily long
+/// leading-zero or multi-parameter sequences split across chunks are never
+/// dropped (#1168).
 #[derive(Default)]
 pub(super) struct WipeSniffer {
-    carry: Vec<u8>,
+    state: WipeScanState,
+    csi: crate::triggers::CsiTracker,
 }
 
-/// Longest carried partial sequence; a real DECSET list or ED is far
-/// shorter, and the bound stops a hostile unterminated CSI from growing.
-pub(super) const WIPE_CARRY_MAX: usize = 64;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WipeScanState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+}
 
 impl WipeSniffer {
     /// Scan one chunk. `alt` is the terminal's alt-screen state where the
     /// chunk STARTS. Returns the primary-screen wipes in it, in order.
     pub(super) fn scan(&mut self, chunk: &[u8], mut alt: bool) -> Vec<Wipe> {
-        let mut data = std::mem::take(&mut self.carry);
-        // Offsets into `data` are reported against `chunk`: a sequence
-        // carried from the last read ends in this one, never before it.
-        let carried = data.len();
-        data.extend_from_slice(chunk);
+        use crate::triggers::CsiAction;
+
         let mut wipes = Vec::new();
-        let mut wipe = |end: usize, screen: bool, hist: bool| {
-            let end = end.saturating_sub(carried);
-            wipes.push(Wipe { end, screen, hist });
-        };
-        let mut i = 0;
-        while i < data.len() {
-            if data[i] != 0x1b {
-                i += 1;
-                continue;
-            }
-            let Some(&next) = data.get(i + 1) else {
-                self.carry = data.split_off(i);
-                return wipes;
-            };
-            match next {
-                // RIS: full reset — everything is gone, back on primary.
-                b'c' => {
-                    wipe(i + 2, true, true);
-                    alt = false;
-                    i += 2;
+        for (i, &b) in chunk.iter().enumerate() {
+            match self.state {
+                WipeScanState::Ground => {
+                    if b == 0x1b {
+                        self.state = WipeScanState::Esc;
+                    }
                 }
-                b'[' => {
-                    let mut j = i + 2;
-                    while j < data.len()
-                        && !(0x40..=0x7e).contains(&data[j])
-                        && !matches!(data[j], 0x18 | 0x1a | 0x1b)
-                    {
-                        j += 1;
+                WipeScanState::Esc => match b {
+                    // RIS: full reset — everything is gone, back on primary.
+                    b'c' => {
+                        wipes.push(Wipe {
+                            end: i + 1,
+                            screen: true,
+                            hist: true,
+                        });
+                        alt = false;
+                        self.state = WipeScanState::Ground;
                     }
-                    if j >= data.len() {
-                        if data.len() - i <= WIPE_CARRY_MAX {
-                            self.carry = data.split_off(i);
+                    b'[' => {
+                        self.csi.reset();
+                        self.state = WipeScanState::Csi;
+                    }
+                    0x1b => {}
+                    _ => self.state = WipeScanState::Ground,
+                },
+                WipeScanState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        match self.csi.finish(b) {
+                            Some(CsiAction::AltScreen(enter)) => alt = enter,
+                            Some(CsiAction::EraseDisplay) if !alt => wipes.push(Wipe {
+                                end: i + 1,
+                                screen: true,
+                                hist: false,
+                            }),
+                            Some(CsiAction::EraseScrollback) if !alt => wipes.push(Wipe {
+                                end: i + 1,
+                                screen: false,
+                                hist: true,
+                            }),
+                            _ => {}
                         }
-                        return wipes;
+                        self.state = WipeScanState::Ground;
+                    } else if b == 0x18 || b == 0x1a {
+                        // CAN/SUB cancel the sequence (VT100).
+                        self.csi.reset();
+                        self.state = WipeScanState::Ground;
+                    } else if b == 0x1b {
+                        // ESC inside an incomplete CSI begins a NEW escape.
+                        self.csi.reset();
+                        self.state = WipeScanState::Esc;
+                    } else {
+                        self.csi.push(b);
                     }
-                    // CAN/SUB cancel the sequence and an ESC inside an
-                    // incomplete CSI begins a NEW escape (VT100) — none may
-                    // be swallowed as a parameter, or whatever follows a
-                    // cancelled CSI goes unseen.
-                    if matches!(data[j], 0x18 | 0x1a | 0x1b) {
-                        i = if data[j] == 0x1b { j } else { j + 1 };
-                        continue;
-                    }
-                    let params = &data[i + 2..j];
-                    match data[j] {
-                        b'J' if params == b"2" && !alt => wipe(j + 1, true, false),
-                        b'J' if params == b"3" && !alt => wipe(j + 1, false, true),
-                        fin @ (b'h' | b'l') if params.first() == Some(&b'?') => {
-                            for p in params[1..].split(|&c| c == b';') {
-                                if p == b"47" || p == b"1047" || p == b"1049" {
-                                    alt = fin == b'h';
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    i = j + 1;
                 }
-                _ => i += 2,
             }
         }
         wipes

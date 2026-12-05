@@ -1082,7 +1082,9 @@ fn black_theme_action_buttons_wear_the_brand_teal_fill() {
 #[test]
 fn dark_blue_theme_keeps_the_legacy_blue_chrome() {
     let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("probe.txt");
+    // Use a runnable file so Run and Debug renders its primary button once the
+    // panel syncs with the active file (#2943).
+    let f = tmp.path().join("probe.py");
     std::fs::write(&f, "alpha\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.theme = crate::theme::Theme::DARK_BLUE;

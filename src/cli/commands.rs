@@ -368,8 +368,8 @@ pub enum CliCommand {
     /// Reads `.devcontainer/devcontainer.json`, or one of
     /// `.devcontainer/<name>/devcontainer.json` when the workspace has
     /// several. Builds or pulls the image, starts (or reuses) that config's
-    /// container, runs `postCreateCommand` once, installs croft into it and
-    /// runs it there on this terminal.
+    /// container, runs `postCreateCommand` once, installs croft into it, and
+    /// runs `postAttachCommand` on each attach before opening croft.
     Devcontainer {
         /// Workspace folder (default: the current directory).
         path: Option<std::path::PathBuf>,

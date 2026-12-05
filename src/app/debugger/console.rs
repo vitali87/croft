@@ -147,7 +147,7 @@ impl App {
     /// selected frame. No-op on empty input or with no session.
     pub(in crate::app) fn debug_repl_submit(&mut self) {
         let expr = self.run_debug.repl_input.trim().to_string();
-        self.run_debug.repl_input.clear();
+        self.run_debug.clear_repl();
         if expr.is_empty() {
             return;
         }

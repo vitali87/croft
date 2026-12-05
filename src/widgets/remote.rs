@@ -16,6 +16,8 @@ pub struct RemotePanel {
     pub scroll: usize,
     pub collapsed: bool,
     pub filter: String,
+    /// Caret inside `filter` as a char index; `None` follows the end (#2009).
+    filter_caret: Option<usize>,
     pub last_area: Rect,
     pub last_inner: Rect,
     pub last_list_area: Rect,
@@ -49,6 +51,7 @@ impl RemotePanel {
             scroll: 0,
             collapsed: false,
             filter: String::new(),
+            filter_caret: None,
             last_area: Rect::default(),
             last_inner: Rect::default(),
             last_list_area: Rect::default(),
@@ -113,20 +116,53 @@ impl RemotePanel {
         self.collapsed = !self.collapsed;
     }
 
-    pub fn push_filter_char(&mut self, c: char) {
-        self.filter.push(c);
-        self.recompute_visible();
-        self.selected = self.visible.first().copied().unwrap_or(0);
-        self.scroll = 0;
+    pub fn filter_caret(&self) -> usize {
+        crate::widgets::line_edit::opt_caret(&self.filter, self.filter_caret)
     }
 
-    pub fn pop_filter_char(&mut self) {
-        self.filter.pop();
-        self.recompute_visible();
-        if !self.visible.contains(&self.selected) {
+    pub fn move_filter_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::widgets::line_edit::walk_opt(&self.filter, &mut self.filter_caret, step);
+    }
+
+    pub fn push_filter_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::insert_at(t, at, s)
+        }) {
+            self.recompute_visible();
             self.selected = self.visible.first().copied().unwrap_or(0);
+            self.scroll = 0;
         }
-        self.scroll = 0;
+    }
+
+    #[cfg(test)]
+    pub fn pop_filter_char(&mut self) {
+        self.backspace_filter(false);
+    }
+
+    pub fn backspace_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::delete_before(t, at, word)
+        }) {
+            self.recompute_visible();
+            if !self.visible.contains(&self.selected) {
+                self.selected = self.visible.first().copied().unwrap_or(0);
+            }
+            self.scroll = 0;
+        }
+    }
+
+    pub fn delete_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::delete_at(t, at, word)
+        }) {
+            self.recompute_visible();
+            if !self.visible.contains(&self.selected) {
+                self.selected = self.visible.first().copied().unwrap_or(0);
+            }
+            self.scroll = 0;
+        }
     }
 
     pub fn clear_filter(&mut self) -> bool {
@@ -134,6 +170,7 @@ impl RemotePanel {
             return false;
         }
         self.filter.clear();
+        self.filter_caret = None;
         self.recompute_visible();
         true
     }
@@ -322,7 +359,14 @@ fn render_section_header(panel: &mut RemotePanel, cx: &ViewCx, buf: &mut Buffer,
     }
 }
 
-fn render_filter_row(buf: &mut Buffer, area: Rect, filter: &str, theme: crate::theme::Theme) {
+fn render_filter_row(
+    buf: &mut Buffer,
+    area: Rect,
+    filter: &str,
+    caret: usize,
+    focused: bool,
+    theme: crate::theme::Theme,
+) {
     if area.width < 4 {
         return;
     }
@@ -339,14 +383,21 @@ fn render_filter_row(buf: &mut Buffer, area: Rect, filter: &str, theme: crate::t
         .add_modifier(Modifier::BOLD);
     let prefix = "filter: ";
     buf.set_string(area.x, area.y, prefix, label_style);
-    let avail = area.width as usize - prefix.chars().count();
-    let shown: String = filter.chars().take(avail).collect();
-    buf.set_string(
-        area.x + prefix.chars().count() as u16,
-        area.y,
-        &shown,
-        val_style,
-    );
+    let prefix_w = prefix.chars().count();
+    let avail = usize::from(area.width).saturating_sub(prefix_w);
+    if avail == 0 {
+        return;
+    }
+    let text_x = area.x + prefix_w as u16;
+    let win = crate::widgets::line_edit::window(filter, caret, avail);
+    let shown = crate::widgets::line_edit::visible_slice(filter, win);
+    buf.set_string(text_x, area.y, shown, val_style);
+    if focused {
+        let cx = text_x.saturating_add(win.caret_cell as u16);
+        if cx < area.x + area.width {
+            buf[(cx, area.y)].set_style(val_style.add_modifier(Modifier::REVERSED));
+        }
+    }
 }
 
 fn render_empty_state(panel: &mut RemotePanel, cx: &ViewCx, buf: &mut Buffer, area: Rect) {
@@ -669,6 +720,8 @@ impl RemotePanel {
                     height: 1,
                 },
                 &self.filter,
+                self.filter_caret(),
+                cx.focused,
                 cx.theme,
             );
             body_y = body_y.saturating_add(1);

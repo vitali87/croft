@@ -1455,6 +1455,10 @@ impl App {
     }
 
     pub(super) fn open_rename_prompt(&mut self, path: PathBuf) {
+        if self.is_workspace_root(&path) {
+            self.status = String::from("Workspace roots cannot be renamed");
+            return;
+        }
         let parent = path
             .parent()
             .map(Path::to_path_buf)
@@ -1598,6 +1602,11 @@ impl App {
                 }
             }
             PromptKind::Rename(old_path) => {
+                if self.is_workspace_root(&old_path) {
+                    self.prompt = None;
+                    self.status = String::from("Workspace roots cannot be renamed");
+                    return;
+                }
                 let new_name = prompt.buffer.trim().to_string();
                 let parent = prompt.target_dir.clone();
                 // Validate now, while the prompt can still show the error;

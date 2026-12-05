@@ -180,6 +180,55 @@ pub const fn cwd_is_observable() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
+/// The `VmRSS:` figure from a `/proc/<pid>/status` document, in KiB.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_vm_rss_kb(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Live resident set size of process `pid` in KiB (#694): `/proc/<pid>/status`
+/// (`VmRSS`) on Linux, `proc_pidinfo(PROC_PIDTASKINFO)` (`pti_resident_size`)
+/// on macOS, or `None` elsewhere.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_rss_kb(pid: u32) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .as_deref()
+        .and_then(parse_vm_rss_kb)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_rss_kb(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: `info` is a plain C struct filled by `proc_pidinfo`; `size` is
+    // its own byte size and short returns are rejected before reading.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if got != size {
+        return None;
+    }
+    Some(info.pti_resident_size / 1024)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn process_rss_kb(_pid: u32) -> Option<u64> {
+    None
+}
+
 /// The foreground process group of the terminal `pid` (a session leader)
 /// controls: field 8 (`tpgid`) of `/proc/<pid>/stat` on Linux, the BSD
 /// info's `e_tpgid` from `proc_pidinfo` on macOS. Hosted panes run only
@@ -301,5 +350,47 @@ mod tests {
                 // split_terminal handles that case; nothing to assert here.
             }
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_rss_kb_reads_current_process_on_linux_and_macos() {
+        let rss = process_rss_kb(std::process::id()).expect("current process RSS is readable");
+        assert!(rss > 0, "current process must have non-zero RSS, got {rss}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn foreground_group_of_reads_live_pty_session_leader() {
+        use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+        let pair = NativePtySystem::default()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.arg("-c");
+        cmd.arg("sleep 30");
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn shell in pty");
+        drop(pair.slave);
+        let pid = child.process_id().expect("shell pid") as i32;
+        let mut tpgid = None;
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_millis(500),
+            "PTY session leader's foreground process group",
+            || {
+                tpgid = foreground_group_of(pid);
+                tpgid.is_some()
+            },
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            tpgid.is_some_and(|g| g > 0),
+            "foreground_group_of must resolve a live PTY session leader on Linux and macOS: {tpgid:?}"
+        );
     }
 }

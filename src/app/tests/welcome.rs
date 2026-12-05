@@ -1809,3 +1809,400 @@ fn redrawing_the_loch_welcome_panel_makes_no_heap_allocations() {
     assert!(updated.contains("Fresh replacement note"));
     assert!(!updated.contains("every frame"));
 }
+
+fn start_foreground_stdin_app(term: &mut crate::widgets::terminal::PtyTerminal) {
+    // Runs a foreground Python process that prints APP-READY (plus a decoy
+    // error reference naming an existing sample file other than app.py) and
+    // echoes any stdin line prefixed with APP-GOT:. Adjacent Python string
+    // literals keep the echoed command line from matching the output markers.
+    term.write_input(
+        b"python3 -u -c 'import sys; print(\"APP-\" \"READY\", flush=True); print(\"File \\\"web/index\" \".html\\\", line 1\", flush=True); [print(\"APP-\" \"GOT:\" + l.strip(), flush=True) for l in sys.stdin]'\n",
+    );
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "foreground stdin app to print APP-READY",
+        || {
+            let (lines, _) = term.grid_lines();
+            lines
+                .iter()
+                .any(|l| l.contains("APP-READY") && !l.contains("python3"))
+        },
+    );
+    let mut fg = None;
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "kernel to report foreign foreground group for the stdin app",
+        || {
+            fg = term.foreground_resolved_for_test();
+            fg == Some(false)
+        },
+    );
+    assert_eq!(fg, Some(false));
+}
+
+fn advance_tour_to(app: &mut App, want: impl Fn(&crate::tour::TourAction) -> bool) {
+    for _ in 0..20 {
+        if app
+            .tour
+            .as_ref()
+            .and_then(|r| r.tour.current())
+            .is_some_and(|s| want(&s.action))
+        {
+            return;
+        }
+        app.close_all_modals_for_test();
+        app.advance_tour();
+    }
+    panic!("tour never reached the requested step");
+}
+
+#[test]
+fn tour_opens_a_new_terminal_when_active_terminal_runs_a_foreground_app() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    with_relay_home(home.path(), || {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let _settings = own_settings(&mut app);
+        app.show_terminal = true;
+        let user_uid = app.terminals[0].uid();
+        start_foreground_stdin_app(&mut app.terminals[0]);
+
+        app.start_demo();
+        let scratch = app.workspace_root().to_path_buf();
+        let canonical_scratch = scratch.canonicalize().unwrap_or_else(|_| scratch.clone());
+
+        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Terminal));
+        assert_eq!(
+            app.terminals.len(),
+            2,
+            "the tour must open a new terminal instead of reusing the busy app pane"
+        );
+        let tour_uid = app.terminal().uid();
+        assert_ne!(
+            tour_uid, user_uid,
+            "active terminal must be the tour's own pane, not the running app"
+        );
+        if crate::proc::info::cwd_is_observable() {
+            assert_eq!(
+                app.terminal().kernel_shell_cwd(),
+                Some(canonical_scratch.clone()),
+                "the tour terminal must start in the sample workspace"
+            );
+        }
+
+        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Run(_)));
+        assert_eq!(
+            app.terminal().uid(),
+            tour_uid,
+            "the Run step reuses the tour's own terminal"
+        );
+        let tour_idx = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == tour_uid)
+            .unwrap();
+        crate::test_budget::await_spawned(
+            crate::test_budget::tests::SHELL_PAINT_BASE,
+            "py_compile error to appear in the tour terminal",
+            || {
+                let (lines, _) = app.terminals[tour_idx].grid_lines();
+                lines.iter().any(|l| l.contains("SyntaxError"))
+            },
+        );
+        let user_idx = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == user_uid)
+            .unwrap();
+        let (user_lines, _) = app.terminals[user_idx].grid_lines();
+        assert!(
+            !user_lines.iter().any(|l| l.contains("APP-GOT:")),
+            "no tour command bytes may reach the foreground app:\n{}",
+            user_lines.join("\n")
+        );
+
+        // Even if the user clicks back to their app pane (which has a decoy
+        // File "web/index.html", line 1 error) while viewing README.md,
+        // JumpToError reads the tour terminal and opens app.py.
+        app.open_at(&scratch.join("README.md"), 0, 0).unwrap();
+        app.active_terminal = user_idx;
+        advance_tour_to(&mut app, |a| {
+            matches!(a, crate::tour::TourAction::JumpToError)
+        });
+        assert_eq!(
+            app.editor.path.as_deref(),
+            Some(scratch.join("app.py").as_path()),
+            "JumpToError must open the sample's app.py, not the user pane's decoy error"
+        );
+
+        app.finish_tour();
+        assert_eq!(
+            app.terminals.len(),
+            1,
+            "finishing the tour closes the tour terminal"
+        );
+        assert_eq!(
+            app.terminals[0].uid(),
+            user_uid,
+            "the user's foreground app terminal survives intact"
+        );
+        assert_eq!(app.active_terminal, 0);
+        assert!(app.show_terminal, "panel visibility is restored");
+        assert!(
+            app.closed_terminals
+                .iter()
+                .all(|p| p.term.uid() != tour_uid),
+            "tour terminal is ended, not parked in undo-close"
+        );
+        let (user_lines_after, _) = app.terminals[0].grid_lines();
+        assert!(
+            !user_lines_after.iter().any(|l| l.contains("APP-GOT:")),
+            "still no tour bytes in the user's app:\n{}",
+            user_lines_after.join("\n")
+        );
+        assert_eq!(app.workspace_root(), tmp.path());
+        assert!(!scratch.exists());
+    });
+}
+
+#[test]
+fn tour_uses_dedicated_terminal_and_leaves_idle_user_shell_untouched() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    with_relay_home(home.path(), || {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let _settings = own_settings(&mut app);
+        app.show_terminal = true;
+        app.bottom_panel_tab = BottomPanelTab::Problems;
+        let user_uid = app.terminals[0].uid();
+        app.terminals[0].write_input(b"echo USER''-SHELL-OK\n");
+        crate::test_budget::await_spawned(
+            crate::test_budget::tests::SHELL_PAINT_BASE,
+            "user shell to finish echo and return to its prompt",
+            || {
+                let (lines, _) = app.terminals[0].grid_lines();
+                lines
+                    .iter()
+                    .any(|l| l.contains("USER-SHELL-OK") && !l.contains("echo"))
+                    && app.terminals[0].foreground_resolved_for_test() == Some(true)
+            },
+        );
+        let user_cwd_before = app.terminals[0].kernel_shell_cwd();
+
+        app.start_demo();
+        let scratch = app.workspace_root().to_path_buf();
+
+        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Terminal));
+        assert_eq!(app.terminals.len(), 2, "dedicated tour terminal opened");
+        let tour_uid = app.terminal().uid();
+        assert_ne!(tour_uid, user_uid);
+        assert_eq!(
+            app.bottom_panel_tab,
+            BottomPanelTab::Terminal,
+            "tour reveals the TERMINAL tab"
+        );
+
+        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Run(_)));
+        let tour_idx = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == tour_uid)
+            .unwrap();
+        crate::test_budget::await_spawned(
+            crate::test_budget::tests::SHELL_PAINT_BASE,
+            "py_compile error to appear in the tour terminal",
+            || {
+                let (lines, _) = app.terminals[tour_idx].grid_lines();
+                lines.iter().any(|l| l.contains("SyntaxError"))
+            },
+        );
+
+        let user_idx = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == user_uid)
+            .unwrap();
+        let (user_lines, _) = app.terminals[user_idx].grid_lines();
+        assert!(
+            !user_lines.iter().any(|l| l.contains("py_compile")),
+            "tour command must not run in the user's shell:\n{}",
+            user_lines.join("\n")
+        );
+        if crate::proc::info::cwd_is_observable() {
+            assert_eq!(
+                app.terminals[user_idx].kernel_shell_cwd(),
+                user_cwd_before,
+                "the tour must not cd the user's shell into the scratch directory"
+            );
+        }
+
+        app.finish_tour();
+        assert_eq!(app.terminals.len(), 1);
+        assert_eq!(app.terminals[0].uid(), user_uid);
+        assert_eq!(app.active_terminal, 0);
+        assert!(app.show_terminal);
+        assert_eq!(
+            app.bottom_panel_tab,
+            BottomPanelTab::Problems,
+            "previous bottom panel tab is restored"
+        );
+        assert!(!scratch.exists());
+    });
+}
+
+/// Negative: if an app is started inside the tour's own terminal before a Run
+/// step, the tour refuses to write into that busy pane and opens a fresh one,
+/// cleaning up every pane it spawned when the tour ends.
+#[test]
+fn tour_run_refuses_to_write_into_busy_tour_terminal() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    with_relay_home(home.path(), || {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let _settings = own_settings(&mut app);
+        app.show_terminal = true;
+        let user_uid = app.terminals[0].uid();
+
+        app.start_demo();
+        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Terminal));
+        let tour_uid_1 = app.terminal().uid();
+        assert_ne!(tour_uid_1, user_uid);
+
+        // User starts a foreground app inside the tour's own terminal before Run.
+        let tour_idx_1 = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == tour_uid_1)
+            .unwrap();
+        start_foreground_stdin_app(&mut app.terminals[tour_idx_1]);
+
+        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Run(_)));
+        let tour_uid_2 = app.terminal().uid();
+        assert_ne!(
+            tour_uid_2, tour_uid_1,
+            "Run must refuse the busy tour terminal and open a fresh one"
+        );
+        assert_ne!(tour_uid_2, user_uid);
+
+        let tour_idx_2 = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == tour_uid_2)
+            .unwrap();
+        crate::test_budget::await_spawned(
+            crate::test_budget::tests::SHELL_PAINT_BASE,
+            "py_compile error to appear in the second tour terminal",
+            || {
+                let (lines, _) = app.terminals[tour_idx_2].grid_lines();
+                lines.iter().any(|l| l.contains("SyntaxError"))
+            },
+        );
+
+        let tour_idx_1 = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == tour_uid_1)
+            .unwrap();
+        let (busy_lines, _) = app.terminals[tour_idx_1].grid_lines();
+        assert!(
+            !busy_lines.iter().any(|l| l.contains("APP-GOT:")),
+            "no Run command bytes may reach the busy tour terminal:\n{}",
+            busy_lines.join("\n")
+        );
+
+        app.finish_tour();
+        assert_eq!(
+            app.terminals.len(),
+            1,
+            "both tour terminals must be closed when the tour ends"
+        );
+        assert_eq!(app.terminals[0].uid(), user_uid);
+        assert!(
+            app.closed_terminals
+                .iter()
+                .all(|p| p.term.uid() != tour_uid_1 && p.term.uid() != tour_uid_2),
+            "neither tour terminal is left in undo-close"
+        );
+    });
+}
+
+/// Negative: a hidden terminal running a launched program (`new_running`) is
+/// never replaced as a disposable startup shell and receives no tour input.
+#[test]
+fn tour_does_not_replace_hidden_terminal_running_a_program() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    with_relay_home(home.path(), || {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let _settings = own_settings(&mut app);
+        app.show_terminal = false;
+        let args = vec![
+            String::from("-u"),
+            String::from("-c"),
+            String::from(
+                "import sys; print('APP-' 'READY', flush=True); [print('APP-' 'GOT:' + l.strip(), flush=True) for l in sys.stdin]",
+            ),
+        ];
+        app.terminals[0] =
+            crate::widgets::terminal::PtyTerminal::new_running("python3", &args, tmp.path())
+                .unwrap();
+        let user_uid = app.terminals[0].uid();
+        crate::test_budget::await_spawned(
+            crate::test_budget::tests::SHELL_PAINT_BASE,
+            "hidden new_running app to print APP-READY",
+            || {
+                let (lines, _) = app.terminals[0].grid_lines();
+                lines.iter().any(|l| l.contains("APP-READY"))
+            },
+        );
+
+        app.start_demo();
+        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Run(_)));
+        assert_eq!(
+            app.terminals.len(),
+            2,
+            "hidden run pane must be kept alongside the new tour terminal"
+        );
+        let tour_uid = app.terminal().uid();
+        assert_ne!(tour_uid, user_uid);
+
+        let tour_idx = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == tour_uid)
+            .unwrap();
+        crate::test_budget::await_spawned(
+            crate::test_budget::tests::SHELL_PAINT_BASE,
+            "py_compile error to appear in the tour terminal",
+            || {
+                let (lines, _) = app.terminals[tour_idx].grid_lines();
+                lines.iter().any(|l| l.contains("SyntaxError"))
+            },
+        );
+
+        let user_idx = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == user_uid)
+            .unwrap();
+        let (user_lines, _) = app.terminals[user_idx].grid_lines();
+        assert!(
+            !user_lines.iter().any(|l| l.contains("APP-GOT:")),
+            "hidden run pane must receive no tour input:\n{}",
+            user_lines.join("\n")
+        );
+
+        app.finish_tour();
+        assert_eq!(app.terminals.len(), 1);
+        assert_eq!(app.terminals[0].uid(), user_uid);
+        assert!(!app.show_terminal, "hidden terminal panel stays hidden");
+        assert!(
+            app.focus != Pane::Terminal,
+            "focus must leave the hidden terminal"
+        );
+    });
+}
