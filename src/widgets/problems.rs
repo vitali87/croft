@@ -8,19 +8,19 @@
 //! the app's per-file diagnostics store, refreshed whenever a language server
 //! republishes.
 
+use crate::widgets::view_cx::ViewCx;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use ratatui::{
     buffer::Buffer,
-    layout::Rect,
+    layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
 
 use crate::lsp::manager::DiagnosticSeverity;
-use crate::theme::Theme;
 use crate::widgets::scrollbar;
 
 const COLOR_HEADER: Color = Color::Rgb(0xE8, 0xEE, 0xF8);
@@ -224,6 +224,8 @@ pub struct ProblemsPanel {
     /// path, composing with the severity filter. Typed directly while the
     /// panel is focused; Backspace pops, Esc clears.
     pub text_filter: String,
+    /// Caret inside `text_filter` as a char index; `None` follows the end (#2009).
+    text_filter_caret: Option<usize>,
     /// Group diagnostics under a file header (VS Code default) or show a flat,
     /// file-annotated list. Toggled from the toolbar.
     group_by_file: bool,
@@ -231,11 +233,6 @@ pub struct ProblemsPanel {
     /// are BUILT, not here, so the panel's counts and rows stay one
     /// projection of one list; this field only records the choice.
     pub scope: ProblemScope,
-
-    pub focus_gradient: bool,
-    pub theme: Theme,
-    pub focused: bool,
-    pub hover_pointer: Option<(u16, u16)>,
 
     pub last_area: Rect,
     pub last_scrollbar: Rect,
@@ -254,6 +251,15 @@ pub struct ProblemsPanel {
     rows: Vec<RenderRow>,
     first_row_y: u16,
     visible_rows: u16,
+    /// The scroll those rows were drawn with (#2751). A click is matched
+    /// against it: the screen shows it until the next frame, while a key or
+    /// wheel step read in the same burst has already moved `scroll`.
+    last_scroll: usize,
+    /// The groups `rows` was laid out from, when [`Self::set_groups`] has
+    /// replaced them since (#2751). The rows point into their groups by
+    /// index, so a click read before the next frame, after a scope switch
+    /// in the same burst, resolves against the groups the screen shows.
+    drawn_groups: Option<Vec<ProblemGroup>>,
     viewport_rows: u16,
 }
 
@@ -265,12 +271,9 @@ impl ProblemsPanel {
             scroll: 0,
             filter: ProblemFilter::All,
             text_filter: String::new(),
+            text_filter_caret: None,
             group_by_file: true,
             scope: ProblemScope::default(),
-            focus_gradient: false,
-            theme: Theme::default(),
-            focused: false,
-            hover_pointer: None,
             last_area: Rect::default(),
             last_scrollbar: Rect::default(),
             fixing: None,
@@ -280,6 +283,8 @@ impl ProblemsPanel {
             rows: Vec::new(),
             first_row_y: 0,
             visible_rows: 0,
+            last_scroll: 0,
+            drawn_groups: None,
             viewport_rows: 0,
         }
     }
@@ -298,13 +303,11 @@ impl ProblemsPanel {
         }
         self.collapsed
             .retain(|p| groups.iter().any(|g| &g.path == p));
-        self.groups = groups;
+        let old = std::mem::replace(&mut self.groups, groups);
+        // The first groups replaced since the frame are the ones on screen.
+        self.drawn_groups.get_or_insert(old);
         self.scroll = self.scroll.min(self.max_scroll());
         true
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
     }
 
     /// Total diagnostics across all files, for the tab badge.
@@ -391,14 +394,49 @@ impl ProblemsPanel {
             })
     }
 
-    pub fn push_filter_char(&mut self, c: char) {
-        self.text_filter.push(c);
-        self.scroll = 0;
+    pub fn text_filter_caret(&self) -> usize {
+        crate::widgets::line_edit::opt_caret(&self.text_filter, self.text_filter_caret)
     }
 
+    pub fn move_filter_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::widgets::line_edit::walk_opt(&self.text_filter, &mut self.text_filter_caret, step);
+    }
+
+    pub fn push_filter_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        if crate::widgets::line_edit::edit_opt(
+            &mut self.text_filter,
+            &mut self.text_filter_caret,
+            |t, at| crate::widgets::line_edit::insert_at(t, at, s),
+        ) {
+            self.scroll = 0;
+        }
+    }
+
+    #[cfg(test)]
     pub fn pop_filter_char(&mut self) {
-        self.text_filter.pop();
-        self.scroll = 0;
+        self.backspace_filter(false);
+    }
+
+    pub fn backspace_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(
+            &mut self.text_filter,
+            &mut self.text_filter_caret,
+            |t, at| crate::widgets::line_edit::delete_before(t, at, word),
+        ) {
+            self.scroll = 0;
+        }
+    }
+
+    pub fn delete_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(
+            &mut self.text_filter,
+            &mut self.text_filter_caret,
+            |t, at| crate::widgets::line_edit::delete_at(t, at, word),
+        ) {
+            self.scroll = 0;
+        }
     }
 
     /// Clear the text filter, reporting whether there was one (so Esc can
@@ -408,6 +446,7 @@ impl ProblemsPanel {
             return false;
         }
         self.text_filter.clear();
+        self.text_filter_caret = None;
         self.scroll = 0;
         true
     }
@@ -457,20 +496,15 @@ impl ProblemsPanel {
 
     /// Resolve a click at row `y` to a header (collapse) or diagnostic (jump).
     pub fn hit_at(&self, y: u16) -> Option<ProblemHit> {
-        if self.visible_rows == 0 || y < self.first_row_y {
-            return None;
-        }
-        let offset = (y - self.first_row_y) as usize;
-        if offset >= self.visible_rows as usize {
-            return None;
-        }
-        match self.rows.get(self.scroll + offset)? {
+        let line = self.line_at_y(y)?;
+        let groups = self.drawn_groups();
+        match self.rows.get(self.last_scroll + line)? {
             RenderRow::Header(g) => {
-                let group = self.groups.get(*g)?;
+                let group = groups.get(*g)?;
                 Some(ProblemHit::Header(group.path.clone()))
             }
             RenderRow::Diag(g, i) => {
-                let group = self.groups.get(*g)?;
+                let group = groups.get(*g)?;
                 let item = group.items.get(*i)?;
                 Some(ProblemHit::Diagnostic {
                     path: group.path.clone(),
@@ -480,7 +514,7 @@ impl ProblemsPanel {
                 })
             }
             RenderRow::Related(g, i, r) => {
-                let related = self.groups.get(*g)?.items.get(*i)?.related.get(*r)?;
+                let related = groups.get(*g)?.items.get(*i)?.related.get(*r)?;
                 Some(ProblemHit::Diagnostic {
                     path: related.path.clone(),
                     line: related.line,
@@ -494,22 +528,30 @@ impl ProblemsPanel {
     /// The diagnostic on the row painted at `y`, with its file, for actions
     /// that need the whole item rather than a jump target (#374).
     pub fn diagnostic_at(&self, y: u16) -> Option<(PathBuf, ProblemItem)> {
-        if self.visible_rows == 0 || y < self.first_row_y {
-            return None;
-        }
-        let offset = (y - self.first_row_y) as usize;
-        if offset >= self.visible_rows as usize {
-            return None;
-        }
-        match self.rows.get(self.scroll + offset)? {
-            RenderRow::Header(_) => None,
-            // A related row stands for the diagnostic it explains.
-            RenderRow::Diag(g, i) | RenderRow::Related(g, i, _) => {
-                let group = self.groups.get(*g)?;
-                let item = group.items.get(*i)?;
-                Some((group.path.clone(), item.clone()))
-            }
-        }
+        let line = self.line_at_y(y)?;
+        diagnostic_of(self.drawn_groups(), self.rows.get(self.last_scroll + line)?)
+    }
+
+    /// The first diagnostic the next frame draws, with the screen row it is
+    /// on, for a menu opened from the keyboard beside it. That frame lays
+    /// the rows out afresh from the live groups, filter and scroll.
+    pub fn first_diagnostic_next_frame(&self) -> Option<(u16, (PathBuf, ProblemItem))> {
+        let shown = self.visible_rows as usize;
+        let rows = self.layout();
+        (self.first_row_y..)
+            .zip(rows.iter().skip(self.scroll).take(shown))
+            .find_map(|(y, row)| Some((y, diagnostic_of(&self.groups, row)?)))
+    }
+
+    /// The list line, from the top, that screen row `y` is on.
+    fn line_at_y(&self, y: u16) -> Option<usize> {
+        let offset = (y.checked_sub(self.first_row_y)?) as usize;
+        (offset < self.visible_rows as usize).then_some(offset)
+    }
+
+    /// The groups the drawn rows point into.
+    fn drawn_groups(&self) -> &[ProblemGroup] {
+        self.drawn_groups.as_deref().unwrap_or(&self.groups)
     }
 
     /// The rows for the current filter, collapse state, and grouping.
@@ -538,6 +580,7 @@ impl ProblemsPanel {
     /// matches what was painted.
     fn build_rows(&mut self) {
         self.rows = self.layout();
+        self.drawn_groups = None;
     }
 
     /// Cycle the severity filter (toolbar funnel). Resets scroll so the
@@ -557,11 +600,11 @@ impl ProblemsPanel {
     /// button (and was consumed); false if the caller should resolve it as a
     /// row click via [`ProblemsPanel::hit_at`].
     pub fn click(&mut self, x: u16, y: u16) -> bool {
-        if rect_has(self.filter_rect, x, y) {
+        if self.filter_rect.contains(Position::new(x, y)) {
             self.cycle_filter();
             return true;
         }
-        if rect_has(self.group_rect, x, y) {
+        if self.group_rect.contains(Position::new(x, y)) {
             self.toggle_group_by_file();
             return true;
         }
@@ -569,8 +612,17 @@ impl ProblemsPanel {
     }
 }
 
-fn rect_has(r: Rect, x: u16, y: u16) -> bool {
-    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+/// The diagnostic `row` stands for in `groups`, with its file: a related
+/// row stands for the diagnostic it explains, and a header for none.
+fn diagnostic_of(groups: &[ProblemGroup], row: &RenderRow) -> Option<(PathBuf, ProblemItem)> {
+    match row {
+        RenderRow::Header(_) => None,
+        RenderRow::Diag(g, i) | RenderRow::Related(g, i, _) => {
+            let group = groups.get(*g)?;
+            let item = group.items.get(*i)?;
+            Some((group.path.clone(), item.clone()))
+        }
+    }
 }
 
 impl Default for ProblemsPanel {
@@ -627,8 +679,9 @@ fn severity_glyph(severity: DiagnosticSeverity, theme: crate::theme::Theme) -> (
     }
 }
 
-impl Widget for &mut ProblemsPanel {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl ProblemsPanel {
+    /// Draw the view into `area` with this frame's [`ViewCx`].
+    pub fn draw(&mut self, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         self.last_area = area;
         self.last_scrollbar = Rect::default();
         self.filter_rect = Rect::default();
@@ -640,7 +693,7 @@ impl Widget for &mut ProblemsPanel {
         }
         // Paint the panel background so the previous frame's terminal cells
         // can't ghost through the gaps between rows.
-        buf.set_style(area, Style::default().bg(self.theme.editor_bg()));
+        buf.set_style(area, Style::default().bg(cx.theme.editor_bg()));
 
         if self.groups.is_empty() {
             // Under Open Files the list is scoped, so "in the workspace" would
@@ -654,7 +707,7 @@ impl Widget for &mut ProblemsPanel {
             };
             Paragraph::new(Line::from(Span::styled(
                 empty_msg,
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             )))
             .render(
                 Rect {
@@ -676,7 +729,7 @@ impl Widget for &mut ProblemsPanel {
             width: area.width,
             height: 1,
         };
-        self.render_toolbar(toolbar, buf);
+        self.render_toolbar(cx, toolbar, buf);
         let body = Rect {
             x: area.x,
             y: area.y + 1,
@@ -689,7 +742,7 @@ impl Widget for &mut ProblemsPanel {
         if self.rows.is_empty() {
             Paragraph::new(Line::from(Span::styled(
                 "No problems match the current filter.",
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             )))
             .render(
                 Rect {
@@ -723,10 +776,11 @@ impl Widget for &mut ProblemsPanel {
 
         let visible = (body.height as usize).min(self.rows.len().saturating_sub(self.scroll));
         self.visible_rows = visible as u16;
+        self.last_scroll = self.scroll;
         // Croft Loch keeps a one-cell gutter, so a row's text starts on the
         // column a terminal's text does and switching tabs doesn't jog the
         // content sideways. The hover fill still spans the whole row.
-        let gutter = u16::from(self.theme.surfaces().is_some());
+        let gutter = u16::from(cx.theme.surfaces().is_some());
 
         for row in 0..visible {
             let render_row = self.rows[self.scroll + row].clone();
@@ -737,15 +791,13 @@ impl Widget for &mut ProblemsPanel {
                 width: content_w,
                 height: 1,
             };
-            if let Some(bg) =
-                crate::widgets::hover::row_hover_bg(row_rect, self.hover_pointer, self.theme)
-            {
+            if let Some(bg) = crate::widgets::hover::row_hover_bg(row_rect, cx.pointer, cx.theme) {
                 buf.set_style(row_rect, Style::default().bg(bg));
             }
             let spans = match render_row {
-                RenderRow::Header(g) => self.header_spans(g),
-                RenderRow::Diag(g, i) => self.diag_spans(g, i),
-                RenderRow::Related(g, i, r) => self.related_spans(g, i, r),
+                RenderRow::Header(g) => self.header_spans(cx, g),
+                RenderRow::Diag(g, i) => self.diag_spans(cx, g, i),
+                RenderRow::Related(g, i, r) => self.related_spans(cx, g, i, r),
             };
             let text_rect = Rect {
                 x: row_rect.x + gutter.min(row_rect.width),
@@ -757,7 +809,7 @@ impl Widget for &mut ProblemsPanel {
 
         if let Some(metrics) = bar {
             self.last_scrollbar = metrics.area;
-            scrollbar::render_vertical(buf, metrics, self.focused, self.theme);
+            scrollbar::render_vertical(buf, metrics, cx.focused, cx.theme);
         }
     }
 }
@@ -769,31 +821,28 @@ impl ProblemsPanel {
     /// when off-default they get a soft translucent accent chip so a lit filter
     /// or flat view reads at a glance. Clickable (hit rects recorded for
     /// [`ProblemsPanel::click`]).
-    fn render_toolbar(&mut self, area: Rect, buf: &mut Buffer) {
-        let muted = self.theme.ignored_fg();
-        let accent = self.theme.accent();
-        let chip = self.theme.accent_chip_bg();
+    fn render_toolbar(&mut self, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+        let muted = cx.theme.ignored_fg();
+        let accent = cx.theme.accent();
+        let chip = cx.theme.accent_chip_bg();
 
-        // The chip carries user-typed text, so bound what it shows: the
-        // last FILTER_CHIP_CHARS characters (the tail is what the user is
-        // typing). Unbounded, a long filter would push the toolbar's other
-        // control off the row, and a wide-glyph filter would measure short
-        // against the codebase's chars()-count convention (see
-        // `sheet::display_width`) and be clipped mid-render.
-        let shown_filter: String = {
-            let n = self.text_filter.chars().count();
-            self.text_filter
-                .chars()
-                .skip(n.saturating_sub(FILTER_CHIP_CHARS))
-                .collect()
-        };
-        let filter_label = if self.text_filter.is_empty() {
-            format!(" {} \u{25be} ", self.filter.label())
+        // The chip carries user-typed text, so window it around the caret
+        // within FILTER_CHIP_CHARS display cells (#2009). Unbounded, a long
+        // filter would push the toolbar's other control off the row, and a
+        // wide-glyph filter would overflow its chip.
+        let filter_prefix = format!(" {} \u{25be} \u{eb85} ", self.filter.label());
+        let (filter_label, caret_offset) = if self.text_filter.is_empty() {
+            (format!(" {} \u{25be} ", self.filter.label()), None)
         } else {
-            format!(
-                " {} \u{25be} \u{eb85} {} ",
-                self.filter.label(),
-                shown_filter
+            let win = crate::widgets::line_edit::window(
+                &self.text_filter,
+                self.text_filter_caret(),
+                FILTER_CHIP_CHARS,
+            );
+            let shown_filter = crate::widgets::line_edit::visible_slice(&self.text_filter, win);
+            (
+                format!("{filter_prefix}{shown_filter} "),
+                Some(filter_prefix.chars().count() + win.caret_cell),
             )
         };
         let group_label = format!(
@@ -833,10 +882,23 @@ impl ProblemsPanel {
             self.filter != ProblemFilter::All || !self.text_filter.is_empty(),
             buf,
         );
+        if cx.focused
+            && let Some(offset) = caret_offset
+        {
+            let caret_x = self.filter_rect.x.saturating_add(offset as u16);
+            if caret_x < self.filter_rect.right() {
+                buf[(caret_x, self.filter_rect.y)].set_style(
+                    Style::default()
+                        .fg(accent)
+                        .bg(chip)
+                        .add_modifier(Modifier::REVERSED),
+                );
+            }
+        }
         self.group_rect = control(group_label, !self.group_by_file, buf);
     }
 
-    fn header_spans(&self, g: usize) -> Vec<Span<'static>> {
+    fn header_spans(&self, cx: &ViewCx, g: usize) -> Vec<Span<'static>> {
         let group = &self.groups[g];
         let chevron = if self.collapsed.contains(&group.path) {
             crate::icons::CHEVRON_CLOSED
@@ -852,23 +914,23 @@ impl ProblemsPanel {
         let mut spans = vec![
             Span::styled(
                 format!("{chevron} "),
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             ),
             Span::styled(
                 format!("{} ", icon.glyph),
-                Style::default().fg(self.theme.ui(icon.color)),
+                Style::default().fg(cx.theme.ui(icon.color)),
             ),
             Span::styled(
                 group.name.clone(),
                 Style::default()
-                    .fg(self.theme.ui(COLOR_HEADER))
+                    .fg(cx.theme.ui(COLOR_HEADER))
                     .add_modifier(Modifier::BOLD),
             ),
         ];
         if !group.rel_dir.is_empty() {
             spans.push(Span::styled(
                 format!(" {}", group.rel_dir),
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             ));
         }
         // Count what the filter actually shows beneath this header, not the
@@ -880,14 +942,14 @@ impl ProblemsPanel {
             .count();
         spans.push(Span::styled(
             format!("  {shown}"),
-            Style::default().fg(self.theme.ui(COLOR_DIM)),
+            Style::default().fg(cx.theme.ui(COLOR_DIM)),
         ));
         spans
     }
 
-    fn diag_spans(&self, g: usize, i: usize) -> Vec<Span<'static>> {
+    fn diag_spans(&self, cx: &ViewCx, g: usize, i: usize) -> Vec<Span<'static>> {
         let item = &self.groups[g].items[i];
-        let (glyph, color) = severity_glyph(item.severity, self.theme);
+        let (glyph, color) = severity_glyph(item.severity, cx.theme);
         // The message can span several lines on the wire; collapse to one row.
         let message = item.message.replace('\n', " ");
         // A row the navigator is fixing wears the spinner in place of its
@@ -900,14 +962,14 @@ impl ProblemsPanel {
         let lead = if fixing && !self.fix_glyph.is_empty() {
             Span::styled(
                 format!("   {} ", self.fix_glyph),
-                Style::default().fg(self.theme.ui(COLOR_INFO)),
+                Style::default().fg(cx.theme.ui(COLOR_INFO)),
             )
         } else {
             Span::styled(format!("   {glyph} "), Style::default().fg(color))
         };
         let mut spans = vec![
             lead,
-            Span::styled(message, Style::default().fg(self.theme.ui(COLOR_MSG))),
+            Span::styled(message, Style::default().fg(cx.theme.ui(COLOR_MSG))),
         ];
         let source = match &item.code {
             Some(code) => code.label(&item.source),
@@ -916,18 +978,18 @@ impl ProblemsPanel {
         if !source.is_empty() {
             spans.push(Span::styled(
                 format!(" {source} "),
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             ));
         }
         spans.push(Span::styled(
             format!("[Ln {}, Col {}]", item.line + 1, item.col + 1),
-            Style::default().fg(self.theme.ui(COLOR_DIM)),
+            Style::default().fg(cx.theme.ui(COLOR_DIM)),
         ));
         // Flat list has no file header, so name the file on the row itself.
         if !self.group_by_file {
             spans.push(Span::styled(
                 format!(" {}", self.groups[g].name),
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             ));
         }
         spans
@@ -935,7 +997,7 @@ impl ProblemsPanel {
 
     /// A related location's row (#1523), indented under its diagnostic's
     /// message and read as VS Code's: `file [Ln, Col]: message`.
-    fn related_spans(&self, g: usize, i: usize, r: usize) -> Vec<Span<'static>> {
+    fn related_spans(&self, cx: &ViewCx, g: usize, i: usize, r: usize) -> Vec<Span<'static>> {
         let related = &self.groups[g].items[i].related[r];
         vec![
             Span::styled(
@@ -945,11 +1007,11 @@ impl ProblemsPanel {
                     related.line + 1,
                     related.col + 1
                 ),
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             ),
             Span::styled(
                 crate::lsp::manager::one_line(&related.message),
-                Style::default().fg(self.theme.ui(COLOR_MSG)),
+                Style::default().fg(cx.theme.ui(COLOR_MSG)),
             ),
         ]
     }
@@ -984,6 +1046,10 @@ mod tests {
     }
 
     fn render(p: &mut ProblemsPanel, w: u16, h: u16) -> String {
+        render_in(p, &ViewCx::default(), w, h)
+    }
+
+    fn render_in(p: &mut ProblemsPanel, cx: &ViewCx, w: u16, h: u16) -> String {
         let area = Rect {
             x: 0,
             y: 0,
@@ -991,7 +1057,7 @@ mod tests {
             height: h,
         };
         let mut buf = Buffer::empty(area);
-        p.render(area, &mut buf);
+        p.draw(cx, area, &mut buf);
         let mut out = String::new();
         for y in 0..h {
             for x in 0..w {
@@ -1054,7 +1120,7 @@ mod tests {
             height: 6,
         };
         let mut buf = Buffer::empty(area);
-        (&mut p).render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
         // Every painted cell stays inside the buffer (a render that ran
         // past `area` would have panicked above), and the severity label
         // is still visible on the toolbar row beside the bounded filter.
@@ -1201,7 +1267,7 @@ mod tests {
             p.cycle_filter();
         }
         let text: String = p
-            .header_spans(0)
+            .header_spans(&ViewCx::default(), 0)
             .iter()
             .map(|s| s.content.clone())
             .collect();
@@ -1227,6 +1293,66 @@ mod tests {
         assert_eq!(p.total_count(), 3);
         assert_eq!(p.error_count(), 2);
         assert_eq!(p.warning_count(), 1);
+    }
+
+    /// #2751: a wheel step and a click read in the same burst: the click
+    /// meets the rows the last frame drew, not the ones the wheel has moved
+    /// there before the next frame.
+    #[test]
+    fn a_click_after_a_wheel_step_meets_the_drawn_rows() {
+        let mut p = ProblemsPanel::new();
+        p.set_groups(vec![group(
+            "a.rs",
+            (1..=40)
+                .map(|line| diag(line, DiagnosticSeverity::Error, "boom"))
+                .collect(),
+        )]);
+        render(&mut p, 60, 10);
+        let drawn = p.hit_at(2);
+        assert!(drawn.is_some(), "a row is drawn there");
+        let before = p.scroll;
+        p.scroll_down(3);
+        assert!(p.scroll > before, "the wheel scrolled the rows");
+        assert_eq!(p.hit_at(2), drawn, "the row drawn there");
+    }
+
+    /// #2751: a key that switches the scope, and so replaces the groups, and
+    /// a click read in the same burst: the click meets the diagnostic drawn
+    /// on its line, not the one the new groups hold at the drawn row's
+    /// place. A menu opened from the keyboard sits by the first diagnostic
+    /// the next frame draws, from the new groups.
+    #[test]
+    fn a_click_after_the_groups_change_meets_the_drawn_diagnostic() {
+        let mut p = ProblemsPanel::new();
+        p.set_groups(vec![
+            group("a.rs", vec![diag(1, DiagnosticSeverity::Error, "boom")]),
+            group("b.rs", vec![diag(2, DiagnosticSeverity::Error, "kaboom")]),
+        ]);
+        render(&mut p, 60, 8);
+        let b = PathBuf::from("/repo/src/b.rs");
+        let y = (0..8)
+            .find(|&y| matches!(p.hit_at(y), Some(ProblemHit::Diagnostic { ref path, .. }) if *path == b))
+            .expect("b.rs's diagnostic is drawn");
+        p.set_groups(vec![
+            group("0.rs", vec![diag(7, DiagnosticSeverity::Error, "first")]),
+            group("a.rs", vec![diag(1, DiagnosticSeverity::Error, "boom")]),
+            group("b.rs", vec![diag(2, DiagnosticSeverity::Error, "kaboom")]),
+        ]);
+        assert!(
+            matches!(p.hit_at(y), Some(ProblemHit::Diagnostic { ref path, line: 2, .. }) if *path == b),
+            "the diagnostic drawn there: {:?}",
+            p.hit_at(y)
+        );
+        let (path, item) = p.diagnostic_at(y).expect("a diagnostic is drawn there");
+        assert_eq!((path, item.message.as_str()), (b, "kaboom"));
+        let (_, (path, item)) = p
+            .first_diagnostic_next_frame()
+            .expect("the next frame has one");
+        assert_eq!(
+            (path, item.message.as_str()),
+            (PathBuf::from("/repo/src/0.rs"), "first"),
+            "the next frame draws the new groups"
+        );
     }
 
     #[test]
@@ -1355,12 +1481,15 @@ mod tests {
     fn croft_loch_rows_keep_a_one_cell_gutter_and_black_stays_flush() {
         let rows = |theme: crate::theme::Theme| {
             let mut p = ProblemsPanel::new();
-            p.theme = theme;
             p.set_groups(vec![group(
                 "a.rs",
                 vec![diag(3, DiagnosticSeverity::Error, "boom")],
             )]);
-            render(&mut p, 60, 4)
+            let cx = ViewCx {
+                theme,
+                ..ViewCx::default()
+            };
+            render_in(&mut p, &cx, 60, 4)
                 .lines()
                 .map(String::from)
                 .collect::<Vec<_>>()
@@ -1564,8 +1693,8 @@ mod tests {
             height: 6,
         };
         let mut buf = Buffer::empty(area);
-        p.render(area, &mut buf);
-        let chip = p.theme.accent_chip_bg();
+        p.draw(&ViewCx::default(), area, &mut buf);
+        let chip = ViewCx::default().theme.accent_chip_bg();
         let cell_bg = |b: &Buffer, r: Rect| b[(r.x, r.y)].style().bg;
         assert_ne!(
             cell_bg(&buf, p.filter_rect),
@@ -1576,7 +1705,7 @@ mod tests {
         // Turn the filter off-default: it lights up with the accent chip.
         p.cycle_filter();
         let mut buf = Buffer::empty(area);
-        p.render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
         assert_eq!(
             cell_bg(&buf, p.filter_rect),
             Some(chip),

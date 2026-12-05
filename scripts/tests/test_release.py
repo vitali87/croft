@@ -302,6 +302,31 @@ class Check(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertIn("No shipped files changed", out)
 
+    def test_a_modules_test_file_or_folder_anywhere_in_src_ships_nothing(self):
+        """A module's tests moved out to `<module>/tests.rs` (the editor's,
+        #2062) or split into `<module>/tests/` are declared
+        `#[cfg(test)] mod tests;`, so neither ships, wherever the module is."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            repo.write("src/widgets/editor/tests.rs", "use super::*;\n\n#[test]\nfn t() {}\n")
+            repo.commit()
+            repo.branch()
+            repo.write("src/widgets/editor/tests.rs", "use super::*;\n\nmod typing;\n")
+            repo.write("src/widgets/editor/tests/typing.rs", "use super::*;\n\n#[test]\nfn t() {}\n")
+            repo.commit()
+            errors, out = repo.check()
+            self.assertEqual(errors, [])
+            self.assertIn("No shipped files changed", out)
+
+    def test_a_shipped_folder_whose_name_only_starts_with_tests_still_ships(self):
+        """`src/testing/` is the Test Runner, shipped code: only a path
+        segment named exactly `tests` is test-only."""
+        for path in ("src/testing/worker.rs", "src/widgets/latests.rs", "src/tests_helper.rs"):
+            self.assertTrue(release.SHIPPED.match(path) and not release.NOT_SHIPPED.match(path), path)
+        for path in ("src/app/tests.rs", "src/app/tests/golden.rs", "src/widgets/editor/tests.rs",
+                     "src/widgets/editor/tests/typing.rs"):
+            self.assertTrue(release.NOT_SHIPPED.match(path), path)
+
     def test_editing_a_pending_fragment_alone_needs_no_new_one(self):
         """A typo fix in a note that has not shipped yet changes no code, so
         it does not owe a note of its own."""
@@ -1178,16 +1203,47 @@ class Workflows(unittest.TestCase):
     """A rule nothing enforces is a suggestion: the steps themselves, taken
     from the workflow files, run against throwaway repos."""
 
-    def gate(self, repo: Repo) -> subprocess.CompletedProcess[str]:
+    def gate(self, repo: Repo, **env: str) -> subprocess.CompletedProcess[str]:
         run(repo.path, "git", "update-ref", "refs/remotes/origin/main", "main")
         return subprocess.run(
             ["bash", "-c", step_script(CI, GATE_STEP)],
             cwd=repo.path,
-            env={**os.environ, "GITHUB_BASE_REF": "main"},
+            env={**os.environ, "PR_BASE_REF": "main", "PR_BASE_SHA": "", **env},
             capture_output=True,
             text=True,
             check=False,
         )
+
+    def work_with_a_fragment(self, tmp: str) -> Repo:
+        """A repo whose `work` branch, off `main`, ships a change with notes."""
+        repo = Repo(Path(tmp))
+        with_scripts(repo)
+        repo.commit()
+        repo.branch()
+        repo.write("src/lib.rs", SHIPPED.replace("/ 2", "/ 3"))
+        repo.write("src/release_notes/unreleased/860-width.md", "fix: Width.\n")
+        repo.commit()
+        return repo
+
+    def test_the_ci_step_compares_with_the_stacked_on_commit_once_its_branch_is_gone(self):
+        """A stacked pull request's base branch is deleted when it merges, and
+        a run that waited in the queue past that found no `origin/<base>` and
+        failed before looking at the change (#2774). It compares with the
+        commit the pull request was stacked on instead."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.work_with_a_fragment(tmp)
+            stacked_on = run(repo.path, "git", "rev-parse", "main").strip()
+            out = self.gate(repo, PR_BASE_REF="merged-and-deleted", PR_BASE_SHA=stacked_on)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_the_ci_step_compares_with_the_base_branch_while_it_is_there(self):
+        """Negative: while the branch exists it is what the step compares
+        with, wherever the event's commit points: a base that moved since the
+        event is compared at its head."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.work_with_a_fragment(tmp)
+            out = self.gate(repo, PR_BASE_SHA="0" * 40)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
     def test_the_ci_step_refuses_a_version_bump_and_wants_a_fragment(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -515,7 +515,9 @@ fn screencast_mode_leaves_out_typing_into_a_password_field_or_the_shell() {
         .unwrap();
     assert_eq!(app.screencast.row_text(200), " Esc   Ctrl+C ");
     // `Cmd+K` leads in the shell too. A second key that completes no chord
-    // goes on to the shell, so it is left out; one that does is shown.
+    // only ends the wait, as in VS Code, and a character is still left out:
+    // it may be the start of a secret typed after a stray Cmd+K. One that
+    // completes a chord is shown.
     let cmd = if cfg!(target_os = "macos") {
         "Cmd"
     } else {
@@ -528,7 +530,11 @@ fn screencast_mode_leaves_out_typing_into_a_password_field_or_the_shell() {
     assert_eq!(
         app.screencast.row_text(200),
         format!(" Esc   Ctrl+C   {cmd}+K "),
-        "the ? went to the shell"
+        "the ? is left out"
+    );
+    assert!(
+        app.status.ends_with("is not a command."),
+        "the ? only ended the wait"
     );
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
@@ -862,7 +868,7 @@ fn an_esc_that_did_something_is_not_half_of_esc_esc() {
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert!(
-        app.zen_mode,
+        app.zen_mode(),
         "the Esc that cleared the selection did not count"
     );
 
@@ -873,13 +879,13 @@ fn an_esc_that_did_something_is_not_half_of_esc_esc() {
         .unwrap();
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.zen_mode, "a key between the Escapes breaks the pair");
+    assert!(app.zen_mode(), "a key between the Escapes breaks the pair");
 
     app.zen_esc_at = None;
     let t = std::time::Instant::now();
     app.note_idle_zen_esc(t);
     app.note_idle_zen_esc(t + ZEN_ESC_WINDOW + std::time::Duration::from_millis(1));
-    assert!(app.zen_mode, "too far apart");
+    assert!(app.zen_mode(), "too far apart");
 
     app.zen_esc_at = None;
     app.focus = Pane::Terminal;
@@ -887,7 +893,10 @@ fn an_esc_that_did_something_is_not_half_of_esc_esc() {
         .unwrap();
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.zen_mode, "Escapes for a terminal program stay its own");
+    assert!(
+        app.zen_mode(),
+        "Escapes for a terminal program stay its own"
+    );
 }
 
 /// Clicking an annotated span pops its note, but that branch used to
@@ -938,7 +947,7 @@ fn clicking_an_annotated_span_still_clears_the_click_selection() {
     );
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), cx, cy));
     app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), cx, cy));
-    assert!(app.hover_popup.is_some(), "the click must pop the note");
+    assert!(app.hover.popup.is_some(), "the click must pop the note");
     assert!(
         app.terminals[0].selection().is_none(),
         "the zero-area click selection must not stay painted"
@@ -1024,4 +1033,102 @@ fn focus_reports_are_turned_on_at_startup_and_off_on_exit() {
         !restore.contains("\x1b[?1004h"),
         "restoring must never re-enable them"
     );
+}
+
+/// A voice session's transcript can sit in the queue for a frame: the speech
+/// dialog has finished and sent it, but the frame loop has not drained it yet.
+/// A mic tap in that frame is a cancel, and the cancel must win: the text is
+/// dropped, not typed.
+#[test]
+fn a_transcript_queued_when_the_mic_is_tapped_to_cancel_is_not_typed() {
+    let (mut app, _tmp, _f) = app_with_painted_file("x\n");
+    app.focus = Pane::Editor;
+    app.voice_handle = Some(crate::voice::VoiceHandle::finished(
+        crate::voice::VoiceMsg::Transcript(String::from("hello")),
+    ));
+
+    app.toggle_voice_input();
+    assert!(app.drain_voice(), "draining the result must redraw");
+
+    assert_eq!(app.editor.lines[0], "x", "a canceled transcript was typed");
+    assert_eq!(app.status, "Voice input canceled");
+    assert!(app.voice_handle.is_none(), "the session must be over");
+}
+
+/// The frame loop's own order: it drains voice results before it reads the
+/// input that queued up meanwhile. So a tap that reached croft before the
+/// transcript did can be read after the drain that received it. That tap is
+/// still a cancel: the drain holds the transcript until the next one, after
+/// the queued input has been read, so the tap cancels it instead of starting
+/// a new session over typed text.
+#[test]
+fn a_cancel_tap_read_after_the_drain_that_received_the_transcript_still_wins() {
+    let (mut app, _tmp, _f) = app_with_painted_file("x\n");
+    app.focus = Pane::Editor;
+    app.voice_handle = Some(crate::voice::VoiceHandle::finished(
+        crate::voice::VoiceMsg::Transcript(String::from("hello")),
+    ));
+
+    app.drain_voice();
+    assert_eq!(
+        app.editor.lines[0], "x",
+        "typed before queued input was read"
+    );
+    assert!(
+        app.voice_handle.is_some(),
+        "the tap must still find the session"
+    );
+
+    app.toggle_voice_input();
+    assert!(app.drain_voice(), "dropping the result must redraw");
+
+    assert_eq!(app.editor.lines[0], "x", "a canceled transcript was typed");
+    assert_eq!(app.status, "Voice input canceled");
+    assert!(
+        app.voice_handle.is_none(),
+        "the tap must not start a new session"
+    );
+}
+
+/// The control for the tests above: with no cancel tap, the transcript is
+/// typed into the focused editor on the drain after the one that received it.
+#[test]
+fn a_transcript_with_no_cancel_tap_is_typed() {
+    let (mut app, _tmp, _f) = app_with_painted_file("x\n");
+    app.focus = Pane::Editor;
+    app.voice_handle = Some(crate::voice::VoiceHandle::finished(
+        crate::voice::VoiceMsg::Transcript(String::from("hello")),
+    ));
+
+    app.drain_voice();
+    assert!(app.drain_voice(), "typing the transcript must redraw");
+
+    assert_eq!(app.editor.lines[0], "hellox");
+    assert!(app.voice_handle.is_none());
+}
+
+/// #2602: a session whose reader crashed before it had a result ends, the
+/// status line says so, and the next tap starts a session instead of
+/// cancelling the dead one again.
+#[test]
+fn a_voice_session_whose_reader_crashed_ends_and_the_next_tap_starts_one() {
+    let (mut app, _tmp, _f) = app_with_painted_file("x\n");
+    app.focus = Pane::Editor;
+    app.voice_handle = Some(crate::voice::VoiceHandle::crashed());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the crashed session to end",
+        || {
+            app.drain_voice();
+            app.voice_handle.is_none()
+        },
+    );
+    assert_eq!(app.status, VOICE_READER_CRASHED);
+    assert!(!app.voice_canceling);
+    app.toggle_voice_input();
+    assert_ne!(
+        app.status, "Voice input canceled",
+        "the tap starts a session rather than cancel the dead one"
+    );
+    assert!(!app.voice_canceling);
 }

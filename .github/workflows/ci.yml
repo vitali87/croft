@@ -27,9 +27,28 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request makes the run on its previous head redundant: only
+# the run on the current head decides whether it can merge, and the runners are
+# shared, so each replaced commit's run used to wait its turn and hold a runner
+# the current heads were waiting for (#2870). Pushes to main group by commit, so
+# none of them is cancelled. macos.yml does the same.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The branch this pull request lands on: the checks below diff against it.
+  # Not GITHUB_BASE_REF. For a pull request in a stack, GitHub sets that to
+  # the branch the whole stack targets (main), so a check read every pull
+  # request below this one as part of it, and a split declaring
+  # `pure-move: true` failed on a doc fix made in the one under it (#2390).
+  PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+  # The commit that branch was at when this run's event fired. For a stacked
+  # pull request whose base has since merged and been deleted, the steps use
+  # it in the branch's place (#2774).
+  PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
 jobs:
   release-hygiene:
@@ -73,7 +92,11 @@ jobs:
         # src/release_notes/<version>.md, whether or not it ships.
         run: |
           set -euo pipefail
-          base="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
+          # A stacked base branch is deleted once it merges; a run that
+          # waited past that compares with the commit it was stacked on.
+          from="origin/$PR_BASE_REF"
+          git rev-parse -q --verify "$from^{commit}" >/dev/null || from="$PR_BASE_SHA"
+          base="$(git merge-base "$from" HEAD)"
           python3 scripts/release.py check "$base" HEAD
 
   doc-ownership:
@@ -106,7 +129,11 @@ jobs:
       - name: No function may lose its doc comment
         run: |
           set -euo pipefail
-          base="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
+          # A stacked base branch is deleted once it merges; a run that
+          # waited past that compares with the commit it was stacked on.
+          from="origin/$PR_BASE_REF"
+          git rev-parse -q --verify "$from^{commit}" >/dev/null || from="$PR_BASE_SHA"
+          base="$(git merge-base "$from" HEAD)"
           python3 scripts/check_doc_ownership.py "$base" HEAD
       # The pure-move check asks the pinned rustfmt whether an item that a
       # wider visibility made too long was only laid out anew.
@@ -120,7 +147,11 @@ jobs:
       - name: A declared pure move only moves code
         run: |
           set -euo pipefail
-          base="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
+          # A stacked base branch is deleted once it merges; a run that
+          # waited past that compares with the commit it was stacked on.
+          from="origin/$PR_BASE_REF"
+          git rev-parse -q --verify "$from^{commit}" >/dev/null || from="$PR_BASE_SHA"
+          base="$(git merge-base "$from" HEAD)"
           python3 scripts/check_pure_move.py --if-declared "$base" HEAD
       # ARCHITECTURE.md's tree carries the reasons behind each module, and a
       # rewrite can cut a line's rationale away while the row and its
@@ -130,7 +161,11 @@ jobs:
       - name: No module may lose its reasoning
         run: |
           set -euo pipefail
-          base="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
+          # A stacked base branch is deleted once it merges; a run that
+          # waited past that compares with the commit it was stacked on.
+          from="origin/$PR_BASE_REF"
+          git rev-parse -q --verify "$from^{commit}" >/dev/null || from="$PR_BASE_SHA"
+          base="$(git merge-base "$from" HEAD)"
           python3 scripts/check_arch_content.py "$base"
 
       - name: binstall metadata must match what release.yml builds
@@ -237,6 +272,10 @@ jobs:
         run: cargo test --locked
         env:
           RUST_TEST_THREADS: 4
+      - name: Tests of the patched async-lsp (vendor/async-lsp/PATCHED.md)
+        # `cargo test` above runs croft's own tests only, not those of a
+        # dependency built from vendor/, which pin the patched message decode.
+        run: cargo test --locked -p async-lsp --lib
       - name: fs-sync 200 ms invariant (serial, wall clock)
         # The #[ignore]d wall-clock test (see
         # fs_sync_reflects_external_changes_within_200ms_wall_clock in

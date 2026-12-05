@@ -72,7 +72,7 @@ fn resting_on_an_activity_icon_arms_its_button_hint() {
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let icon = app.sidebar_areas.search_icon;
+    let icon = app.sidebar_areas.activity_icons[ActivityIcon::Search];
     let (cx, cy) = (icon.x + icon.width / 2, icon.y);
     app.on_mouse_moved(cx, cy, false);
     assert_eq!(
@@ -170,10 +170,11 @@ fn a_second_tap_on_the_same_cell_rearms_the_dwell() {
     use crossterm::event::{MouseButton, MouseEventKind};
     let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
-    app.hover.mark_fired();
+    app.hover.dwell.mark_fired();
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     assert!(
         app.hover
+            .dwell
             .due(std::time::Instant::now() + HOVER_DELAY, HOVER_DELAY),
         "a fresh tap must restart the dwell even on the same cell, else a \
          dismissed popup could never be re-summoned by tapping again"
@@ -218,6 +219,28 @@ fn ctrl_j_clears_maximize_when_hiding_terminal() {
         !app.terminal_maximized,
         "reopened terminal stays in normal split, not maximized"
     );
+}
+
+/// #2951: a `croft://` link that lands on the terminal shows a panel that
+/// started hidden (`layout.hide_terminal_on_start`, `--zen`), or every key
+/// would go to a shell nobody can see.
+#[test]
+fn a_link_landing_on_the_terminal_shows_a_hidden_panel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_terminal = false;
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    app.land_launch_focus("terminal");
+    assert!(app.show_terminal, "the panel is shown");
+    assert!(app.focus == Pane::Terminal, "the terminal has focus");
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+
+    // Landing on the editor leaves a hidden panel hidden.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_terminal = false;
+    app.land_launch_focus("editor");
+    assert!(!app.show_terminal);
+    assert!(app.focus == Pane::Editor, "the editor has focus");
 }
 
 #[test]
@@ -437,47 +460,7 @@ fn resize_arms_a_one_shot_terminal_clear_to_evict_stale_activity_icons() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     // Pretend init_graphics baked the activity-bar icon images — images mode
     // is the only state in which the stale layer can exist.
-    app.overlays.activity.set_images(ActivityBarImages {
-        explorer_active: String::new(),
-        explorer_inactive: String::new(),
-        explorer_hovered: String::new(),
-        search_active: String::new(),
-        search_inactive: String::new(),
-        search_hovered: String::new(),
-        source_control_active: String::new(),
-        source_control_inactive: String::new(),
-        source_control_hovered: String::new(),
-        remote_active: String::new(),
-        remote_inactive: String::new(),
-        remote_hovered: String::new(),
-        run_debug_active: String::new(),
-        run_debug_inactive: String::new(),
-        run_debug_hovered: String::new(),
-        extensions_active: String::new(),
-        extensions_inactive: String::new(),
-        extensions_hovered: String::new(),
-        testing_active: String::new(),
-        testing_inactive: String::new(),
-        testing_hovered: String::new(),
-        codeql_active: String::new(),
-        codeql_inactive: String::new(),
-        codeql_hovered: String::new(),
-        sponsor_inactive: String::new(),
-        sponsor_hovered: String::new(),
-        settings_active: String::new(),
-        settings_inactive: String::new(),
-        settings_hovered: String::new(),
-        layout_sidebar_on: String::new(),
-        layout_sidebar_on_hover: String::new(),
-        layout_sidebar_off: String::new(),
-        layout_sidebar_off_hover: String::new(),
-        layout_panel_on: String::new(),
-        layout_panel_on_hover: String::new(),
-        layout_panel_off: String::new(),
-        layout_panel_off_hover: String::new(),
-        layout_customize: String::new(),
-        layout_customize_hover: String::new(),
-    });
+    app.overlays.activity.set_images(empty_activity_images());
     app.on_resize();
     assert!(
         app.consume_activity_image_clear(),
@@ -504,55 +487,16 @@ fn activity_bar_icons_moving_within_the_flush_arms_a_one_shot_terminal_clear() {
     use ratatui::layout::Rect;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.overlays.activity.set_images(ActivityBarImages {
-        explorer_active: String::new(),
-        explorer_inactive: String::new(),
-        explorer_hovered: String::new(),
-        search_active: String::new(),
-        search_inactive: String::new(),
-        search_hovered: String::new(),
-        source_control_active: String::new(),
-        source_control_inactive: String::new(),
-        source_control_hovered: String::new(),
-        remote_active: String::new(),
-        remote_inactive: String::new(),
-        remote_hovered: String::new(),
-        run_debug_active: String::new(),
-        run_debug_inactive: String::new(),
-        run_debug_hovered: String::new(),
-        extensions_active: String::new(),
-        extensions_inactive: String::new(),
-        extensions_hovered: String::new(),
-        testing_active: String::new(),
-        testing_inactive: String::new(),
-        testing_hovered: String::new(),
-        codeql_active: String::new(),
-        codeql_inactive: String::new(),
-        codeql_hovered: String::new(),
-        sponsor_inactive: String::new(),
-        sponsor_hovered: String::new(),
-        settings_active: String::new(),
-        settings_inactive: String::new(),
-        settings_hovered: String::new(),
-        layout_sidebar_on: String::new(),
-        layout_sidebar_on_hover: String::new(),
-        layout_sidebar_off: String::new(),
-        layout_sidebar_off_hover: String::new(),
-        layout_panel_on: String::new(),
-        layout_panel_on_hover: String::new(),
-        layout_panel_off: String::new(),
-        layout_panel_off_hover: String::new(),
-        layout_customize: String::new(),
-        layout_customize_hover: String::new(),
-    });
+    app.overlays.activity.set_images(empty_activity_images());
     let place = |app: &mut App, base: u16| {
-        app.sidebar_areas.explorer_icon = Rect::new(0, base, 2, 1);
-        app.sidebar_areas.search_icon = Rect::new(0, base + 2, 2, 1);
-        app.sidebar_areas.source_control_icon = Rect::new(0, base + 4, 2, 1);
-        app.sidebar_areas.remote_icon = Rect::new(0, base + 6, 2, 1);
-        app.sidebar_areas.run_debug_icon = Rect::new(0, base + 8, 2, 1);
-        app.sidebar_areas.extensions_icon = Rect::new(0, base + 10, 2, 1);
-        app.sidebar_areas.testing_icon = Rect::new(0, base + 12, 2, 1);
+        app.sidebar_areas.activity_icons[ActivityIcon::Explorer] = Rect::new(0, base, 2, 1);
+        app.sidebar_areas.activity_icons[ActivityIcon::Search] = Rect::new(0, base + 2, 2, 1);
+        app.sidebar_areas.activity_icons[ActivityIcon::SourceControl] =
+            Rect::new(0, base + 4, 2, 1);
+        app.sidebar_areas.activity_icons[ActivityIcon::Remote] = Rect::new(0, base + 6, 2, 1);
+        app.sidebar_areas.activity_icons[ActivityIcon::RunDebug] = Rect::new(0, base + 8, 2, 1);
+        app.sidebar_areas.activity_icons[ActivityIcon::Extensions] = Rect::new(0, base + 10, 2, 1);
+        app.sidebar_areas.activity_icons[ActivityIcon::Testing] = Rect::new(0, base + 12, 2, 1);
     };
     // First emit at one layout: records the positions, arms no clear.
     place(&mut app, 2);
@@ -693,11 +637,11 @@ fn the_selected_activity_icon_is_visible_on_the_light_theme() {
 fn croft_loch_activity_icons_rest_muted_hover_to_text_and_tint_their_badge() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, _) = app_with_unsaved_file(tmp.path());
-    let t = crate::widgets::surface::tones(app.theme).expect("Croft Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Croft Loch is the default");
     let backend = ratatui::backend::TestBackend::new(120, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|frame| app.render(frame)).unwrap();
-    let search = app.sidebar_areas.search_icon;
+    let search = app.sidebar_areas.activity_icons[ActivityIcon::Search];
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Moved,
         column: search.x + 1,
@@ -799,7 +743,7 @@ fn croft_loch_leaves_the_sponsor_hearts_rows_to_its_baked_image() {
         .surfaces()
         .unwrap()
         .chrome();
-    let heart = app.sidebar_areas.sponsor_icon;
+    let heart = app.sidebar_areas.activity_icons[ActivityIcon::Sponsor];
     assert!(!heart.is_empty(), "a 40-row bar has room for the heart");
     for y in heart.top()..heart.bottom() {
         assert_ne!(
@@ -809,8 +753,10 @@ fn croft_loch_leaves_the_sponsor_hearts_rows_to_its_baked_image() {
         );
     }
     let above = heart.top() - 1;
-    let last_view = app.sidebar_areas.testing_icon.bottom();
-    assert!(above >= last_view.max(app.sidebar_areas.codeql_icon.bottom()));
+    let last_view = app.sidebar_areas.activity_icons[ActivityIcon::Testing].bottom();
+    assert!(
+        above >= last_view.max(app.sidebar_areas.activity_icons[ActivityIcon::CodeQL].bottom())
+    );
     assert_eq!(
         buf[(heart.x, above)].bg,
         chrome,
@@ -853,7 +799,7 @@ fn dragging_sidebar_splitter_resizes_sidebar() {
         row: 5,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Sidebar));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
     // Drag right by 10 cells: column 46 -> sidebar should grow to 42.
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
@@ -869,7 +815,40 @@ fn dragging_sidebar_splitter_resizes_sidebar() {
         row: 5,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(app.splitter_drag.is_none());
+    assert!(!matches!(app.gesture, Some(Gesture::Splitter(_))));
+}
+
+/// A release croft never receives (the button let go outside the window,
+/// or a terminal that drops it) must not leave that drag live: the next
+/// press starts a new gesture. Here a side-bar splitter press loses its
+/// release, then a drag in the editor's text selects text and leaves the
+/// side bar's width alone. Before, every later drag kept resizing the side
+/// bar until a release arrived.
+#[test]
+fn a_press_after_a_lost_release_starts_a_new_gesture() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut app, _tmp, _f) = app_with_painted_file("alpha beta gamma delta\nsecond line\n");
+    let seam = app
+        .sidebar_splitter_x
+        .expect("the side bar is shown, so its splitter is drawn");
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), seam, 5));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
+    // The release of that press never arrives.
+    let width = app.sidebar_width;
+    let x = app.editor.last_inner.x + app.editor.last_gutter_width + 1;
+    let y = app.editor.last_inner.y;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x + 6, y));
+    assert_eq!(
+        app.sidebar_width, width,
+        "the drag after a new press is the new press's, not the lost splitter drag's"
+    );
+    assert!(
+        app.editor.selection.is_some(),
+        "the drag in the text selects text"
+    );
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x + 6, y));
+    assert!(!matches!(app.gesture, Some(Gesture::Splitter(_))));
 }
 
 #[test]
@@ -889,7 +868,7 @@ fn sidebar_drag_grabs_one_column_left_of_seam() {
         row: 5,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Sidebar));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
 }
 
 #[test]
@@ -910,6 +889,51 @@ fn sidebar_drag_clamps_to_minimum() {
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
         column: 5,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.sidebar_width, SIDEBAR_WIDTH_MIN);
+}
+
+/// #1139: a transient narrow terminal clamps the sidebar for that frame only
+/// and restores the user's preferred width when the window widens again.
+#[test]
+fn transient_narrow_window_preserves_preferred_sidebar_width() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.sidebar_width = 32;
+
+    let mut wide = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    wide.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_sidebar_area.unwrap().width, 32);
+
+    // Narrow to 36 columns for one frame: sidebar clamps to SIDEBAR_WIDTH_MIN
+    // so the editor keeps its minimum width, but preferred width is preserved.
+    let mut narrow = ratatui::Terminal::new(ratatui::backend::TestBackend::new(36, 40)).unwrap();
+    narrow.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_sidebar_area.unwrap().width, SIDEBAR_WIDTH_MIN);
+    assert_eq!(app.sidebar_width, 32);
+
+    // Back to 120 columns: sidebar automatically returns to 32 columns.
+    wide.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_sidebar_area.unwrap().width, 32);
+    assert_eq!(app.sidebar_width, 32);
+
+    // Dragging the splitter on a right-docked sidebar while temporarily clamped
+    // still computes width from the real rendered frame width, not the inflated
+    // preferred width.
+    app.side_bar_position = SideBarPosition::Right;
+    narrow.draw(|f| app.render(f)).unwrap();
+    let splitter = app.sidebar_splitter_x.expect("right-docked splitter");
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: splitter,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+        column: splitter.saturating_sub(2),
         row: 5,
         modifiers: KeyModifiers::NONE,
     });
@@ -972,8 +996,8 @@ fn reordering_a_maximized_pane_keeps_its_rect_with_the_terminal() {
     // between — the main loop drains the whole burst before painting, so the
     // live pane rect still belongs to whichever pane was active at the last
     // paint, not to the one being dragged.
-    let press = app.terminal_rail_rects[0];
-    let target = app.terminal_rail_rects[2];
+    let press = app.panel_hits.rail_rows[0];
+    let target = app.panel_hits.rail_rows[2];
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         column: press.x + 1,
@@ -1026,9 +1050,9 @@ fn activity_bar_render_lays_out_run_debug_between_source_control_and_remote() {
     let backend = ratatui::backend::TestBackend::new(40, 30);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render_activity_bar(f, bar)).unwrap();
-    let scm = app.sidebar_areas.source_control_icon;
-    let run = app.sidebar_areas.run_debug_icon;
-    let rem = app.sidebar_areas.remote_icon;
+    let scm = app.sidebar_areas.activity_icons[ActivityIcon::SourceControl];
+    let run = app.sidebar_areas.activity_icons[ActivityIcon::RunDebug];
+    let rem = app.sidebar_areas.activity_icons[ActivityIcon::Remote];
     assert!(run.height > 0, "run-debug icon must claim a non-zero block");
     assert!(
         run.y > scm.y,
@@ -1054,7 +1078,7 @@ fn clicking_the_status_bar_update_pill_starts_the_rebuild() {
     let backend = ratatui::backend::TestBackend::new(200, 30);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let pill = app.status_update_rect;
+    let pill = app.status_hits.update;
     assert!(pill.width > 0, "the drift pill is a click target");
     let bar: String = (0..200)
         .map(|x| term.backend().buffer()[(x, pill.y)].symbol().to_string())
@@ -1072,12 +1096,13 @@ fn switching_sidebar_view_closes_the_open_commit_dropdown() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.set_sidebar_view(SidebarView::SourceControl);
-    app.commit_menu_open = true;
+    app.open_commit_actions_menu(false);
+    assert!(app.context_menu.is_some());
     // Leaving Source Control must close the dropdown so it can't paint
     // over the Run-Debug (or any other) sidebar view.
     app.set_sidebar_view(SidebarView::RunDebug);
     assert!(
-        !app.commit_menu_open,
+        app.context_menu.is_none(),
         "the commit dropdown must close when the sidebar view changes"
     );
 }
@@ -1106,7 +1131,7 @@ fn new_window_is_refused_over_ssh_and_leaves_the_tab_in_place() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "a.txt", "hello");
     // Over SSH croft runs on the headless host: there is no local window server.
-    app.is_remote = true;
+    app.session.is_remote = true;
     let before = app.editor.tab_count();
 
     app.move_into_new_window(app.editor.active_index());
@@ -1241,6 +1266,59 @@ fn the_output_view_renders_a_pushed_channel_line() {
     );
 }
 
+/// OUTPUT's clear empties the log on screen (#2861), not only the bus
+/// behind it: the click moves no focus, and the view used to refresh only
+/// when focus moved, so the cleared lines stayed up.
+#[test]
+fn clicking_output_clear_empties_the_shown_log() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The bus is process-wide, so the channel carries a name no other test
+    // uses.
+    let channel = "Clear 2861";
+    for i in 0..3 {
+        crate::output::push(
+            channel,
+            crate::output::OutputLevel::Info,
+            &format!("cleared line {i}"),
+        );
+    }
+    app.output.sync();
+    assert!(app.output.select_by_name(channel));
+    app.bottom_panel_tab = BottomPanelTab::Output;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let area = app.output.last_area;
+    let shown = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+        let buf = term.backend().buffer();
+        (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect::<String>()
+    };
+    assert!(shown(&term).contains("cleared line 2"), "{}", shown(&term));
+    // The toolbar's "clear" token, found by its cells on the header row.
+    let header: Vec<String> = {
+        let buf = term.backend().buffer();
+        (area.x..area.right())
+            .map(|x| buf[(x, area.y)].symbol().to_string())
+            .collect()
+    };
+    let at = (0..header.len().saturating_sub(5))
+        .find(|&i| header[i..i + 5].concat() == "clear")
+        .expect("the toolbar draws its clear button") as u16;
+    let (x, y) = (area.x + at + 1, area.y);
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        !shown(&term).contains("cleared line"),
+        "clear empties the shown log: {}",
+        shown(&term)
+    );
+}
+
 #[test]
 fn the_active_panel_tab_is_underlined() {
     use ratatui::style::Modifier;
@@ -1251,7 +1329,7 @@ fn the_active_panel_tab_is_underlined() {
     term.draw(|f| app.render(f)).unwrap();
     // TERMINAL is active by default: its label underlines like a VS Code tab,
     // but the underline hugs the word, not the padded hit rect.
-    let t = app.terminal_tab_rect;
+    let t = app.panel_hits.terminal_tab;
     let buf = term.backend().buffer();
     let underlined = (t.x..t.x + t.width)
         .filter(|&x| buf[(x, t.y)].modifier.contains(Modifier::UNDERLINED))
@@ -1281,11 +1359,11 @@ fn the_active_panel_tab_is_underlined() {
 fn croft_loch_panel_tabs_step_from_muted_to_text_to_strong() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let t = crate::widgets::surface::tones(app.theme).expect("Croft Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Croft Loch is the default");
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let out = app.output_tab_rect;
+    let out = app.panel_hits.output_tab;
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Moved,
         column: out.x + 2,
@@ -1301,14 +1379,18 @@ fn croft_loch_panel_tabs_step_from_muted_to_text_to_strong() {
             .unwrap()
             .clone()
     };
-    let active = word(app.terminal_tab_rect);
+    let active = word(app.panel_hits.terminal_tab);
     assert_eq!(active.fg, t.strong());
     assert!(!active.modifier.contains(Modifier::BOLD));
     assert!(active.modifier.contains(Modifier::UNDERLINED));
     assert_eq!(active.underline_color, t.accent());
-    assert_eq!(word(app.output_tab_rect).fg, t.text(), "hover is body text");
-    assert_eq!(word(app.ports_tab_rect).fg, t.muted());
-    let first = app.problems_tab_rect;
+    assert_eq!(
+        word(app.panel_hits.output_tab).fg,
+        t.text(),
+        "hover is body text"
+    );
+    assert_eq!(word(app.panel_hits.ports_tab).fg, t.muted());
+    let first = app.panel_hits.problems_tab;
     assert_eq!(buf[(first.x, first.y)].symbol(), "P", "no leading pad");
     let inner = app.terminals[0].last_inner;
     assert_eq!(first.x, inner.x, "the first title lines up with the shell");
@@ -1321,7 +1403,7 @@ fn croft_loch_panel_tabs_step_from_muted_to_text_to_strong() {
 fn croft_loch_palette_scrim_sinks_the_active_tabs_underline() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let t = crate::widgets::surface::tones(app.theme).expect("Croft Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Croft Loch is the default");
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     app.open_command_palette();
@@ -1333,7 +1415,7 @@ fn croft_loch_palette_scrim_sinks_the_active_tabs_underline() {
         .set_query("toggle terminal");
     term.draw(|f| app.render(f)).unwrap();
     let card = app.command_palette.as_ref().unwrap().last_rect;
-    let tab = app.terminal_tab_rect;
+    let tab = app.panel_hits.terminal_tab;
     assert!(
         card.intersection(tab).is_empty(),
         "the tab is behind the scrim: {card:?} / {tab:?}"
@@ -1363,7 +1445,7 @@ fn croft_loch_palette_scrim_sinks_the_active_tabs_underline() {
 fn croft_loch_panel_panes_draw_a_hairline_or_the_lip_on_their_top_edge() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let t = crate::widgets::surface::tones(app.theme).expect("Croft Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Croft Loch is the default");
     app.focus_pane(Pane::Editor);
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -1592,35 +1674,58 @@ fn hovering_a_non_selected_activity_icon_emits_its_hovered_variant() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     // Distinguishable payloads so the emitted set reveals which variant won.
     app.overlays.activity.set_images(ActivityBarImages {
-        explorer_active: "EA".into(),
-        explorer_inactive: "EI".into(),
-        explorer_hovered: "EH".into(),
-        search_active: "SA".into(),
-        search_inactive: "SI".into(),
-        search_hovered: "SH".into(),
-        source_control_active: "CA".into(),
-        source_control_inactive: "CI".into(),
-        source_control_hovered: "CH".into(),
-        remote_active: "RA".into(),
-        remote_inactive: "RI".into(),
-        remote_hovered: "RH".into(),
-        run_debug_active: "DA".into(),
-        run_debug_inactive: "DI".into(),
-        run_debug_hovered: "DH".into(),
-        extensions_active: "XA".into(),
-        extensions_inactive: "XI".into(),
-        extensions_hovered: "XH".into(),
-        testing_active: "TA".into(),
-        testing_inactive: "TI".into(),
-        testing_hovered: "TH".into(),
-        codeql_active: "CA".into(),
-        codeql_inactive: "CI".into(),
-        codeql_hovered: "CH".into(),
-        sponsor_inactive: "HI".into(),
-        sponsor_hovered: "HH".into(),
-        settings_active: "GA".into(),
-        settings_inactive: "GI".into(),
-        settings_hovered: "GH".into(),
+        icons: [
+            ActivityIconImages {
+                active: Some("EA".into()),
+                inactive: "EI".into(),
+                hovered: "EH".into(),
+            },
+            ActivityIconImages {
+                active: Some("SA".into()),
+                inactive: "SI".into(),
+                hovered: "SH".into(),
+            },
+            ActivityIconImages {
+                active: Some("CA".into()),
+                inactive: "CI".into(),
+                hovered: "CH".into(),
+            },
+            ActivityIconImages {
+                active: Some("RA".into()),
+                inactive: "RI".into(),
+                hovered: "RH".into(),
+            },
+            ActivityIconImages {
+                active: Some("DA".into()),
+                inactive: "DI".into(),
+                hovered: "DH".into(),
+            },
+            ActivityIconImages {
+                active: Some("XA".into()),
+                inactive: "XI".into(),
+                hovered: "XH".into(),
+            },
+            ActivityIconImages {
+                active: Some("TA".into()),
+                inactive: "TI".into(),
+                hovered: "TH".into(),
+            },
+            ActivityIconImages {
+                active: Some("CA".into()),
+                inactive: "CI".into(),
+                hovered: "CH".into(),
+            },
+            ActivityIconImages {
+                active: None,
+                inactive: "HI".into(),
+                hovered: "HH".into(),
+            },
+            ActivityIconImages {
+                active: Some("GA".into()),
+                inactive: "GI".into(),
+                hovered: "GH".into(),
+            },
+        ],
         layout_sidebar_on: "LS".into(),
         layout_sidebar_on_hover: "LSh".into(),
         layout_sidebar_off: "LF".into(),
@@ -1633,13 +1738,13 @@ fn hovering_a_non_selected_activity_icon_emits_its_hovered_variant() {
         layout_customize_hover: "LCh".into(),
     });
     // Every view icon needs a non-empty block or the emit early-returns.
-    app.sidebar_areas.explorer_icon = Rect::new(0, 0, 2, 1);
-    app.sidebar_areas.search_icon = Rect::new(0, 2, 2, 1);
-    app.sidebar_areas.source_control_icon = Rect::new(0, 4, 2, 1);
-    app.sidebar_areas.remote_icon = Rect::new(0, 6, 2, 1);
-    app.sidebar_areas.run_debug_icon = Rect::new(0, 8, 2, 1);
-    app.sidebar_areas.extensions_icon = Rect::new(0, 10, 2, 1);
-    app.sidebar_areas.testing_icon = Rect::new(0, 12, 2, 1);
+    app.sidebar_areas.activity_icons[ActivityIcon::Explorer] = Rect::new(0, 0, 2, 1);
+    app.sidebar_areas.activity_icons[ActivityIcon::Search] = Rect::new(0, 2, 2, 1);
+    app.sidebar_areas.activity_icons[ActivityIcon::SourceControl] = Rect::new(0, 4, 2, 1);
+    app.sidebar_areas.activity_icons[ActivityIcon::Remote] = Rect::new(0, 6, 2, 1);
+    app.sidebar_areas.activity_icons[ActivityIcon::RunDebug] = Rect::new(0, 8, 2, 1);
+    app.sidebar_areas.activity_icons[ActivityIcon::Extensions] = Rect::new(0, 10, 2, 1);
+    app.sidebar_areas.activity_icons[ActivityIcon::Testing] = Rect::new(0, 12, 2, 1);
     app.sidebar_view = SidebarView::Explorer;
     // Hover Search, a non-selected icon.
     app.hovered_activity_icon = Some(ActivityIcon::Search);
@@ -1668,11 +1773,13 @@ fn hovering_a_non_selected_activity_icon_emits_its_hovered_variant() {
 fn hovering_the_sponsor_heart_emits_its_hovered_variant() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.overlays.activity.set_images(ActivityBarImages {
-        sponsor_inactive: "HI".into(),
-        sponsor_hovered: "HH".into(),
-        ..Default::default()
-    });
+    let mut images = ActivityBarImages::default();
+    images.icons[ActivityIcon::Sponsor as usize] = ActivityIconImages {
+        active: None,
+        inactive: "HI".into(),
+        hovered: "HH".into(),
+    };
+    app.overlays.activity.set_images(images);
     let emitted = |app: &App| -> Vec<String> {
         app.pending_activity_image_overlays()
             .into_iter()
@@ -1681,7 +1788,7 @@ fn hovering_the_sponsor_heart_emits_its_hovered_variant() {
     };
     draw(&mut app, 120, 40);
     assert!(emitted(&app).contains(&"HI".to_string()));
-    let heart = app.sidebar_areas.sponsor_icon;
+    let heart = app.sidebar_areas.activity_icons[ActivityIcon::Sponsor];
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Moved,
         column: heart.x,
@@ -1701,12 +1808,13 @@ fn hovering_the_sponsor_heart_emits_its_hovered_variant() {
 fn a_collapsed_side_bar_unpills_its_views_activity_icon() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.overlays.activity.set_images(ActivityBarImages {
-        explorer_active: "EA".into(),
-        explorer_inactive: "EI".into(),
-        explorer_hovered: "EH".into(),
-        ..Default::default()
-    });
+    let mut images = ActivityBarImages::default();
+    images.icons[ActivityIcon::Explorer as usize] = ActivityIconImages {
+        active: Some("EA".into()),
+        inactive: "EI".into(),
+        hovered: "EH".into(),
+    };
+    app.overlays.activity.set_images(images);
     let emitted = |app: &App| -> Vec<String> {
         app.pending_activity_image_overlays()
             .into_iter()
@@ -1738,7 +1846,7 @@ fn moving_over_an_activity_icon_marks_it_hovered_and_redirties_the_overlay() {
     use ratatui::layout::Rect;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.sidebar_areas.search_icon = Rect::new(0, 4, 2, 2);
+    app.sidebar_areas.activity_icons[ActivityIcon::Search] = Rect::new(0, 4, 2, 2);
     // Baseline: no hover, icons already emitted (clean).
     app.hovered_activity_icon = None;
     app.overlays.activity.mark_emitted();
@@ -1861,8 +1969,8 @@ fn a_wide_workspace_name_keeps_the_status_bar_targets_under_their_text() {
         "the cap names the folder: {row:?}"
     );
     // The counts' target opens on the space before the glyph.
-    assert_eq!(app.status_diag_rect.x + 1, glyph_x);
-    assert_eq!(app.status_diag_rect.y, y);
+    assert_eq!(app.status_hits.diagnostics.x + 1, glyph_x);
+    assert_eq!(app.status_hits.diagnostics.y, y);
 }
 
 /// #925: a message of several lines (git's text, a tool's error) is drawn
@@ -1967,7 +2075,7 @@ fn status_messages_are_kept_in_the_messages_channel() {
         "logged once"
     );
 
-    let r = app.status_message_rect;
+    let r = app.status_hits.message;
     assert!(r.width > 0, "the message has a click target");
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -2005,7 +2113,7 @@ fn a_status_message_that_fits_keeps_the_cluster() {
         "an empty status is not logged"
     );
     assert_eq!(
-        app.status_message_rect.width, 0,
+        app.status_hits.message.width, 0,
         "no message, no click target"
     );
 }
@@ -2198,7 +2306,7 @@ fn zen_mode_hides_all_chrome_then_restores_the_snapshot() {
     app.status_bar_visible = true;
 
     app.toggle_zen_mode();
-    assert!(app.zen_mode, "zen on");
+    assert!(app.zen_mode(), "zen on");
     assert!(!app.activity_bar_visible);
     assert!(!app.status_bar_visible);
     assert!(!app.show_tree);
@@ -2206,7 +2314,7 @@ fn zen_mode_hides_all_chrome_then_restores_the_snapshot() {
     assert!(!app.show_terminal);
 
     app.toggle_zen_mode();
-    assert!(!app.zen_mode, "zen off");
+    assert!(!app.zen_mode(), "zen off");
     assert!(app.show_tree, "restored prior side bar");
     assert!(!app.show_terminal, "restored prior (hidden) panel");
     assert!(
@@ -2222,7 +2330,7 @@ fn zen_mode_hides_all_chrome_then_restores_the_snapshot() {
 /// two together, as VS Code centres an editor with its minimap.
 fn editor_column(app: &App) -> (u16, u16) {
     let text = app.editor.last_full_area;
-    let strip = if app.minimap_visible && app.minimap_room {
+    let strip = if app.minimap.visible && app.minimap.room {
         MINIMAP_WIDTH_CELLS
     } else {
         0
@@ -2238,7 +2346,7 @@ fn zen_mode_centres_the_editor_in_a_wide_window() {
     let (_tmp, mut app) = zen_app();
     app.toggle_zen_mode();
     draw_screen(&mut app, 200, 30);
-    assert!(app.minimap_visible && app.minimap_room, "the minimap shows");
+    assert!(app.minimap.visible && app.minimap.room, "the minimap shows");
     assert_eq!(
         editor_column(&app),
         (40, 120),
@@ -2321,16 +2429,16 @@ fn esc_esc_leaves_zen_mode_and_restores_the_chrome() {
     app.toggle_zen_mode();
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.zen_mode, "one Esc is not enough");
+    assert!(app.zen_mode(), "one Esc is not enough");
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
-    assert!(!app.zen_mode, "Esc Esc leaves Zen");
+    assert!(!app.zen_mode(), "Esc Esc leaves Zen");
     assert!(app.show_tree && app.status_bar_visible);
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
-    assert!(!app.zen_mode, "Esc Esc never enters Zen");
+    assert!(!app.zen_mode(), "Esc Esc never enters Zen");
 }
 
 /// #1585: Zen hides the status bar, so entering it shows how to leave for
@@ -2581,7 +2689,7 @@ fn clicking_the_open_views_activity_icon_collapses_then_reopens_the_side_bar() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     draw(&mut app, 120, 40);
-    let explorer = app.sidebar_areas.explorer_icon;
+    let explorer = app.sidebar_areas.activity_icons[ActivityIcon::Explorer];
     assert!(app.show_tree && app.sidebar_view == SidebarView::Explorer);
     app.focus_pane(Pane::Tree);
     left_click(&mut app, explorer.x, explorer.y);
@@ -2605,8 +2713,8 @@ fn clicking_another_views_activity_icon_switches_and_expands_a_collapsed_side_ba
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     draw(&mut app, 120, 40);
-    let explorer = app.sidebar_areas.explorer_icon;
-    let search = app.sidebar_areas.search_icon;
+    let explorer = app.sidebar_areas.activity_icons[ActivityIcon::Explorer];
+    let search = app.sidebar_areas.activity_icons[ActivityIcon::Search];
     left_click(&mut app, search.x, search.y);
     assert!(
         app.show_tree,
@@ -2630,7 +2738,7 @@ fn collapsing_the_side_bar_from_its_icon_keeps_a_maximized_terminal() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     draw(&mut app, 120, 40);
-    let explorer = app.sidebar_areas.explorer_icon;
+    let explorer = app.sidebar_areas.activity_icons[ActivityIcon::Explorer];
     app.show_terminal = true;
     app.terminal_maximized = true;
     app.focus_pane(Pane::Tree);
@@ -2716,34 +2824,37 @@ fn a_failed_spawner_releases_the_lock_so_another_window_can_host() {
     };
 
     let mut a = App::new(tmp.path().to_path_buf()).unwrap();
-    a.pair_record_path = tmp.path().join("a.pair.json");
-    a.pair_socket = socket.clone();
-    a.pair_host_lock_path = lock_path.clone();
-    a.pair_spawn_override = Some(Box::new(|_| anyhow::bail!("claude is broken")));
-    crate::session::write_pair_record(&a.pair_record_path, &record).unwrap();
-    a.last_pair_check = None;
+    a.pair.record_path = tmp.path().join("a.pair.json");
+    a.pair.socket = socket.clone();
+    a.pair.host_lock_path = lock_path.clone();
+    a.pair.spawn_override = Some(Box::new(|_| anyhow::bail!("claude is broken")));
+    crate::session::write_pair_record(&a.pair.record_path, &record).unwrap();
+    a.pair.last_check = None;
     a.maybe_seat_navigator();
-    assert!(a.pair_host.is_none());
-    assert!(a.navigator_down, "the failure latches, no 1s retry storm");
+    assert!(a.pair.host.is_none());
     assert!(
-        a.pair_host_lock.is_none(),
+        a.pair.navigator_down,
+        "the failure latches, no 1s retry storm"
+    );
+    assert!(
+        a.pair.host_lock.is_none(),
         "a window that cannot host must release the lock"
     );
     assert!(
-        a.collab_config.is_none(),
+        a.collab.config.is_none(),
         "the same-tick self-appointment is undone with it"
     );
 
     let mut b = App::new(tmp.path().to_path_buf()).unwrap();
-    b.pair_record_path = tmp.path().join("b.pair.json");
-    b.pair_socket = socket.clone();
-    b.pair_host_lock_path = lock_path.clone();
-    b.pair_spawn_override = Some(Box::new(local_test_spawn));
-    crate::session::write_pair_record(&b.pair_record_path, &record).unwrap();
-    b.last_pair_check = None;
+    b.pair.record_path = tmp.path().join("b.pair.json");
+    b.pair.socket = socket.clone();
+    b.pair.host_lock_path = lock_path.clone();
+    b.pair.spawn_override = Some(Box::new(local_test_spawn));
+    crate::session::write_pair_record(&b.pair.record_path, &record).unwrap();
+    b.pair.last_check = None;
     b.maybe_seat_navigator();
     assert!(
-        b.pair_host.is_some(),
+        b.pair.host.is_some(),
         "the working window must be able to host: {}",
         b.status
     );
@@ -2864,7 +2975,7 @@ fn auto_hide_is_suppressed_while_dragging_prompting_or_in_zen_mode() {
 
     // Mid seam-drag the pointer is over the editor by definition; collapsing
     // under the cursor is exactly the flapping the issue calls out.
-    app.splitter_drag = Some(SplitterDrag::Sidebar);
+    app.gesture = Some(Gesture::Splitter(SplitterDrag::Sidebar));
     assert!(!app.sidebar_auto_hide_allowed(), "a drag suppresses it");
     app.focus_pane(Pane::Editor);
     // Tick past the delay: since #302 defers the collapse, asserting
@@ -2875,12 +2986,12 @@ fn auto_hide_is_suppressed_while_dragging_prompting_or_in_zen_mode() {
         "the drag suppresses the collapse even once the window elapses"
     );
     assert!(app.show_tree, "and the sidebar survives the drag");
-    app.splitter_drag = None;
+    app.gesture = None;
 
     // Zen Mode already owns chrome visibility and wins, as it does today.
-    app.zen_mode = true;
+    app.pre_zen = Some(PreZenLayout::default());
     assert!(!app.sidebar_auto_hide_allowed(), "zen mode wins");
-    app.zen_mode = false;
+    app.pre_zen = None;
 
     // Off by default: a user who never opted in never loses their sidebar.
     app.sidebar_auto_hide = false;
@@ -3271,7 +3382,7 @@ fn a_suppressed_tick_does_not_spend_the_reveal_pin() {
     // The user starts dragging the sidebar seam. This suppresses the collapse
     // on its own — independently of the pin — and is transient: it ends when
     // they release the mouse.
-    app.splitter_drag = Some(SplitterDrag::Sidebar);
+    app.gesture = Some(Gesture::Splitter(SplitterDrag::Sidebar));
 
     // Precondition: the drag alone is enough to stop this collapse, so the
     // tick below declines for a reason that is not the pin.
@@ -3300,7 +3411,7 @@ fn a_suppressed_tick_does_not_spend_the_reveal_pin() {
     // sidebar deliberately releases the pin (mod.rs, the `Pane::Tree` arm), so
     // a Tree->Editor round trip would clear the very flag under test. Focus is
     // already on Editor here; the dwell is what needs re-arming.
-    app.splitter_drag = None;
+    app.gesture = None;
     app.focus_pane(Pane::Terminal);
     let pinned_collapse = app.tick_sidebar_auto_hide_at(now + AUTO_HIDE_DWELL * 2);
     assert!(!pinned_collapse, "the pin exempts this one");
@@ -3341,7 +3452,7 @@ fn a_reveal_under_zen_mode_banks_no_pin() {
 
     // Back to a hidden sidebar, now under Zen Mode.
     app.toggle_side_bar();
-    app.zen_mode = true;
+    app.pre_zen = Some(PreZenLayout::default());
     app.activity_bar_visible = false;
 
     app.toggle_side_bar();
@@ -3657,7 +3768,7 @@ fn disabling_auto_hide_drops_a_pin_banked_before_it_was_turned_off() {
 
 /// #302: Zen entry must drop the reveal pin as well as the dwell. Zen sets
 /// BOTH structural conditions — `activity_bar_visible = false` and
-/// `zen_mode = true` — so `toggle_side_bar`'s reason for refusing to bank a
+/// Zen Mode on (`zen_mode()`) — so `toggle_side_bar`'s reason for refusing to bank a
 /// pin there ("no collapse can fire for as long as it lasts") applies in full
 /// to a pin already held.
 ///
@@ -3681,7 +3792,7 @@ fn entering_zen_mode_drops_the_reveal_pin_as_well_as_the_dwell() {
     );
 
     app.toggle_zen_mode();
-    assert!(app.zen_mode, "precondition: Zen is on");
+    assert!(app.zen_mode(), "precondition: Zen is on");
     assert!(
         !app.sidebar_pinned_open,
         "Zen entry drops the pin: no collapse can fire while Zen owns the \
@@ -3693,7 +3804,7 @@ fn entering_zen_mode_drops_the_reveal_pin_as_well_as_the_dwell() {
     // collapses as expected rather than being silently exempted.
     app.toggle_zen_mode();
     assert!(
-        !app.zen_mode && app.show_tree,
+        !app.zen_mode() && app.show_tree,
         "precondition: Zen off, sidebar back"
     );
     assert!(
@@ -3729,12 +3840,12 @@ fn entering_zen_mode_cancels_a_pending_collapse_rather_than_deferring_it() {
 
     // Zen takes over the chrome while the collapse is still pending.
     app.toggle_zen_mode();
-    assert!(app.zen_mode, "precondition: Zen is on");
+    assert!(app.zen_mode(), "precondition: Zen is on");
     assert!(!app.show_tree, "precondition: Zen hid the sidebar");
 
     // The user works in Zen for a long time, then leaves.
     app.toggle_zen_mode();
-    assert!(!app.zen_mode, "precondition: Zen is off");
+    assert!(!app.zen_mode(), "precondition: Zen is off");
     assert!(
         app.show_tree,
         "precondition: leaving Zen restored the sidebar"
@@ -3779,7 +3890,7 @@ fn arming_inside_zen_mode_does_not_collapse_the_sidebar_when_zen_exits() {
 
     // Into Zen FIRST, so there is no pending dwell for Zen entry to cancel.
     app.toggle_zen_mode();
-    assert!(app.zen_mode, "precondition: Zen is on");
+    assert!(app.zen_mode(), "precondition: Zen is on");
     assert!(
         !app.sidebar_auto_hide_allowed(),
         "precondition: Zen structurally suppresses the collapse"
@@ -3824,7 +3935,7 @@ fn arming_inside_zen_mode_does_not_collapse_the_sidebar_when_zen_exits() {
     // it, then check that no stale collapse from the in-Zen focus move is still
     // pending to fire on the next tick.
     app.toggle_zen_mode();
-    assert!(!app.zen_mode, "precondition: Zen is off again");
+    assert!(!app.zen_mode(), "precondition: Zen is off again");
     app.show_tree = true;
     assert!(
         app.sidebar_auto_hide_allowed(),
@@ -3956,7 +4067,7 @@ fn a_strip_on_the_sidebar_seam_still_unfolds_its_pane() {
         app.toggle_terminal_collapse(idx);
         term.draw(|f| app.render(f)).unwrap();
 
-        let strip = app.terminal_strip_rects[idx];
+        let strip = app.panel_hits.collapsed_strips[idx];
         assert_eq!(strip.width, 1, "{pos:?}: pane {idx} is folded to a strip");
         let seam = app
             .sidebar_splitter_x
@@ -3978,8 +4089,8 @@ fn a_strip_on_the_sidebar_seam_still_unfolds_its_pane() {
             !app.terminals[idx].collapsed,
             "{pos:?}: the strip on the seam is still the way back out"
         );
-        assert_eq!(
-            app.splitter_drag, None,
+        assert!(
+            !matches!(app.gesture, Some(Gesture::Splitter(_))),
             "{pos:?}: a click on a strip is not a sidebar resize"
         );
     }
@@ -4016,7 +4127,8 @@ fn maximize_ignores_the_collapse_flags_and_gives_them_back_on_exit() {
         "maximize must not silently clear the folding"
     );
     assert_eq!(
-        app.terminal_strip_rects
+        app.panel_hits
+            .collapsed_strips
             .iter()
             .filter(|r| r.width > 0)
             .count(),
@@ -4027,7 +4139,7 @@ fn maximize_ignores_the_collapse_flags_and_gives_them_back_on_exit() {
     app.toggle_terminal_pane_maximize();
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(
-        app.terminal_strip_rects[2].width, 1,
+        app.panel_hits.collapsed_strips[2].width, 1,
         "leaving maximize brings the strip back"
     );
 }
@@ -4068,38 +4180,38 @@ fn a_chrome_image_is_sent_only_when_it_could_be_missing() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let at = Rect::new(2, 2, 3, 1);
     let mut buf = Buffer::empty(Rect::new(0, 0, 20, 10));
-    app.drawn_buffer = Some(buf.clone());
     app.inline_protocol = InlineImageProtocol::ITerm2;
-    assert!(app.chrome_image_due("k", "img", at), "new");
+    assert!(app.chrome_image_due("k", "img", at, &buf), "new");
     app.end_chrome_flush();
-    assert!(!app.chrome_image_due("k", "img", at), "unchanged frame");
-    app.end_chrome_flush();
-    assert!(app.chrome_image_due("k", "img2", at), "changed");
     assert!(
-        app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1)),
+        !app.chrome_image_due("k", "img", at, &buf),
+        "unchanged frame"
+    );
+    app.end_chrome_flush();
+    assert!(app.chrome_image_due("k", "img2", at, &buf), "changed");
+    assert!(
+        app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1), &buf),
         "moved"
     );
     app.end_chrome_flush();
     buf[(2, 2)].set_symbol("x");
-    app.drawn_buffer = Some(buf.clone());
     assert!(
-        app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1)),
+        app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1), &buf),
         "a neighbour repainted on iTerm2"
     );
     app.end_chrome_flush();
     app.end_chrome_flush();
     assert!(
-        app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1)),
+        app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1), &buf),
         "back after a frame hidden"
     );
     app.end_chrome_flush();
     app.inline_protocol = InlineImageProtocol::Kitty;
-    assert!(app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1)));
+    assert!(app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1), &buf));
     app.end_chrome_flush();
     buf[(2, 3)].set_symbol("y");
-    app.drawn_buffer = Some(buf);
     assert!(
-        !app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1)),
+        !app.chrome_image_due("k", "img2", Rect::new(3, 2, 3, 1), &buf),
         "Kitty ignores neighbours"
     );
 }
@@ -4205,6 +4317,144 @@ fn output_select_channel_picks_a_channel_from_the_keyboard() {
     assert_eq!(app.output.selected_name().as_deref(), Some(channel));
 }
 
+/// #2848: OUTPUT draws a scrollbar once its log outgrows the panel, and the
+/// bar answers the mouse as every other one does: a press on the track
+/// jumps the log there, and dragging the thumb keeps it under the pointer.
+#[test]
+fn pressing_and_dragging_the_output_scrollbar_scrolls_the_log() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The bus is process-wide, so the channel carries a name no other test
+    // uses.
+    let channel = "Scrollbar Drag 2848";
+    for i in 0..200 {
+        crate::output::push(
+            channel,
+            crate::output::OutputLevel::Info,
+            &format!("log line {i:03}"),
+        );
+    }
+    app.output.sync();
+    assert!(app.output.select_by_name(channel));
+    app.bottom_panel_tab = BottomPanelTab::Output;
+
+    let backend = ratatui::backend::TestBackend::new(140, 50);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let bar = app.output.last_scrollbar;
+    assert!(
+        bar.width > 0 && bar.height > 2,
+        "200 log lines in the panel must draw a scrollbar"
+    );
+    let left = app.output.last_area.x;
+    let top_row = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+        let buf = term.backend().buffer();
+        (left..bar.x)
+            .map(|x| buf[(x, bar.y)].symbol())
+            .collect::<String>()
+    };
+    // The log follows its tail, so it opens on its last lines.
+    let opened = top_row(&term);
+    assert!(
+        opened.contains("log line") && !opened.contains("log line 000"),
+        "the log opens on its tail: {opened:?}"
+    );
+
+    // A press at the track's top jumps the log to its first line.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, bar.y));
+    term.draw(|f| app.render(f)).unwrap();
+    let jumped = top_row(&term);
+    assert!(
+        jumped.contains("log line 000"),
+        "a press on the scrollbar's top must jump the log to its start: {jumped:?}"
+    );
+
+    // Dragging the thumb to the track's foot follows the pointer back down.
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        bar.x,
+        bar.y + bar.height - 1,
+    ));
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        top_row(&term),
+        opened,
+        "dragging the thumb to the track's foot must bring the tail back"
+    );
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        bar.x,
+        bar.y + bar.height - 1,
+    ));
+    assert!(app.gesture.is_none(), "the release ends the drag");
+}
+
+/// #2848: the channel list OUTPUT opens over its log can reach the
+/// scrollbar's column, so while the list is open a press there is the
+/// list's (it closes, or picks the row under it), never a scrollbar drag.
+#[test]
+fn a_press_on_the_output_scrollbar_with_the_channel_list_open_is_the_lists() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The bus is process-wide, so the channel carries a name no other test
+    // uses.
+    let channel = "Scrollbar Under List 2848";
+    for i in 0..200 {
+        crate::output::push(
+            channel,
+            crate::output::OutputLevel::Info,
+            &format!("log line {i:03}"),
+        );
+    }
+    app.output.sync();
+    assert!(app.output.select_by_name(channel));
+    app.bottom_panel_tab = BottomPanelTab::Output;
+
+    let backend = ratatui::backend::TestBackend::new(140, 50);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let bar = app.output.last_scrollbar;
+    assert!(bar.width > 0 && bar.height > 2, "the log draws a scrollbar");
+    // The toolbar's channel button shows the channel's name; a click on it
+    // opens the list.
+    let area = app.output.last_area;
+    let toolbar: String = {
+        let buf = term.backend().buffer();
+        (area.x..area.x + area.width)
+            .map(|x| buf[(x, area.y)].symbol())
+            .collect()
+    };
+    let at = toolbar
+        .find(channel)
+        .expect("the toolbar names the shown channel");
+    let button_x = area.x + toolbar[..at].chars().count() as u16;
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        button_x,
+        area.y,
+    ));
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        button_x,
+        area.y,
+    ));
+    assert!(
+        app.output.dropdown_open(),
+        "the channel button opens the list"
+    );
+    term.draw(|f| app.render(f)).unwrap();
+
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, bar.y));
+    assert!(
+        !app.output.dropdown_open(),
+        "a press on the bar's column while the list is open is the list's"
+    );
+    assert!(app.gesture.is_none(), "and does not start a scrollbar drag");
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bar.x, bar.y));
+}
+
 /// #852 regression, driven by keys alone: from the editor with the panel
 /// hidden, `Ctrl+Shift+M` shows PROBLEMS, `Ctrl+Shift+U` shows OUTPUT and
 /// `Cmd+Shift+T` brings TERMINAL back over them, each time with the panel
@@ -4276,7 +4526,7 @@ fn typing_customize_layout_in_the_palette_opens_the_popup() {
 /// the active one.
 #[test]
 fn every_customize_layout_row_has_a_palette_command_that_does_the_same() {
-    use crate::widgets::command_palette::{ALL_COMMANDS, Command, LAYOUT_COMMANDS};
+    use crate::command_registry::{ALL_COMMANDS, Command, LAYOUT_COMMANDS};
     fn command_for(action: &MenuAction) -> Option<Command> {
         match action {
             MenuAction::ToggleActivityBar => Some(Command::ToggleActivityBar),
@@ -4328,12 +4578,12 @@ fn every_customize_layout_row_has_a_palette_command_that_does_the_same() {
             app.secondary_side_bar_visible,
             app.show_terminal,
             app.status_bar_visible,
-            app.minimap_visible,
+            app.minimap.visible,
             app.sidebar_auto_hide,
             app.side_bar_position,
             app.panel_alignment,
             app.quick_input_position,
-            app.zen_mode,
+            app.zen_mode(),
             app.centered_layout,
         )
     };
@@ -4398,4 +4648,239 @@ fn dismissing_the_panel_alignment_picker_keeps_the_alignment() {
         .unwrap();
     assert!(app.list_picker.is_none());
     assert_eq!(app.panel_alignment, PanelAlignment::Right);
+}
+
+/// #2068: the row under the mouse in PROBLEMS, OUTPUT, PORTS and CAPTURES
+/// lights up on every move and goes dark when the pointer leaves, as in the
+/// side bar. These panels read a pointer copied in only at focus changes, so
+/// the highlight stuck on whatever row the pointer was over then; they now
+/// draw with the frame's pointer, all four through one context, so this
+/// checks the one whose rows show it without fixtures, PORTS.
+#[test]
+fn bottom_panel_hover_follows_the_pointer() {
+    use crate::widgets::ports::PortOrigin;
+    use crossterm::event::MouseEventKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // What the user sees: PORTS fills the row under the pointer, and no other
+    // row but the selected one, with the selected row's colour. Rows two and
+    // three, clear of the selected first row.
+    for port in [3000, 3001, 3002] {
+        app.ports
+            .upsert(port, None, None, PortOrigin::Remote("box".into()));
+    }
+    app.bottom_panel_tab = BottomPanelTab::Ports;
+    draw(&mut app, 140, 50);
+    let area = app.ports.last_area;
+    let (x, second, third) = (area.x + 2, area.y + 2, area.y + 3);
+    let lift = crate::gradient::rgb_color(crate::gradient::POPUP_SEL_BG);
+    let lit = |app: &mut App, at: Option<(u16, u16)>| {
+        if let Some((px, py)) = at {
+            app.handle_mouse(mouse(MouseEventKind::Moved, px, py));
+        }
+        let buf = draw_buffer(app, 140, 50);
+        (buf[(x, second)].bg == lift, buf[(x, third)].bg == lift)
+    };
+    assert_eq!(lit(&mut app, Some((x, second))), (true, false));
+    assert_eq!(
+        lit(&mut app, Some((x, third))),
+        (false, true),
+        "the lift follows the pointer"
+    );
+    assert_eq!(
+        lit(&mut app, Some((x, 2))),
+        (false, false),
+        "and leaves with it"
+    );
+}
+
+/// #2068: with the secondary side bar open, the Explorer's own OUTLINE
+/// section shows the Explorer's focus: its scrollbar thumb takes the focused
+/// colour while the Explorer has the keyboard and the plain one after. The
+/// secondary bar drew its Outline unfocused by clearing a flag both shared,
+/// every frame, and never put it back; each now draws with its own context.
+#[test]
+fn the_secondary_side_bar_leaves_the_explorer_outline_s_focus_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = secondary_outline_app(&tmp, 120);
+    app.set_sidebar_view(SidebarView::Explorer);
+    let focused = app.theme.scrollbar_thumb_focused();
+    let thumb_lit = |app: &mut App| {
+        let buf = draw_buffer(app, 140, 40);
+        let bar = app.outline.last_scrollbar;
+        assert!(bar.height > 0, "the Explorer's OUTLINE scrolls");
+        (bar.y..bar.bottom()).any(|y| buf[(bar.x, y)].bg == focused)
+    };
+    assert!(thumb_lit(&mut app), "the Explorer has focus");
+    app.focus_pane(Pane::Editor);
+    assert!(!thumb_lit(&mut app), "and then it does not");
+}
+
+/// #2062: the activity-bar table keeps every view icon where it was: the
+/// stack starts one row below the bar's top, one icon height apart, with
+/// Run and Debug above Remote and CodeQL last. The table's draw order is
+/// also the order its blocks are stored in, so looking up an icon's block
+/// finds that icon's.
+#[test]
+fn the_activity_bar_table_keeps_each_icon_in_its_place() {
+    use ratatui::layout::Rect;
+    let bar = Rect::new(0, 3, ACTIVITY_BAR_WIDTH, 40);
+    let tops: Vec<(ActivityIcon, u16)> = ActivityIcon::ALL
+        .into_iter()
+        .filter_map(|icon| {
+            icon.slot()
+                .map(|slot| (icon, activity_view_block(bar, slot).y))
+        })
+        .collect();
+    assert_eq!(
+        tops,
+        vec![
+            (ActivityIcon::Explorer, 4),
+            (ActivityIcon::Search, 6),
+            (ActivityIcon::SourceControl, 8),
+            (ActivityIcon::Remote, 12),
+            (ActivityIcon::RunDebug, 10),
+            (ActivityIcon::Extensions, 14),
+            (ActivityIcon::Testing, 16),
+            (ActivityIcon::CodeQL, 18),
+        ]
+    );
+    for (index, icon) in ActivityIcon::ALL.into_iter().enumerate() {
+        assert_eq!(icon as usize, index, "{icon:?} is stored where it is drawn");
+    }
+}
+
+/// #2062: hovering each icon's block finds that icon, and its tooltip names
+/// it as before.
+#[test]
+fn every_activity_icon_is_found_under_the_pointer_and_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let names: Vec<(ActivityIcon, &str)> = ActivityIcon::ALL
+        .into_iter()
+        .filter(|&icon| app.sidebar_areas.activity_icons[icon].width > 0)
+        .map(|icon| {
+            let block = app.sidebar_areas.activity_icons[icon];
+            assert_eq!(app.activity_icon_at(block.x, block.y), Some(icon));
+            (icon, icon.label())
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (ActivityIcon::Explorer, "Explorer"),
+            (ActivityIcon::Search, "Search"),
+            (ActivityIcon::SourceControl, "Source Control"),
+            (ActivityIcon::Remote, "Remote"),
+            (ActivityIcon::RunDebug, "Run and Debug"),
+            (ActivityIcon::Extensions, "Extensions"),
+            (ActivityIcon::Testing, "Testing"),
+            (ActivityIcon::Sponsor, "Sponsor croft"),
+            (ActivityIcon::Settings, "Manage"),
+        ],
+        "CodeQL is not added by default, so it has no block"
+    );
+}
+
+/// #2062: one count-badge type serves every activity-bar badge. It is built
+/// again only when its count changes (or after the pictures were baked
+/// again), it clears at zero, it only tracks the count where pictures are
+/// off, and it sits on its icon's bottom-right cells, as wide as the count.
+#[test]
+fn an_activity_badge_is_built_again_only_when_its_count_changes() {
+    use ratatui::layout::Rect;
+    let mut badge = CountBadge::default();
+    let builds = std::cell::Cell::new(0);
+    let build = |n: usize| {
+        builds.set(builds.get() + 1);
+        Some(format!("BADGE{n}"))
+    };
+    assert!(
+        badge.refresh(3, true, || build(3)),
+        "a new count changes it"
+    );
+    assert!(
+        !badge.refresh(3, true, || build(3)),
+        "the same count does not"
+    );
+    assert_eq!(builds.get(), 1, "and is not built again");
+    let icon = Rect::new(0, 4, 4, 2);
+    let width = crate::iterm2_inline::count_badge_cells_w;
+    assert_eq!(
+        badge.placed(icon),
+        Some((Rect::new(4 - width(3), 5, width(3), 1), "BADGE3")),
+        "on the icon's bottom row, against its right edge"
+    );
+    assert!(badge.refresh(12, true, || build(12)));
+    assert_eq!(
+        badge.placed(icon),
+        Some((Rect::new(4 - width(12), 5, width(12), 1), "BADGE12")),
+        "as wide as the count needs"
+    );
+    badge.invalidate();
+    assert!(
+        badge.refresh(12, true, || build(12)),
+        "new pictures rebuild it"
+    );
+    assert_eq!(builds.get(), 3);
+    assert!(badge.refresh(0, true, || build(0)), "zero changes it");
+    assert_eq!(badge.placed(icon), None, "and clears the picture");
+    assert_eq!(builds.get(), 3, "without building one");
+    assert!(
+        badge.refresh(5, false, || build(5)),
+        "without pictures the count still changes"
+    );
+    assert_eq!(badge.placed(icon), None, "but no picture is built");
+    assert_eq!(builds.get(), 3);
+}
+
+/// #2062: a count badge goes out as a picture over its icon's bottom-right
+/// cells, after every icon, so it is drawn on top. Here the Explorer's
+/// unsaved-file badge, built as a Kitty picture with the badge's own id.
+#[test]
+fn the_explorer_badge_goes_out_over_its_icon_after_every_icon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    std::fs::write(&a, "aaa").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    app.format_on_save = false;
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((8, 16));
+    app.overlays.activity.set_images(empty_activity_images());
+    app.editor.open_pinned(&a).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.handle_key(key(KeyCode::Char('X'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.unsaved_count(), 1);
+    draw(&mut app, 120, 40);
+    let sent = app.pending_activity_image_overlays();
+    let explorer = app.sidebar_areas.activity_icons[ActivityIcon::Explorer];
+    let width = crate::iterm2_inline::count_badge_cells_w(1);
+    let corner = (
+        explorer.x + explorer.width - width,
+        explorer.y + explorer.height - 1,
+    );
+    let badge_at = sent
+        .iter()
+        .position(|(at, _)| *at == corner)
+        .expect("the badge goes out at the Explorer icon's bottom-right");
+    let shown_icons = ActivityIcon::ALL
+        .into_iter()
+        .filter(|&icon| app.sidebar_areas.activity_icons[icon].width > 0)
+        .count();
+    assert!(
+        badge_at >= shown_icons,
+        "after every icon: {badge_at} of {sent:?}"
+    );
+    let id = crate::iterm2_inline::KITTY_ID_EXPLORER_BADGE;
+    assert!(
+        sent[badge_at].1.contains(&format!("i={id}")),
+        "built with the Explorer badge's own picture id"
+    );
 }

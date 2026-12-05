@@ -54,7 +54,7 @@ fn croft_loch_context_menu_is_a_card_with_keycaps_and_a_selected_bar() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.theme = crate::theme::Theme::from_id("loch");
-    let t = surface::tones(app.theme).unwrap();
+    let t = crate::theme::tones(app.theme).unwrap();
     let mut menu = ContextMenu::flat(
         (10, 10),
         vec![
@@ -297,8 +297,8 @@ fn settings_gear_is_bottom_anchored_below_the_view_icons() {
     let backend = ratatui::backend::TestBackend::new(120, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let gear = app.sidebar_areas.settings_icon;
-    let run_debug = app.sidebar_areas.run_debug_icon;
+    let gear = app.sidebar_areas.activity_icons[ActivityIcon::Settings];
+    let run_debug = app.sidebar_areas.activity_icons[ActivityIcon::RunDebug];
     assert!(gear.width > 0, "gear must lay out on a tall bar");
     assert!(
         gear.y > run_debug.y,
@@ -314,7 +314,7 @@ fn settings_gear_is_bottom_anchored_below_the_view_icons() {
 #[test]
 fn settings_gear_bottom_inset_matches_the_view_icon_top_inset() {
     // The view icons start one cell below the bar's top edge
-    // (`activity_explorer_y` = `bar.y + 1`). The gear must leave the same
+    // (`activity_view_y` = `bar.y + 1` for the first). The gear must leave the same
     // one-cell gap above the status bar instead of hugging the bottom row,
     // so the bar reads as vertically balanced rather than bottom-heavy.
     let tmp = tempfile::tempdir().unwrap();
@@ -323,8 +323,8 @@ fn settings_gear_bottom_inset_matches_the_view_icon_top_inset() {
     let backend = ratatui::backend::TestBackend::new(120, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let explorer = app.sidebar_areas.explorer_icon;
-    let gear = app.sidebar_areas.settings_icon;
+    let explorer = app.sidebar_areas.activity_icons[ActivityIcon::Explorer];
+    let gear = app.sidebar_areas.activity_icons[ActivityIcon::Settings];
     assert!(gear.width > 0, "gear must lay out on a tall bar");
     // The activity bar spans every row except the single status-bar row.
     let bar_bottom = app.last_frame_area.height - 1 - 1;
@@ -349,7 +349,8 @@ fn the_gear_clears_the_last_view_icon_shown() {
     };
     assert_eq!(
         shortest(true) - shortest(false),
-        activity_codeql_y(bar(80)) - activity_testing_y(bar(80)),
+        activity_view_y(bar(80), ActivityIcon::CodeQL.slot().unwrap())
+            - activity_view_y(bar(80), ActivityIcon::Testing.slot().unwrap()),
         "one icon slot less without CodeQL"
     );
 }
@@ -362,7 +363,7 @@ fn clicking_the_gear_opens_the_color_theme_menu_then_the_picker() {
     let backend = ratatui::backend::TestBackend::new(120, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let gear = app.sidebar_areas.settings_icon;
+    let gear = app.sidebar_areas.activity_icons[ActivityIcon::Settings];
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(MouseButton::Left),
         column: gear.x,
@@ -408,8 +409,8 @@ fn the_sponsor_heart_sits_directly_above_the_gear() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.overlays.activity.set_images(dummy_activity_images());
     draw(&mut app, 120, 40);
-    let heart = app.sidebar_areas.sponsor_icon;
-    let gear = app.sidebar_areas.settings_icon;
+    let heart = app.sidebar_areas.activity_icons[ActivityIcon::Sponsor];
+    let gear = app.sidebar_areas.activity_icons[ActivityIcon::Settings];
     assert!(heart.width > 0, "the heart lays out on a tall bar");
     assert_eq!((heart.x, heart.width), (gear.x, gear.width));
     assert_eq!(heart.y + heart.height, gear.y, "no gap above the gear");
@@ -442,7 +443,7 @@ fn clicking_the_sponsor_heart_opens_the_github_sponsors_page() {
     app.overlays.activity.set_images(dummy_activity_images());
     draw(&mut app, 120, 40);
     let view = app.sidebar_view;
-    let heart = app.sidebar_areas.sponsor_icon;
+    let heart = app.sidebar_areas.activity_icons[ActivityIcon::Sponsor];
     left_click(&mut app, heart.x, heart.y);
     assert_eq!(app.status, "Open https://github.com/sponsors/vitali87");
     assert!(app.context_menu.is_none(), "the heart opens no menu");
@@ -521,6 +522,25 @@ fn the_settings_picker_has_a_vim_mode_row() {
     picker.selected = row;
     app.confirm_list_picker();
     assert!(app.vim.enabled, "{}", app.status);
+}
+
+/// The Settings hub has an Editor: Multi-Cursor Persistence row that shows
+/// the preference and flips it.
+#[test]
+fn the_settings_picker_has_a_multi_cursor_persist_row() {
+    let (mut app, _t) = vim_app("abc");
+    app.vim.enabled = false;
+    app.multi_cursor_persist = false;
+    app.open_settings_view();
+    let picker = app.list_picker.as_mut().expect("settings open");
+    let row = picker
+        .rows
+        .iter()
+        .position(|r| r.label.starts_with("Editor: Multi-Cursor Persistence: off"))
+        .expect("a Multi-Cursor Persistence row");
+    picker.selected = row;
+    app.confirm_list_picker();
+    assert!(app.multi_cursor_persist, "{}", app.status);
 }
 
 /// #1286 negative: a settings reload that leaves `vim_mode` as it was
@@ -639,7 +659,7 @@ fn terminal_header_probe(app: &mut App) -> Rect {
         area.width > 20 && area.height > 2,
         "terminal pane must render"
     );
-    app.terminal_add_buttons[0]
+    app.panel_hits.add_buttons[0]
 }
 
 #[test]
@@ -691,7 +711,7 @@ fn black_theme_terminal_button_hover_paints_teal_pill() {
 
 #[test]
 fn croft_loch_terminal_buttons_are_muted_until_hovered() {
-    let t = crate::widgets::surface::tones(crate::theme::Theme::LOCH).unwrap();
+    let t = crate::theme::tones(crate::theme::Theme::LOCH).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let add = terminal_header_probe(&mut app);
@@ -792,7 +812,7 @@ fn black_theme_sidebar_titles_are_chipless_brand_headers() {
 /// bold, with the accent lip starting a cell past the title.
 #[test]
 fn croft_loch_side_bar_title_is_strong_only_while_focused() {
-    let t = crate::widgets::surface::tones(crate::theme::Theme::LOCH).unwrap();
+    let t = crate::theme::tones(crate::theme::Theme::LOCH).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let buf = draw_buffer(&mut app, 140, 50);
@@ -813,7 +833,7 @@ fn croft_loch_side_bar_title_is_strong_only_while_focused() {
 /// section headers wear the muted codicon chevron.
 #[test]
 fn croft_loch_explorer_sections_are_divided_by_hairlines() {
-    let t = crate::widgets::surface::tones(crate::theme::Theme::LOCH).unwrap();
+    let t = crate::theme::tones(crate::theme::Theme::LOCH).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("a.txt"), "x\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -938,6 +958,7 @@ fn the_unsaved_and_discard_prompts_come_from_the_catalog() {
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.pending_discard = Some(PendingDiscard {
+        root: std::path::PathBuf::new(),
         rel_path: String::from("a.txt"),
         untracked: false,
         staged: false,
@@ -962,8 +983,8 @@ fn a_translated_panel_tab_is_clickable_across_its_whole_label() {
         &mut app,
         r#"{"PROBLEMS": "問題", "OUTPUT": "AUSGABE-UND-PROTOKOLL"}"#,
     );
-    let problems = app.problems_tab_rect;
-    let output = app.output_tab_rect;
+    let problems = app.panel_hits.problems_tab;
+    let output = app.panel_hits.output_tab;
     assert_eq!(problems.width, 6, "' 問題 ' is six cells wide");
     assert_eq!(output.x, problems.x + problems.width + 1);
     assert_eq!(output.width, " AUSGABE-UND-PROTOKOLL ".len() as u16);
@@ -981,7 +1002,7 @@ fn titles_without_a_catalog_entry_stay_english() {
     for want in [" EXPLORER ", " PROBLEMS ", " OUTPUT ", " TERMINAL "] {
         assert!(screen.contains(want), "{want:?} missing:\n{screen}");
     }
-    assert_eq!(app.output_tab_rect.width, " OUTPUT ".len() as u16);
+    assert_eq!(app.panel_hits.output_tab.width, " OUTPUT ".len() as u16);
 }
 
 #[test]
@@ -1005,7 +1026,7 @@ fn black_theme_remote_header_buttons_are_near_white_icons() {
 /// Control's refresh and `⋯`) rest as muted icons, not bold near-white.
 #[test]
 fn croft_loch_side_bar_header_buttons_rest_muted() {
-    let t = crate::widgets::surface::tones(crate::theme::Theme::LOCH).unwrap();
+    let t = crate::theme::tones(crate::theme::Theme::LOCH).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.sidebar_view = SidebarView::Remote;
@@ -1061,7 +1082,9 @@ fn black_theme_action_buttons_wear_the_brand_teal_fill() {
 #[test]
 fn dark_blue_theme_keeps_the_legacy_blue_chrome() {
     let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("probe.txt");
+    // Use a runnable file so Run and Debug renders its primary button once the
+    // panel syncs with the active file (#2943).
+    let f = tmp.path().join("probe.py");
     std::fs::write(&f, "alpha\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.theme = crate::theme::Theme::DARK_BLUE;
@@ -1256,18 +1279,18 @@ fn an_association_change_reopens_the_file_on_its_new_server() {
     let rs = app.editor.path.clone().unwrap();
     std::fs::write(tmp.path().join("b.go"), "package b\n").unwrap();
     let go = tmp.path().join("b.go");
-    app.lsp_last_seen.insert(rs.clone(), 3);
-    app.lsp_last_seen.insert(go.clone(), 4);
+    app.lsp.last_seen.insert(rs.clone(), 3);
+    app.lsp.last_seen.insert(go.clone(), 4);
     let mut prefs = crate::prefs::Prefs::default();
     prefs
         .files_associations
         .insert(String::from("*.rs"), String::from("python"));
     app.apply_file_associations(&prefs);
     assert!(
-        !app.lsp_last_seen.contains_key(&rs),
+        !app.lsp.last_seen.contains_key(&rs),
         "rerouted file is resent"
     );
-    assert_eq!(app.lsp_last_seen.get(&go), Some(&4), "untouched file stays");
+    assert_eq!(app.lsp.last_seen.get(&go), Some(&4), "untouched file stays");
 }
 
 /// #1574: a folder added to the workspace gets the associations, and one
@@ -1458,7 +1481,6 @@ fn a_workspace_layer_setting_disable_log_highlight_applies_on_remerge() {
     fn parked_log_flags(app: &mut App) -> Vec<bool> {
         app.editor_layout
             .inactive_groups_mut()
-            .into_iter()
             .flat_map(|g| g.editors.iter())
             .filter_map(|e| e.log.as_ref().map(|l| l.highlight()))
             .collect()
@@ -1630,6 +1652,142 @@ fn a_settings_editor_write_is_not_reloaded_again_by_the_watch() {
     assert_eq!(app.status, saved);
 }
 
+/// #2904: a layer file that holds comments, like the one Open Settings
+/// (JSON) creates from its template, takes a change from the Settings
+/// editor, which keeps the comments. The editor parsed it as strict JSON
+/// and refused every change with "the settings file does not parse".
+#[test]
+fn the_settings_editor_writes_a_commented_layer_file_and_keeps_its_comments() {
+    use crate::widgets::editor::WhitespaceMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = crate::config_layers::workspace_config_path(tmp.path());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, crate::app::settings::SETTINGS_TEMPLATE).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.open_settings_editor();
+    app.settings_editor.as_mut().unwrap().target = crate::config_layers::LayerKind::Workspace;
+
+    app.write_setting("render_whitespace", serde_json::json!("all"));
+    assert!(
+        app.status.starts_with("render_whitespace saved to"),
+        "{}",
+        app.status
+    );
+    assert_eq!(app.whitespace_mode, WhitespaceMode::All);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("// Your croft settings"), "{text}");
+
+    app.reset_setting("render_whitespace");
+    assert!(
+        app.status.starts_with("render_whitespace reset in"),
+        "{}",
+        app.status
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("// Your croft settings"), "{text}");
+    assert!(!text.contains("render_whitespace"), "{text}");
+}
+
+/// #2906: with a profile active, the machine-local layer is still the
+/// config folder's `config.local.json`, the file the hub opens and the docs
+/// name. The merge read the profile's own folder instead, so a value set
+/// through the hub's local layer was never in force.
+#[test]
+fn a_profile_keeps_the_config_folders_local_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = config.path().to_path_buf();
+    app.settings_profile = Some(String::from("work"));
+    std::fs::create_dir_all(config.path().join("profiles").join("work")).unwrap();
+    std::fs::write(
+        config.path().join("config.local.json"),
+        r#"{ "format_on_save": true }"#,
+    )
+    .unwrap();
+
+    let merged = app.merged_settings_here();
+    assert!(merged.prefs.format_on_save, "the local layer is in force");
+    assert_eq!(
+        crate::config_layers::layer_of(&merged.provenance, "format_on_save"),
+        crate::config_layers::LayerKind::UserLocal
+    );
+    assert!(
+        merged
+            .chain
+            .contains(&config.path().join("config.local.json")),
+        "the watch follows it: {:?}",
+        merged.chain
+    );
+}
+
+/// #2874: Reset Setting writes its layer and applies it itself, like a write
+/// from the Settings editor, so the watch leaves it alone and the reset's own
+/// message stays.
+#[test]
+fn a_settings_editor_reset_is_not_reloaded_again_by_the_watch() {
+    use crate::widgets::editor::WhitespaceMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let t0 = std::time::Instant::now();
+    app.open_settings_editor();
+    app.settings_editor.as_mut().unwrap().target = crate::config_layers::LayerKind::Workspace;
+    app.write_setting("render_whitespace", serde_json::json!("all"));
+    assert_eq!(app.whitespace_mode, WhitespaceMode::All);
+    app.reset_setting("render_whitespace");
+    let reset = app.status.clone();
+    assert!(reset.starts_with("render_whitespace reset in"), "{reset}");
+    assert!(!tick_after(&mut app, t0, 2), "the reset already applied it");
+    assert_eq!(app.status, reset);
+}
+
+/// #2874 (review): an outside edit that adds an `extends` to the workspace
+/// layer, with Reset Setting run in that layer before the watch looks, is
+/// still applied by the watch: the reset's write carried it along, so it is
+/// not croft's own, and the watch follows the new chain to the extended file.
+#[test]
+fn an_outside_extends_a_reset_carried_along_is_still_followed() {
+    use crate::widgets::editor::WhitespaceMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let t0 = std::time::Instant::now();
+    app.open_settings_editor();
+    app.settings_editor.as_mut().unwrap().target = crate::config_layers::LayerKind::Workspace;
+    app.write_setting("render_whitespace", serde_json::json!("all"));
+    let layer = crate::config_layers::workspace_config_path(tmp.path());
+    std::fs::write(
+        &layer,
+        r#"{ "extends": "team.json", "render_whitespace": "all" }"#,
+    )
+    .unwrap();
+    app.reset_setting("render_whitespace");
+    assert_eq!(app.whitespace_mode, WhitespaceMode::Selection);
+    assert!(tick_after(&mut app, t0, 2), "the outside edit is applied");
+    std::fs::write(
+        tmp.path().join(".croft/team.json"),
+        r#"{ "render_whitespace": "none" }"#,
+    )
+    .unwrap();
+    assert!(tick_after(&mut app, t0, 4), "team.json is watched now");
+    assert_eq!(app.whitespace_mode, WhitespaceMode::None);
+}
+
+/// #2874: a config file croft creates from its template to open it is
+/// croft's own write, not a change from outside for the watch to reload.
+#[test]
+fn a_config_file_croft_creates_to_open_is_not_reloaded_by_the_watch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let t0 = std::time::Instant::now();
+    let layer = crate::config_layers::workspace_config_path(tmp.path());
+    assert!(!layer.exists());
+    app.open_config_file_in_editor(layer.clone(), ConfigFileSeed::SettingsLayer);
+    assert!(layer.exists());
+    let opened = app.status.clone();
+    assert!(!tick_after(&mut app, t0, 2), "croft wrote it itself");
+    assert_eq!(app.status, opened);
+}
+
 /// #1435: after a re-root the new root's settings are watched and the old
 /// root's are not: editing the repo croft has left changes nothing.
 #[test]
@@ -1755,11 +1913,18 @@ fn the_multiline_paste_warning_setting_parses() {
 /// #1433: the bytes croft writes for one frame, through the real crossterm
 /// backend, at `depth`.
 fn frame_bytes_at(depth: crate::color_depth::ColorDepth) -> String {
+    frame_bytes_with(depth, true)
+}
+
+/// [`frame_bytes_at`] for a terminal that does or does not read underline
+/// colours (#2661).
+fn frame_bytes_with(depth: crate::color_depth::ColorDepth, underline_colors: bool) -> String {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("a.py"), "print(1)\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&tmp.path().join("a.py")).unwrap();
     app.color_depth = depth;
+    app.underline_colors = underline_colors;
     struct Sink(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
     impl std::io::Write for Sink {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -1809,6 +1974,31 @@ fn a_16_colour_terminal_gets_only_the_16_ansi_colours() {
         .collect();
     assert!(!indexes.is_empty());
     assert!(indexes.iter().all(|&i| i < 16), "{indexes:?}");
+}
+
+/// #2661: xterm reads `ESC[58;5;8m` as blink and "hide text" (code 8) and
+/// hid everything after the active tab's name. A terminal that cannot read
+/// underline colours gets no code 58 at any depth, and keeps the underline.
+#[test]
+fn a_terminal_without_underline_colours_gets_no_underline_colour() {
+    use crate::color_depth::ColorDepth;
+    for depth in [
+        ColorDepth::TrueColor,
+        ColorDepth::Ansi256,
+        ColorDepth::Ansi16,
+    ] {
+        let read = frame_bytes_with(depth, true);
+        assert!(
+            read.contains("\x1b[58;"),
+            "{depth:?}: the frame must hold an underline colour, or this proves nothing"
+        );
+        let out = frame_bytes_with(depth, false);
+        assert!(!out.contains("[58;"), "{depth:?}: {out:?}");
+        assert!(
+            out.contains("\x1b[4m"),
+            "{depth:?}: the underline itself stays"
+        );
+    }
 }
 
 /// #1433 negative: a truecolor terminal still gets the theme's exact
@@ -2467,4 +2657,304 @@ fn vscode_line_numbers_setting_applies() {
         let app = App::new(tmp.path().to_path_buf()).unwrap();
         assert_eq!(app.line_numbers, want, "{value}");
     }
+}
+
+/// `column_select_mode` is a choice: Enter in the Settings editor flips it
+/// and it is saved, also when `config.json` has no such key yet.
+#[test]
+fn enter_flips_column_select_mode_and_saves_it_when_config_json_lacks_the_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = cfg.path().to_path_buf();
+    app.open_settings_editor();
+    let ed = app.settings_editor.as_mut().unwrap();
+    ed.set_query(String::from("column_select_mode"));
+    app.handle_settings_editor_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert_eq!(
+        app.column_select_mode,
+        crate::prefs::ColumnSelectMode::ShiftAlt,
+        "{}",
+        app.status
+    );
+    let text = std::fs::read_to_string(app.user_settings_dir().join("config.json")).unwrap();
+    assert!(
+        text.contains("\"column_select_mode\": \"shift_alt\""),
+        "{text}"
+    );
+}
+
+/// #2907: the settings `App::new` reads apply when a reload changes them,
+/// as saving a settings file is documented to; they waited for the next
+/// start while Settings (UI) said they were saved.
+#[test]
+fn a_reload_applies_the_settings_read_at_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut p = app.applied_settings.clone();
+    p.problems_scope = String::from("open_files");
+    p.problems_project_scope = String::from("off");
+    p.diff_ignore_whitespace = String::from("all");
+    p.sidebar_auto_hide = !app.sidebar_auto_hide;
+    p.color_depth = Some(String::from("16"));
+    p.screen_reader = !app.screen_reader;
+    p.screen_reader_command = Some(String::from("say"));
+    p.disable_proactive_navigator = app.pair.proactive_navigator_enabled;
+    p.disable_secret_redaction = app.secret_redaction;
+    let auto_hide = p.sidebar_auto_hide;
+    let reader = p.screen_reader;
+    let proactive = !p.disable_proactive_navigator;
+    let redaction = !p.disable_secret_redaction;
+
+    app.apply_merged_settings(&p);
+    assert_eq!(
+        app.problems.scope,
+        crate::widgets::problems::ProblemScope::from_config("open_files")
+    );
+    assert_eq!(app.problems_project_scope, "off");
+    assert_eq!(
+        app.diff_ws_default,
+        crate::widgets::diff::DiffWhitespace::from_config("all")
+    );
+    assert_eq!(
+        app.editor.diff_ws_default, app.diff_ws_default,
+        "open editors too"
+    );
+    assert_eq!(app.sidebar_auto_hide, auto_hide);
+    assert_eq!(app.color_depth, crate::color_depth::ColorDepth::Ansi16);
+    assert_eq!(app.screen_reader, reader);
+    assert_eq!(app.screen_reader_command.as_deref(), Some("say"));
+    assert_eq!(app.pair.proactive_navigator_enabled, proactive);
+    assert_eq!(app.secret_redaction, redaction);
+}
+
+/// #2907 negative: a reload applies those settings only when they changed,
+/// so a session toggle whose save did not go through (here the PROBLEMS
+/// scope, with `config.json` not parsing) stays as the user left it when
+/// another setting is saved.
+#[test]
+fn a_reload_leaves_a_session_toggle_alone_when_its_setting_did_not_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let before = app.problems.scope;
+    app.problems.scope = before.next();
+    let mut p = app.applied_settings.clone();
+    p.format_on_save = !p.format_on_save;
+    app.apply_merged_settings(&p);
+    assert_eq!(app.problems.scope, before.next());
+}
+
+/// #2907 review: a reload applies `review_ai_prefix`, which App::new read
+/// once: review exports kept the old marker until a relaunch.
+#[test]
+fn a_reload_applies_the_review_ai_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut p = app.applied_settings.clone();
+    p.review_ai_prefix = Some(String::from("[bot] "));
+    app.apply_merged_settings(&p);
+    assert_eq!(app.review.ai_prefix, "[bot] ");
+    p.review_ai_prefix = None;
+    app.apply_merged_settings(&p);
+    assert_eq!(
+        app.review.ai_prefix,
+        crate::review_threads::DEFAULT_AI_PREFIX
+    );
+}
+
+/// #2907 review: a toggle saved from the palette is what a later reload
+/// compares with. Screen reader mode turned on from the palette, then off
+/// in the settings file, stayed on: the settings watch skips croft's own
+/// write, so the reload compared the file's `false` with the `false` read
+/// before the toggle and changed nothing.
+#[test]
+fn a_reload_after_a_palette_toggle_applies_the_value_changed_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let file = app.applied_settings.clone();
+    assert!(!app.screen_reader);
+    app.toggle_screen_reader();
+    app.toggle_sidebar_auto_hide();
+    app.toggle_secret_redaction();
+    app.toggle_proactive_navigator();
+    app.run_command(crate::widgets::command_palette::Command::ProblemsToggleScope);
+    assert!(app.screen_reader);
+
+    // The file changed back to what it said before the toggles.
+    app.apply_merged_settings(&file);
+    assert!(!app.screen_reader, "screen reader mode");
+    assert_eq!(app.sidebar_auto_hide, file.sidebar_auto_hide, "auto-hide");
+    assert_eq!(
+        app.secret_redaction, !file.disable_secret_redaction,
+        "secret redaction"
+    );
+    assert_eq!(
+        app.pair.proactive_navigator_enabled, !file.disable_proactive_navigator,
+        "proactive navigator"
+    );
+    assert_eq!(
+        app.problems.scope,
+        crate::widgets::problems::ProblemScope::from_config(&file.problems_scope),
+        "PROBLEMS scope"
+    );
+}
+
+/// #2907: saving a setting read only at start says so, rather than
+/// "saved" with nothing changing.
+#[test]
+fn saving_a_setting_read_at_start_says_it_applies_at_the_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The user layer this writes is the test's own.
+    app.config_dir = cfg.path().to_path_buf();
+    app.open_settings_editor();
+    app.write_setting("locale", serde_json::json!("de"));
+    assert!(
+        app.status
+            .ends_with("it applies the next time croft starts"),
+        "{}",
+        app.status
+    );
+    app.write_setting("format_on_save", serde_json::json!(true));
+    assert!(!app.status.contains("next time"), "{}", app.status);
+}
+
+/// #2062 settings card step 2: `App::new` reads from the loaded settings
+/// only those that apply at the next start. Every other setting reaches the
+/// App through the apply step a reload runs too, so a setting cannot be read
+/// at start and missed on reload (#2907's class of bug). The loaded settings
+/// may go whole only to that step, to the defaults the App is built with,
+/// and to the terminal panes, the first of which opens before the App.
+#[test]
+fn app_new_reads_only_the_next_start_settings_itself() {
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app/mod.rs"),
+    )
+    .unwrap();
+    const DEFINED: &str = "let loaded_prefs = merged_settings.prefs.clone();";
+    let start = src
+        .find(DEFINED)
+        .expect("App::new reads the merged settings")
+        + DEFINED.len();
+    let end = start
+        + src[start..]
+            .find("        Ok(app)\n")
+            .expect("App::new ends");
+    let body = &src[start..end];
+    const WHOLE: &[&str] = &[
+        "settings_to_build_with(&loaded_prefs)",
+        "publish_pane_settings(&loaded_prefs)",
+        "apply_merged_settings(&loaded_prefs)",
+    ];
+    let whole: std::collections::BTreeSet<usize> = WHOLE
+        .iter()
+        .flat_map(|w| {
+            let inner = w.find("loaded_prefs").unwrap();
+            body.match_indices(w).map(move |(at, _)| at + inner)
+        })
+        .collect();
+    let mut fields = Vec::new();
+    let mut stray = Vec::new();
+    for (at, _) in body.match_indices("loaded_prefs") {
+        let after = body[at + "loaded_prefs".len()..].trim_start();
+        if let Some(field) = after.strip_prefix('.') {
+            let key: String = field
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            fields.push(key);
+        } else if !whole.contains(&at) {
+            let line = body[..at].rsplit('\n').next().unwrap_or("");
+            stray.push(format!("{line}loaded_prefs"));
+        }
+    }
+    assert!(
+        fields.iter().any(|k| k == "layout"),
+        "fixture: the scan sees App::new's reads: {fields:?}"
+    );
+    let live: Vec<&String> = fields
+        .iter()
+        .filter(|k| !crate::settings_table::applies_at_next_start(k))
+        .collect();
+    assert!(
+        live.is_empty(),
+        "App::new reads these itself, where only the apply step a reload runs should: {live:?}"
+    );
+    assert!(
+        stray.is_empty(),
+        "the loaded settings go whole only to {WHOLE:?}, not to: {stray:?}"
+    );
+    // And every setting the App is built from is one the apply step sets:
+    // otherwise it would keep its default after start.
+    let settings = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app/settings.rs"),
+    )
+    .unwrap();
+    let from = settings
+        .find("pub(super) fn apply_merged_settings")
+        .expect("the apply step");
+    let to = from
+        + settings[from..]
+            .find("pub(super) fn settings_to_build_with")
+            .expect("the apply step's end");
+    let apply = &settings[from..to];
+    // `var.key`, also split over two lines as rustfmt writes a long chain.
+    let keys = |text: &str, var: &str| -> std::collections::BTreeSet<String> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        text.match_indices(var)
+            .filter(|(at, _)| !text[..*at].ends_with(word))
+            .filter_map(|(at, _)| {
+                let field = text[at + var.len()..].trim_start().strip_prefix('.')?;
+                Some(field.chars().take_while(|c| word(*c)).collect())
+            })
+            .collect()
+    };
+    let built = keys(body, "built");
+    let applied = keys(apply, "p");
+    assert!(
+        built.len() > 20 && applied.len() > 20,
+        "fixture: the scan sees both: {built:?} {applied:?}"
+    );
+    let missed: Vec<&String> = built
+        .iter()
+        .filter(|k| *k != "clone" && !applied.contains(*k))
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "App::new builds from these, and the apply step never sets them: {missed:?}"
+    );
+}
+
+/// #2062 settings card step 2: a workspace's settings reach the App at start
+/// through the apply step, as they did when `App::new` set each field, and
+/// the reload snapshot holds what start applied.
+#[test]
+fn start_applies_the_loaded_settings_through_the_reload_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layer = crate::config_layers::workspace_config_path(tmp.path());
+    std::fs::create_dir_all(layer.parent().unwrap()).unwrap();
+    std::fs::write(
+        &layer,
+        r#"{"format_on_save": true, "rulers": [80, 100], "render_whitespace": "all",
+            "disable_inlay_hints": true, "line_numbers": "relative"}"#,
+    )
+    .unwrap();
+    let app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.format_on_save);
+    assert_eq!(app.rulers, vec![80, 100]);
+    assert_eq!(
+        app.whitespace_mode,
+        crate::widgets::editor::WhitespaceMode::All
+    );
+    assert!(!app.inlay_hints_enabled);
+    assert_eq!(
+        app.line_numbers,
+        crate::widgets::editor::LineNumbers::from_pref("relative")
+    );
+    assert_eq!(app.applied_settings.rulers, vec![80, 100]);
+    assert!(app.applied_settings.format_on_save);
 }

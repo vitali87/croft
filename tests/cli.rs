@@ -166,6 +166,11 @@ fn devcontainer_with_a_stale_container() -> tempfile::TempDir {
 echo "$*" >> "$DOCKER_LOG"
 case "$1" in
   ps) echo c0ffee000001 ;;
+  image) case "$5" in
+    onbuild:test) echo '{"User":"dev","OnBuild":["COPY requirements.txt /app/requirements.txt"]}' ;;
+    *) echo '{}' ;;
+  esac ;;
+  build) case "$*" in *" -") /bin/cat >/dev/null ;; esac ;;
   inspect) case "$3" in
     *Running*) echo true ;;
     *Labels*) echo older-config ;;
@@ -173,7 +178,7 @@ case "$1" in
   esac ;;
   top) [ "$DOCKER_TOP" = fail ] && exit 1
     echo 'UID PID PPID C STIME TTY TIME CMD'; echo "$DOCKER_TOP" ;;
-  exec) case "$*" in *uname*) echo x86_64 ;; esac ;;
+  exec) case "$*" in *uname*) echo x86_64 ;; *fail-hook*) exit 23 ;; esac ;;
 esac
 "#,
     )
@@ -193,9 +198,58 @@ fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> assert_c
         .env("HOME", tmp)
         .env("DOCKER_LOG", tmp.join("docker.log"))
         .env("DOCKER_TOP", top)
+        .env_remove("DOCKER_CONTENT_TRUST")
         .env("CROFT_DEVCONTAINER_BINARY", "/bin/true")
         .timeout(std::time::Duration::from_secs(30))
         .assert()
+}
+
+#[cfg(unix)]
+#[test]
+fn devcontainer_runs_post_attach_in_the_mounted_workspace_on_every_attach() {
+    let tmp = devcontainer_with_a_stale_container();
+    std::fs::write(
+        tmp.path().join("ws/.devcontainer/devcontainer.json"),
+        r#"{
+            "image": "ubuntu",
+            "remoteUser": "dev",
+            "postAttachCommand": "${containerWorkspaceFolder}/.devcontainer/container-post-attach.sh"
+        }"#,
+    ).unwrap();
+    for _ in 0..2 {
+        run_devcontainer(tmp.path(), &[], "").success();
+    }
+    let calls = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    let hook = "exec -u dev -w /workspaces/before-the-edit c0ffee000001 sh -c /workspaces/before-the-edit/.devcontainer/container-post-attach.sh";
+    let relevant: Vec<_> = calls
+        .lines()
+        .filter(|l| *l == hook || l.starts_with("exec -it"))
+        .collect();
+    assert_eq!(relevant.len(), 4, "{calls}");
+    for pair in relevant.chunks_exact(2) {
+        assert_eq!(pair[0], hook);
+        assert!(pair[1].starts_with("exec -it"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn devcontainer_post_attach_failure_preserves_the_container_for_retry() {
+    let tmp = devcontainer_with_a_stale_container();
+    std::fs::write(
+        tmp.path().join("ws/.devcontainer/devcontainer.json"),
+        r#"{"image":"ubuntu","postAttachCommand":{"first":["fail-hook"],"second":"echo ok"}}"#,
+    )
+    .unwrap();
+    let out = run_devcontainer(tmp.path(), &[], "").failure();
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("postAttachCommand exited"));
+    let calls = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    assert!(calls.contains("c0ffee000001 fail-hook"), "{calls}");
+    assert!(calls.contains("c0ffee000001 sh -c echo ok"), "{calls}");
+    assert!(
+        !calls.contains("rm -f") && !calls.contains("exec -it"),
+        "{calls}"
+    );
 }
 
 /// #1110: an edited devcontainer.json used to `docker rm -f` the container
@@ -250,6 +304,167 @@ fn devcontainer_rebuild_waits_for_the_croft_running_in_it() {
     run_devcontainer(tmp.path(), &["--rebuild"], "root 7 0 0 10:01 ? 00:00:00 sh").success();
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(calls.contains("rm -f c0ffee000001"), "{calls}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn devcontainer_skips_docker_image_preparation_when_uid_mapping_is_unnecessary() {
+    for settings in [
+        r#""remoteUser": "dev", "updateRemoteUserUID": false"#,
+        r#""containerUser": "dev", "remoteUser": "root:staff""#,
+        r#""containerUser": "1000:100""#,
+        r#""containerUser": "dev", "runArgs": ["--user", "1000"]"#,
+    ] {
+        let tmp = devcontainer_with_a_stale_container();
+        std::fs::write(
+            tmp.path().join("ws/.devcontainer/devcontainer.json"),
+            format!(r#"{{ "image": "ubuntu:24.04", {settings} }}"#),
+        )
+        .unwrap();
+
+        run_devcontainer(tmp.path(), &["--rebuild"], "").success();
+        let calls = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+        let run = calls
+            .lines()
+            .find(|call| call.starts_with("run "))
+            .expect("docker run");
+        assert!(run.contains("--entrypoint sh ubuntu:24.04 -c "), "{run}");
+        for call in calls.lines() {
+            assert!(
+                !["image inspect ", "pull ", "build "]
+                    .iter()
+                    .any(|prefix| call.starts_with(*prefix)),
+                "unexpected UID image preparation for {settings}: {call}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn devcontainer_runs_the_original_image_with_its_content_trust_and_pull_flags() {
+    let tmp = devcontainer_with_a_stale_container();
+    std::fs::write(
+        tmp.path().join("ws/.devcontainer/devcontainer.json"),
+        r#"{"image":"signed:test","remoteUser":"dev","runArgs":["--disable-content-trust=false","--pull=always"]}"#,
+    )
+    .unwrap();
+    run_devcontainer(tmp.path(), &["--rebuild"], "").success();
+    let calls = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    let run = calls.lines().find(|line| line.starts_with("run ")).unwrap();
+    assert!(
+        run.contains("--disable-content-trust=false --pull=always --entrypoint sh signed:test "),
+        "{calls}"
+    );
+    assert!(
+        !calls
+            .lines()
+            .any(|line| ["image inspect ", "pull ", "build "]
+                .iter()
+                .any(|op| line.starts_with(*op))),
+        "{calls}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn devcontainer_runs_the_onbuild_image_directly_and_explains_the_uid_skip() {
+    // SAFETY: getuid takes no arguments and cannot fail. Root skips UID remapping.
+    if unsafe { libc::getuid() } == 0 {
+        return;
+    }
+    let tmp = devcontainer_with_a_stale_container();
+    std::fs::write(
+        tmp.path().join("ws/.devcontainer/devcontainer.json"),
+        r#"{"image":"onbuild:test","remoteUser":"dev"}"#,
+    )
+    .unwrap();
+    let out = run_devcontainer(tmp.path(), &["--rebuild"], "").success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+    assert!(
+        stderr
+            .contains("skipping UID mapping for onbuild:test: the image declares ONBUILD triggers"),
+        "{stderr}"
+    );
+    let calls = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    assert!(
+        !calls.lines().any(|call| call.starts_with("build ")),
+        "{calls}"
+    );
+    let run = calls
+        .lines()
+        .find(|call| call.starts_with("run "))
+        .expect("docker run");
+    assert!(run.contains("--entrypoint sh onbuild:test -c "), "{run}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn devcontainer_pulls_the_base_before_building_the_uid_image() {
+    // SAFETY: getuid takes no arguments and cannot fail. Root skips UID remapping.
+    if unsafe { libc::getuid() } == 0 {
+        return;
+    }
+    for (pull, should_pull) in [
+        (r#""--pull=always""#, true),
+        (r#""--pull", "always""#, true),
+        (r#""--pull=always", "--pull=never""#, false),
+        (r#""--pull=missing""#, false),
+    ] {
+        let tmp = devcontainer_with_a_stale_container();
+        std::fs::write(
+            tmp.path().join("ws/.devcontainer/devcontainer.json"),
+            format!(
+                r#"{{"image":"ubuntu:24.04","containerUser":"app","remoteUser":"dev","runArgs":["--platform","linux/arm64","-u","1000:1000","--label","--pull=never","--read-only",{pull}]}}"#
+            ),
+        )
+        .unwrap();
+        run_devcontainer(tmp.path(), &["--rebuild"], "").success();
+        let log = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+        let mut calls = log.lines().filter(|line| {
+            ["pull ", "image inspect ", "build ", "run "]
+                .into_iter()
+                .any(|prefix| line.starts_with(prefix))
+        });
+        if should_pull {
+            assert_eq!(
+                calls.next(),
+                Some("pull --platform linux/arm64 ubuntu:24.04"),
+                "{log}"
+            );
+        }
+        assert_eq!(
+            calls.next(),
+            Some("image inspect -f {{json .Config}} --platform linux/arm64 ubuntu:24.04"),
+            "{log}"
+        );
+        let build = calls.next().unwrap();
+        let tag = build
+            .strip_prefix("build -t ")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(
+            tag.contains("-uid-") && build.contains("BASE=ubuntu:24.04"),
+            "{log}"
+        );
+        assert!(
+            build.contains("--build-arg CONTAINER_USER=1000:1000 "),
+            "{log}"
+        );
+        assert!(build.contains("--build-arg HOST_GID= "), "{log}");
+        assert!(build.contains(" --platform linux/arm64 "), "{log}");
+        let run = calls.next().unwrap();
+        assert!(
+            run.contains(&format!(
+                "--platform linux/arm64 -u 1000:1000 --label --pull=never --read-only --entrypoint sh {tag} -c "
+            )),
+            "{log}"
+        );
+        assert_eq!(run.matches("--pull").count(), 1, "{log}");
+        assert!(calls.next().is_none(), "{log}");
+    }
 }
 
 /// The persisted pair record is the baseline for every `croft pair`
@@ -1901,7 +2116,8 @@ fn the_steps_before_the_first_frame_are_exactly_the_known_ones_in_order() {
     // with a reason, because tenet 1 forbids anything the first frame does
     // not need: work that can wait runs after it (see `startup_gate`). Every
     // mark below sits on the one path every launch of the editor takes
-    // (`Cli::run`, then `app::run` and `App::new`), unconditionally and on
+    // (`Cli::run`, then `app::run` and `App::new`, then the main loop's first
+    // pass and the render of its first frame), unconditionally and on
     // croft's main thread, so none depends on the machine, the terminal or
     // SSH, and the list is the same for every launch.
     const BEFORE_FIRST_FRAME: &[&str] = &[
@@ -1911,11 +2127,49 @@ fn the_steps_before_the_first_frame_are_exactly_the_known_ones_in_order() {
         "sockets bound",
         "terminal shell spawned",
         "file watcher started",
+        // The steps inside `App::new`'s struct literal that read or stat a
+        // file or start a thread, each marked where it runs (#2062): before these,
+        // the whole literal was one step, so a slow one could not be told
+        // apart from the rest.
+        "test runner started",
+        "macros loaded",
+        "settings watcher set up",
+        "snippets loaded",
+        "refused remote hosts read",
+        "language server manager built",
+        "command history read",
+        "triggers loaded",
+        "agents loaded",
+        "sticky notes read",
         "editor state built",
         "editor built",
         "session restored",
         "host terminal answered",
         "screen set up",
+        // The first frame's own parts (#1973): the main loop's first pass
+        // over its polls and drains, in groups, then each part of the screen
+        // the frame draws. Marks only, no work: they split the one step that
+        // used to read "first frame on screen", so a launch that is slow to
+        // draw says which part held it.
+        "file changes read",
+        "background results collected",
+        "agents, ports and collaborators polled",
+        "terminal panes and saves ticked",
+        "highlights and pictures polled",
+        "watchers and dialogs polled",
+        "language servers synced",
+        "lint, gutters and blame synced",
+        "outline and Explorer views synced",
+        "language server replies read",
+        "debugger and tests polled",
+        "AI tools polled",
+        "loop work done",
+        "activity bar drawn",
+        "side bar drawn",
+        "editor drawn",
+        "panel drawn",
+        "status bar and popups drawn",
+        "frame drawn",
     ];
     let tmp = tempfile::tempdir().unwrap();
     let (home, workspace) = (tmp.path().join("home"), tmp.path().join("workspace"));

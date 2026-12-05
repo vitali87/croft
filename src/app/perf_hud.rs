@@ -18,12 +18,15 @@ pub struct PerfHud {
     /// Memory readout (#694), sampled only while the HUD shows: the
     /// process's resident set, and what terminal rewind holds of its budget.
     memory: Option<MemorySample>,
+    /// Incremented each 1-second sample taken while the HUD is visible so the
+    /// main loop can redraw the HUD without counting it as user activity.
+    sample_seq: u64,
 }
 
 /// One reading of where croft's memory is, for the HUD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MemorySample {
-    /// `VmRSS` in KiB, where the platform has `/proc` to read it from.
+    /// Live resident set size in KiB, where the platform exposes it.
     rss_kb: Option<u64>,
     rewind_held: usize,
     rewind_total: usize,
@@ -56,23 +59,10 @@ impl MemorySample {
     }
 }
 
-/// The `VmRSS:` figure from a `/proc/<pid>/status` document, in KiB.
-fn parse_vm_rss_kb(status: &str) -> Option<u64> {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
-
-/// croft's own resident set in KiB, or `None` off Linux (no `/proc`).
+/// croft's own resident set in KiB on Linux (`/proc`) and macOS
+/// (`proc_pidinfo`), or `None` on unsupported platforms.
 pub(super) fn read_rss_kb() -> Option<u64> {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .as_deref()
-        .and_then(parse_vm_rss_kb)
+    crate::proc::info::process_rss_kb(std::process::id())
 }
 
 impl PerfHud {
@@ -94,6 +84,17 @@ impl PerfHud {
         self.last_poll_us = poll_us;
         if self.visible {
             self.memory = Some(MemorySample::take());
+            self.sample_seq = self.sample_seq.wrapping_add(1);
+        }
+    }
+
+    /// Monotonic counter of 1-second samples recorded while the HUD is shown,
+    /// or `0` while hidden.
+    pub fn visible_sample_seq(&self) -> u64 {
+        if self.visible {
+            (self.sample_seq % 0xfff) + 1
+        } else {
+            0
         }
     }
 
@@ -136,8 +137,8 @@ mod tests {
     #[test]
     fn vm_rss_is_read_from_a_status_document() {
         let status = "Name:\tcroft\nVmPeak:\t 900000 kB\nVmRSS:\t  812345 kB\nThreads:\t9\n";
-        assert_eq!(parse_vm_rss_kb(status), Some(812_345));
-        assert_eq!(parse_vm_rss_kb("Name:\tcroft\n"), None);
+        assert_eq!(crate::proc::info::parse_vm_rss_kb(status), Some(812_345));
+        assert_eq!(crate::proc::info::parse_vm_rss_kb("Name:\tcroft\n"), None);
     }
 
     /// #694: the HUD attributes memory to rewind without a profiler.

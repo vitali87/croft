@@ -19,12 +19,11 @@ fn persistence_advisory_only_for_nonpersistent_remote_sessions() {
 fn drop_to_local_with_unsaved_edits_asks_first() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, a) = app_with_unsaved_file(tmp.path());
-    app.is_remote = true;
-    let drop_key = key(
-        KeyCode::Char('l'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    );
-    app.handle_key(drop_key).unwrap();
+    app.session.is_remote = true;
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
+        .unwrap();
     assert!(!app.quit && !app.drop_to_local);
     assert_eq!(app.pending_unsaved, Some(UnsavedExit::DropToLocal));
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE))
@@ -100,6 +99,83 @@ fn cancelling_the_remote_handoff_stays_here_with_the_edits() {
     assert!(app.status.contains("did not connect"), "{}", app.status);
 }
 
+/// A remote install whose thread crashed fails the connect and its dialog
+/// says so, reading as failed and closing like any failed connect, even
+/// while a helper of the install still holds its log (#2607 review). It used
+/// to show the install as under way for good.
+#[test]
+fn a_remote_install_whose_thread_crashed_fails_the_connect() {
+    // A failed install is remembered on disk: keep it off this machine's.
+    let _serial = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let _restore = override_cache_dir(tmp.path().join("cache"));
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.connect_dialog = Some(crate::widgets::connect_dialog::ConnectDialog::new(
+        String::from("devbox"),
+    ));
+    app.install_session = Some(crate::install_session::InstallSession::crashing("devbox"));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the crashed install to end",
+        || {
+            app.poll_install_session();
+            app.install_session.is_none()
+        },
+    );
+    let dialog = app.connect_dialog.as_ref().expect("the dialog says why");
+    assert_eq!(
+        dialog.phase,
+        crate::widgets::connect_dialog::DialogPhase::Failed
+    );
+    assert_eq!(
+        dialog.error.as_deref(),
+        Some(crate::install_session::CRASHED_DETAIL)
+    );
+    assert!(
+        !app.status.contains("Remote install failed"),
+        "the status line is left to the crash notice: {}",
+        app.status
+    );
+    app.handle_connect_dialog_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.connect_dialog.is_none(), "Esc closes it");
+}
+
+/// #2610: a failed install closes the SSH connection it was handed, its
+/// socket's private directory included, instead of leaving it open until
+/// croft exits.
+#[test]
+fn a_failed_remote_install_closes_its_ssh_connection() {
+    // A failed install is remembered on disk: keep it off this machine's.
+    let _serial = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let _restore = override_cache_dir(tmp.path().join("cache"));
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let socket_dir = tmp.path().join("ctl");
+    std::fs::create_dir(&socket_dir).unwrap();
+    let adopted = crate::remote::AdoptedMaster {
+        host: String::from("devbox"),
+        socket_dir: socket_dir.clone(),
+        socket_path: socket_dir.join("ctl"),
+    };
+    app.connect_dialog = Some(crate::widgets::connect_dialog::ConnectDialog::new(
+        String::from("devbox"),
+    ));
+    app.install_session = Some(crate::install_session::InstallSession::with_events(
+        "devbox",
+        None,
+        Some(adopted),
+        vec![crate::install_session::InstallEvent::Done(Err(
+            String::from("no space left on device"),
+        ))],
+    ));
+    app.poll_install_session();
+    assert!(app.install_session.is_none());
+    assert!(
+        !socket_dir.exists(),
+        "the connection's socket directory is gone"
+    );
+}
+
 /// #862 negative: S at the handoff prompt whose save is refused (the file
 /// changed on disk) stays here, and drops the launch: left armed, the next
 /// ordinary Ctrl+Q would have connected instead of quitting.
@@ -125,7 +201,7 @@ fn ssh_empty_state_overlay_arms_image_clear_when_user_switches_off_remote_view()
     // Simulate the post-emit state without actually writing OSC bytes.
     app.overlays.ssh.set_displayed(true);
     app.set_sidebar_view(SidebarView::Explorer);
-    app.flush_ssh_empty_state_overlay();
+    app.flush_ssh_empty_state_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
     assert!(
         app.consume_ssh_empty_state_image_clear(),
         "leaving the Remote view after the illustration was painted must arm one terminal.clear() so iTerm2 evicts the cached image cells — otherwise the server-rack PNG ghosts onto the Explorer tree the user just clicked to"
@@ -141,7 +217,7 @@ fn ssh_empty_state_overlay_arms_image_clear_when_modal_opens_on_top() {
     app.overlays.ssh.set_displayed(true);
     app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
         .unwrap();
-    app.flush_ssh_empty_state_overlay();
+    app.flush_ssh_empty_state_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
     assert!(
         app.consume_ssh_empty_state_image_clear(),
         "F1 opening the shortcuts modal over the SSH empty state must arm an image-clear so the illustration doesn't bleed through the modal text"
@@ -160,57 +236,66 @@ fn cmd_shift_r_jumps_to_remote_from_any_pane() {
     assert_eq!(app.sidebar_view, SidebarView::Remote);
 }
 
+/// #2071: Drop to Local is `Cmd+K L`, the same on every pane, and the
+/// palette's Remote: Drop to Local; on a remote session either ends it and
+/// hands back to the local croft.
 #[test]
-fn is_drop_to_local_key_matches_only_cmd_shift_l() {
-    assert!(is_drop_to_local_key(key(
-        KeyCode::Char('l'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-    assert!(is_drop_to_local_key(key(
-        KeyCode::Char('L'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT
-    )));
-    assert!(!is_drop_to_local_key(key(
-        KeyCode::Char('l'),
-        KeyModifiers::SUPER
-    )));
-    assert!(!is_drop_to_local_key(key(
-        KeyCode::Char('q'),
-        KeyModifiers::CONTROL
-    )));
-    assert!(!is_drop_to_local_key(key(
-        KeyCode::Char('r'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-}
-
-#[test]
-fn cmd_shift_l_on_remote_requests_drop_to_local() {
+fn cmd_k_l_on_remote_requests_drop_to_local() {
     let mut app = editor_app_with_lines(&["x"]);
-    app.is_remote = true;
-    app.handle_key(key(
-        KeyCode::Char('l'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    ))
-    .unwrap();
+    app.session.is_remote = true;
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
+        .unwrap();
     assert!(
         app.drop_to_local && app.quit,
-        "Cmd+Shift+L on a remote-launched croft must request a clean hand-back to the local croft"
+        "Cmd+K L on a remote-launched croft must request a clean hand-back to the local croft"
+    );
+    let mut app = editor_app_with_lines(&["x"]);
+    app.session.is_remote = true;
+    app.run_command(crate::widgets::command_palette::Command::DropToLocal);
+    assert!(
+        app.drop_to_local && app.quit,
+        "and so does the palette's row"
     );
 }
 
+/// #2071: Cmd+Shift+L selects all occurrences on a remote session, as it
+/// does locally. It used to end the session instead, at once when nothing
+/// was unsaved, leaving Select All Occurrences no key there.
 #[test]
-fn cmd_shift_l_on_local_is_inert() {
+fn cmd_shift_l_selects_all_occurrences_on_remote_too() {
+    for remote in [false, true] {
+        let mut app = editor_app_with_lines(&["foo bar foo", "foo"]);
+        app.session.is_remote = remote;
+        app.handle_key(key(
+            KeyCode::Char('l'),
+            KeyModifiers::SUPER | KeyModifiers::SHIFT,
+        ))
+        .unwrap();
+        assert!(!app.drop_to_local && !app.quit, "remote={remote}");
+        assert!(
+            app.status.contains("Selected 3 occurrences"),
+            "remote={remote}: {}",
+            app.status
+        );
+    }
+}
+
+/// #2071: on a local croft, Drop to Local has nothing to leave and says so.
+#[test]
+fn drop_to_local_on_local_says_there_is_nothing_to_leave() {
     let mut app = editor_app_with_lines(&["x"]);
-    app.is_remote = false;
-    app.handle_key(key(
-        KeyCode::Char('l'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    ))
-    .unwrap();
+    app.session.is_remote = false;
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.drop_to_local && !app.quit);
     assert!(
-        !app.drop_to_local && !app.quit,
-        "Cmd+Shift+L on a local croft must do nothing - there is no remote session to leave"
+        app.status.contains("not a remote session"),
+        "{}",
+        app.status
     );
 }
 
@@ -287,7 +372,7 @@ fn copying_on_a_relay_session_pushes_the_text_to_the_local_clipboard() {
 
     // Opt in explicitly. The flag is inert under cfg(test) precisely so that
     // this test's CROFT_RELAY_KEY cannot reroute a concurrent test's copy.
-    app.is_relay_session = true;
+    app.session.relay_key = Some(String::from("testrelay"));
     let (log, inbox_for_assert) = with_relay_home(home.path(), || {
         let log = app.relay_log_path().expect("relay log path derivable");
         let inbox = app.relay_inbox_path().expect("relay inbox path derivable");
@@ -371,6 +456,8 @@ fn drain_remote_pulls_imports_file_when_relay_signals_ok() {
             dest_dir: workspace.path().to_path_buf(),
             started_at: std::time::Instant::now(),
             kind: RemotePullKind::File,
+            open_after_forward: None,
+            remote_ipv6: false,
         });
         let changed = app.drain_remote_pulls();
         assert!(changed);
@@ -405,6 +492,8 @@ fn drain_remote_pulls_surfaces_relay_error_message() {
             dest_dir: workspace.path().to_path_buf(),
             started_at: std::time::Instant::now(),
             kind: RemotePullKind::File,
+            open_after_forward: None,
+            remote_ipv6: false,
         });
         let changed = app.drain_remote_pulls();
         assert!(changed);
@@ -419,7 +508,7 @@ fn clicking_the_ports_tab_switches_the_panel_view() {
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let r = app.ports_tab_rect;
+    let r = app.panel_hits.ports_tab;
     assert!(r.width > 0, "the PORTS tab must have a hit rect");
     left_click(&mut app, r.x, r.y);
     assert_eq!(
@@ -446,12 +535,58 @@ fn a_detected_port_renders_in_the_ports_panel() {
     assert!(text.contains("node"), "its process is listed");
 }
 
+/// #2568: a port poll whose thread crashed is no longer in flight. The
+/// crash notice tells the user; the next poll then starts on cadence,
+/// instead of no poll ever starting again until a restart.
+#[test]
+fn a_port_poll_whose_thread_crashed_lets_the_next_one_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(
+        app.terminals.iter().any(|t| t.pid().is_some()),
+        "setup: a pane with a shell to poll"
+    );
+    app.port_poll = Some(
+        crate::jobs::Job::spawn("port-poll", crate::jobs::Start::Now, || -> PortPoll {
+            panic!("the poll crashed (on purpose, in a test)")
+        })
+        .unwrap(),
+    );
+    // Not yet time for the next poll, so only the crashed one settles.
+    app.port_poll_cadence.started(std::time::Instant::now());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the crashed poll to settle",
+        || {
+            app.drain_ports_and_poll();
+            app.port_poll.is_none()
+        },
+    );
+    app.port_poll_cadence.request();
+    app.drain_ports_and_poll();
+    assert!(app.port_poll.is_some(), "the next poll started");
+}
+
 #[test]
 fn idle_port_polling_still_accepts_delayed_listeners_and_manual_refresh() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     // Feed snapshots directly, without asynchronous shell output resetting the cadence.
     app.terminals.clear();
+    let feed = |app: &mut App, now: std::time::Instant, snap: PortPoll| {
+        app.port_poll_cadence.started(now);
+        app.port_poll = Some(
+            crate::jobs::Job::spawn("port-poll", crate::jobs::Start::Now, move || snap).unwrap(),
+        );
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(1),
+            "injected port poll to land",
+            || {
+                app.drain_ports_and_poll();
+                app.port_poll.is_none()
+            },
+        );
+    };
     let now = std::time::Instant::now();
     let empty = PortPoll {
         scoped_complete: true,
@@ -459,24 +594,45 @@ fn idle_port_polling_still_accepts_delayed_listeners_and_manual_refresh() {
         listening: Some(std::collections::HashSet::new()),
     };
     for _ in 0..6 {
-        app.port_poll_cadence.started(now);
-        app.port_poll_tx.send(empty.clone()).unwrap();
-        app.drain_ports_and_poll();
+        feed(&mut app, now, empty.clone());
+    }
+    assert!(!app.port_poll_cadence.due(now + Duration::from_secs(20)));
+    // A crashed poll thread is not evidence of stability: it resets backoff too.
+    app.port_poll_cadence.started(now);
+    app.port_poll = Some(
+        crate::jobs::Job::spawn("port-poll", crate::jobs::Start::Now, || -> PortPoll {
+            panic!("simulated probe crash")
+        })
+        .unwrap(),
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "crashed poll to settle",
+        || {
+            app.drain_ports_and_poll();
+            app.port_poll.is_none()
+        },
+    );
+    assert!(app.port_poll_cadence.due(now + Duration::from_secs(3)));
+    for _ in 0..6 {
+        feed(&mut app, now, empty.clone());
     }
     assert!(!app.port_poll_cadence.due(now + Duration::from_secs(20)));
     for _ in 0..2 {
-        app.port_poll_cadence.started(now);
-        app.port_poll_tx
-            .send(PortPoll {
+        feed(
+            &mut app,
+            now,
+            PortPoll {
                 scoped_complete: false,
                 ..empty.clone()
-            })
-            .unwrap();
-        app.drain_ports_and_poll();
+            },
+        );
         assert!(app.port_poll_cadence.due(now + Duration::from_secs(3)));
     }
-    app.port_poll_tx
-        .send(PortPoll {
+    feed(
+        &mut app,
+        now,
+        PortPoll {
             scoped_complete: true,
             hits: vec![crate::port_detect::PortHit {
                 port: 34567,
@@ -484,9 +640,8 @@ fn idle_port_polling_still_accepts_delayed_listeners_and_manual_refresh() {
                 process: Some("silent-server".into()),
             }],
             listening: Some(std::collections::HashSet::from([34567])),
-        })
-        .unwrap();
-    app.drain_ports_and_poll();
+        },
+    );
     assert!(
         app.ports
             .selected()
@@ -667,7 +822,7 @@ fn croft_loch_port_toast_is_a_raised_card() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.theme = crate::theme::Theme::from_id("loch");
-    let t = crate::widgets::surface::tones(app.theme).unwrap();
+    let t = crate::theme::tones(app.theme).unwrap();
     app.show_port_toast(3000, Some("node".into()));
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -716,15 +871,15 @@ fn losing_the_relay_reconnects_instead_of_typing_into_the_void() {
     // A hand-rolled "relay": accepts, then hangs up on command.
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab_config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
     guest.poll_collab();
-    assert!(guest.collab.is_some(), "first connect");
+    assert!(guest.collab.session.is_some(), "first connect");
     let (peer, _) = listener.accept().unwrap();
     drop(peer); // the relay dies
 
     // Detection: the dead session is dropped.
     let deadline = Instant::now() + Duration::from_secs(3);
-    while guest.collab.is_some() {
+    while guest.collab.session.is_some() {
         assert!(
             Instant::now() < deadline,
             "the dead session was never dropped"
@@ -734,7 +889,7 @@ fn losing_the_relay_reconnects_instead_of_typing_into_the_void() {
     }
     // Recovery: a fresh session connects (the listener's backlog accepts).
     let deadline = Instant::now() + Duration::from_secs(5);
-    while guest.collab.is_none() {
+    while guest.collab.session.is_none() {
         assert!(Instant::now() < deadline, "never reconnected");
         guest.poll_collab();
         std::thread::sleep(Duration::from_millis(50));
@@ -750,14 +905,14 @@ fn losing_the_relay_reconnects_instead_of_typing_into_the_void() {
 fn a_relay_failure_releases_the_host_lock() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
+    app.pair.record_path = tmp.path().join("x.pair.json");
     // A socket inside a directory that does not exist: the relay can never
     // bind it, so ensure_relay fails after its aliveness poll.
-    app.pair_socket = tmp.path().join("missing-dir").join("collab.sock");
-    app.pair_host_lock_path = tmp.path().join("x.host.lock");
-    app.pair_spawn_override = Some(Box::new(|_| panic!("must not reach the spawn")));
+    app.pair.socket = tmp.path().join("missing-dir").join("collab.sock");
+    app.pair.host_lock_path = tmp.path().join("x.host.lock");
+    app.pair.spawn_override = Some(Box::new(|_| panic!("must not reach the spawn")));
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "nav".into(),
@@ -768,16 +923,16 @@ fn a_relay_failure_releases_the_host_lock() {
         },
     )
     .unwrap();
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
-    assert!(app.pair_host.is_none());
+    assert!(app.pair.host.is_none());
     assert!(
         app.status.contains("relay failed"),
         "the failure is announced: {}",
         app.status
     );
     assert!(
-        app.pair_host_lock.is_none(),
+        app.pair.host_lock.is_none(),
         "a window without a relay cannot host; the lock must be released"
     );
 }
@@ -826,11 +981,10 @@ fn a_fleet_run_reports_through_the_channel_rather_than_blocking() {
             elapsed: std::time::Duration::ZERO,
         },
     ];
-    app.fleet_running = true;
-    app.fleet_tx.send(results).unwrap();
+    app.fleet_run = Some(crate::jobs::Job::finished(results));
 
     assert!(app.drain_fleet_results(), "a delivered result must report");
-    assert!(!app.fleet_running, "the run is no longer in flight");
+    assert!(app.fleet_run.is_none(), "the run is no longer in flight");
     assert!(
         app.status.contains("2 identical") && app.status.contains("1 differ"),
         "the summary must reach the user: {}",
@@ -1150,14 +1304,11 @@ fn fleet_output_shows_each_hosts_time_and_the_lines_that_differ() {
         exit: Some(0),
         elapsed: std::time::Duration::from_millis(ms),
     };
-    app.fleet_running = true;
-    app.fleet_tx
-        .send(vec![
-            r("zz363-a", "Linux\n6.8.0-45", 120),
-            r("zz363-b", "Linux\n6.8.0-45", 80),
-            r("zz363-odd", "Linux\n6.8.0-31", 1500),
-        ])
-        .unwrap();
+    app.fleet_run = Some(crate::jobs::Job::finished(vec![
+        r("zz363-a", "Linux\n6.8.0-45", 120),
+        r("zz363-b", "Linux\n6.8.0-45", 80),
+        r("zz363-odd", "Linux\n6.8.0-31", 1500),
+    ]));
     assert!(app.drain_fleet_results());
     let lines: Vec<String> = crate::output::snapshot(crate::output::CHANNEL_FLEET)
         .unwrap()
@@ -1186,6 +1337,43 @@ fn fleet_output_shows_each_hosts_time_and_the_lines_that_differ() {
             .any(|l| l.ends_with(" Linux") && l.starts_with("    ")),
         "an equal line is not marked"
     );
+}
+
+/// #2566: a fleet run whose thread crashed is no longer in flight. The
+/// crash notice tells the user and FLEET says the run stopped; the next run
+/// then starts instead of answering "A fleet run is already in flight".
+#[test]
+fn a_fleet_run_whose_thread_crashed_lets_the_next_one_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.fleet_run = Some(
+        crate::jobs::Job::spawn("fleet-run", crate::jobs::Start::Now, || {
+            panic!("the run crashed (on purpose, in a test)")
+        })
+        .unwrap(),
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the crashed run to settle",
+        || {
+            app.drain_fleet_results();
+            app.fleet_run.is_none()
+        },
+    );
+    let lines: Vec<String> = crate::output::snapshot(crate::output::CHANNEL_FLEET)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "the fleet run stopped without results"),
+        "{lines:?}"
+    );
+    app.run_fleet_command("localhost: echo fleet-again");
+    assert_eq!(app.status, "Fleet: running on 1 hosts…");
+    assert!(app.fleet_run.is_some(), "the next run started");
 }
 
 /// #363 end to end: a fleet run's results open as tiles in the Fleet tab,
@@ -1300,7 +1488,7 @@ fn only_a_remote_launched_croft_polls_the_build_marker() {
         app.build_marker_checked.is_none(),
         "a local croft read the marker"
     );
-    assert!(app.lsp.is_some());
+    assert!(app.lsp.manager.is_some());
 
     app.update_watch = Some(crate::update_watch::UpdateWatch::start(
         tmp.path().to_path_buf(),
@@ -1357,4 +1545,1131 @@ fn the_output_ports_and_captures_tabs_are_announced_by_name_and_row() {
     let snap = app.a11y_snapshot();
     assert_eq!(snap.focus, "Captures, 1 capture");
     assert_eq!(snap.item.as_deref(), Some("Build failed, from zsh"));
+}
+
+/// #2070: on a relay session every copy goes home to the clipboard of the
+/// machine the user types at, not only the terminal's (#1667). The editor's
+/// Copy and Delete Line, Copy Path and the Ports view's copy all wrote the
+/// remote box's clipboard, so pasting at home gave the old text.
+#[test]
+fn every_copy_on_a_relay_session_reaches_the_local_clipboard() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("a.txt");
+    std::fs::write(&p, "alpha beta\nsecond\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&p).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::SUPER))
+        .unwrap();
+    let sent = relay_copied(&mut app, |app| {
+        app.handle_key(key(KeyCode::Char('c'), KeyModifiers::SUPER))
+            .unwrap();
+    });
+    assert_eq!(sent.as_deref(), Some("alpha beta\nsecond"), "editor Copy");
+    assert!(app.status.contains("local clipboard"), "{}", app.status);
+
+    let sent = relay_copied(&mut app, |app| app.copy_path_to_clipboard(p.clone()));
+    assert_eq!(sent, Some(p.display().to_string()), "Copy Path");
+    assert!(
+        app.status.ends_with("sent to the local clipboard"),
+        "{}",
+        app.status
+    );
+
+    app.editor.clear_selection();
+    app.editor.cursor_row = 0;
+    let sent = relay_copied(&mut app, |app| app.delete_current_line());
+    assert_eq!(sent.as_deref(), Some("alpha beta\n"), "Delete Line");
+
+    app.ports
+        .upsert(3000, None, None, crate::widgets::ports::PortOrigin::Local);
+    let sent = relay_copied(&mut app, |app| app.ports_copy_selected());
+    assert_eq!(
+        sent.as_deref(),
+        Some("http://127.0.0.1:3000/"),
+        "Ports copy"
+    );
+}
+
+/// #2070: a copy on a relay session goes home and leaves this box's
+/// clipboard alone, so a paste inside croft must not read that clipboard
+/// first. Cut then Paste put back what was on it before the cut.
+#[test]
+fn a_cut_then_paste_on_a_relay_session_puts_back_the_cut_text() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("a.txt");
+    std::fs::write(&p, "alpha beta\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.clipboard_reader = || Some(String::from("stale remote text"));
+    app.editor.open(&p).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (0, 0),
+        head: (0, 5),
+    });
+    app.editor.cursor_col = 5;
+
+    let sent = relay_copied(&mut app, |app| {
+        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::SUPER))
+            .unwrap();
+    });
+    assert_eq!(sent.as_deref(), Some("alpha"), "the cut went home");
+    assert_eq!(app.editor.lines[0], " beta");
+
+    app.editor.cursor_col = app.editor.lines[0].chars().count();
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::SUPER))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], " betaalpha", "{}", app.status);
+}
+
+/// #2070: when the local machine has no clipboard to write, its pump
+/// answers the copy with `.err`, and the copy goes by OSC 52 from here, as
+/// it did before copies went home. A copy with no answer sends nothing.
+#[test]
+fn a_relay_copy_the_local_machine_could_not_take_goes_by_osc52() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.session.relay_key = Some(String::from("testrelay"));
+    let _ = crate::clipboard::test_clip::take_osc52_sent();
+    with_relay_home(home.path(), || {
+        let inbox = app.relay_inbox_path().expect("relay inbox derivable");
+        assert_eq!(app.copy_where_pasted("landed"), CopyLanding::Local);
+        assert_eq!(app.copy_where_pasted("refused"), CopyLanding::Local);
+        let ids: Vec<String> = app
+            .pending_relay_copies
+            .iter()
+            .map(|c| c.request_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2, "both copies wait for an answer");
+
+        assert!(!app.drain_relay_copies(), "no answer yet");
+        assert!(crate::clipboard::test_clip::take_osc52_sent().is_empty());
+
+        let refused = inbox.join(&ids[1]);
+        std::fs::create_dir_all(&refused).unwrap();
+        std::fs::write(refused.join(".err"), "no clipboard to write").unwrap();
+        assert!(app.drain_relay_copies());
+        assert_eq!(
+            crate::clipboard::test_clip::take_osc52_sent(),
+            vec![String::from("refused")]
+        );
+        assert!(app.status.contains("via OSC 52"), "{}", app.status);
+        assert!(!refused.exists(), "the answer is cleared");
+        assert_eq!(app.pending_relay_copies.len(), 1, "the other still waits");
+
+        app.pending_relay_copies[0].started_at -= RELAY_COPY_ANSWER_WAIT;
+        assert!(!app.drain_relay_copies());
+        assert!(
+            app.pending_relay_copies.is_empty(),
+            "silence means it landed"
+        );
+        assert!(crate::clipboard::test_clip::take_osc52_sent().is_empty());
+    });
+}
+
+/// #2965: external links in a PDF must pass the same web-only scheme and
+/// control-character checks as LSP document links rather than handing
+/// arbitrary URIs straight to the OS opener.
+#[test]
+fn pdf_external_links_refuse_non_web_and_malformed_schemes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    for hostile in [
+        "file:///etc/hosts",
+        "vscode://file/etc/passwd",
+        "javascript:alert(1)",
+        "mailto:a@b.c",
+    ] {
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(hostile)));
+        assert!(
+            app.status.starts_with("Refused to open non-web link:"),
+            "{hostile} must be refused, got {:?}",
+            app.status
+        );
+    }
+    for malformed in [
+        "https://example.com\nopen\tevil",
+        "https://exa\u{0}mple.com",
+    ] {
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(malformed)));
+        assert!(
+            app.status.starts_with("Refused to open malformed link:"),
+            "{malformed:?} must be refused, got {:?}",
+            app.status
+        );
+    }
+}
+
+/// #2965: on a remote session, clicking a PDF web link routes through the drop
+/// relay (trust confirm, direct relay open, or loopback port forward) and
+/// refuses cleanly on a plain SSH session without a relay rather than trying
+/// to launch a browser on the headless remote host.
+#[test]
+fn pdf_external_links_route_through_relay_and_refuse_plain_remote() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.session.is_remote = true;
+
+    // Without a relay, a remote session refuses rather than invoking the OS opener.
+    app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+        "https://example.com/spec.pdf",
+    )));
+    assert!(
+        app.status.contains("Running remotely"),
+        "plain remote session must refuse browser open, got {:?}",
+        app.status
+    );
+    assert!(app.pending_local_open.is_none());
+
+    // With a relay active: untrusted prompts for confirmation; trusted queues
+    // an open request; a loopback URL queues a port forward.
+    with_relay_home(home.path(), || {
+        app.trust_local_browser = false;
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://example.com/spec.pdf",
+        )));
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://example.com/spec.pdf")
+        );
+
+        // Public lookalike hosts starting with "localhost" must NOT be treated
+        // as loopback forwards: they follow the external-link confirm path.
+        app.pending_local_open = None;
+        app.pending_remote_pulls.clear();
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://localhost.run/docs",
+        )));
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://localhost.run/docs")
+        );
+        assert!(
+            app.pending_remote_pulls.is_empty(),
+            "public lookalike host must not queue a port forward"
+        );
+
+        app.pending_local_open = None;
+        app.trust_local_browser = true;
+        let log = app.relay_log_path().expect("relay log path derivable");
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://example.com/manual",
+        )));
+        let written = std::fs::read_to_string(&log).expect("relay log written");
+        assert!(
+            written.contains("open\t") && written.contains("https://example.com/manual"),
+            "trusted relay open should queue open request, got {written:?}"
+        );
+
+        app.pending_remote_pulls.clear();
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://localhost:8443/docs/spec.pdf?download=1#page=3",
+        )));
+        let written = std::fs::read_to_string(&log).expect("relay log updated");
+        let fwd_req = app
+            .pending_remote_pulls
+            .iter()
+            .find(|p| matches!(p.kind, RemotePullKind::Forward { remote_port: 8443 }))
+            .expect("loopback PDF link should queue port 8443 forward")
+            .request_id
+            .clone();
+        assert!(
+            written.contains(&format!("forward\t{fwd_req}\t8443\t0\n")),
+            "loopback PDF link must forward without auto-opening bare http root, got {written:?}"
+        );
+
+        // Once the relay answers with the chosen local port, drain_remote_pulls
+        // registers the forwarded port in PORTS even when it was never scraped
+        // from a terminal pane, and opens the original HTTPS URL rewritten to
+        // 127.0.0.1:<local_port>, keeping scheme, path, query and fragment intact.
+        let inbox = app.relay_inbox_path().expect("relay inbox derivable");
+        let fwd_dir = inbox.join(&fwd_req);
+        std::fs::create_dir_all(&fwd_dir).unwrap();
+        std::fs::write(fwd_dir.join(".ok"), "51234").unwrap();
+        assert!(app.drain_remote_pulls());
+        assert_eq!(
+            app.ports.forwarded_local_port(8443),
+            Some(51234),
+            "completed PDF port forward must register in PORTS even without prior detection"
+        );
+        let written = std::fs::read_to_string(&log).expect("relay log updated after forward");
+        assert!(
+            written.contains("open\t")
+                && written.contains("https://127.0.0.1:51234/docs/spec.pdf?download=1#page=3"),
+            "forwarded PDF link must preserve scheme, path, query and fragment, got {written:?}"
+        );
+
+        // A second PDF link to the same port reuses the tunnel recorded above
+        // (no manual PORTS upsert) and immediately opens the rewritten URL.
+        let before_len = written.len();
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "https://localhost:8443/other?v=2#top",
+        )));
+        let written = std::fs::read_to_string(&log).expect("relay log updated on reuse");
+        let appended = &written[before_len..];
+        assert!(
+            !appended.contains("forward\t"),
+            "already-forwarded port must reuse existing tunnel, got {appended:?}"
+        );
+        assert!(
+            appended.contains("open\t")
+                && appended.contains("https://127.0.0.1:51234/other?v=2#top"),
+            "reused tunnel must open rewritten destination URL, got {appended:?}"
+        );
+        // An IPv6 loopback PDF link on the SAME port number carries `[::1]`
+        // and stays distinct from the IPv4 tunnel on port 8443.
+        let before_v6_len = written.len();
+        app.follow_pdf_link(crate::pdf::LinkTarget::Url(String::from(
+            "http://[::1]:8443/v6docs?k=1#top",
+        )));
+        let written = std::fs::read_to_string(&log).expect("relay log updated for ipv6");
+        let appended_v6 = &written[before_v6_len..];
+        let v6_req = app
+            .pending_remote_pulls
+            .iter()
+            .find(|p| {
+                matches!(p.kind, RemotePullKind::Forward { remote_port: 8443 }) && p.remote_ipv6
+            })
+            .expect("IPv6 loopback PDF link should queue its own [::1] forward")
+            .request_id
+            .clone();
+        assert!(
+            appended_v6.contains(&format!("forward\t{v6_req}\t8443\t0\t[::1]\n")),
+            "IPv6 forward request must name remote [::1], got {appended_v6:?}"
+        );
+        let v6_dir = inbox.join(&v6_req);
+        std::fs::create_dir_all(&v6_dir).unwrap();
+        std::fs::write(v6_dir.join(".ok"), "51235").unwrap();
+        assert!(app.drain_remote_pulls());
+        assert_eq!(app.ports.forwarded_local_port_for(8443, false), Some(51234));
+        assert_eq!(app.ports.forwarded_local_port_for(8443, true), Some(51235));
+        let written = std::fs::read_to_string(&log).expect("relay log updated after ipv6 open");
+        assert!(
+            written.contains("open\t") && written.contains("http://127.0.0.1:51235/v6docs?k=1#top"),
+            "completed IPv6 forward must open rewritten URL on its local port, got {written:?}"
+        );
+
+        // Stopping the IPv6 row via `x` leaves the IPv4 tunnel intact; pressing
+        // `f` or Enter on the stopped IPv6 row restarts it as IPv6 (`[::1]`),
+        // and dismissing the stopped IPv6 row via `x` removes only the IPv6 row.
+        app.ports.select_index(1);
+        assert!(app.ports.selected().is_some_and(|e| e.remote_ipv6));
+        let before_stop_len = written.len();
+        app.ports_stop_selected();
+        let written = std::fs::read_to_string(&log).expect("relay log updated after ipv6 stop");
+        assert!(
+            written[before_stop_len..].contains("\t51235\t8443\t[::1]\n"),
+            "stopping selected IPv6 row must send [::1] unforward, got {:?}",
+            &written[before_stop_len..]
+        );
+        assert_eq!(
+            app.ports.forwarded_local_port_for(8443, false),
+            Some(51234),
+            "stopping IPv6 row must keep IPv4 tunnel intact"
+        );
+        assert_eq!(app.ports.forwarded_local_port_for(8443, true), None);
+
+        // Restarting the stopped IPv6 row via `f` preserves `[::1]`.
+        let before_restart_len = written.len();
+        app.pending_remote_pulls.clear();
+        app.ports_forward_selected();
+        let written = std::fs::read_to_string(&log).expect("relay log updated after ipv6 restart");
+        assert!(
+            written[before_restart_len..].contains("\t8443\t0\t[::1]\n"),
+            "restarting stopped IPv6 row via `f` must forward [::1], got {:?}",
+            &written[before_restart_len..]
+        );
+        assert!(
+            app.pending_remote_pulls.iter().any(|p| matches!(
+                p.kind,
+                RemotePullKind::Forward { remote_port: 8443 }
+            ) && p.remote_ipv6),
+            "restarted IPv6 forward pull must carry remote_ipv6=true"
+        );
+
+        // Restarting the stopped IPv6 row via Enter (`ports_open_selected`)
+        // also preserves `[::1]`.
+        let before_open_len = written.len();
+        app.pending_remote_pulls.clear();
+        app.ports_open_selected();
+        let written = std::fs::read_to_string(&log).expect("relay log updated after ipv6 open");
+        assert!(
+            written[before_open_len..].contains("\t8443\t1\t[::1]\n"),
+            "restarting stopped IPv6 row via Enter must forward [::1], got {:?}",
+            &written[before_open_len..]
+        );
+
+        // Dismissing the unforwarded IPv6 row via `x` removes only the IPv6 row
+        // and keeps the live IPv4 tunnel on the same port untouched.
+        app.ports_stop_selected();
+        assert_eq!(app.ports.len(), 1);
+        assert_eq!(
+            app.ports.forwarded_local_port_for(8443, false),
+            Some(51234),
+            "dismissing IPv6 row must leave IPv4 tunnel on same port intact"
+        );
+        assert_eq!(app.ports.forwarded_local_port_for(8443, true), None);
+    });
+}
+
+/// #2966: in a plain SSH remote session without a drop relay, every web-link
+/// opener must refuse cleanly instead of trying to start a browser on the
+/// headless remote host; with a relay active, all of them route through it.
+#[test]
+fn plain_remote_session_refuses_browser_open_across_all_link_paths() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.session.is_remote = true;
+
+    app.open_detected_url("https://example.com/term");
+    assert!(
+        app.status.contains("Running remotely"),
+        "open_detected_url must refuse on plain remote, got {:?}",
+        app.status
+    );
+
+    app.open_ssh_learn_more();
+    assert!(
+        app.status.contains("Running remotely"),
+        "open_ssh_learn_more must refuse on plain remote, got {:?}",
+        app.status
+    );
+
+    app.open_document_link("https://example.com/doc");
+    assert!(
+        app.status.contains("Running remotely"),
+        "open_document_link must refuse on plain remote, got {:?}",
+        app.status
+    );
+
+    assert!(
+        !app.try_open_url_for_user("https://example.com/release"),
+        "try_open_url_for_user must report false on plain remote"
+    );
+    assert!(
+        app.status.contains("Running remotely"),
+        "try_open_url_for_user must explain refusal, got {:?}",
+        app.status
+    );
+
+    // Positive: once a relay is active, all four route to the local prompt.
+    with_relay_home(home.path(), || {
+        app.trust_local_browser = false;
+
+        app.pending_local_open = None;
+        app.open_detected_url("https://example.com/term");
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://example.com/term")
+        );
+
+        app.pending_local_open = None;
+        app.open_ssh_learn_more();
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://man.openbsd.org/ssh_config")
+        );
+
+        app.pending_local_open = None;
+        app.open_document_link("https://example.com/doc");
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://example.com/doc")
+        );
+
+        app.pending_local_open = None;
+        assert!(app.try_open_url_for_user("https://example.com/release"));
+        assert_eq!(
+            app.pending_local_open.as_deref(),
+            Some("https://example.com/release")
+        );
+
+        // A local App must stay inert inside `with_relay_home` even while
+        // `CROFT_RELAY_KEY` is set in the process environment.
+        let mut local_app = App::new(tmp.path().to_path_buf()).unwrap();
+        assert!(local_app.try_open_url_for_user("https://example.com/local"));
+        assert_eq!(local_app.status, "Open https://example.com/local");
+        assert!(local_app.pending_local_open.is_none());
+    });
+}
+
+/// #2967: terminal paste on a relay session must request the user's local
+/// clipboard through the relay first instead of reading the remote host's
+/// clipboard, and local terminal paste must read through `clipboard_reader`.
+#[test]
+fn terminal_paste_requests_relay_clipboard_before_remote_host_clipboard() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(workspace.path().to_path_buf()).unwrap();
+    app.focus_pane(Pane::Terminal);
+
+    // Local session (no relay): reads through `clipboard_reader`, and falls
+    // back to `last_copy()` when the host clipboard cannot be read.
+    app.clipboard_reader = || Some(String::from("local-one\nlocal-two"));
+    app.paste_clipboard_into_terminal();
+    let pending = app
+        .pending_terminal_paste
+        .take()
+        .expect("local terminal paste should read from clipboard_reader");
+    assert_eq!(pending, b"local-one\nlocal-two");
+
+    crate::clipboard::remember_copy("copied-a\ncopied-b");
+    app.clipboard_reader = || None;
+    app.paste_clipboard_into_terminal();
+    let fallback = app
+        .pending_terminal_paste
+        .take()
+        .expect("local terminal paste should fall back to last_copy()");
+    assert_eq!(fallback, b"copied-a\ncopied-b");
+
+    // Relay session: even when the remote host's clipboard returns stale text,
+    // terminal paste must ask the relay for the user's local clipboard instead.
+    // Opt in explicitly via `session.relay_key` (inert under cfg(test)) so
+    // ambient `CROFT_RELAY_KEY` from `with_relay_home` never diverts parallel
+    // local terminal-paste tests.
+    app.clipboard_reader = || Some(String::from("stale-remote-one\nstale-remote-two"));
+    with_relay_home(home.path(), || {
+        // Without opting into a relay session, a local App inside
+        // `with_relay_home` still pastes via `clipboard_reader`.
+        app.paste_clipboard_into_terminal();
+        assert_eq!(
+            app.pending_terminal_paste.take().as_deref(),
+            Some(b"stale-remote-one\nstale-remote-two".as_slice())
+        );
+
+        app.session.relay_key = Some(String::from("testrelay"));
+        let pane_uid = app.terminals[app.active_terminal].uid();
+        let log = app.relay_log_path().expect("relay log path derivable");
+        app.paste_clipboard_into_terminal();
+        assert!(
+            app.pending_terminal_paste.is_none(),
+            "relay terminal paste must not paste stale remote clipboard"
+        );
+        assert!(
+            app.pending_remote_pulls.iter().any(|p| matches!(
+                p.kind,
+                RemotePullKind::Clipboard { terminal_uid } if terminal_uid == Some(pane_uid)
+            )),
+            "relay terminal paste must queue a clipboard pull targeting the requesting pane"
+        );
+        let written = std::fs::read_to_string(&log).expect("relay log written");
+        assert!(
+            written.contains("clipboard\t"),
+            "relay log must contain clipboard request, got {written:?}"
+        );
+    });
+}
+
+/// #2967: an asynchronous relay clipboard reply must land only in the terminal
+/// pane that requested it, even if the user switched panes (or opened the
+/// multiline confirm popup) before the reply arrived, and must cancel cleanly
+/// if the requesting pane was closed.
+#[test]
+fn relay_terminal_paste_targets_requesting_pane_and_cancels_when_closed() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(workspace.path().to_path_buf()).unwrap();
+    app.split_terminal().unwrap();
+    app.focus_pane(Pane::Terminal);
+    app.session.relay_key = Some(String::from("testrelay"));
+
+    let stage_reply = |inbox: &std::path::Path, req_id: &str, payload: &[u8]| {
+        let dir = inbox.join(req_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clipboard.txt"), payload).unwrap();
+        std::fs::write(dir.join(".ok"), b"").unwrap();
+    };
+
+    with_relay_home(home.path(), || {
+        let inbox = app.relay_inbox_path().expect("relay inbox path derivable");
+
+        // 1. Single-line relay paste requested in pane 0, user switches to
+        //    pane 1 before reply lands: bytes go ONLY to pane 0.
+        app.active_terminal = 0;
+        let pane0_uid = app.terminals[0].uid();
+        app.paste_clipboard_into_terminal();
+        let req_id = app.pending_remote_pulls.last().unwrap().request_id.clone();
+        app.active_terminal = 1;
+        stage_reply(&inbox, &req_id, b"hello-pane-0");
+        assert!(app.drain_remote_pulls());
+        assert_eq!(app.terminals[0].written_bytes_for_test(), b"hello-pane-0");
+        assert!(
+            app.terminals[1].written_bytes_for_test().is_empty(),
+            "pane 1 must not receive pane 0's relay paste"
+        );
+
+        // 2. Multi-line relay paste requested in pane 0, user switches to
+        //    pane 1 before reply lands and before confirming: confirmed bytes
+        //    still land ONLY in pane 0.
+        app.active_terminal = 0;
+        app.paste_clipboard_into_terminal();
+        let req_id = app.pending_remote_pulls.last().unwrap().request_id.clone();
+        app.active_terminal = 1;
+        stage_reply(&inbox, &req_id, b"line-one\nline-two");
+        assert!(app.drain_remote_pulls());
+        assert_eq!(
+            app.pending_terminal_paste.as_deref(),
+            Some(b"line-one\nline-two".as_slice())
+        );
+        app.confirm_pending_terminal_paste(false);
+        assert_eq!(
+            app.terminals[0].written_bytes_for_test(),
+            b"hello-pane-0line-one\nline-two"
+        );
+        assert!(
+            app.terminals[1].written_bytes_for_test().is_empty(),
+            "pane 1 must not receive pane 0's confirmed multiline paste"
+        );
+
+        // 3. Requesting pane closed before reply lands: paste is cancelled and
+        //    pane 1 receives nothing.
+        app.active_terminal = 0;
+        app.paste_clipboard_into_terminal();
+        let req_id = app.pending_remote_pulls.last().unwrap().request_id.clone();
+        app.terminals.retain(|t| t.uid() != pane0_uid);
+        app.active_terminal = 0; // remaining pane is old pane 1
+        stage_reply(&inbox, &req_id, b"must-not-paste");
+        assert!(app.drain_remote_pulls());
+        assert!(
+            app.terminals[0].written_bytes_for_test().is_empty(),
+            "remaining pane must not receive a closed pane's paste"
+        );
+        assert!(
+            app.status.contains("requesting terminal closed"),
+            "expected closed-terminal status, got {:?}",
+            app.status
+        );
+    });
+}
+
+/// #2062: local/remote session origin, relay key, persistence and update-check
+/// environment variables must be read once through `HostSession::from_env` in
+/// `src/app/remote_sessions.rs`, never scattered across feature files.
+#[test]
+fn session_origin_env_vars_are_read_only_in_host_session() {
+    let app_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+    let mut violations = Vec::new();
+
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "tests") {
+                    continue;
+                }
+                walk(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(&app_dir, &mut files);
+    files.sort();
+    assert!(!files.is_empty());
+
+    let env_keys = [
+        "CROFT_RELAY_KEY",
+        "CROFT_SESSION_PERSISTENT",
+        "CROFT_REMOTE_AUTOUPDATE",
+        "CROFT_NO_UPDATE_CHECK",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+        "SSH_CLIENT",
+    ];
+    for file in files {
+        if file.ends_with("src/app/remote_sessions.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let calls_env =
+                trimmed.contains("env::var") && env_keys.iter().any(|k| trimmed.contains(k));
+            let calls_remote_fn =
+                trimmed.contains("running_over_ssh") || trimmed.contains("is_remote_session");
+            if calls_env || calls_remote_fn {
+                violations.push(format!("{}:{}: {}", file.display(), idx + 1, trimmed));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "session-origin env reads must live in HostSession (src/app/remote_sessions.rs):\n{}",
+        violations.join("\n")
+    );
+}
+
+/// #2062: setting `app.session` directly drives remote media-open refusal and
+/// update-check refusals without touching process environment variables.
+#[test]
+fn host_session_drives_remote_media_and_update_refusals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let media = tmp.path().join("clip.md");
+    std::fs::write(&media, "# clip\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.session.is_remote = true;
+    app.editor.open_pinned(&media).unwrap();
+    app.toggle_markdown_preview();
+    app.editor.markdown_preview.as_mut().unwrap().media = true;
+
+    app.run_command(crate::widgets::command_palette::Command::MediaOpenExternal);
+    assert!(
+        app.status.contains("Running remotely: copy"),
+        "MediaOpenExternal should read app.session.is_remote, got {:?}",
+        app.status
+    );
+
+    app.session.remote_autoupdate = true;
+    app.update_croft();
+    assert!(
+        app.status.contains("updated by the croft that launched it"),
+        "update_croft should read app.session.remote_autoupdate, got {:?}",
+        app.status
+    );
+    assert!(app.manual_update_check.is_none());
+
+    app.session.remote_autoupdate = false;
+    app.session.no_update_check = true;
+    app.update_croft();
+    assert!(
+        app.status.contains("CROFT_NO_UPDATE_CHECK"),
+        "update_croft should read app.session.no_update_check, got {:?}",
+        app.status
+    );
+    assert!(app.manual_update_check.is_none());
+}
+
+/// #2062: every web-URL opener in `src/app/` must go through
+/// `App::open_web_url` in `src/app/remote_sessions.rs` rather than calling
+/// `open_url(...)` directly and drifting on scheme or remote-session checks.
+#[test]
+fn web_links_route_through_one_opener() {
+    let app_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+    let mut violations = Vec::new();
+
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "tests") {
+                    continue;
+                }
+                walk(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(&app_dir, &mut files);
+    files.sort();
+    for file in files {
+        // Allowed outside remote_sessions.rs: the local media-file player
+        // (commands.rs) and the planned port opener (bottom_panel.rs).
+        if file.ends_with("src/app/commands.rs") || file.ends_with("src/app/bottom_panel.rs") {
+            continue;
+        }
+        let in_remote_sessions = file.ends_with("src/app/remote_sessions.rs");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut current_fn = String::new();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed
+                .find("fn ")
+                .map(|pos| &trimmed[pos + 3..])
+                .filter(|_| !trimmed.starts_with("//"))
+            {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    current_fn = name;
+                }
+            }
+            if trimmed.starts_with("//") || trimmed.starts_with("fn open_url(") {
+                continue;
+            }
+            if trimmed.contains("open_url(") && !trimmed.contains(".open_url(") {
+                // Inside remote_sessions.rs only the unified opener itself and
+                // the local port-toast button may call `open_url`.
+                if in_remote_sessions
+                    && matches!(
+                        current_fn.as_str(),
+                        "open_web_url" | "handle_port_toast_click"
+                    )
+                {
+                    continue;
+                }
+                violations.push(format!(
+                    "{}:{} (in fn {}): {}",
+                    file.display(),
+                    idx + 1,
+                    current_fn,
+                    trimmed
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "web URL opens must go through App::open_web_url in src/app/remote_sessions.rs:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn open_web_url_validates_and_routes_consistently_across_callers() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Non-web and control-char URLs are refused everywhere, even via
+    // try_open_url_for_user on a local session (returning false).
+    assert!(!app.try_open_url_for_user("javascript:alert(1)"));
+    assert_eq!(
+        app.status,
+        "Refused to open non-web link: javascript:alert(1)"
+    );
+    assert!(!app.try_open_url_for_user("https://example.com/\nboom"));
+    assert!(
+        app.status.starts_with("Refused to open malformed link:"),
+        "got {:?}",
+        app.status
+    );
+
+    // Valid web URL stays inert in tests when called via try_open_url_for_user.
+    assert!(app.try_open_url_for_user("  https://example.com/docs  "));
+    assert_eq!(app.status, "Open https://example.com/docs");
+
+    // Relay active: non-web URL still returns false; trusted web URL routes
+    // through the relay with custom label preserved; loopback forwards port.
+    with_relay_home(home.path(), || {
+        // Local App inside `with_relay_home` must remain inert on
+        // `try_open_url_for_user` despite ambient `CROFT_RELAY_KEY`.
+        let mut local_app = App::new(tmp.path().to_path_buf()).unwrap();
+        assert!(local_app.try_open_url_for_user("https://example.com/local"));
+        assert_eq!(local_app.status, "Open https://example.com/local");
+        assert!(local_app.pending_local_open.is_none());
+
+        app.session.is_remote = true;
+        app.session.relay_key = Some(String::from("web-opener-test"));
+        app.trust_local_browser = true;
+        let log_path = app.relay_log_path().unwrap();
+
+        assert!(!app.try_open_url_for_user("file:///etc/passwd"));
+        assert_eq!(
+            app.status,
+            "Refused to open non-web link: file:///etc/passwd"
+        );
+
+        app.pending_remote_pulls.clear();
+        app.open_ssh_learn_more();
+        assert_eq!(app.status, "Opening ssh_config(5) on your local Mac");
+        assert!(
+            app.pending_remote_pulls.iter().any(|p| {
+                p.kind == RemotePullKind::Open
+                    && p.src_display == "https://man.openbsd.org/ssh_config"
+            }),
+            "ssh_config docs should queue one relay open"
+        );
+        let relay_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            relay_log.contains("open\t")
+                && relay_log.contains("https://man.openbsd.org/ssh_config"),
+            "relay log should record the open request, got {relay_log:?}"
+        );
+
+        app.pending_remote_pulls.clear();
+        assert!(app.try_open_url_for_user("http://127.0.0.1:4321/app"));
+        assert!(
+            app.pending_remote_pulls
+                .iter()
+                .any(|p| matches!(p.kind, RemotePullKind::Forward { remote_port: 4321 })),
+            "loopback URL should forward port 4321 via relay"
+        );
+    });
+}
+
+/// Cross-platform parity check (#2062): a persistent, relay-backed remote
+/// session and a local session must render cell-for-cell identical frames
+/// across core views (welcome, workbench with code open, command palette,
+/// quick open, settings editor), while a non-persistent remote session MUST
+/// visibly diverge by drawing its persistence warning in the status bar.
+#[test]
+fn local_and_remote_render_byte_identical_frames_across_core_views() {
+    struct PlainHostGuard;
+    impl PlainHostGuard {
+        fn enter() -> Self {
+            crate::iterm2_inline::PLAIN_HOST_FRAMES.with(|f| f.set(true));
+            Self
+        }
+    }
+    impl Drop for PlainHostGuard {
+        fn drop(&mut self) {
+            crate::iterm2_inline::PLAIN_HOST_FRAMES.with(|f| f.set(false));
+        }
+    }
+
+    fn make_app(root: &std::path::Path, session: HostSession) -> App {
+        let mut app = App::new(root.to_path_buf()).unwrap();
+        app.color_depth = crate::color_depth::ColorDepth::TrueColor;
+        app.underline_colors = true;
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
+        app.sixel_supported = false;
+        app.cell_pixel = None;
+        app.osk_auto = false;
+        app.status = String::from("Ready");
+        app.bottom_panel_tab = BottomPanelTab::Problems;
+        app.persistence_warning = remote_persistence_status(session.is_remote, session.persistent);
+        app.terminal_restore_respawns = session.is_remote;
+        app.session = session;
+        app.welcome
+            .set_test_notes(vec![crate::release_notes::ReleaseNote {
+                kind: crate::release_notes::NoteKind::Feature,
+                summary: "Local and remote share one renderer",
+            }]);
+        app
+    }
+
+    fn draw_buf(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        for _ in 0..8 {
+            let started = std::time::Instant::now();
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            app.cursor_blink.poke();
+            terminal.draw(|f| app.render_for_terminal(f)).unwrap();
+            if started.elapsed() < super::cursor_blink::HALF && app.cursor_visible_phase() {
+                return terminal.backend().buffer().clone();
+            }
+        }
+        panic!("frame did not draw inside the visible blink half-period");
+    }
+
+    fn remote_persistent() -> HostSession {
+        HostSession {
+            is_remote: true,
+            relay_key: Some(String::from("parity-relay")),
+            persistent: true,
+            remote_autoupdate: true,
+            no_update_check: false,
+        }
+    }
+
+    fn pair(root: &std::path::Path) -> (App, App) {
+        (
+            make_app(root, HostSession::default()),
+            make_app(root, remote_persistent()),
+        )
+    }
+
+    let _plain = PlainHostGuard::enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("parity");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let main_rs = root.join("src/main.rs");
+    std::fs::write(&main_rs, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+    std::fs::write(root.join("README.md"), "# parity\n").unwrap();
+
+    // 1. Welcome page
+    {
+        let (mut local, mut remote) = pair(&root);
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "welcome frame must match between local and persistent remote"
+        );
+    }
+
+    // 2. Workbench with file open
+    {
+        let (mut local, mut remote) = pair(&root);
+        assert!(local.open_file_at_launch(&main_rs));
+        assert!(remote.open_file_at_launch(&main_rs));
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "workbench frame must match between local and persistent remote"
+        );
+    }
+
+    // 3. Command palette with query
+    {
+        let (mut local, mut remote) = pair(&root);
+        assert!(local.open_file_at_launch(&main_rs));
+        assert!(remote.open_file_at_launch(&main_rs));
+        for app in [&mut local, &mut remote] {
+            app.open_command_palette();
+            for ch in "toggle side".chars() {
+                app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE))
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "command palette frame must match between local and persistent remote"
+        );
+    }
+
+    // 4. Quick Open with indexed query
+    {
+        let (mut local, mut remote) = pair(&root);
+        for app in [&mut local, &mut remote] {
+            crate::test_budget::await_spawned(
+                std::time::Duration::from_millis(500),
+                "the Go to File index to be built",
+                || {
+                    app.poll_file_finder_index();
+                    app.file_finder_index.is_some()
+                },
+            );
+            app.run_command(crate::widgets::command_palette::Command::QuickOpen);
+            for ch in "main".chars() {
+                app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE))
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "quick-open frame must match between local and persistent remote"
+        );
+    }
+
+    // 5. Settings Editor
+    {
+        let (mut local, mut remote) = pair(&root);
+        local.run_command(crate::widgets::command_palette::Command::OpenSettingsEditor);
+        remote.run_command(crate::widgets::command_palette::Command::OpenSettingsEditor);
+        assert_eq!(
+            draw_buf(&mut local, 120, 40),
+            draw_buf(&mut remote, 120, 40),
+            "settings editor frame must match between local and persistent remote"
+        );
+    }
+
+    // 6. Negative check: non-persistent remote MUST visibly diverge in status bar.
+    {
+        let (mut local, mut remote) = pair(&root);
+        assert!(local.open_file_at_launch(&main_rs));
+        assert!(remote.open_file_at_launch(&main_rs));
+        remote.session.persistent = false;
+        remote.persistence_warning =
+            remote_persistence_status(remote.session.is_remote, remote.session.persistent);
+        let local_buf = draw_buf(&mut local, 120, 40);
+        let remote_buf = draw_buf(&mut remote, 120, 40);
+        assert_ne!(
+            remote_buf, local_buf,
+            "non-persistent remote session must visibly differ from local workbench"
+        );
+        let status_row: String = (0..120).map(|x| remote_buf[(x, 39)].symbol()).collect();
+        assert!(
+            status_row.contains("Persistence off: install dtach"),
+            "status bar should show persistence warning, got {status_row:?}"
+        );
+    }
+}
+
+/// Contract test for every intentional behavioral difference between local and
+/// remote sessions (#2062). Any drift from this explicit list is a bug.
+#[test]
+fn intentional_remote_session_differences_follow_one_contract() {
+    use crate::widgets::ports::PortOrigin;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("note.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+
+    // 1. Persistence warning is only raised for non-persistent remote sessions.
+    assert_eq!(remote_persistence_status(false, false), None);
+    assert_eq!(remote_persistence_status(false, true), None);
+    assert_eq!(remote_persistence_status(true, true), None);
+    assert_eq!(
+        remote_persistence_status(true, false),
+        Some("Persistence off: install dtach")
+    );
+
+    // 2. Drop to Local: refused locally, sets drop_to_local + quit remotely.
+    let mut local = App::new(tmp.path().to_path_buf()).unwrap();
+    local.session = HostSession::default();
+    local.drop_to_local_if_remote();
+    assert!(!local.drop_to_local);
+    assert!(!local.quit);
+    assert_eq!(
+        local.status,
+        "Drop to Local: this croft is not a remote session"
+    );
+
+    let mut remote = App::new(tmp.path().to_path_buf()).unwrap();
+    remote.session = HostSession {
+        is_remote: true,
+        relay_key: Some(String::from("contract-relay")),
+        persistent: true,
+        remote_autoupdate: true,
+        no_update_check: false,
+    };
+    remote.drop_to_local_if_remote();
+    assert!(remote.drop_to_local);
+    assert!(remote.quit);
+
+    // 3. New Window: refused on remote sessions (no local window server).
+    remote.drop_to_local = false;
+    remote.quit = false;
+    assert!(remote.open_file_at_launch(&file));
+    assert!(!remote.open_tab_in_new_window(0));
+    assert_eq!(remote.status, "New Window: not available over SSH");
+
+    // 4. PORTS origin: Local vs Remote(host).
+    assert_eq!(local.port_origin(), PortOrigin::Local);
+    assert!(matches!(remote.port_origin(), PortOrigin::Remote(_)));
+
+    // 5. macOS Finder reveal menu item is shown locally and hidden remotely.
+    #[cfg(target_os = "macos")]
+    {
+        assert!(local.open_file_at_launch(&file));
+        let local_items = build_tab_context_menu_items(
+            0,
+            local.editor.tab_count(),
+            false,
+            Some(&file),
+            !local.session.is_remote && cfg!(target_os = "macos"),
+            false,
+            true,
+        );
+        let remote_items = build_tab_context_menu_items(
+            0,
+            remote.editor.tab_count(),
+            false,
+            Some(&file),
+            !remote.session.is_remote && cfg!(target_os = "macos"),
+            false,
+            true,
+        );
+        let has_finder = |items: &[MenuEntry]| {
+            items.iter().any(
+                |entry| matches!(entry, MenuEntry::Item { label, .. } if label.contains("Finder")),
+            )
+        };
+        assert!(has_finder(&local_items), "local macOS menu includes Finder");
+        assert!(!has_finder(&remote_items), "remote macOS menu omits Finder");
+    }
 }

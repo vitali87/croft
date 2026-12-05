@@ -993,11 +993,11 @@ fn opening_the_file_finder_arms_one_image_clear_so_iterm_evicts_cached_osc_1337_
     app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
         .unwrap();
     assert!(
-        app.consume_file_finder_image_clear(),
+        app.consume_popup_image_clear(),
         "Cmd+P must arm terminal.clear() so iTerm2's image cache (activity bar icons, welcome wordmark, editor preview) is wiped before the modal paints, otherwise those cached image cells bleed through the file list"
     );
     assert!(
-        !app.consume_file_finder_image_clear(),
+        !app.consume_popup_image_clear(),
         "the flag is one-shot — a second consume call must return false so the driver does not re-clear every frame"
     );
 }
@@ -1202,10 +1202,10 @@ fn the_profile_picker_anchors_under_the_pane_that_owns_the_caret() {
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
 
-    let caret = app.terminal_profile_buttons[2];
+    let caret = app.panel_hits.profile_buttons[2];
     assert!(caret.width > 0, "the maximized pane paints a profile caret");
     assert_eq!(
-        app.terminal_profile_buttons[0],
+        app.panel_hits.profile_buttons[0],
         ratatui::layout::Rect::default(),
         "the hidden pane holds a placeholder, which is what `.first()` found"
     );
@@ -1219,9 +1219,9 @@ fn the_profile_picker_anchors_under_the_pane_that_owns_the_caret() {
     // live one would hang every pane's dropdown under the leftmost.
     app.terminal_pane_maximized = false;
     term.draw(|f| app.render(f)).unwrap();
-    let rightmost = app.terminal_profile_buttons[2];
+    let rightmost = app.panel_hits.profile_buttons[2];
     assert!(
-        rightmost.x > app.terminal_profile_buttons[0].x,
+        rightmost.x > app.panel_hits.profile_buttons[0].x,
         "the panes must really be side by side for this to prove anything"
     );
     assert_eq!(
@@ -1794,7 +1794,7 @@ fn palette_go_to_symbol_in_workspace_opens_the_picker() {
 fn typing_in_the_picker_without_a_language_server_reports_unsupported() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "a.rs", "fn main() {}");
-    app.lsp = None;
+    app.lsp.manager = None;
     app.open_workspace_symbols("");
     app.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE))
         .unwrap();
@@ -1925,7 +1925,7 @@ fn palette_carries_the_navigator_commands() {
     let file = tmp.path().join("f.txt");
     std::fs::write(&file, "a\nb").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
+    app.pair.record_path = tmp.path().join("x.pair.json");
     app.open_file_at_launch(&file);
 
     app.run_command(crate::widgets::command_palette::Command::AskNavigator);
@@ -1933,7 +1933,8 @@ fn palette_carries_the_navigator_commands() {
     app.run_command(crate::widgets::command_palette::Command::YieldToNavigator);
     assert!(app.status.to_lowercase().contains("not active"));
 
-    app.navigator_notes
+    app.pair
+        .navigator_notes
         .insert("f.txt".into(), vec![(1, 0, "n".into())]);
     app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
         id: 1,
@@ -1941,15 +1942,15 @@ fn palette_carries_the_navigator_commands() {
         cursor: 0,
     });
     app.run_command(crate::widgets::command_palette::Command::ClearNavigatorNotes);
-    assert!(app.navigator_notes.is_empty());
+    assert!(app.pair.navigator_notes.is_empty());
     assert!(app.editor.comment_focus.is_none());
 
     app.run_command(crate::widgets::command_palette::Command::ToggleNavigator);
     let record =
-        crate::session::read_pair_record(&app.pair_record_path).expect("toggle writes the record");
+        crate::session::read_pair_record(&app.pair.record_path).expect("toggle writes the record");
     assert!(record.enabled);
     app.run_command(crate::widgets::command_palette::Command::ToggleNavigator);
-    let record = crate::session::read_pair_record(&app.pair_record_path).unwrap();
+    let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert!(!record.enabled);
 }
 
@@ -2571,11 +2572,12 @@ fn the_bookmark_picker_lists_every_tabs_marks_and_jumps_to_one() {
     assert_eq!(app.editor.cursor_row, 1);
 }
 
-/// View Bookmarks lists open files only: a preview tab that moved on from a
-/// file still holds that file's marks, but the file is no longer open, so
-/// neither it nor its text on disk shows up.
+/// View All Bookmarks also lists the marks of a file no tab shows any more: a
+/// preview tab that moved on from the file still holds them, and a closed
+/// tab hands them to the App. Their text comes from disk, and Enter opens
+/// the file at the line.
 #[test]
-fn the_bookmark_picker_leaves_out_a_file_no_tab_shows() {
+fn the_bookmark_picker_lists_a_file_no_tab_shows_and_opens_it() {
     use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();
     let a = tmp.path().join("a.txt");
@@ -2594,16 +2596,127 @@ fn the_bookmark_picker_leaves_out_a_file_no_tab_shows() {
             .any(|e| e.path.as_deref() == Some(a.as_path())),
         "the preview slot moved on to b.txt"
     );
-    assert!(
-        app.editor
-            .editors
-            .iter()
-            .any(|e| e.bookmarks.contains_key(&a)),
-        "a tab still holds a.txt's mark"
-    );
     app.run_command(Command::ViewBookmarks);
-    assert!(app.list_picker.is_none(), "a.txt is not open");
+    assert!(
+        app.list_picker.is_none(),
+        "View Bookmarks lists open files only"
+    );
     assert!(app.status.contains("No bookmarks"), "was {:?}", app.status);
+    app.run_command(Command::ViewAllBookmarks);
+    assert!(app.list_picker.is_some(), "a.txt's mark is listed");
+    assert_eq!(app.pending_bookmarks.len(), 1);
+    assert_eq!(app.pending_bookmarks[0].path, a);
+    assert_eq!(app.pending_bookmarks[0].line, 2);
+    let target = app.pending_bookmarks[0].clone();
+    app.list_picker = None;
+    app.jump_to_bookmark(target);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!(app.editor.cursor_row, 1);
+}
+
+/// Closing the tab keeps the marks too: View All Bookmarks still lists them,
+/// while View Bookmarks stays on the open files.
+#[test]
+fn the_bookmark_picker_lists_the_marks_of_a_closed_tab() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    std::fs::write(&a, "alpha\nbeta\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&a).unwrap();
+    app.editor.cursor_row = 0;
+    app.editor.toggle_bookmark();
+    let tab = app.editor.active_index();
+    assert!(app.editor.close_tab(tab));
+    app.run_command(Command::ViewBookmarks);
+    assert!(app.list_picker.is_none(), "the file is closed");
+    app.run_command(Command::ViewAllBookmarks);
+    assert_eq!(app.pending_bookmarks.len(), 1, "{:?}", app.status);
+    assert_eq!(app.pending_bookmarks[0].path, a);
+    assert_eq!(app.pending_bookmarks[0].line, 1);
+}
+
+/// A closed file is listed the way the editor would open it: a UTF-16 file
+/// with a byte-order mark reads as text, and one past the editor's size cap
+/// (which it would refuse to open) is left out without being read.
+#[test]
+fn the_bookmark_picker_reads_closed_files_as_the_editor_does() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let big = tmp.path().join("big.log");
+    let mut utf16 = vec![0xFF, 0xFE];
+    for u in "alpha\nb\u{e9}ta\n".encode_utf16() {
+        utf16.extend(u.to_le_bytes());
+    }
+    std::fs::write(&a, utf16).unwrap();
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(50 * 1024 * 1024 + 1).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.closed_bookmarks
+        .insert(a.clone(), [2].into_iter().collect());
+    app.closed_bookmarks
+        .insert(big.clone(), [1].into_iter().collect());
+    app.run_command(Command::ViewAllBookmarks);
+    let picker = app.list_picker.as_ref().expect("a.txt's mark is listed");
+    let labels: Vec<&str> = picker.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["a.txt:2  b\u{e9}ta"]);
+}
+
+/// A stale closed bookmark pointing at a FIFO with no writer must be skipped
+/// without blocking the UI thread, while regular files still list normally.
+#[cfg(unix)]
+#[test]
+fn bookmark_picker_skips_a_fifo_without_blocking() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    std::fs::write(&a, "alpha\n").unwrap();
+    let fifo = tmp.path().join("pipe.txt");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path in a private tempdir.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root = tmp.path().to_path_buf();
+    let a_clone = a.clone();
+    let fifo_clone = fifo.clone();
+    std::thread::spawn(move || {
+        let mut app = App::new(root).unwrap();
+        app.closed_bookmarks
+            .insert(a_clone, [1].into_iter().collect());
+        app.closed_bookmarks
+            .insert(fifo_clone, [1].into_iter().collect());
+        app.run_command(Command::ViewAllBookmarks);
+        let labels: Vec<String> = app
+            .list_picker
+            .as_ref()
+            .map(|p| p.rows.iter().map(|r| r.label.clone()).collect())
+            .unwrap_or_default();
+        let _ = tx.send(labels);
+    });
+    let labels = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("ViewAllBookmarks must not block on a FIFO without a writer");
+    assert_eq!(labels, ["a.txt:1  alpha"]);
+}
+
+/// Cmd+K Shift+B opens View All Bookmarks whichever case the terminal
+/// reports the letter in (CSI-u sends `b` with SHIFT).
+#[test]
+fn cmd_k_shift_b_opens_all_bookmarks_in_either_case() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    std::fs::write(&a, "alpha\n").unwrap();
+    for c in ['B', 'b'] {
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.closed_bookmarks
+            .insert(a.clone(), [1].into_iter().collect());
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+            .unwrap();
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::SHIFT))
+            .unwrap();
+        assert!(app.list_picker.is_some(), "{c:?} opens the bookmark list");
+    }
 }
 
 /// The marks of a tab in another editor group are listed too, and Enter on
@@ -2823,5 +2936,239 @@ fn the_editor_caret_is_hidden_while_a_list_picker_is_open() {
     assert!(
         app.cursor_should_be_visible(),
         "and returns with the picker closed"
+    );
+}
+
+/// #2127 review: Quick Open's `:line` filter counts the buffer a pick would
+/// open, as it is now. A buffer that grows while Quick Open is up (a reload
+/// from disk, an agent's edit) is recounted on the next tick. With the
+/// editor split, the active group's copy is what counts: a pick opens
+/// there, and groups share no buffers.
+#[test]
+fn quick_open_line_hint_counts_the_buffer_a_pick_opens_as_it_is_now() {
+    let tmp = tempfile::tempdir().unwrap();
+    let numbered = |n: usize| -> Vec<String> { (1..=n).map(|i| format!("line {i}")).collect() };
+    for (rel, n) in [("web/a.ts", 50), ("api/a.ts", 400)] {
+        let path = tmp.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, numbered(n).join("\n") + "\n").unwrap();
+    }
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor
+        .open_preview(&tmp.path().join("web/a.ts"))
+        .unwrap();
+    let listed = |app: &mut App| -> Vec<String> {
+        let finder = app.file_finder.as_mut().expect("Quick Open is open");
+        finder.finish_line_check();
+        let mut rels: Vec<String> = finder
+            .visible_results()
+            .iter()
+            .map(|r| r.entry.rel.clone())
+            .collect();
+        rels.sort_unstable();
+        rels
+    };
+    let quick_open = |app: &mut App| {
+        app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
+            .unwrap();
+        type_keys(app, "a.ts:318");
+    };
+
+    quick_open(&mut app);
+    assert_eq!(listed(&mut app), ["api/a.ts"], "the open web/a.ts is short");
+    app.editor.replace_all_lines(numbered(400));
+    assert!(
+        app.sync_file_finder_open_lines(),
+        "the grown buffer is recounted"
+    );
+    assert_eq!(listed(&mut app), ["api/a.ts", "web/a.ts"]);
+    assert!(!app.sync_file_finder_open_lines(), "nothing changed since");
+
+    // The new active group opens web/a.ts afresh, with its 50 saved lines;
+    // the grown buffer stays in the other group, where a pick does not go.
+    app.close_file_finder();
+    app.split_editor();
+    assert!(
+        app.editor.lines.len() < 318,
+        "the split opened the saved file"
+    );
+    quick_open(&mut app);
+    assert_eq!(
+        listed(&mut app),
+        ["api/a.ts"],
+        "a pick opens the active group's short copy"
+    );
+}
+
+/// #2062 (card 8): every palette command as the palette knows it, saved in
+/// `golden/commands.txt`. Each row is one command in palette order: its
+/// place there, its variant, id, title and extra search words, its hint as
+/// macOS and Linux show it, and the groups it is in. The Customize Layout
+/// rows follow in the popup's order. The command-table refactor must leave
+/// the file byte-identical; rewrite it with `CROFT_BLESS=1` only after a
+/// change meant to move a command. Like the screen goldens and the key
+/// ledger, it runs on Linux, where the goldens module is built; it spells
+/// both platforms' hints itself, so the macOS spelling is checked there too.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_command_matches_the_saved_registry() {
+    use crate::command_registry::{ALL_COMMANDS, LAYOUT_COMMANDS, hint_for_platform};
+    use std::fmt::Write as _;
+    let mut text = String::from(
+        "# Every palette command: src/app/tests/palette.rs. Rewrite with CROFT_BLESS=1 after a change meant to move one.\n\
+         # palette place | variant | id | title | keyword | macOS hint | Linux hint | groups\n",
+    );
+    for (place, cmd) in ALL_COMMANDS.iter().enumerate() {
+        let hint = cmd.keybinding_hint();
+        let groups: Vec<&str> = [
+            (LAYOUT_COMMANDS.contains(cmd), "layout"),
+            (cmd.skips_the_shell(), "skips-the-shell"),
+            (cmd.is_codeql(), "codeql"),
+        ]
+        .into_iter()
+        .filter_map(|(member, group)| member.then_some(group))
+        .collect();
+        let row = format!(
+            "{place} | {cmd:?} | {} | {} | {} | {} | {} | {}",
+            cmd.id(),
+            cmd.title(),
+            cmd.keyword(),
+            hint_for_platform(hint, true),
+            hint_for_platform(hint, false),
+            groups.join(" "),
+        );
+        writeln!(text, "{}", row.trim_end()).unwrap();
+    }
+    text.push_str("# Customize Layout, in the popup's order\n");
+    for cmd in LAYOUT_COMMANDS {
+        writeln!(text, "layout | {cmd:?}").unwrap();
+    }
+    super::golden::check_text("commands", &text);
+}
+
+/// The bug (#2669): the editor's caret was placed under every pop-up but
+/// the right-click menu, the New File box and the list picker, so on a
+/// boxed theme it blinked inside Settings, Quick Open, every confirm and the
+/// rest, and on Croft Loch inside every pop-up that is not a quick input.
+/// An open pop-up has the keys: only its own caret may show. The rule the
+/// pictures use to put the caret back agrees with the frame's.
+#[test]
+fn no_pane_caret_blinks_through_a_popup() {
+    use crate::app::popups::Popup;
+    let draw = |app: &mut App| {
+        let backend = super::CaretBackend {
+            inner: ratatui::backend::TestBackend::new(120, 40),
+            caret_shown: false,
+        };
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        app.cursor_blink.poke();
+        term.draw(|f| app.render(f)).unwrap();
+        let shown = term.backend().caret_shown;
+        let at = ratatui::backend::Backend::get_cursor_position(term.backend_mut()).unwrap();
+        (shown, (at.x, at.y))
+    };
+    let mut wrong = Vec::new();
+    for theme in [
+        crate::theme::Theme::BLACK,
+        crate::theme::Theme::from_id("loch"),
+    ] {
+        for p in Popup::ALL {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("a.txt");
+            std::fs::write(&file, "one\ntwo\n").unwrap();
+            let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+            app.apply_theme(theme);
+            app.editor.open_in_new_tab(&file).unwrap();
+            app.focus_pane(Pane::Editor);
+            let (shown, editor_caret) = draw(&mut app);
+            assert!(shown, "the editor's caret shows with no pop-up open");
+            let _hook = super::popups::open(&mut app, p);
+            let (shown, at) = draw(&mut app);
+            if shown && at == editor_caret {
+                wrong.push(format!("{p:?} on {}", theme.id()));
+            }
+            assert_eq!(
+                app.cursor_should_be_visible(),
+                shown,
+                "{p:?} on {}: the pictures' caret rule must agree with the frame's",
+                theme.id()
+            );
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the editor's caret blinked through these pop-ups: {}",
+        wrong.join(", ")
+    );
+}
+
+/// #2669 review (Codex): the connect dialog places its own caret in its
+/// password field. The rule the pictures use to put the caret back after
+/// drawing must keep that one, not hide it with the panes' carets.
+#[test]
+fn the_connect_dialog_keeps_its_own_caret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_in_new_tab(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    let mut dialog = crate::widgets::connect_dialog::ConnectDialog::new(String::from("devbox"));
+    dialog.set_prompt(
+        crate::remote_connect::PromptKind::Password,
+        String::from("devbox's password:"),
+    );
+    app.connect_dialog = Some(dialog);
+    let backend = super::CaretBackend {
+        inner: ratatui::backend::TestBackend::new(120, 40),
+        caret_shown: false,
+    };
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    app.cursor_blink.poke();
+    term.draw(|f| app.render(f)).unwrap();
+    let field = app
+        .connect_dialog
+        .as_ref()
+        .and_then(|d| d.cursor_screen_pos())
+        .expect("the dialog places its caret in its field");
+    assert!(
+        term.backend().caret_shown,
+        "the frame shows the dialog's caret"
+    );
+    let at = ratatui::backend::Backend::get_cursor_position(term.backend_mut()).unwrap();
+    assert_eq!(
+        (at.x, at.y),
+        field,
+        "at the field, not at the editor's caret"
+    );
+    assert!(
+        app.cursor_should_be_visible(),
+        "the pictures put the dialog's caret back after drawing"
+    );
+}
+
+/// The user's menu commands head the palette while the query is empty, in
+/// menu order, and are not pinned once a query narrows the list.
+#[test]
+fn the_palette_lists_the_user_menu_commands_first_until_a_query_is_typed() {
+    use crate::widgets::command_palette::{Command, PaletteItem};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.open_command_palette();
+    let palette = app.command_palette.as_mut().unwrap();
+    palette.set_pinned(vec![Command::UnfoldAll, Command::FoldAll]);
+    let first: Vec<_> = palette.results.iter().take(2).cloned().collect();
+    assert_eq!(
+        first,
+        vec![
+            PaletteItem::Builtin(Command::UnfoldAll),
+            PaletteItem::Builtin(Command::FoldAll)
+        ]
+    );
+    assert!(palette.is_pinned(&first[0]));
+    palette.set_query("fold");
+    assert!(
+        !palette.is_pinned(&first[0]),
+        "a query ranks by match, not pin"
     );
 }

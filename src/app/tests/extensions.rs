@@ -74,6 +74,129 @@ prompt = "Query"
     );
 }
 
+/// #2920: a reload follows the consents the settings file lists. One put in
+/// the file applies; one taken out asks again at the next open or command.
+/// A grant whose save failed was never in the file, so a reload leaves it
+/// for the session.
+#[test]
+fn a_reload_follows_the_extension_consents_in_the_settings_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.consented_extensions.insert("unsaved".into());
+    let mut file = app.applied_settings.clone();
+    file.mcp_consented.insert("listed".into());
+    app.apply_merged_settings(&file);
+    assert!(
+        app.consented_extensions.contains("listed"),
+        "a consent put in the file applies: {:?}",
+        app.consented_extensions
+    );
+    file.mcp_consented.remove("listed");
+    app.apply_merged_settings(&file);
+    assert!(
+        !app.consented_extensions.contains("listed"),
+        "a consent taken out of the file is gone: {:?}",
+        app.consented_extensions
+    );
+    assert!(
+        app.consented_extensions.contains("unsaved"),
+        "a session grant the file never held stays"
+    );
+}
+
+/// An extension whose command asks for its first-run consent, for the
+/// consent tests below.
+const CONSENT_EXT: &str = r#"
+id = "tconsent"
+name = "tconsent"
+api_version = 1
+[[mcp_servers]]
+id = "srv"
+command = "/bin/false"
+[[commands]]
+id = "tconsent.go"
+title = "tconsent: go"
+server = "srv"
+tool = "go"
+arg = "q"
+prompt = "Query"
+"#;
+
+/// Whether the open prompt asks for an extension's first-run consent.
+fn asks_for_consent(app: &App) -> bool {
+    matches!(
+        app.input_prompt.as_ref().map(|p| &p.purpose),
+        Some(crate::widgets::input_prompt::InputPurpose::McpConsent { .. })
+    )
+}
+
+/// #2920: a consent allowed in croft and then taken out of `config.json`
+/// asks again once the settings reload, with no restart. The settings watch
+/// may skip croft's own write of the consent, so the reload compares with a
+/// snapshot that has to hold it.
+#[test]
+fn a_consent_taken_out_of_the_settings_file_asks_again_after_the_reload() {
+    let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    let asked = asks_for_consent;
+    app.run_extension_command("tconsent.go");
+    assert!(asked(&app), "fixture: a new extension is asked first");
+    app.submit_input_prompt();
+    app.close_input_prompt();
+    assert!(
+        consent_on_disk(&croft).contains("tconsent"),
+        "fixture: allowing saves the consent"
+    );
+    // The user takes the id out of the file; the reload reads it without.
+    let mut file = app.applied_settings.clone();
+    file.mcp_consented.remove("tconsent");
+    app.apply_merged_settings(&file);
+    app.run_extension_command("tconsent.go");
+    assert!(
+        asked(&app),
+        "the command asks for consent again, not for its argument: {:?}",
+        app.input_prompt.as_ref().map(|p| p.title.clone())
+    );
+}
+
+/// #2920 review: a consent allowed in croft survives the next reload when
+/// `config.local.json` lists consents of its own. croft records a consent
+/// in `config.json`, and the local list replaced that list in the merged
+/// settings, so the reload took back the consent just given.
+#[test]
+fn a_consent_allowed_in_croft_survives_a_reload_beside_a_local_list() {
+    let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
+    std::fs::write(
+        croft.join("config.local.json"),
+        r#"{ "mcp_consented": ["another"] }"#,
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    app.run_extension_command("tconsent.go");
+    assert!(
+        asks_for_consent(&app),
+        "fixture: a new extension is asked first"
+    );
+    app.submit_input_prompt();
+    app.close_input_prompt();
+    let merged = crate::config_layers::load_merged_from(
+        &croft,
+        None,
+        crate::config_layers::current_platform(),
+    );
+    app.apply_merged_settings(&merged.prefs);
+    app.run_extension_command("tconsent.go");
+    assert!(
+        !asks_for_consent(&app),
+        "the consent just given still holds after the reload: {:?}",
+        app.input_prompt.as_ref().map(|p| p.title.clone())
+    );
+}
+
 /// Uninstalling an extension forgets its consent, in the session and on
 /// disk: a later re-add is a fresh install of a program the user has not
 /// approved this time, so the first-run gate asks again. The disabled state
@@ -111,6 +234,156 @@ fn uninstalling_an_extension_forgets_its_consent() {
         !saved.contains("csvlens"),
         "and so is the one on disk: {saved:?}"
     );
+}
+
+/// #2920 review: uninstalling forgets the consent in `config.local.json`
+/// too, whose list adds to `config.json`'s: a consent left there came back
+/// on the next reload, and the extension added back again skipped its
+/// first-run prompt. The local file's other settings and comments stay.
+#[test]
+fn uninstalling_an_extension_forgets_its_consent_in_the_local_file_too() {
+    let (_scratch, croft) = scratch_config(&[]);
+    std::fs::create_dir_all(&croft).unwrap();
+    std::fs::write(
+        croft.join("config.local.json"),
+        "{\n  // this box only\n  \"theme\": \"nord\",\n  \"mcp_consented\": [\"csvlens\", \"other\"]\n}\n",
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    crate::prefs::save_mcp_consent_in(&croft, "csvlens").unwrap();
+    app.consented_extensions.insert("csvlens".into());
+    app.disabled_extensions.insert("csvlens".into());
+    crate::prefs::save_disabled_extensions_in(&croft, &app.disabled_extensions).unwrap();
+    app.perform_extension_uninstall("csvlens");
+    assert!(
+        app.status.starts_with("Uninstalled"),
+        "fixture: the catalog entry uninstalls cleanly: {:?}",
+        app.status
+    );
+    let local = std::fs::read_to_string(croft.join("config.local.json")).unwrap();
+    assert!(
+        !local.contains("\"csvlens\""),
+        "the local consent is gone: {local}"
+    );
+    assert!(
+        local.contains("\"other\"") && local.contains("// this box only") && local.contains("nord"),
+        "and the rest of the file stays: {local}"
+    );
+    let merged = crate::config_layers::load_merged_from(
+        &croft,
+        None,
+        crate::config_layers::current_platform(),
+    );
+    assert!(
+        !merged.prefs.mcp_consented.contains("csvlens"),
+        "no layer consents to it any more: {:?}",
+        merged.prefs.mcp_consented
+    );
+}
+
+/// #2920 review: a consent is forgotten wherever the user's settings grant
+/// it, not only in the top-level lists: a platform block of `config.json`
+/// or `config.local.json` (merged over the flat keys on that platform) and
+/// a file either of them `extends` each kept the extension consented, so
+/// it came back on the next reload and skipped the prompt when added back.
+#[test]
+fn uninstalling_an_extension_forgets_its_consent_in_platform_blocks_and_extended_files() {
+    let (_scratch, croft) = scratch_config(&[]);
+    std::fs::create_dir_all(&croft).unwrap();
+    let platform = crate::config_layers::current_platform();
+    std::fs::write(
+        croft.join("team.json"),
+        "{ \"mcp_consented\": [\"csvlens\", \"team-tool\"] }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        croft.join("config.json"),
+        format!(
+            "{{\n  \"extends\": \"team.json\",\n  \"{platform}\": {{ \"mcp_consented\": [\"csvlens\"] }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        croft.join("config.local.json"),
+        format!(
+            "{{\n  // this box only\n  \"{platform}\": {{ \"mcp_consented\": [\"csvlens\", \"other\"] }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    let consented = || {
+        crate::config_layers::load_merged_from(&croft, None, platform)
+            .prefs
+            .mcp_consented
+    };
+    assert!(
+        consented().contains("csvlens"),
+        "fixture: the user layers consent to it"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    app.consented_extensions.insert("csvlens".into());
+    app.perform_extension_uninstall("csvlens");
+    assert!(
+        app.status.starts_with("Uninstalled"),
+        "the uninstall and its settings writes succeed: {:?}",
+        app.status
+    );
+    let after = consented();
+    assert!(
+        !after.contains("csvlens"),
+        "no user settings file consents to it any more: {after:?}"
+    );
+    assert!(
+        after.contains("team-tool") && after.contains("other"),
+        "the other consents stay: {after:?}"
+    );
+    let local = std::fs::read_to_string(croft.join("config.local.json")).unwrap();
+    assert!(local.contains("// this box only"), "{local}");
+}
+
+/// #2920 review: a settings file may `extends` something that is no file at
+/// all, such as a named pipe. The settings loader refuses to read it, and
+/// the uninstall's forget step must too, or it waits on the pipe for good;
+/// the consent in the file that names it is still forgotten.
+#[cfg(unix)]
+#[test]
+fn forgetting_a_consent_skips_an_extends_the_settings_loader_refuses() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (_scratch, croft) = scratch_config(&[]);
+    std::fs::create_dir_all(&croft).unwrap();
+    let pipe = croft.join("pipe.json");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::mkfifo(name.as_ptr(), 0o600) },
+        0,
+        "fixture: a named pipe"
+    );
+    std::fs::write(
+        croft.join("config.json"),
+        "{ \"extends\": \"pipe.json\", \"mcp_consented\": [\"csvlens\"] }\n",
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = croft.clone();
+    std::thread::spawn(move || {
+        let forgot = crate::prefs::forget_mcp_consent_in(&dir, "csvlens");
+        let _ = tx.send(forgot.map_err(|e| e.to_string()));
+    });
+    let forgot = rx.recv_timeout(std::time::Duration::from_secs(10));
+    if forgot.is_err() {
+        // Free the read stuck on the pipe: a writer that opens and closes it
+        // hands that read its end.
+        let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+    }
+    assert!(
+        matches!(forgot, Ok(Ok(()))),
+        "the forget step finishes without reading the pipe: {forgot:?}"
+    );
+    let config = std::fs::read_to_string(croft.join("config.json")).unwrap();
+    assert!(!config.contains("csvlens"), "{config}");
 }
 
 /// Adding is asking for it: an add from AVAILABLE turns the extension on even

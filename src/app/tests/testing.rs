@@ -134,6 +134,37 @@ fn changing_workspace_root_resets_the_testing_panel() {
     );
 }
 
+/// #2900: Rerun Last Run after a workspace switch reruns nothing of the
+/// workspace before. The last run's names belong to the old project
+/// (#1535), and the "Running …" status of a run the switch abandons waits
+/// for an end that never comes (#856), as when Testing follows a newly
+/// focused package. Each project has a runner at its root, so the rerun's
+/// own follow lands on the new root and rebinds nothing.
+#[test]
+fn rerun_last_run_after_a_workspace_switch_runs_nothing_of_the_old_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (a, b) = (root.join("a"), root.join("b"));
+    for dir in [&a, &b] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("jest.config.js"), "export default {};\n").unwrap();
+        std::fs::write(dir.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
+    }
+    let mut app = App::new(a.clone()).unwrap();
+    app.last_test_run = Some(LastTestRun::One(String::from("adds")));
+    app.await_test_run_outcome(String::from("adds"));
+    assert!(app.test_run_status.is_some());
+
+    app.change_workspace_root(b.clone());
+    assert_eq!(app.active_test_root, b);
+    assert_eq!(app.last_test_run, None, "the old project's last run");
+    assert!(app.test_run_status.is_none(), "the abandoned run's status");
+
+    app.rerun_last_test_run();
+    assert_eq!(app.active_test_root, b);
+    assert_eq!(app.status, "Rerun Last Run: no test has run yet");
+}
+
 /// #843 on the path the issue took: on desktop Linux, `Ctrl`+`K` `B` with the
 /// caret in the editor opens Testing and leaves the line alone. Before the
 /// fix `Ctrl`+`K` killed the rest of the line and `b` was typed in its place.
@@ -227,7 +258,7 @@ fn a_test_binary_that_finishes_after_a_workspace_change_is_discarded() {
         "the drain consumed the result"
     );
     assert!(
-        app.debug_sessions.is_empty(),
+        app.debug.sessions.is_empty(),
         "no debugger may launch for a foreign workspace's binary"
     );
     assert!(
@@ -326,16 +357,201 @@ fn the_testing_view_follows_the_focused_package_in_a_monorepo() {
         std::fs::write(pkg.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
     }
     let mut app = App::new(root.clone()).unwrap();
-    app.drain_git_responses();
+    settle_test_root(&mut app);
     assert_eq!(app.active_test_root, root.join("packages/math"));
     assert!(app.testing_runner_available(), "{}", app.status);
 
     app.editor
         .open_pinned(&root.join("packages/web/src/a.test.ts"))
         .unwrap();
-    app.drain_git_responses();
+    settle_test_root(&mut app);
     assert_eq!(app.active_test_root, root.join("packages/web"));
     assert_eq!(app.test_worker.root(), root.join("packages/web"));
+}
+
+/// #1973: the tick that follows the focus never works the Testing folder
+/// out itself. With the CodeQL runner added that walks the folder four
+/// deep for test packs, and in a home folder on macOS it held the first
+/// frame for 1.3 to 4.4 seconds. The tick hands it to a thread and returns
+/// still bound to the folder; the answer is applied on a later tick.
+#[test]
+fn the_testing_folder_is_worked_out_off_the_ui_thread() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"vmono","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    let pkg = root.join("packages/math");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("vitest.config.ts"), "export default {};\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+
+    app.drain_git_responses();
+    assert!(
+        app.test_root_pending.is_some(),
+        "the tick asks a thread for the folder"
+    );
+    assert_eq!(
+        app.active_test_root, root,
+        "and stays bound until it answers"
+    );
+
+    settle_test_root(&mut app);
+    assert_eq!(app.active_test_root, pkg);
+    assert_eq!(app.test_worker.root(), pkg);
+}
+
+/// #1973 review: with the Testing view showing, a folder the per-tick follow
+/// worked out on a thread is discovered as it came. The rebind used to go
+/// through `discover_tests`, which works the folder out again on the UI
+/// thread: the very walk the thread was there to take off it.
+#[test]
+fn a_followed_folder_landing_with_testing_shown_is_not_worked_out_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"vmono","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    let pkg = root.join("packages/math");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("vitest.config.ts"), "export default {};\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.sidebar_view = SidebarView::Testing;
+    let worked_out_here = TEST_ROOTS_WORKED_OUT_HERE.with(|n| n.get());
+
+    settle_test_root(&mut app);
+    assert_eq!(app.active_test_root, pkg);
+    assert!(
+        app.test_worker.discover_queued(),
+        "the rebind discovers the new folder"
+    );
+    assert_eq!(
+        TEST_ROOTS_WORKED_OUT_HERE.with(|n| n.get()),
+        worked_out_here,
+        "and never works the folder out again on this thread"
+    );
+}
+
+/// #1973 review: a run asked for while the follow for a newly focused file
+/// is still being worked out must run in that file's package, not in the
+/// one the stack is still bound to from the file focused before.
+#[test]
+fn a_run_before_the_follow_answers_goes_to_the_focused_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"vmono","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    for (name, marker) in [("math", "vitest.config.ts"), ("web", "jest.config.js")] {
+        let pkg = root.join("packages").join(name);
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(pkg.join(marker), "export default {};\n").unwrap();
+        std::fs::write(pkg.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
+    }
+    let mut app = App::new(root.clone()).unwrap();
+    settle_test_root(&mut app);
+    assert_eq!(app.active_test_root, root.join("packages/math"));
+
+    app.editor
+        .open_pinned(&root.join("packages/web/src/a.test.ts"))
+        .unwrap();
+    app.drain_git_responses();
+    assert_eq!(
+        app.active_test_root,
+        root.join("packages/math"),
+        "the tick only asked; the stack is still on the package before"
+    );
+    assert!(app.testing_runner_available(), "{}", app.status);
+    assert_eq!(app.active_test_root, root.join("packages/web"));
+    assert_eq!(app.test_worker.root(), root.join("packages/web"));
+}
+
+/// A monorepo whose `math` package runs vitest and `web` package runs
+/// jest, each with one test file, the app bound to `math` with its follow
+/// settled, then `web`'s test file focused and one tick run, so the follow
+/// for it is still being worked out. Returns the app, the `web` package
+/// and the tempdir that holds them.
+fn focused_web_while_bound_to_math() -> (App, PathBuf, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"vmono","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    for (name, marker) in [("math", "vitest.config.ts"), ("web", "jest.config.js")] {
+        let pkg = root.join("packages").join(name);
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(pkg.join(marker), "export default {};\n").unwrap();
+        std::fs::write(pkg.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
+    }
+    let mut app = App::new(root.clone()).unwrap();
+    settle_test_root(&mut app);
+    assert_eq!(app.active_test_root, root.join("packages/math"));
+    let web = root.join("packages/web");
+    app.editor.open_pinned(&web.join("src/a.test.ts")).unwrap();
+    app.drain_git_responses();
+    assert_eq!(app.active_test_root, root.join("packages/math"));
+    (app, web, tmp)
+}
+
+/// #1973 review: Rerun Last Run while the follow for a newly focused
+/// package is still being worked out reruns nothing of the package before.
+/// The rebind to the new package clears the last run, so it is settled
+/// before the last run is read, not after a copy of it was taken.
+#[test]
+fn rerun_last_run_never_runs_the_package_befores_tests_in_the_new_one() {
+    let (mut app, web, _tmp) = focused_web_while_bound_to_math();
+    app.last_test_run = Some(LastTestRun::One(String::from("adds")));
+
+    app.rerun_last_test_run();
+    assert_eq!(app.active_test_root, web);
+    assert_eq!(app.last_test_run, None, "{}", app.status);
+    assert_eq!(app.status, "Rerun Last Run: no test has run yet");
+}
+
+/// #1973 review: a run glyph on a row the Testing panel still shows from
+/// the package before the focus moved runs nothing. The panel lags the
+/// focus while the follow is worked out off the UI thread; the click
+/// settles it, which clears the panel, and the row's test is not the new
+/// package's.
+#[test]
+fn a_row_left_from_the_package_before_runs_nothing_in_the_new_one() {
+    use crate::testing::model::{TestCase, TestStatus};
+    use crate::widgets::testing::RowHit;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut app, web, _tmp) = focused_web_while_bound_to_math();
+    app.testing.apply_case(TestCase {
+        name: String::from("adds"),
+        status: TestStatus::Passed,
+    });
+    app.sidebar_view = SidebarView::Testing;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let area = app.testing.last_area;
+    let (x, y) = (area.y..area.y + area.height)
+        .flat_map(|y| (area.x..area.x + area.width).map(move |x| (x, y)))
+        .find(|&(x, y)| app.testing.hit_at(x, y) == Some(RowHit::RunCase("adds".into())))
+        .expect("the row's run glyph");
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.active_test_root, web);
+    assert_eq!(
+        app.status,
+        "Testing moved to the focused file's folder; that test was not run"
+    );
+    assert_eq!(app.last_test_run, None);
 }
 
 /// #1520 review: the followed package is cached per focused file, so a
@@ -355,7 +571,7 @@ fn a_runner_added_under_the_open_file_is_followed_on_refresh() {
     std::fs::write(pkg.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
     let mut app = App::new(root.clone()).unwrap();
     app.editor.open_pinned(&pkg.join("src/a.test.ts")).unwrap();
-    app.drain_git_responses();
+    settle_test_root(&mut app);
     assert_eq!(app.active_test_root, root);
     assert!(!app.testing_runner_available());
 
@@ -379,7 +595,7 @@ fn a_folder_with_no_runner_keeps_its_root_and_says_so() {
     )
     .unwrap();
     let mut app = App::new(root.clone()).unwrap();
-    app.drain_git_responses();
+    settle_test_root(&mut app);
     assert_eq!(app.active_test_root, root);
     assert!(!app.testing_runner_available());
     assert_eq!(app.status, crate::testing::NO_RUNNER_STATUS);
@@ -679,11 +895,14 @@ fn debug_test_in_a_maturin_crate_follows_the_files_language() {
         .open_pinned(&root.join("tests/test_api.py"))
         .unwrap();
     assert_eq!(
-        app.test_runner_for_focused_file(&root),
+        app.test_runner_for_file(&root, app.editor.path.as_deref()),
         Some(Runner::Pytest)
     );
     app.editor.open_pinned(&root.join("src/lib.rs")).unwrap();
-    assert_eq!(app.test_runner_for_focused_file(&root), Some(Runner::Cargo));
+    assert_eq!(
+        app.test_runner_for_file(&root, app.editor.path.as_deref()),
+        Some(Runner::Cargo)
+    );
 }
 
 /// #1408, negative: a one-language folder keeps its one runner whatever
@@ -698,7 +917,7 @@ fn a_one_language_folder_keeps_its_runner_for_any_file() {
     let mut app = App::new(root.clone()).unwrap();
     app.editor.open_pinned(&root.join("notes.rs")).unwrap();
     assert_eq!(
-        app.test_runner_for_focused_file(&root),
+        app.test_runner_for_file(&root, app.editor.path.as_deref()),
         Some(Runner::Pytest)
     );
 }
@@ -902,7 +1121,7 @@ fn the_failure_site_survives_a_whole_cargo_test_run() {
 fn a_test_built_app_reads_no_user_settings_layer() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let user_dir = crate::paths::config_dir();
+    let user_dir = crate::paths::real_config_dir();
     // At startup and again on a live settings reload.
     for when in ["startup", "reload"] {
         if when == "reload" {
@@ -1644,4 +1863,78 @@ fn cancel_test_run_stops_a_run_and_says_so_when_idle() {
         .on_busy_started(crate::testing::model::Activity::Running);
     app.handle_testing_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
     assert_eq!(app.status, "Cancelling test run");
+}
+
+/// #2592: a test run whose runner crashed ends and the status line says
+/// why; a runner that crashed again soon after says how to start it.
+#[test]
+fn a_test_run_whose_runner_crashed_says_so() {
+    use crate::testing::worker::TestWorker;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    for (crashes, said) in [(1, TEST_RUNNER_CRASHED), (2, TEST_RUNNER_STOPPED)] {
+        app.test_worker = TestWorker::crashing(tmp.path().to_path_buf(), crashes);
+        app.testing
+            .on_busy_started(crate::testing::model::Activity::Running);
+        app.test_worker.run_all();
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the crash to be reported",
+            || {
+                app.test_worker.drain(&mut app.testing);
+                app.say_why_test_runs_ended();
+                app.status == said
+            },
+        );
+        assert!(!app.testing.is_busy(), "the run ended");
+    }
+}
+
+/// #2067: the Testing view wears the chosen theme and shows that it has
+/// focus, like every other side-bar view. It used to keep Croft Loch's
+/// colours and never light up, whatever the theme and focus.
+#[test]
+fn testing_view_follows_the_theme_and_shows_focus() {
+    use crate::theme::Theme;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    for theme in [Theme::DARK_BLUE, Theme::BLACK] {
+        assert_ne!(theme, Theme::LOCH);
+        app.apply_theme_visuals(theme);
+        // The Search view, focused, is the frame every side-bar view shares.
+        app.set_sidebar_view(SidebarView::Search);
+        let search = draw_buffer(&mut app, 100, 30);
+        app.set_sidebar_view(SidebarView::Testing);
+        let testing = draw_buffer(&mut app, 100, 30);
+        let area = app.testing.last_area;
+        assert!(area.width > 2 && area.height > 2, "Testing drawn: {area:?}");
+        let bottom = area.y + area.height - 1;
+        let right = area.x + area.width - 1;
+        for (x, y) in [
+            (area.x, bottom),
+            (right, bottom),
+            (area.x, area.y + area.height / 2),
+        ] {
+            let (t, s) = (&testing[(x, y)], &search[(x, y)]);
+            assert_eq!(
+                (t.symbol(), t.fg, t.bg),
+                (s.symbol(), s.fg, s.bg),
+                "{theme:?}: the Testing view's frame at ({x}, {y}) matches the Search view's"
+            );
+        }
+        // Without focus too, the frame is the Search view's.
+        app.focus_pane(Pane::Editor);
+        let testing = draw_buffer(&mut app, 100, 30);
+        app.set_sidebar_view(SidebarView::Search);
+        app.focus_pane(Pane::Editor);
+        let search = draw_buffer(&mut app, 100, 30);
+        for (x, y) in [(area.x, area.y), (right, area.y)] {
+            let (t, s) = (&testing[(x, y)], &search[(x, y)]);
+            assert_eq!(
+                (t.symbol(), t.fg, t.bg),
+                (s.symbol(), s.fg, s.bg),
+                "{theme:?}: unfocused, the Testing view's frame at ({x}, {y}) matches the Search view's"
+            );
+        }
+    }
 }

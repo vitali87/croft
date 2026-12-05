@@ -39,8 +39,9 @@
 //!   nothing but the tick polls, and the embedded terminal's shell, which no
 //!   scene shows, still look at the real folders.
 //! * The terminal's environment (`TERM`, `COLORTERM`, `TERM_PROGRAM`,
-//!   `SSH_*`, Termux's markers, `CROFT_FORCE_*`) is read into App fields at
-//!   startup; [`hermetic`] overwrites them (`color_depth`,
+//!   `VTE_VERSION`, `SSH_*`, Termux's markers, `CROFT_FORCE_*`,
+//!   `CROFT_UNDERLINE_COLORS`) is read into App fields at startup;
+//!   [`hermetic`] overwrites them (`color_depth`, `underline_colors`,
 //!   `inline_protocol`, `sixel_supported`, `cell_pixel`, `is_remote`,
 //!   `persistence_warning`, `osk_auto`) as soon as the App is built, so what
 //!   a scene does runs on the pinned values, and again just before drawing,
@@ -52,7 +53,10 @@
 //!   `iterm2_inline::detect_inline_image_protocol`, which a picture open in
 //!   an editor reads for its canvas. `set_var` would race every other test
 //!   in the process, so [`draw`] answers both for its own thread through
-//!   the `cfg(test)`-only `PLAIN_HOST_FRAMES` ([`PlainHost`]).
+//!   the `cfg(test)`-only `PLAIN_HOST_FRAMES` ([`PlainHost`]). A third,
+//!   the unsupported-terminal warning naming the terminal from
+//!   `TERM_PROGRAM` or `TERM`, is left to the machine: its scene masks
+//!   that row (`terminal` under Masks).
 //! * The status line starts from a process-wide latch other tests may set
 //!   (`VIEW_BIND_ERROR`); scenes pin it to the "Ready" a clean start shows.
 //! * The caret blinks on the wall clock. [`draw`] resets the blink and
@@ -92,7 +96,10 @@
 //!   pass that scene, which then fails at once saying so.
 //! * Host and user names: the hostname is drawn only beside a forwarded
 //!   port in PORTS and a shell's host only on a terminal tab; no scene
-//!   shows either, and `is_remote` is pinned to a local session.
+//!   shows either, and `is_remote` is pinned to a local session — except
+//!   during `every_core_scene_matches_its_local_golden_in_remote_mode`,
+//!   which flips [`hermetic`] to a persistent, relay-backed remote session
+//!   and compares the core scenes against the same saved local goldens.
 //! * Each scene is drawn until two frames in a row match, and the header
 //!   says how many frames that took. Every scene's first frame is final
 //!   today, so a change that leaves the first frame after an action wrong
@@ -103,7 +110,8 @@
 //!
 //! # Masks
 //!
-//! Only things a build changes on purpose are masked, each with a fixed
+//! Only things a build changes on purpose, or the one row a scene reads
+//! from the machine's terminal, are masked, each with a fixed
 //! fill (`MASK_SYMBOL`, reset colours) over whole rows of a named region
 //! so a longer or shorter value cannot shift what is compared:
 //!
@@ -113,6 +121,9 @@
 //!   release card's heading row, which also says whether the build carries
 //!   unreleased notes. The card's notes are pinned with `set_test_notes`,
 //!   so they are compared, not masked.
+//! * `terminal`: the unsupported-terminal warning's row that names the
+//!   terminal croft runs in, which it reads from `TERM_PROGRAM` or `TERM`
+//!   as it draws.
 //!
 //! # Not covered
 //!
@@ -122,9 +133,9 @@
 //! `sync_caret_style` sends after each frame, are not compared.
 
 use super::*;
-use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
+use ratatui::backend::{Backend, TestBackend};
 use ratatui::buffer::{Buffer, Cell};
-use ratatui::layout::{Position, Size};
+use ratatui::layout::Position;
 use unicode_width::UnicodeWidthStr;
 
 /// The fill a masked cell is serialised with.
@@ -415,6 +426,15 @@ fn compare(dirs: &Dirs, name: &str, actual: &str, bless: bool) -> Result<(), Str
     ))
 }
 
+/// Compare `text` with the golden `name` that a test outside the scenes
+/// saves here, or rewrite it under `CROFT_BLESS=1`, failing the test with
+/// the first differences on a mismatch.
+pub(super) fn check_text(name: &str, text: &str) {
+    if let Err(err) = compare(&Dirs::repo(), name, text, blessing()) {
+        panic!("{err}");
+    }
+}
+
 /// A hand-built shot of `width` x 1 cells for the harness's own tests.
 fn shot_of(width: u16, paint: impl FnOnce(&mut Buffer)) -> Shot {
     let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
@@ -612,58 +632,33 @@ fn golden_scenes_are_skipped_only_in_a_published_crate_without_goldens() {
 /// How many frames a scene may take to settle.
 const MAX_FRAMES: usize = 4;
 
-/// `TestBackend`, plus whether the caret is shown, which it keeps private.
-struct GoldenBackend {
-    inner: TestBackend,
-    caret_shown: bool,
+// The snapshots record whether the caret is shown, which `TestBackend`
+// keeps private.
+use super::CaretBackend as GoldenBackend;
+
+thread_local! {
+    /// When true on this thread, [`hermetic`] configures a persistent,
+    /// relay-backed remote session instead of a local one so the golden
+    /// suite can assert local and remote draw byte-identical frames (#2062).
+    static REMOTE_SESSION_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-impl Backend for GoldenBackend {
-    type Error = std::convert::Infallible;
+/// Guard that flips [`hermetic`] into remote-session mode for the current
+/// thread and restores it on drop.
+struct RemoteSessionMode {
+    before: bool,
+}
 
-    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
-    where
-        I: Iterator<Item = (u16, u16, &'a Cell)>,
-    {
-        self.inner.draw(content)
+impl RemoteSessionMode {
+    fn enter() -> Self {
+        let before = REMOTE_SESSION_MODE.with(|m| m.replace(true));
+        Self { before }
     }
+}
 
-    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
-        self.caret_shown = false;
-        self.inner.hide_cursor()
-    }
-
-    fn show_cursor(&mut self) -> Result<(), Self::Error> {
-        self.caret_shown = true;
-        self.inner.show_cursor()
-    }
-
-    fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
-        self.inner.get_cursor_position()
-    }
-
-    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
-        self.inner.set_cursor_position(position)
-    }
-
-    fn clear(&mut self) -> Result<(), Self::Error> {
-        self.inner.clear()
-    }
-
-    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
-        self.inner.clear_region(clear_type)
-    }
-
-    fn size(&self) -> Result<Size, Self::Error> {
-        self.inner.size()
-    }
-
-    fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
-        self.inner.window_size()
-    }
-
-    fn flush(&mut self) -> Result<(), Self::Error> {
-        self.inner.flush()
+impl Drop for RemoteSessionMode {
+    fn drop(&mut self) {
+        REMOTE_SESSION_MODE.with(|m| m.set(self.before));
     }
 }
 
@@ -672,11 +667,26 @@ impl Backend for GoldenBackend {
 /// before drawing, since a theme switch reads the environment again.
 fn hermetic(app: &mut App, depth: crate::color_depth::ColorDepth) {
     app.color_depth = depth;
+    app.underline_colors = true;
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
     app.sixel_supported = false;
     app.cell_pixel = None;
-    app.is_remote = false;
-    app.persistence_warning = None;
+    if REMOTE_SESSION_MODE.with(|m| m.get()) {
+        app.session = HostSession {
+            is_remote: true,
+            relay_key: Some(String::from("golden-relay")),
+            persistent: true,
+            remote_autoupdate: true,
+            no_update_check: false,
+        };
+        app.persistence_warning =
+            remote_persistence_status(app.session.is_remote, app.session.persistent);
+        app.terminal_restore_respawns = true;
+    } else {
+        app.session = HostSession::default();
+        app.persistence_warning = None;
+        app.terminal_restore_respawns = false;
+    }
     app.osk_auto = false;
 }
 
@@ -837,7 +847,8 @@ fn scene(
         settled,
     };
     let text = serialise(&header, &shot, &picked);
-    compare(&Dirs::repo(), name, &text, blessing())
+    let bless = blessing() && !REMOTE_SESSION_MODE.with(|m| m.get());
+    compare(&Dirs::repo(), name, &text, bless)
 }
 
 /// [`scene`], failing the test on a mismatch.
@@ -952,7 +963,7 @@ fn workbench(theme: crate::theme::Theme) -> (Fixture, App) {
             origin: None,
         }],
     );
-    app.lsp_diagnostics.insert(main.clone(), by_server);
+    app.lsp.diagnostics.insert(main.clone(), by_server);
     let merged = app.merged_diagnostics(&main);
     app.editor.apply_diagnostics(main, merged);
     app.rebuild_problems();
@@ -1011,11 +1022,20 @@ fn owned_goldens() -> Vec<String> {
         "search-results",
         "source-control",
     ];
+    let confirms = CONFIRM_SCENES.iter().map(|s| s.name.to_string());
+    let confirms_themed = confirm_goldens_in_other_themes();
     let themed = crate::theme::Theme::all()
         .iter()
         .filter(|&&theme| theme != crate::theme::Theme::default())
         .map(|theme| format!("workbench-theme-{}", theme.id()));
-    fixed.into_iter().map(String::from).chain(themed).collect()
+    fixed
+        .into_iter()
+        .map(String::from)
+        .chain(SCM_MENU_GOLDENS.map(String::from))
+        .chain(confirms)
+        .chain(confirms_themed)
+        .chain(themed)
+        .collect()
 }
 
 /// A golden no scene owns, left by a renamed scene or a theme that left the
@@ -1032,11 +1052,14 @@ fn every_golden_belongs_to_a_scene() {
         );
         return;
     };
-    // Goldens another test module saves here: the key ledger's.
-    const SAVED_ELSEWHERE: [&str; 1] = ["key-ledger"];
+    // Goldens other test modules save here: the key ledger's, the
+    // command registry's, the git and ssh modules' recorded calls and the
+    // right-click menus.
+    const SAVED_ELSEWHERE: [&str; 4] = ["key-ledger", "commands", "git-calls", "ssh-calls"];
     let owned: Vec<String> = owned_goldens()
         .into_iter()
         .chain(SAVED_ELSEWHERE.map(String::from))
+        .chain(super::right_click::RIGHT_CLICK_GOLDENS.map(String::from))
         .map(|name| format!("{name}.txt"))
         .collect();
     let mut orphans: Vec<String> = entries
@@ -1144,6 +1167,19 @@ fn workbench_scene(name: &str, app: &mut App) {
     );
 }
 
+/// [`workbench_scene`], returning a mismatch instead of failing, so one
+/// test can draw several scenes and name every one that differs.
+fn workbench_scene_result(name: &str, app: &mut App) -> Option<String> {
+    scene(
+        name,
+        app,
+        (120, 40),
+        crate::color_depth::ColorDepth::TrueColor,
+        no_masks,
+    )
+    .err()
+}
+
 #[test]
 fn command_palette_with_a_typed_query() {
     let (_fixture, mut app) = workbench(crate::theme::Theme::default());
@@ -1213,7 +1249,7 @@ fn search_view_with_results() {
         "the search to finish",
         || {
             app.drain_search_results();
-            app.search.complete
+            app.search.progress == SearchProgress::Finished
         },
     );
     assert!(!app.search.hits.is_empty());
@@ -1276,10 +1312,12 @@ fn hermetic_git(dir: &Path, args: &[&str]) {
     );
 }
 
-#[test]
-fn source_control_with_a_staged_and_an_unstaged_change() {
+/// Source Control's fixture: a repository with one commit, then a staged
+/// new file and an unstaged change, shown in Source Control in `theme`
+/// with every git answer taken.
+fn source_control_app(theme: crate::theme::Theme) -> (Fixture, App) {
     refuse_inherited_git_state();
-    let (_fixture, root) = workspace(&[("src/main.rs", MAIN_RS), ("README.md", "# golden\n")]);
+    let (fixture, root) = workspace(&[("src/main.rs", MAIN_RS), ("README.md", "# golden\n")]);
     // No template: its hooks and excludes would be the developer's.
     hermetic_git(&root, &["init", "-q", "--template=", "-b", "main"]);
     // The app's own git runs read the user's global config, which the
@@ -1297,7 +1335,7 @@ fn source_control_with_a_staged_and_an_unstaged_change() {
     hermetic_git(&root, &["add", "src/greeting.rs"]);
     std::fs::write(root.join("README.md"), "# golden\n\nNow with a greeting.\n").unwrap();
 
-    let mut app = app_with_theme(&root, crate::theme::Theme::default());
+    let mut app = app_with_theme(&root, theme);
     assert!(app.open_file_at_launch(&root.join("src/main.rs")));
     app.run_command(crate::widgets::command_palette::Command::ShowSourceControl);
     // Status, the change list, the default branch and the COMMITS graph
@@ -1313,8 +1351,543 @@ fn source_control_with_a_staged_and_an_unstaged_change() {
             app.source_control.entries.len() == 2
                 && app.default_branch_ask.is_none()
                 && app.commit_graph.is_loaded()
-                && !app.graph_fetch_inflight
+                && !app.graph_fetch.is_some()
         },
     );
+    (fixture, app)
+}
+
+#[test]
+fn source_control_with_a_staged_and_an_unstaged_change() {
+    let (_fixture, mut app) = source_control_app(crate::theme::Theme::default());
     workbench_scene("source-control", &mut app);
+}
+
+/// The Source Control menus' scenes (#871): the `⋯` actions menu with each
+/// fly-out open and with a rebase under way, and the Commit button's
+/// dropdown, in a theme that draws plain panels (Croft Black) and in one
+/// that draws cards (Croft Loch, the default) with the row under the
+/// pointer lifted. Moving the two menus onto the shared menu left every one
+/// unchanged but the message box's caret, hidden while a menu takes the
+/// keys. The `-keys` scenes open the `⋯` menu from the keyboard, which shows
+/// its highlight.
+const SCM_MENU_GOLDENS: [&str; 19] = [
+    "scm-menu-plain",
+    "scm-menu-plain-commit",
+    "scm-menu-plain-changes",
+    "scm-menu-plain-pull-push",
+    "scm-menu-plain-branch",
+    "scm-menu-plain-remote",
+    "scm-menu-plain-stash",
+    "scm-menu-plain-tags",
+    "scm-menu-plain-rebase",
+    "scm-menu-card",
+    "scm-menu-card-commit",
+    "scm-menu-plain-keys",
+    "scm-menu-plain-keys-commit",
+    "scm-menu-card-keys",
+    "scm-menu-card-keys-commit",
+    "commit-menu-plain",
+    "commit-menu-card",
+    "commit-menu-plain-keys",
+    "commit-menu-card-keys",
+];
+
+/// The `⋯` menu's fly-outs, by the label of their row and the suffix of
+/// their scene.
+const SCM_FLYOUTS: [(&str, &str); 7] = [
+    ("Commit", "commit"),
+    ("Changes", "changes"),
+    ("Pull, Push", "pull-push"),
+    ("Branch", "branch"),
+    ("Remote", "remote"),
+    ("Stash", "stash"),
+    ("Tags", "tags"),
+];
+
+/// A left press at `(column, row)`, as the mouse sends it.
+fn press(app: &mut App, (column, row): (u16, u16)) {
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+/// The pointer moved to `(column, row)` with no button held.
+fn point_at(app: &mut App, (column, row): (u16, u16)) {
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Moved,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+/// The middle cell of `rect`.
+fn middle(rect: Rect) -> (u16, u16) {
+    (rect.x + rect.width / 2, rect.y + rect.height / 2)
+}
+
+/// Source Control in `theme` with its `⋯` menu opened by a click on the
+/// header's `⋯` pill.
+fn scm_menu_app(theme: crate::theme::Theme) -> (Fixture, App) {
+    let (fixture, mut app) = source_control_app(theme);
+    let _ = draw(&mut app, 120, 40);
+    let more = app.source_control.header_more_btn;
+    assert!(more.width > 0, "the header draws its ⋯ pill");
+    press(&mut app, middle(more));
+    assert!(
+        app.scm_menu_layout().is_some(),
+        "a click on ⋯ opens the menu"
+    );
+    (fixture, app)
+}
+
+/// The open Source Control menu's top-level row `i`, as it is laid out now:
+/// the `⋯` menu's or the Commit dropdown's.
+fn scm_menu_row(app: &App, i: usize) -> Rect {
+    let layout = app
+        .scm_menu_layout()
+        .expect("a Source Control menu is open");
+    layout.top.row(i).expect("the row is drawn")
+}
+
+/// Open the `⋯` menu's fly-out whose row reads `label`, by a click on it.
+fn open_scm_flyout(app: &mut App, label: &str) {
+    let _ = draw(app, 120, 40);
+    let index = app
+        .context_menu
+        .as_ref()
+        .and_then(|menu| {
+            menu.items.iter().position(
+                |entry| matches!(entry, MenuEntry::Submenu { label: l, .. } if l == label),
+            )
+        })
+        .unwrap_or_else(|| panic!("the menu has a {label:?} fly-out"));
+    let row = scm_menu_row(app, index);
+    press(app, middle(row));
+    let open = app.context_menu.as_ref().and_then(|m| m.open_submenu);
+    assert_eq!(open, Some(index), "{label:?} opens");
+}
+
+#[test]
+fn source_control_actions_menu_in_a_plain_theme() {
+    let plain = crate::theme::Theme::BLACK;
+    assert!(crate::theme::tones(plain).is_none());
+    let mut failures = Vec::new();
+    let (_fixture, mut app) = scm_menu_app(plain);
+    failures.extend(workbench_scene_result("scm-menu-plain", &mut app));
+    for (label, suffix) in SCM_FLYOUTS {
+        let (_fixture, mut app) = scm_menu_app(plain);
+        open_scm_flyout(&mut app, label);
+        let name = format!("scm-menu-plain-{suffix}");
+        failures.extend(workbench_scene_result(&name, &mut app));
+    }
+    // A rebase under way leads the menu with its own rows (#1356).
+    let (_fixture, mut app) = scm_menu_app(plain);
+    app.open_scm_actions_menu_for(
+        Some(crate::git::RepoOp::Rebase { step: 2, total: 5 }),
+        false,
+    );
+    failures.extend(workbench_scene_result("scm-menu-plain-rebase", &mut app));
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn source_control_actions_menu_as_a_card() {
+    let card = crate::theme::Theme::default();
+    assert!(crate::theme::tones(card).is_some());
+    let mut failures = Vec::new();
+    // The pointer on the first action row lifts it.
+    let (_fixture, mut app) = scm_menu_app(card);
+    let _ = draw(&mut app, 120, 40);
+    let first = scm_menu_row(&app, 0);
+    point_at(&mut app, middle(first));
+    failures.extend(workbench_scene_result("scm-menu-card", &mut app));
+    // With the Commit fly-out open, the pointer on its second row.
+    let (_fixture, mut app) = scm_menu_app(card);
+    open_scm_flyout(&mut app, "Commit");
+    let _ = draw(&mut app, 120, 40);
+    let fly_out = app.scm_menu_layout().and_then(|l| l.fly_out).unwrap();
+    let second = fly_out.1.row(1).unwrap();
+    point_at(&mut app, middle(second));
+    failures.extend(workbench_scene_result("scm-menu-card-commit", &mut app));
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// Source Control in `theme` with its `⋯` menu opened from the keyboard:
+/// Cmd+K Shift+A, Git: Show Source Control Actions.
+fn scm_menu_keys_app(theme: crate::theme::Theme) -> (Fixture, App) {
+    let (fixture, mut app) = source_control_app(theme);
+    let _ = draw(&mut app, 120, 40);
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(
+        app.context_menu.as_ref().is_some_and(|m| m.keyed),
+        "Cmd+K Shift+A opens the menu with the keyboard on it"
+    );
+    (fixture, app)
+}
+
+#[test]
+fn source_control_actions_menu_from_the_keyboard() {
+    let mut failures = Vec::new();
+    for (theme, look) in [
+        (crate::theme::Theme::BLACK, "plain"),
+        (crate::theme::Theme::default(), "card"),
+    ] {
+        // The first action highlighted.
+        let (_fixture, mut app) = scm_menu_keys_app(theme);
+        failures.extend(workbench_scene_result(
+            &format!("scm-menu-{look}-keys"),
+            &mut app,
+        ));
+        // Down to Commit, past the separator, and → into its fly-out: the
+        // highlight on the fly-out's first row.
+        let (_fixture, mut app) = scm_menu_keys_app(theme);
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+                .unwrap();
+        }
+        app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        let menu = app.context_menu.as_ref().unwrap();
+        assert!(
+            matches!(menu.open_submenu.and_then(|i| menu.items.get(i)), Some(MenuEntry::Submenu { label, .. }) if label == "Commit"),
+            "→ opens the Commit fly-out"
+        );
+        let name = format!("scm-menu-{look}-keys-commit");
+        failures.extend(workbench_scene_result(&name, &mut app));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn commit_button_dropdown() {
+    let mut failures = Vec::new();
+    for (theme, name) in [
+        (crate::theme::Theme::BLACK, "commit-menu-plain"),
+        (crate::theme::Theme::default(), "commit-menu-card"),
+    ] {
+        let (_fixture, mut app) = source_control_app(theme);
+        let _ = draw(&mut app, 120, 40);
+        let caret = app.source_control.last_commit_caret_area;
+        assert!(caret.width > 0, "the Commit button draws its ▾");
+        press(&mut app, middle(caret));
+        assert!(
+            app.context_menu
+                .as_ref()
+                .is_some_and(|m| m.look == MenuLook::CommitActions && !m.keyed),
+            "a click on ▾ opens the dropdown"
+        );
+        // The pointer on the second row (a card theme lifts it).
+        let _ = draw(&mut app, 120, 40);
+        let row = scm_menu_row(&app, 1);
+        point_at(&mut app, middle(row));
+        failures.extend(workbench_scene_result(name, &mut app));
+        // Opened from the keyboard, Cmd+K Shift+C: the first row highlighted.
+        let (_fixture, mut app) = source_control_app(theme);
+        let _ = draw(&mut app, 120, 40);
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+            .unwrap();
+        app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT))
+            .unwrap();
+        assert!(
+            app.context_menu
+                .as_ref()
+                .is_some_and(|m| m.look == MenuLook::CommitActions && m.keyed),
+            "Cmd+K Shift+C opens the dropdown with the keyboard on it"
+        );
+        failures.extend(workbench_scene_result(&format!("{name}-keys"), &mut app));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// A confirm dialog over the workbench, raised by setting the state its
+/// command would set: what the dialog draws reads only that state.
+struct ConfirmScene {
+    name: &'static str,
+    raise: fn(&mut App, &Path),
+}
+
+/// Every dialog drawn in the centred frame 50 to 96 columns wide but the
+/// unsaved-changes prompt, which `unsaved_changes_prompt_on_closing_a_tab`
+/// draws: eleven confirms, the run-block one in both its colours, and the
+/// unsupported-terminal warning.
+const CONFIRM_SCENES: [ConfirmScene; 13] = [
+    ConfirmScene {
+        name: "confirm-local-open",
+        raise: |app, _| app.pending_local_open = Some(String::from("http://localhost:5173/")),
+    },
+    ConfirmScene {
+        name: "confirm-discard",
+        raise: |app, _| {
+            app.pending_discard = Some(PendingDiscard {
+                root: std::path::PathBuf::new(),
+                rel_path: String::from("src/main.rs"),
+                untracked: false,
+                staged: false,
+            });
+        },
+    },
+    ConfirmScene {
+        name: "confirm-revert-hunk",
+        raise: |app, _| {
+            app.pending_revert_hunk = Some(PendingRevertHunk {
+                rel_path: String::from("src/main.rs"),
+                patch: String::new(),
+            });
+        },
+    },
+    ConfirmScene {
+        name: "confirm-discard-all",
+        raise: |app, _| app.pending_discard_all = true,
+    },
+    ConfirmScene {
+        name: "confirm-stash-drop",
+        raise: |app, root| {
+            app.pending_stash_drop = Some(PendingStashDrop {
+                root: root.to_path_buf(),
+                oid: String::from("0123456789abcdef0123456789abcdef01234567"),
+                label: String::from("stash@{0}: On main: try the greeter"),
+            });
+        },
+    },
+    ConfirmScene {
+        name: "confirm-unsaved-scm",
+        raise: |app, root| {
+            app.pending_unsaved_scm = Some(PendingUnsavedScm {
+                op: ScmWrite::Commit,
+                root: root.to_path_buf(),
+                files: vec![root.join("src/main.rs"), root.join("notes.txt")],
+            });
+        },
+    },
+    ConfirmScene {
+        name: "confirm-replace-all",
+        raise: |app, _| {
+            app.search.replace = String::from("farewell");
+            app.pending_replace_all = Some((12, 3, 1));
+        },
+    },
+    ConfirmScene {
+        name: "confirm-broadcast",
+        raise: |app, _| app.pending_broadcast_enable = true,
+    },
+    ConfirmScene {
+        name: "confirm-terminal-paste",
+        raise: |app, _| {
+            app.pending_terminal_paste =
+                Some(b"cargo fmt\ncargo clippy\ncargo test\ncargo build\n".to_vec());
+        },
+    },
+    ConfirmScene {
+        name: "confirm-run-block",
+        raise: |app, _| app.pending_run_block = Some(run_block(false)),
+    },
+    ConfirmScene {
+        name: "confirm-run-block-destructive",
+        raise: |app, _| app.pending_run_block = Some(run_block(true)),
+    },
+    ConfirmScene {
+        name: "confirm-lossy-save",
+        raise: |app, root| {
+            app.pending_lossy_save = Some(LossySave {
+                path: Some(root.join("notes.txt")),
+                encoding: "windows-1252",
+                chars: vec!['\u{30a2}'],
+            });
+        },
+    },
+    ConfirmScene {
+        name: "terminal-warning",
+        raise: |app, _| app.pending_terminal_warning = true,
+    },
+];
+
+/// The fenced block the run-block scenes ask about. The directory is
+/// relative, so no scene draws the temp dir's absolute path.
+fn run_block(destructive: bool) -> PendingRunBlock {
+    PendingRunBlock {
+        pane_name: String::from("Terminal 1"),
+        cwd: PathBuf::from("golden"),
+        command: String::from("cargo build && cargo test"),
+        code: String::from("cargo build\ncargo test"),
+        destructive,
+        doc: None,
+        block_line: 0,
+        persist: false,
+        capture_timeout: None,
+    }
+}
+
+/// The unsupported-terminal warning names the terminal croft runs in, read
+/// from `TERM_PROGRAM` or `TERM` as it is drawn; that row is masked.
+fn terminal_name_row(_: &App, shot: &Shot) -> Vec<Mask> {
+    let (_, above) = find_on_screen(shot, "Croft draws its icons").unwrap_or_else(|| {
+        panic!("the unsupported-terminal warning is not on screen");
+    });
+    let area = shot.buffer.area;
+    let row = above + 1;
+    // A long terminal name runs the rest of the line off the dialog, so
+    // only the word before the name is sure to be on the row.
+    assert!(
+        row_text(&shot.buffer, row, 0, area.width).contains(" that "),
+        "the row under the warning's first line no longer names the terminal"
+    );
+    vec![Mask {
+        name: "terminal",
+        area: Rect {
+            x: 0,
+            y: row,
+            width: area.width,
+            height: 1,
+        },
+    }]
+}
+
+/// [`CONFIRM_SCENES`] drawn as scenes in `theme`, at 80x24, the size a
+/// confirm dialog is narrowest at short of the frame's 50-column floor:
+/// those named in `only`, or every one. Every scene is drawn before the
+/// test fails, so one run names them all.
+fn confirm_scenes(theme: crate::theme::Theme, only: Option<&[&str]>, suffix: &str) -> Vec<String> {
+    CONFIRM_SCENES
+        .iter()
+        .filter(|s| only.is_none_or(|names| names.contains(&s.name)))
+        .filter_map(|s| {
+            let (_fixture, mut app) = workbench(theme);
+            let root = app.workspace_root().to_path_buf();
+            (s.raise)(&mut app, &root);
+            let masks = if s.name == "terminal-warning" {
+                terminal_name_row
+            } else {
+                no_masks
+            };
+            scene(
+                &format!("{}{suffix}", s.name),
+                &mut app,
+                (80, 24),
+                crate::color_depth::ColorDepth::TrueColor,
+                masks,
+            )
+            .err()
+        })
+        .collect()
+}
+
+#[test]
+fn every_confirm_dialog() {
+    let failures = confirm_scenes(crate::theme::Theme::default(), None, "");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The themes [`every_confirm_dialog_in_other_themes`] draws the dialogs
+/// in, each with the dialogs it draws (`None`: every one). The default
+/// theme lays the warning card's tones over a dialog, which redraw its
+/// title and keys at normal weight, so Dark Blue, a boxed theme, draws
+/// every dialog with its own colours and weights as given. Light and High
+/// Contrast Black take colours through other paths of `Theme::ui`: one red
+/// dialog and one amber one, with the frame's narrow padding, cover the
+/// frame there.
+const CONFIRM_THEMES: [(&str, Option<&[&str]>); 3] = [
+    ("dark-blue", None),
+    ("light", Some(&["confirm-discard", "confirm-replace-all"])),
+    (
+        "hc-black",
+        Some(&["confirm-discard", "confirm-replace-all"]),
+    ),
+];
+
+/// The name of every golden [`every_confirm_dialog_in_other_themes`]
+/// owns.
+fn confirm_goldens_in_other_themes() -> Vec<String> {
+    CONFIRM_THEMES
+        .into_iter()
+        .flat_map(|(id, only)| {
+            CONFIRM_SCENES
+                .iter()
+                .filter(move |s| only.is_none_or(|names| names.contains(&s.name)))
+                .map(move |s| format!("{}-{id}", s.name))
+        })
+        .collect()
+}
+
+#[test]
+fn every_confirm_dialog_in_other_themes() {
+    let failures: Vec<String> = CONFIRM_THEMES
+        .into_iter()
+        .flat_map(|(id, only)| {
+            let theme = crate::theme::Theme::from_id(id);
+            // `from_id` falls back to the default theme on a name it lacks.
+            assert_eq!(theme.id(), id, "no bundled theme {id:?}");
+            confirm_scenes(theme, only, &format!("-{id}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// Run every core golden scene under a persistent, relay-backed remote
+/// session and assert it matches the saved local golden byte for byte
+/// (#2062). No separate remote golden files exist: local and remote draw
+/// through one code path.
+#[test]
+fn every_core_scene_matches_its_local_golden_in_remote_mode() {
+    // Blessing rewrites the shared local golden files in parallel tests;
+    // remote mode only verifies against already-blessed local goldens.
+    if blessing() {
+        return;
+    }
+    let _remote = RemoteSessionMode::enter();
+    workbench_default_theme();
+    welcome_page();
+    workbench_at_256_colours();
+    workbench_at_16_colours();
+    workbench_in_an_80x24_terminal();
+    command_palette_with_a_typed_query();
+    quick_open_with_a_typed_query();
+    unsaved_changes_prompt_on_closing_a_tab();
+    explorer_context_menu_on_a_file();
+    settings_editor();
+    search_view_with_results();
+    source_control_with_a_staged_and_an_unstaged_change();
+    every_confirm_dialog();
+}
+
+/// Negative check for the remote-mode golden run: a non-persistent remote
+/// session (no session host / dtach) must visibly differ from the local
+/// workbench golden by showing its persistence warning in the status bar.
+#[test]
+fn non_persistent_remote_differs_from_local_workbench_golden() {
+    let local_shot = {
+        let (_fixture, mut local_app) = workbench(crate::theme::Theme::default());
+        draw(&mut local_app, 120, 40).0
+    };
+
+    let remote_shot = {
+        let (_fixture, mut remote_app) = workbench(crate::theme::Theme::default());
+        remote_app.session = HostSession {
+            is_remote: true,
+            relay_key: Some(String::from("golden-relay")),
+            persistent: false,
+            remote_autoupdate: true,
+            no_update_check: false,
+        };
+        remote_app.persistence_warning =
+            remote_persistence_status(remote_app.session.is_remote, remote_app.session.persistent);
+        draw(&mut remote_app, 120, 40).0
+    };
+
+    assert_ne!(
+        remote_shot, local_shot,
+        "a non-persistent remote session must visibly differ from the local workbench"
+    );
+    let status_row = row_text(&remote_shot.buffer, 39, 0, 120);
+    assert!(
+        status_row.contains("Persistence off: install dtach"),
+        "expected persistence warning in status bar, got {status_row:?}"
+    );
 }

@@ -32,8 +32,8 @@ see [docs/MACOS.md](docs/MACOS.md#spotlight-indexing-and-the-build-directory).
 
 ## Make the change
 
-* **Keep PRs small.** The PR Split Score check flags anything over about 400
-  changed lines. Split bigger work into stacked PRs.
+* **Keep PRs small.** Aim for under about 400 changed lines. Split bigger work
+  into stacked PRs.
 * **Tests** go beside the code in a `#[cfg(test)]` module. Whole-app behaviour is
   tested in `src/app/tests/`, one file per area (`terminal.rs`, `scm.rs`,
   `lsp.rs`, ...), and the CLI in `tests/`. Put a whole-app test in the file for
@@ -53,9 +53,80 @@ see [docs/MACOS.md](docs/MACOS.md#spotlight-indexing-and-the-build-directory).
   message and CI proves every Rust item you touched moved byte for byte
   (visibility may widen, and rustfmt may lay out anew an item the wider
   visibility made too long). `python3 scripts/check_pure_move.py list <file>`
-  lists a file's items with their line ranges, to plan the move. The split of
-  `src/app/mod.rs` (#2062) is done by `scripts/move_items.py --pr N`, from
-  `scripts/split_manifest.tsv`.
+  lists a file's items with their line ranges, to plan the move.
+  `scripts/move_items.py` moves the items a manifest assigns to a file and
+  writes the move's glue, release note and docs row; it split
+  `src/app/mod.rs` into feature files (#2062) from
+  `scripts/split_manifest.tsv`, with `--target editor` split
+  `src/widgets/editor.rs` from `scripts/split_editor_manifest.tsv`, with
+  `--target lsp` split `src/lsp/manager.rs` from
+  `scripts/split_lsp_manifest.tsv`, with `--target terminal` split
+  `src/widgets/terminal.rs` from `scripts/split_terminal_manifest.tsv`, with
+  `--target git` split `src/git.rs` from `scripts/split_git_manifest.tsv`,
+  with `--target remote` split `src/remote.rs` from
+  `scripts/split_remote_manifest.tsv`, with `--target search` split
+  `src/widgets/search.rs` from `scripts/split_search_manifest.tsv`, with
+  `--target session_host` split `src/session_host.rs` from
+  `scripts/split_session_host_manifest.tsv`, with `--target pair` split
+  `src/pair.rs` from `scripts/split_pair_manifest.tsv`, with
+  `--target source_control` split `src/widgets/source_control.rs` from
+  `scripts/split_source_control_manifest.tsv`, with `--target cli` split
+  `src/cli.rs` from `scripts/split_cli_manifest.tsv`, with
+  `--target codeql` split `src/app/codeql.rs` from
+  `scripts/split_codeql_manifest.tsv`, with `--target debugger` split
+  `src/app/debugger.rs` from `scripts/split_debugger_manifest.tsv`, with
+  `--target language_servers` split `src/app/language_servers.rs` from
+  `scripts/split_language_servers_manifest.tsv`, with
+  `--target dap_session` split `src/dap/session.rs` from
+  `scripts/split_dap_session_manifest.tsv`, with `--target file_tree`
+  split `src/widgets/file_tree.rs` from `scripts/split_file_tree_manifest.tsv`,
+  with `--target dap_configs` split `src/dap/configs.rs` from
+  `scripts/split_dap_configs_manifest.tsv`, and with `--target test_worker`
+  split `src/testing/worker.rs` from `scripts/split_test_worker_manifest.tsv`
+  (`--tests-out` first moved a file's inline tests, and any other inline
+  module, to their own file).
+* **Adding to the app, the editor, the language-server manager, the
+  terminal pane, git, remote sessions, the search panel, the session host,
+  the pair pilot, the Source Control panel, the command line, the CodeQL
+  side bar, Run and Debug, a language feature such as go-to, rename or the
+  outline, a debug session's talk with its adapter, the Explorer's file
+  tree, launch.json or the test runner?** Put a feature's code in its file
+  under `src/app/`,
+  `src/widgets/editor/`, `src/lsp/manager/`, `src/widgets/terminal/`,
+  `src/git/`, `src/remote/`, `src/widgets/search/`, `src/session_host/`,
+  `src/pair/`, `src/widgets/source_control/`, `src/cli/`, `src/app/codeql/`,
+  `src/app/debugger/`, `src/app/language_servers/`, `src/dap/session/`,
+  `src/widgets/file_tree/`, `src/dap/configs/` or `src/testing/worker/`
+  (see the lists in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)),
+  not in `src/app/mod.rs`, which keeps only the `App` struct, its state,
+  start-up and the main loop, nor in `src/widgets/editor.rs`, which keeps only
+  the `Editor` type, its constructor and the data types its parts share, nor
+  in `src/lsp/manager.rs`, which keeps only the `LspManager` type, the command
+  enum, the worker's and each server's state and the helpers several features
+  share, nor in `src/widgets/terminal.rs`, which keeps only the `PtyTerminal`
+  type and the structs its parts share, nor in `src/git.rs`, which keeps only
+  the git runner and the mutation wrappers every part shares, nor in
+  `src/remote.rs`, which keeps only the structs and helpers its parts share,
+  nor in `src/widgets/search.rs`, which keeps only the `SearchPanel` type, its
+  constructor and the types its parts share, nor in `src/session_host.rs`,
+  which keeps only the structs whose private fields its parts share, nor in
+  `src/pair.rs`, which keeps only the pilot's shared state, nor in
+  `src/widgets/source_control.rs`, which keeps only the `SourceControlPanel`
+  type, its constructor and the row action areas, nor in `src/cli.rs`, which
+  keeps only the clap root, `Cli`, nor in `src/app/codeql.rs`,
+  `src/app/debugger.rs` or `src/app/language_servers.rs`, which keep only the
+  types and constants their parts share, nor in `src/dap/session.rs`, which
+  keeps only `DapSession`, the types its fields hold and the `DapEvent`s it
+  returns, nor in `src/widgets/file_tree.rs`, which keeps only `FileTree`,
+  its constructor and `Node`, the row its fields hold, nor in
+  `src/dap/configs.rs`, which keeps only `DebugConfig`, its `RequestKind`
+  and its `preLaunchTask`, nor in `src/testing/worker.rs`, which keeps only
+  `Runner`, `TestRequest`, `TestResponse`, its `CoverageError`,
+  `TestWorker`, `RunControl` and `EpochTx`. A new subcommand's flags go in
+  `src/cli/commands.rs` and its line in `Cli::run` (`src/cli/run.rs`); its
+  own code goes in a file under `src/cli/`, or in the module of the feature
+  it drives (as `croft remote` calls into `src/remote/`). A new feature that
+  fits no file gets a file of its own.
 * **New or changed module?** Update its entry in
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). CI fails if you shorten a
   module's description without moving its reasoning into a `### <module>`
@@ -134,14 +205,21 @@ file into the PR description.
 <details>
 <summary>Recording without a browser (agents, headless machines)</summary>
 
-`scripts/demo/tui_demo.py` drives the real binary in tmux and writes a GIF. It
-needs tmux, node, Pillow and Chromium. Copy the scenario in
-`scripts/demo/examples/`:
+`scripts/demo/tui_demo.py` drives the real binary and writes a GIF. On macOS
+with Ghostty 1.4+ it runs croft in a new window of your Ghostty and screenshots
+it (allow Screen Recording and Automation once; leave the window alone while
+it records). Elsewhere, or with `CROFT_DEMO_TERMINAL=xterm`, it uses tmux and
+replays the frames in headless Chromium, which needs tmux, node and Chromium.
+Both need Pillow. Copy the scenario in `scripts/demo/examples/`:
 
 ```bash
 cargo build
 python3 scripts/demo/examples/settings_editor.py target/debug/croft out.gif
 ```
+
+`scripts/demo/docs_gifs.py target/debug/croft [scene ...]` re-records the GIFs
+in `docs/images/`. Record from a clean checkout, so the status bar shows no
+rebuild hint.
 
 If you have push access, commit the GIF to the never-merged `pr-media` branch at
 `<pr>/<name>.gif`. Then embed it with a URL pinned to that commit's SHA, so the

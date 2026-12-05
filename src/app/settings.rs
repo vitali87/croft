@@ -48,6 +48,8 @@ impl App {
             crumb: None,
             scroll: Default::default(),
             submenu_scroll: Default::default(),
+            look: MenuLook::Panel,
+            keyed: true,
             origin,
             items: items.into_iter().map(MenuEntry::from).collect(),
             selected,
@@ -85,15 +87,13 @@ impl App {
         // Assign the theme before re-highlighting: the rebuilds below (the
         // markdown preview in particular) read `ed.theme`, and the per-frame
         // push in render would hand it over one frame too late.
-        for ed in &mut self.editor.editors {
+        for ed in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.editors.iter_mut())
+        {
             ed.theme = theme;
             ed.rehighlight_for_theme();
-        }
-        for group in self.editor_layout.inactive_groups_mut() {
-            for ed in &mut group.editors {
-                ed.theme = theme;
-                ed.rehighlight_for_theme();
-            }
         }
         // Refresh the per-pane gradient-border flag for the new theme so the
         // focused box switches its highlight style on the very next frame.
@@ -220,6 +220,14 @@ impl App {
                     "Editor: Vim Mode: {}{}",
                     on_off(self.vim.enabled),
                     prov("vim_mode")
+                ),
+            },
+            ListRow {
+                id: String::from("toggle:multi_cursor_persist"),
+                label: format!(
+                    "Editor: Multi-Cursor Persistence: {}{}",
+                    on_off(self.multi_cursor_persist),
+                    prov("multi_cursor_persist")
                 ),
             },
             ListRow {
@@ -361,11 +369,13 @@ impl App {
     }
 
     /// The merged settings as the Settings editor sees them: the user layers
-    /// from [`Self::user_settings_dir`], the workspace layers from the
-    /// primary root.
+    /// from [`Self::user_settings_dir`], the machine-local one from the
+    /// config folder whatever the profile (#2906), the workspace layers from
+    /// the primary root.
     pub(super) fn merged_settings_here(&self) -> crate::config_layers::MergedConfig {
-        crate::config_layers::load_merged_from(
+        crate::config_layers::load_merged_with(
             &self.user_settings_dir(),
+            &self.config_dir,
             Some(self.roots.primary()),
             crate::config_layers::current_platform(),
         )
@@ -403,16 +413,16 @@ impl App {
                 return;
             }
         };
+        // Applied just below, so it is croft's own write: the settings watch
+        // must not apply it again.
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, new));
+            .and_then(|()| crate::config_sync::write_own(&path, new));
         if let Err(e) = written {
             self.status = format!("{}: {e}", path.display());
             return;
         }
-        // Applied just below, so the settings watch must not apply it again.
-        self.config_watch.note(&path);
         let merged = self.merged_settings_here();
         for w in &merged.warnings {
             crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
@@ -422,7 +432,14 @@ impl App {
         if let Some(ed) = self.settings_editor.as_mut() {
             ed.rows = crate::settings_editor::rows(&merged.prefs, &merged.provenance);
         }
-        self.status = format!("{key} saved to {}", path.display());
+        self.status = if crate::settings_table::applies_at_next_start(key) {
+            format!(
+                "{key} saved to {}; it applies the next time croft starts",
+                path.display()
+            )
+        } else {
+            format!("{key} saved to {}", path.display())
+        };
     }
 
     /// The layer file the Settings editor writes `key` to: the user's
@@ -434,7 +451,7 @@ impl App {
         let target = self.settings_editor.as_ref()?.target;
         match target {
             LayerKind::Workspace => {
-                if !crate::config_layers::WORKSPACE_ALLOWED_KEYS.contains(&key) {
+                if !crate::settings_table::workspace_may_set(key) {
                     self.status =
                         format!("{key} can only be set in your user settings (Tab switches layer)");
                     return None;
@@ -509,7 +526,9 @@ impl App {
                 return;
             }
         };
-        if let Err(e) = std::fs::write(&path, new) {
+        // Applied just below, so it is croft's own write: the settings watch
+        // must not apply it again and replace this reset's message (#2874).
+        if let Err(e) = crate::config_sync::write_own(&path, new) {
             self.status = format!("{}: {e}", path.display());
             return;
         }
@@ -598,15 +617,17 @@ impl App {
                     self.reset_setting(&key);
                 }
             }
-            (KeyCode::Backspace, _) => {
-                let mut q = ed.query.clone();
-                q.pop();
-                ed.set_query(q);
-            }
+            (KeyCode::Left, _) => ed.move_query_caret(|t, c| {
+                crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+            }),
+            (KeyCode::Right, _) => ed.move_query_caret(|t, c| {
+                crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+            }),
+            (KeyCode::Home, _) => ed.move_query_caret(|_, _| 0),
+            (KeyCode::End, _) => ed.move_query_caret(|t, _| crate::widgets::line_edit::char_len(t)),
+            (KeyCode::Backspace, _) => ed.backspace_query(key_walks_by_word(key)),
             (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
-                let mut q = ed.query.clone();
-                q.push(c);
-                ed.set_query(q);
+                ed.type_query_char(c);
             }
             _ => {}
         }
@@ -638,24 +659,20 @@ impl App {
     pub(super) fn open_shortcuts_modal(&mut self) {
         if self.shortcuts_modal.is_none() {
             self.shortcuts_modal = Some(crate::widgets::shortcuts::ShortcutsModal::default());
-            self.overlays.shortcuts_clear.request();
+            self.overlays.popup_clear.request();
             self.status = String::from("Shortcuts: Esc to close");
         }
     }
 
     pub(super) fn close_shortcuts_modal(&mut self) {
         if self.shortcuts_modal.take().is_some() {
-            self.overlays.shortcuts_clear.request();
+            self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
             self.overlays.hero.mark_dirty();
             self.invalidate_editor_image_layouts();
             self.status.clear();
         }
-    }
-
-    pub fn consume_shortcuts_image_clear(&mut self) -> bool {
-        self.overlays.shortcuts_clear.consume()
     }
 
     /// Open one of the JSON config files in the editor, creating it seeded with
@@ -678,8 +695,10 @@ impl App {
                 ConfigFileSeed::Triggers => crate::triggers::TEMPLATE.to_string(),
                 ConfigFileSeed::Agents => crate::agents::TEMPLATE.to_string(),
                 ConfigFileSeed::Matchers => crate::problem_matchers::TEMPLATE.to_string(),
+                ConfigFileSeed::UserMenu => crate::user_menu::TEMPLATE.to_string(),
             };
-            if let Err(e) = std::fs::write(&path, contents) {
+            // croft's own write, not a change from outside to reload (#2874).
+            if let Err(e) = crate::config_sync::write_own(&path, contents) {
                 self.status = format!("Could not create {}: {e}", path.display());
                 return;
             }
@@ -714,6 +733,9 @@ impl App {
             ConfigFileSeed::Matchers => {
                 String::from("Editing matchers.json — save to apply immediately")
             }
+            ConfigFileSeed::UserMenu => {
+                String::from("Editing menu.json — save; the menu reads it each time it opens")
+            }
         };
     }
 
@@ -721,7 +743,48 @@ impl App {
         let Some(modal) = self.shortcuts_modal.as_mut() else {
             return;
         };
+        // While the filter is being typed, characters go to it; the arrows,
+        // PgUp/PgDn and Home/End still scroll the (shortened) list.
+        if modal.editing {
+            match (key.code, key.modifiers) {
+                (KeyCode::F(1), _) => self.close_shortcuts_modal(),
+                (KeyCode::Esc, _) => {
+                    modal.editing = false;
+                    modal.set_filter(String::new());
+                }
+                (KeyCode::Enter, _) => modal.editing = false,
+                (KeyCode::Left, _) => modal.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                }),
+                (KeyCode::Right, _) => modal.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                }),
+                (KeyCode::Delete, _) => modal.delete_filter(key_walks_by_word(key)),
+                (KeyCode::Backspace, _) => modal.backspace_filter(key_walks_by_word(key)),
+                (KeyCode::Char('u'), KeyModifiers::CONTROL) => modal.set_filter(String::new()),
+                (KeyCode::Char(c), m)
+                    if !m.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+                {
+                    modal.type_filter_char(c);
+                }
+                (KeyCode::Down, _) => modal.scroll_down(1),
+                (KeyCode::Up, _) => modal.scroll_up(1),
+                (KeyCode::PageDown, _) => modal.scroll_down(10),
+                (KeyCode::PageUp, _) => modal.scroll_up(10),
+                (KeyCode::Home, _) => modal.scroll_to_top(),
+                (KeyCode::End, _) => modal.scroll_to_bottom(),
+                _ => {}
+            }
+            return;
+        }
         match (key.code, key.modifiers) {
+            (KeyCode::Char('/'), KeyModifiers::NONE)
+            | (KeyCode::Char('/'), KeyModifiers::SHIFT)
+            | (KeyCode::Char('f'), KeyModifiers::CONTROL) => modal.editing = true,
+            // A kept filter is cleared first; a second Esc leaves the view.
+            (KeyCode::Esc, _) if !modal.filter.is_empty() => modal.set_filter(String::new()),
             (KeyCode::Esc, _) | (KeyCode::F(1), _) => self.close_shortcuts_modal(),
             (KeyCode::Char('q'), KeyModifiers::NONE) => self.close_shortcuts_modal(),
             (KeyCode::Down, _) | (KeyCode::Char('j'), _) => modal.scroll_down(1),
@@ -812,9 +875,10 @@ impl App {
             label: format!("Default{}", mark(active.is_none())),
         }];
         for name in crate::profiles::list() {
+            let shown = crate::profiles::display_name(&name);
             rows.push(ListRow {
                 id: format!("profile:{name}"),
-                label: format!("{name}{}", mark(active.as_deref() == Some(name.as_str()))),
+                label: format!("{shown}{}", mark(active.as_deref() == Some(name.as_str()))),
             });
         }
         rows.push(ListRow {
@@ -853,9 +917,14 @@ impl App {
         let (map, _) = crate::keymap::Keymap::load_with_warnings(&self.keybindings_file);
         self.keymap = map;
         self.snippets = load_all_snippets(self.roots.iter());
+        let shown = name
+            .as_deref()
+            .map(crate::profiles::display_name)
+            .unwrap_or(std::borrow::Cow::Borrowed(
+                crate::profiles::DEFAULT_PROFILE_NAME,
+            ));
         self.status = format!(
-            "Profile: {}; keybindings and snippets applied, settings apply at the next launch",
-            name.as_deref().unwrap_or("Default")
+            "Profile: {shown}; keybindings and snippets applied, settings apply at the next launch",
         );
     }
 
@@ -929,7 +998,11 @@ impl App {
                 quoted_titles(&owners),
                 cmd.title()
             );
-            self.confirming_shortcut = Some((cmd, key, owners));
+            self.shortcut_capture = Some(ShortcutCapture::Confirming {
+                cmd,
+                chord: key,
+                owners,
+            });
             return;
         }
         self.write_shortcut(cmd, key, &[]);
@@ -965,7 +1038,10 @@ impl App {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = std::fs::write(&path, text) {
+        // Loaded just below, so it is croft's own write: the config watch
+        // must not reload it and replace the message saying what the
+        // shortcut now runs (#2874).
+        if let Err(e) = crate::config_sync::write_own(&path, text) {
             self.status = format!("Could not write {}: {e}", path.display());
             return;
         }
@@ -1143,13 +1219,13 @@ impl App {
         search.extend(p.search_exclude.iter().cloned());
         if search != self.search.project_exclude {
             self.search.project_exclude = search;
-            if !crate::widgets::search::as_typed(&self.search.query).is_empty() {
+            if !crate::search::as_typed(&self.search.query).is_empty() {
                 self.submit_search_query();
             }
         }
         if p.files_exclude != self.files_exclude {
             self.files_exclude = p.files_exclude.clone();
-            self.tree.exclude = crate::widgets::search::PathFilter::excluding(&self.files_exclude);
+            self.tree.exclude = crate::search::PathFilter::excluding(&self.files_exclude);
             self.tree.refresh_children(0);
         }
     }
@@ -1181,13 +1257,15 @@ impl App {
                 && e.language() == crate::highlight::lang_for_path(path))
             .then(|| path.clone())
         };
-        let following: Vec<PathBuf> = std::iter::once(&self.editor)
-            .chain(self.editor_layout.inactive_groups())
+        let following: Vec<PathBuf> = self
+            .editor_layout
+            .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .filter_map(picked)
             .collect();
         let servers_before: Vec<(PathBuf, Option<crate::lsp::Language>)> = self
-            .lsp_last_seen
+            .lsp
+            .last_seen
             .keys()
             .map(|p| (p.clone(), crate::lsp::manager::path_to_language(p)))
             .collect();
@@ -1209,19 +1287,20 @@ impl App {
             if crate::lsp::manager::path_to_language(&path) == before {
                 continue;
             }
-            if let Some(lsp) = self.lsp.as_ref() {
+            if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.close_doc(path.clone());
             }
-            self.lsp_last_seen.remove(&path);
-            dropped_any |= self.lsp_diagnostics.remove(&path).is_some();
+            self.lsp.last_seen.remove(&path);
+            dropped_any |= self.lsp.diagnostics.remove(&path).is_some();
             self.code_lens_requested.remove(&path);
         }
         if dropped_any {
             self.rebuild_problems();
             self.refresh_problems_badge();
         }
-        for e in std::iter::once(&mut self.editor)
-            .chain(self.editor_layout.inactive_groups_mut())
+        for e in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
         {
             let Some(path) = e.path.clone().filter(|p| following.contains(p)) else {
@@ -1282,6 +1361,25 @@ impl App {
         };
     }
 
+    /// A toggle's save (#923): said on the status line when it failed, and,
+    /// when it went through, noted in `applied_settings`. The settings watch
+    /// skips croft's own write, so without the note a reload compared with
+    /// the value from before the toggle, and an edit back to it changed
+    /// nothing: screen reader mode turned on from the palette stayed on when
+    /// Settings (UI) turned it off (#2907 review). Under test the save
+    /// itself is skipped, as it would write the developer's own settings, and
+    /// counted as made.
+    pub(super) fn note_saved_setting(
+        &mut self,
+        saved: anyhow::Result<()>,
+        note: impl FnOnce(&mut crate::prefs::Prefs),
+    ) {
+        if saved.is_ok() {
+            note(&mut self.applied_settings);
+        }
+        self.report_unsaved_setting(saved);
+    }
+
     /// Say on the status line that a setting change was not saved (#923),
     /// most often because `config.json` does not parse and croft will not
     /// write defaults over it. The change still holds for this session; a
@@ -1297,6 +1395,8 @@ impl App {
     /// individual toggles do, minus their persistence (the values already
     /// live in config files) and minus their status chatter.
     pub(super) fn apply_merged_settings(&mut self, p: &crate::prefs::Prefs) {
+        // The next terminal pane opens with these (#2905).
+        crate::widgets::terminal::publish_pane_settings(p);
         self.notifier = crate::notifications::Notifier::new(&p.notifications);
         let theme = p.theme();
         if theme != self.theme {
@@ -1304,14 +1404,17 @@ impl App {
             // into the user's config.
             self.apply_theme_visuals(theme);
         }
+        crate::lsp::config::set_user_args(&p.lsp);
         self.format_on_save = p.format_on_save;
         self.default_formatter = p.default_formatter.clone();
         self.language_formatters = p.language_formatters.clone();
         self.format_on_type = p.format_on_type;
+        self.column_select_mode = p.column_select_mode;
         let old_languages = std::mem::replace(&mut self.language_prefs, p.languages.clone());
         self.auto_save = p.auto_save;
         self.auto_save_on_focus_change = p.auto_save_on_focus_change;
         self.copy_on_select = p.copy_on_select;
+        self.multi_cursor_persist = p.multi_cursor_persist;
         self.apply_project_excludes(p);
         self.tree.set_compact_folders(!p.disable_compact_folders);
         self.apply_file_associations(p);
@@ -1320,8 +1423,14 @@ impl App {
         // here (#364); turning it off also takes down an offer on screen.
         self.remote_offer_disabled = p.disable_remote_offer;
         self.lane_agent = p.lane_agent.clone();
-        if p.codeql_cli_path != self.codeql_cli_setting {
-            self.codeql_cli_setting = p.codeql_cli_path.clone();
+        // The marker review exports put on AI-written comments: read once at
+        // start, it kept the old marker until a relaunch (#2907 review).
+        self.review.ai_prefix = p
+            .review_ai_prefix
+            .clone()
+            .unwrap_or_else(|| String::from(crate::review_threads::DEFAULT_AI_PREFIX));
+        if p.codeql_cli_path != self.codeql_jobs.cli_setting {
+            self.codeql_jobs.cli_setting = p.codeql_cli_path.clone();
             self.resolve_codeql_cli();
         }
         // Live like every other pref here (#363): editing a group in
@@ -1394,30 +1503,17 @@ impl App {
         self.inline_blame_enabled = !p.disable_inline_blame;
         self.editor.blame_enabled = self.inline_blame_enabled;
         self.indent_guides_enabled = !p.disable_indent_guides;
-        self.editor.show_indent_guides = self.indent_guides_enabled;
         self.home_walks_rows = p.home_walks_wrapped_rows;
         self.bracket_colors_enabled = !p.disable_bracket_colors;
-        self.editor.show_bracket_colors = self.bracket_colors_enabled;
         self.whitespace_mode =
             crate::widgets::editor::WhitespaceMode::from_pref(&p.render_whitespace);
-        self.editor.whitespace_mode = self.whitespace_mode;
         self.rulers = crate::widgets::editor::normalize_rulers(&p.rulers);
-        // Straight onto every open editor: the focus sync that otherwise
-        // carries them does not run per frame, so a reload would leave open
-        // tabs on the old rulers and Home walk until an unrelated focus
-        // change.
-        for ed in self.editor.editors.iter_mut() {
-            ed.rulers.clone_from(&self.rulers);
-            ed.home_walks_rows = self.home_walks_rows;
-        }
-        for group in self.editor_layout.inactive_groups_mut() {
-            for ed in group.editors.iter_mut() {
-                ed.rulers.clone_from(&self.rulers);
-                ed.home_walks_rows = self.home_walks_rows;
-            }
-        }
         self.line_numbers = crate::widgets::editor::LineNumbers::from_pref(&p.line_numbers);
-        self.apply_line_numbers();
+        // Straight onto every open tab in every group: the focus sync that
+        // otherwise carries them does not run per frame, so a reload would
+        // leave the other tabs, and a split, on the old look until an
+        // unrelated focus change (#2075).
+        self.apply_view_prefs();
         self.word_suggestions =
             crate::word_suggest::WordSuggestions::from_pref(&p.word_based_suggestions);
         self.quick_suggestions = !p.disable_quick_suggestions;
@@ -1436,10 +1532,7 @@ impl App {
             || hint_overrides(&old_languages) != hint_overrides(&self.language_prefs)
         {
             let (langs, global) = (&self.language_prefs, self.inlay_hints_enabled);
-            if !inlay_hints_on_in(langs, global, editor_scope_id(&self.editor)) {
-                self.editor.clear_inlay_hints();
-            }
-            for group in self.editor_layout.inactive_groups_mut() {
+            for group in self.editor_layout.all_groups_mut(&mut self.editor) {
                 if !inlay_hints_on_in(langs, global, editor_scope_id(group)) {
                     group.clear_inlay_hints();
                 }
@@ -1456,6 +1549,111 @@ impl App {
         self.save_before_debug = !p.disable_save_before_debug;
         self.explorer_views = ExplorerViewVisibility::from_prefs(p.explorer_views);
         self.set_host_accents(&p.host_accents);
+        let old = std::mem::replace(&mut self.applied_settings, p.clone());
+        self.apply_changed_startup_settings(&old, p);
+    }
+
+    /// The settings a reload applied only at the next start before #2907,
+    /// applied when their value changed since the last apply, at start (from
+    /// [`settings_to_build_with`]) as on every reload. Only on a change: a
+    /// session toggle (the PROBLEMS scope, the auto-hide side bar) stays as
+    /// the user left it when another setting is saved. `locale`,
+    /// `disabled_extensions`, `layout` and `tour_done` are read once, at start
+    /// (`crate::settings_table::Applies::NextStart`).
+    fn apply_changed_startup_settings(
+        &mut self,
+        old: &crate::prefs::Prefs,
+        p: &crate::prefs::Prefs,
+    ) {
+        if old.problems_scope != p.problems_scope {
+            self.problems.scope =
+                crate::widgets::problems::ProblemScope::from_config(&p.problems_scope);
+            self.rebuild_problems();
+            self.refresh_problems_badge();
+        }
+        if old.problems_project_scope != p.problems_project_scope {
+            self.problems_project_scope = if p.problems_project_scope.is_empty() {
+                String::from("auto")
+            } else {
+                p.problems_project_scope.clone()
+            };
+        }
+        if old.diff_ignore_whitespace != p.diff_ignore_whitespace {
+            // The default a diff opens with; one already open keeps its own.
+            self.diff_ws_default =
+                crate::widgets::diff::DiffWhitespace::from_config(&p.diff_ignore_whitespace);
+            let default = self.diff_ws_default;
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+            {
+                ed.diff_ws_default = default;
+            }
+        }
+        if old.sidebar_auto_hide != p.sidebar_auto_hide {
+            self.set_sidebar_auto_hide(p.sidebar_auto_hide);
+        }
+        if old.color_depth != p.color_depth {
+            self.color_depth = p
+                .color_depth
+                .as_deref()
+                .and_then(crate::color_depth::ColorDepth::from_setting)
+                .unwrap_or_else(|| {
+                    crate::color_depth::ColorDepth::detect(|name| std::env::var(name).ok())
+                });
+        }
+        if old.screen_reader != p.screen_reader {
+            self.set_screen_reader(p.screen_reader);
+        }
+        if old.software_cursor_blink != p.software_cursor_blink {
+            self.software_cursor_blink = p.software_cursor_blink;
+        }
+        if old.screen_reader_command != p.screen_reader_command {
+            self.screen_reader_command = p.screen_reader_command.clone();
+        }
+        if old.disable_proactive_navigator != p.disable_proactive_navigator {
+            self.pair.proactive_navigator_enabled = !p.disable_proactive_navigator;
+        }
+        if old.disable_secret_redaction != p.disable_secret_redaction {
+            self.set_secret_redaction(!p.disable_secret_redaction);
+        }
+        // An extension's first-run consent (#2920): one taken out of the
+        // file asks again at the next viewer open or command, one put in
+        // (another window, a hand edit) is honoured. A grant whose save
+        // failed was never in the file, so it holds for the session.
+        for revoked in old.mcp_consented.difference(&p.mcp_consented) {
+            self.consented_extensions.remove(revoked);
+        }
+        for granted in p.mcp_consented.difference(&old.mcp_consented) {
+            self.consented_extensions.insert(granted.clone());
+        }
+    }
+}
+
+/// The settings `App::new` builds the App with, before the loaded settings
+/// go through [`App::apply_merged_settings`], the step every reload runs
+/// (#2062 settings card step 2). The defaults, so that a setting read at
+/// start and missed on reload is missed at start too, where it shows at
+/// once. Four hold their loaded value while the App is built:
+/// - `theme`: the first frame is drawn in it, and applying it afterwards
+///   would announce the theme and send the terminal its colours again;
+/// - `disable_log_highlight`: it seeds the log view's process-wide default,
+///   which the App only writes on a change;
+/// - `disable_secret_redaction`: it picks the trigger set, read from disk,
+///   which a change would read a second time before the first frame;
+/// - `codeql_cli_path`: start resolves the CodeQL program from it once.
+///
+/// The settings read only at start (`Applies::NextStart` in
+/// `crate::settings_table`) are read from the loaded settings directly, and
+/// a test keeps `App::new` to those.
+pub(super) fn settings_to_build_with(loaded: &crate::prefs::Prefs) -> crate::prefs::Prefs {
+    crate::prefs::Prefs {
+        theme: loaded.theme.clone(),
+        disable_log_highlight: loaded.disable_log_highlight,
+        disable_secret_redaction: loaded.disable_secret_redaction,
+        codeql_cli_path: loaded.codeql_cli_path.clone(),
+        ..crate::prefs::Prefs::default()
     }
 }
 
@@ -1551,6 +1749,7 @@ pub(super) enum ConfigFileSeed {
     Triggers,
     Matchers,
     Agents,
+    UserMenu,
 }
 
 /// Starter contents for a fresh settings overlay layer.

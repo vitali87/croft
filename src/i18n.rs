@@ -245,11 +245,35 @@ pub fn active() -> bool {
 /// template offers every one, and a test reads the sources and fails on any
 /// such string that is neither here nor a palette title (#849).
 pub const TRANSLATABLE: &[&str] = &[
+    "({}) was pressed. Waiting for second key of chord...",
     "Add Folder to Workspace",
     "Add to Watch",
+    "Arrows, scroll. Escape or F1, close",
     "Ask Navigator",
     "Ask Navigator About Selection",
     "Ask Navigator About This Line",
+    "Attach to Python Process",
+    "Checkout / Create Branch",
+    "Choose an existing branch",
+    "Command History",
+    "Connect to",
+    "Create Branch from",
+    "Create branch",
+    "Delete Branch",
+    "Drop stash?",
+    "Each line break is an Enter here, so the lines run as they land",
+    "Enter or Escape, close",
+    "Escape, cancel. L, show the log",
+    "Go to line",
+    "Jump to Directory",
+    "Keyboard Shortcuts",
+    "Merge Branch",
+    "Rebase onto Branch",
+    "This permanently deletes the stash.",
+    "Type a line number",
+    "Type the answer. Enter, send. Escape, cancel",
+    "Y or Enter, paste. L, paste as one line. N or Escape, cancel",
+    "Y, yes, drop it",
     "blank",
     "CAPTURES",
     "Change All Occurrences",
@@ -343,6 +367,7 @@ pub const TRANSLATABLE: &[&str] = &[
     "TERMINAL",
     "Terminal",
     "Testing",
+    "The key combination ({}) is not a command.",
     "This tab has unsaved changes:",
     "This will overwrite your local changes from HEAD.",
     "This will permanently delete the file from disk.",
@@ -353,6 +378,7 @@ pub const TRANSLATABLE: &[&str] = &[
     "Untitled",
     "Any key dismisses. D, don't show again",
     "Enter or Y, replace. Escape, cancel",
+    "Escape closes. C copies",
     "Escape, cancel",
     "Every keystroke and paste will go to",
     "Files are rewritten on disk",
@@ -364,7 +390,10 @@ pub const TRANSLATABLE: &[&str] = &[
     "This will undo the change hunk under the cursor on disk.",
     "Y, yes once. A, always for this session",
     "at",
+    "in",
     "in pane",
+    "line into the terminal?",
+    "lines into the terminal?",
     "terminal panes at once",
 ];
 
@@ -418,7 +447,7 @@ fn template_keys(
             .map(|map| map.into_keys().collect::<Vec<_>>())
             .unwrap_or_default()
     });
-    let mut keys: Vec<String> = crate::widgets::command_palette::ALL_COMMANDS
+    let mut keys: Vec<String> = crate::command_registry::ALL_COMMANDS
         .iter()
         .map(|c| c.title().to_string())
         .chain(extra.iter().map(|s| s.to_string()))
@@ -788,11 +817,10 @@ mod tests {
     /// in step, so neither is allowed; nor is a blank or padded entry.
     #[test]
     fn translatable_repeats_no_palette_title_and_no_entry() {
-        let palette: std::collections::HashSet<&str> =
-            crate::widgets::command_palette::ALL_COMMANDS
-                .iter()
-                .map(|c| c.title())
-                .collect();
+        let palette: std::collections::HashSet<&str> = crate::command_registry::ALL_COMMANDS
+            .iter()
+            .map(|c| c.title())
+            .collect();
         let mut seen = std::collections::HashSet::new();
         for s in TRANSLATABLE {
             assert!(seen.insert(*s), "{s:?} is listed twice");

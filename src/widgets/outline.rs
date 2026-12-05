@@ -18,8 +18,8 @@ use ratatui::{
 
 use crate::icons;
 use crate::lsp::manager::OutlineSymbol;
-use crate::theme::Theme;
 use crate::widgets::scrollbar;
+use crate::widgets::view_cx::ViewCx;
 
 const COLOR_DIM: Color = Color::Rgb(0x60, 0x68, 0x78);
 const COLOR_NAME: Color = Color::Rgb(0xCC, 0xCC, 0xCC);
@@ -44,18 +44,9 @@ pub struct OutlinePanel {
     /// `true` once a reply for the active file has arrived (even an empty one),
     /// so the panel can distinguish "still loading" from "no symbols here".
     loaded: bool,
-    /// Black theme: highlight rows with the brand's dark-teal instead of the
-    /// legacy blue. Mirrors `FileTree::focus_gradient`, set by the app.
-    pub focus_gradient: bool,
-    /// Active color theme, driving the scrollbar track/thumb colours so the
-    /// outline's lane matches the file tree's directly above it. Set by the app.
-    pub theme: Theme,
-    /// Whether the Explorer/tree has focus, for the brighter scrollbar thumb.
-    /// Mirrors `FileTree::focused`; set by the app each frame.
-    pub focused: bool,
-    /// Render-time pointer cell so the row under the cursor lights up, fed by
-    /// the app each frame exactly like the other side panels.
-    pub hover_pointer: Option<(u16, u16)>,
+    /// The outline could not be read: its parse crashed or never started
+    /// (#2587). The panel says so instead of "Loading".
+    failed: bool,
 
     // Hit-test rects, refreshed every render.
     pub last_area: Rect,
@@ -69,6 +60,10 @@ pub struct OutlinePanel {
     /// be mapped back to a symbol index.
     first_row_y: u16,
     visible_rows: u16,
+    /// The scroll those rows were drawn with (#2751). A click is matched
+    /// against it: the screen shows it until the next frame, while a key or
+    /// wheel step read in the same burst has already moved `scroll`.
+    last_scroll: usize,
     /// The symbol-row capacity of the body at the last render (independent of
     /// the current scroll), so wheel-scroll can clamp to the last row without
     /// knowing the layout at input time.
@@ -101,6 +96,7 @@ pub struct OutlineView {
     last_header_w: u16,
     first_row_y: u16,
     visible_rows: u16,
+    last_scroll: usize,
     viewport_rows: u16,
 }
 
@@ -129,10 +125,7 @@ impl OutlinePanel {
             current: None,
             scroll: 0,
             loaded: false,
-            focus_gradient: false,
-            theme: Theme::default(),
-            focused: false,
-            hover_pointer: None,
+            failed: false,
             last_area: Rect::default(),
             last_scrollbar: Rect::default(),
             last_header_row: 0,
@@ -140,6 +133,7 @@ impl OutlinePanel {
             last_header_w: 0,
             first_row_y: 0,
             visible_rows: 0,
+            last_scroll: 0,
             viewport_rows: 0,
             followed: None,
             file_generation: 0,
@@ -163,6 +157,7 @@ impl OutlinePanel {
             last_header_w: self.last_header_w,
             first_row_y: self.first_row_y,
             visible_rows: self.visible_rows,
+            last_scroll: self.last_scroll,
             viewport_rows: self.viewport_rows,
         };
         let theirs = std::mem::replace(view, mine);
@@ -176,6 +171,7 @@ impl OutlinePanel {
         self.last_header_w = theirs.last_header_w;
         self.first_row_y = theirs.first_row_y;
         self.visible_rows = theirs.visible_rows;
+        self.last_scroll = theirs.last_scroll;
         self.viewport_rows = theirs.viewport_rows;
         if self.view_generation != self.file_generation {
             self.view_generation = self.file_generation;
@@ -249,6 +245,7 @@ impl OutlinePanel {
     /// Shared body of [`set_symbols`]/[`set_syntax_symbols`]: swap in the new
     /// symbols and reset the view only when the file actually changed.
     fn adopt(&mut self, path: PathBuf, symbols: Vec<OutlineSymbol>) {
+        self.failed = false;
         let same_file = self.path.as_ref() == Some(&path);
         self.path = Some(path);
         self.symbols = symbols;
@@ -265,6 +262,15 @@ impl OutlinePanel {
         self.symbols.clear();
         self.new_file_generation();
         self.loaded = false;
+        self.failed = false;
+    }
+
+    /// `path`'s outline could not be read (#2587): say so rather than
+    /// "Loading" for one that is not coming.
+    pub fn set_failed(&mut self, path: PathBuf) {
+        self.adopt(path, Vec::new());
+        self.loaded = true;
+        self.failed = true;
     }
 
     pub fn toggle_collapse(&mut self) {
@@ -277,6 +283,7 @@ impl OutlinePanel {
 
     /// Whether a reply (even an empty one) has been applied for the current
     /// file, so the panel can show "No symbols" instead of "Loading".
+    #[cfg(test)]
     pub fn loaded(&self) -> bool {
         self.loaded
     }
@@ -386,7 +393,7 @@ impl OutlinePanel {
         if offset >= self.visible_rows as usize {
             return None;
         }
-        let idx = self.scroll + offset;
+        let idx = self.last_scroll + offset;
         (idx < self.symbols.len()).then_some(idx)
     }
 
@@ -405,12 +412,13 @@ impl Default for OutlinePanel {
     }
 }
 
-impl Widget for &mut OutlinePanel {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl OutlinePanel {
+    /// Draw the section into `area` with this frame's [`ViewCx`].
+    pub fn draw(&mut self, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let block = crate::widgets::surface::section_block(
-            self.theme,
+            cx.theme,
             Borders::BOTTOM,
-            Style::default().fg(self.theme.ui(COLOR_DIM)),
+            Style::default().fg(cx.theme.ui(COLOR_DIM)),
         );
         let inner = block.inner(area);
         block.render(area, buf);
@@ -437,11 +445,11 @@ impl Widget for &mut OutlinePanel {
         crate::widgets::surface::paint_section_header(
             buf,
             header_row,
-            self.theme,
+            cx.theme,
             !self.collapsed,
             &crate::i18n::tr("OUTLINE"),
             Vec::new(),
-            crate::widgets::hover::contains(header_row, self.hover_pointer),
+            crate::widgets::hover::contains(header_row, cx.pointer),
         );
         self.last_header_row = header_y;
         self.last_header_x = inner.x;
@@ -461,14 +469,16 @@ impl Widget for &mut OutlinePanel {
         // file open (welcome screen) there is nothing to load, so show
         // "No symbols" instead of spinning forever.
         if self.symbols.is_empty() {
-            let msg = if self.path.is_some() && !self.loaded {
+            let msg = if self.failed {
+                "Could not read the outline"
+            } else if self.path.is_some() && !self.loaded {
                 "Loading"
             } else {
                 "No symbols"
             };
             Paragraph::new(Line::from(Span::styled(
                 msg,
-                Style::default().fg(self.theme.ui(COLOR_DIM)),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
             )))
             .render(
                 Rect {
@@ -503,11 +513,12 @@ impl Widget for &mut OutlinePanel {
 
         let visible = (body_h as usize).min(self.symbols.len().saturating_sub(self.scroll));
         self.visible_rows = visible as u16;
-        let brand = self.focus_gradient;
+        self.last_scroll = self.scroll;
+        let brand = cx.theme.gradient();
         let sel_bg = if brand {
             crate::gradient::rgb_color(crate::gradient::POPUP_SEL_BG)
         } else {
-            self.theme.ui(Color::Rgb(0x09, 0x4d, 0x77))
+            cx.theme.ui(Color::Rgb(0x09, 0x4d, 0x77))
         };
 
         for row in 0..visible {
@@ -529,25 +540,25 @@ impl Widget for &mut OutlinePanel {
             spans.push(Span::raw("  ".repeat(depth)));
             spans.push(Span::styled(
                 format!("{} ", icon.glyph),
-                Style::default().fg(self.theme.ui(icon.color)),
+                Style::default().fg(cx.theme.ui(icon.color)),
             ));
             spans.push(Span::styled(
                 sym.name.clone(),
-                Style::default().fg(self.theme.ui(COLOR_NAME)),
+                Style::default().fg(cx.theme.ui(COLOR_NAME)),
             ));
             if let Some(detail) = &sym.detail
                 && !detail.is_empty()
             {
                 spans.push(Span::styled(
                     format!(" {detail}"),
-                    Style::default().fg(self.theme.ui(COLOR_DIM)),
+                    Style::default().fg(cx.theme.ui(COLOR_DIM)),
                 ));
             }
 
             let style = if self.current == Some(idx) {
                 Style::default().bg(sel_bg)
             } else if let Some(bg) =
-                crate::widgets::hover::row_hover_bg(row_rect, self.hover_pointer, self.theme)
+                crate::widgets::hover::row_hover_bg(row_rect, cx.pointer, cx.theme)
             {
                 Style::default().bg(bg)
             } else {
@@ -559,7 +570,7 @@ impl Widget for &mut OutlinePanel {
 
         if let Some(metrics) = bar {
             self.last_scrollbar = metrics.area;
-            scrollbar::render_vertical_on_chrome(buf, metrics, self.focused, self.theme);
+            scrollbar::render_vertical_on_chrome(buf, metrics, cx.focused, cx.theme);
         }
     }
 }
@@ -634,7 +645,7 @@ mod tests {
             height: 10,
         };
         let mut buf = Buffer::empty(area);
-        (&mut p).render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
         p.scroll_up(3);
         assert_eq!(p.scroll, 0, "cannot scroll above the first symbol");
         p.scroll_down(1000);
@@ -678,7 +689,25 @@ mod tests {
     fn render_rows(p: &mut OutlinePanel, height: u16) {
         let area = Rect::new(0, 0, 30, height);
         let mut buf = Buffer::empty(area);
-        p.render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
+    }
+
+    /// #2751: a wheel step and a click read in the same burst: the click
+    /// meets the rows the last frame drew, not the ones the wheel has moved
+    /// there before the next frame.
+    #[test]
+    fn a_click_after_a_wheel_step_meets_the_drawn_rows() {
+        let mut p = OutlinePanel::new();
+        p.toggle_collapse();
+        p.set_symbols("a.rs".into(), many(50));
+        render_rows(&mut p, 10);
+        let y = p.first_row_y + 1;
+        let drawn = p.row_at(y);
+        assert!(drawn.is_some(), "a row is drawn there");
+        let before = p.scroll;
+        p.scroll_down(3);
+        assert!(p.scroll > before, "the wheel scrolled the rows");
+        assert_eq!(p.row_at(y), drawn, "the row drawn there");
     }
 
     #[test]
@@ -764,7 +793,7 @@ mod tests {
             height: 6,
         };
         let mut buf = Buffer::empty(area);
-        (&mut p).render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
         // header at y=0, first symbol row at y=1.
         assert_eq!(p.row_at(0), None, "header row is not a symbol");
         assert_eq!(p.row_at(1), Some(0));
@@ -780,7 +809,7 @@ mod tests {
             height,
         };
         let mut buf = Buffer::empty(area);
-        p.render(area, &mut buf);
+        p.draw(&ViewCx::default(), area, &mut buf);
         let mut out = String::new();
         for y in 0..height {
             for x in 0..width {
@@ -813,6 +842,21 @@ mod tests {
         assert!(text.contains("Loading"), "got:\n{text}");
     }
 
+    /// #2587: an outline that could not be read says so, and the next
+    /// symbols for the file replace the message.
+    #[test]
+    fn a_failed_outline_says_so_until_symbols_land() {
+        let mut p = OutlinePanel::new();
+        p.set_failed("a.rs".into());
+        p.toggle_collapse();
+        let text = rendered_text(&mut p, 32, 6);
+        assert!(text.contains("Could not read the outline"), "got:\n{text}");
+        assert!(!text.contains("Loading"), "got:\n{text}");
+        p.set_syntax_symbols("a.rs".into(), vec![], true);
+        let text = rendered_text(&mut p, 32, 6);
+        assert!(text.contains("Loading"), "got:\n{text}");
+    }
+
     fn many(n: u32) -> Vec<OutlineSymbol> {
         (0..n)
             .map(|i| sym(&format!("f{i}"), OutlineKind::Function, 0, i, i))
@@ -831,7 +875,7 @@ mod tests {
         let mut p = OutlinePanel::new();
         p.set_symbols("a.rs".into(), many(3));
         p.toggle_collapse();
-        (&mut p).render(area, &mut Buffer::empty(area));
+        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
         assert_eq!(
             p.last_scrollbar,
             Rect::default(),
@@ -843,7 +887,7 @@ mod tests {
         let mut p = OutlinePanel::new();
         p.set_symbols("a.rs".into(), many(50));
         p.toggle_collapse();
-        (&mut p).render(area, &mut Buffer::empty(area));
+        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
         assert_ne!(p.last_scrollbar, Rect::default(), "scrollbar on overflow");
         assert_eq!(p.last_scrollbar.width, 1);
         assert_eq!(
@@ -864,7 +908,7 @@ mod tests {
         let mut p = OutlinePanel::new();
         p.set_symbols("a.rs".into(), many(100));
         p.toggle_collapse();
-        (&mut p).render(area, &mut Buffer::empty(area));
+        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
         let bar = p.last_scrollbar;
         assert!(bar.height > 0, "bar must have rendered");
         p.scroll_to_bar_y(bar.y + bar.height - 1);

@@ -180,10 +180,11 @@ const CMD_SHIFT_X_HEX: &str = "0x1b 0x5b 0x38 0x38 0x3b 0x31 0x30 0x75";
 /// 86), virtualKeyCode `kVK_ANSI_V` = 0x09. CSI-u `ESC [ 86 ; 10 u`.
 const CMD_SHIFT_V_KEY: &str = "0x56-0x120000-0x9";
 const CMD_SHIFT_V_HEX: &str = "0x1b 0x5b 0x38 0x36 0x3b 0x31 0x30 0x75";
-/// `Cmd+Shift+L` — disconnect a remote session and drop back into the local
-/// croft. Codepoint 'L' (0x4c = 76), virtualKeyCode `kVK_ANSI_L` = 0x25.
-/// CSI-u `ESC [ 76 ; 10 u`. Forwarded defensively so AppKit / iTerm2 cannot
-/// consume the chord before the remote croft's handler sees it.
+/// `Cmd+Shift+L` — Select All Occurrences of Find Match, locally and on a
+/// remote session alike (Drop to Local, which once took it on a remote
+/// session, is `Cmd+K L`, #2071). Codepoint 'L' (0x4c = 76), virtualKeyCode
+/// `kVK_ANSI_L` = 0x25. CSI-u `ESC [ 76 ; 10 u`. Forwarded defensively so
+/// AppKit / iTerm2 cannot consume the chord before croft's handler sees it.
 const CMD_SHIFT_L_KEY: &str = "0x4c-0x120000-0x25";
 const CMD_SHIFT_L_HEX: &str = "0x1b 0x5b 0x37 0x36 0x3b 0x31 0x30 0x75";
 /// `Cmd+Shift+N` — Explorer "New Folder". Codepoint 'N' (0x4e = 78),
@@ -341,6 +342,15 @@ const CMD_OPT_SHIFT_LEFT_KEY: &str = "0xf702-0x1a0000";
 const CMD_OPT_SHIFT_LEFT_HEX: &str = "0x1b 0x5b 0x31 0x3b 0x31 0x32 0x44";
 const CMD_OPT_SHIFT_RIGHT_KEY: &str = "0xf703-0x1a0000";
 const CMD_OPT_SHIFT_RIGHT_HEX: &str = "0x1b 0x5b 0x31 0x3b 0x31 0x32 0x43";
+/// `Cmd+Shift+Up` / `Cmd+Shift+Down` -> Copy Line Up / Down when
+/// `column_select_mode` is `shift_alt` (#1560). Same 2-part function-key
+/// form as the Cmd+Opt arrow forwarders with the Cmd+Shift mask `0x120000`
+/// (`Cmd 0x100000 | Shift 0x20000`); payload `ESC [ 1 ; 10 (A|B)` (modifier
+/// byte 10 = 1 base + Shift(1) + Super(8)) decodes to Up/Down + SHIFT | SUPER.
+const CMD_SHIFT_UP_KEY: &str = "0xf700-0x120000";
+const CMD_SHIFT_UP_HEX: &str = "0x1b 0x5b 0x31 0x3b 0x31 0x30 0x41";
+const CMD_SHIFT_DOWN_KEY: &str = "0xf701-0x120000";
+const CMD_SHIFT_DOWN_HEX: &str = "0x1b 0x5b 0x31 0x3b 0x31 0x30 0x42";
 /// `Cmd+Shift+P` -> Command Palette. Mirrors the `Cmd+Shift+F` forwarder:
 /// `kVK_ANSI_P` = 0x23, char 'P' = 0x50, modifier mask 0x120000 (Cmd | Shift).
 /// CSI-u `ESC [ 80 ; 10 u` (codepoint 80 = 'P', modifier 10 = Super(8) +
@@ -559,6 +569,8 @@ pub(crate) mod payloads {
     pub(crate) const CMD_OPT_SHIFT_DOWN_HEX: &str = super::CMD_OPT_SHIFT_DOWN_HEX;
     pub(crate) const CMD_OPT_SHIFT_LEFT_HEX: &str = super::CMD_OPT_SHIFT_LEFT_HEX;
     pub(crate) const CMD_OPT_SHIFT_RIGHT_HEX: &str = super::CMD_OPT_SHIFT_RIGHT_HEX;
+    pub(crate) const CMD_SHIFT_UP_HEX: &str = super::CMD_SHIFT_UP_HEX;
+    pub(crate) const CMD_SHIFT_DOWN_HEX: &str = super::CMD_SHIFT_DOWN_HEX;
     pub(crate) const CMD_SHIFT_P_HEX: &str = super::CMD_SHIFT_P_HEX;
     pub(crate) const CMD_P_HEX: &str = super::CMD_P_HEX;
     pub(crate) const CMD_R_HEX: &str = super::CMD_R_HEX;
@@ -874,6 +886,8 @@ pub fn apply_croft_key_settings(plist: &mut Value) -> Result<(), ITerm2Error> {
         (CMD_OPT_SHIFT_DOWN_KEY, CMD_OPT_SHIFT_DOWN_HEX),
         (CMD_OPT_SHIFT_LEFT_KEY, CMD_OPT_SHIFT_LEFT_HEX),
         (CMD_OPT_SHIFT_RIGHT_KEY, CMD_OPT_SHIFT_RIGHT_HEX),
+        (CMD_SHIFT_UP_KEY, CMD_SHIFT_UP_HEX),
+        (CMD_SHIFT_DOWN_KEY, CMD_SHIFT_DOWN_HEX),
         (CMD_SHIFT_P_KEY, CMD_SHIFT_P_HEX),
         (CMD_DOT_KEY, CMD_DOT_HEX),
     ] {
@@ -1626,7 +1640,7 @@ mod tests {
             (
                 CMD_SHIFT_L_KEY,
                 CMD_SHIFT_L_HEX,
-                "Cmd+Shift+L (disconnect remote, drop to local)",
+                "Cmd+Shift+L (select all occurrences)",
             ),
         ] {
             assert_eq!(
@@ -1895,6 +1909,8 @@ mod tests {
             (CMD_OPT_SHIFT_DOWN_KEY, CMD_OPT_SHIFT_DOWN_HEX),
             (CMD_OPT_SHIFT_LEFT_KEY, CMD_OPT_SHIFT_LEFT_HEX),
             (CMD_OPT_SHIFT_RIGHT_KEY, CMD_OPT_SHIFT_RIGHT_HEX),
+            (CMD_SHIFT_UP_KEY, CMD_SHIFT_UP_HEX),
+            (CMD_SHIFT_DOWN_KEY, CMD_SHIFT_DOWN_HEX),
         ] {
             assert_eq!(action_text(global, key), hex, "{key}");
         }

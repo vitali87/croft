@@ -19,7 +19,8 @@ use crate::theme::Theme;
 /// VS Code's title-bar layout controls). Every field carries its own
 /// `#[serde(default)]` so a config written before this block existed still
 /// parses straight into these defaults. The primary side bar (⌘B) and panel
-/// (⌃J) visibility stay ephemeral per launch and so are NOT stored here.
+/// (⌃J) visibility stay ephemeral per launch and so are NOT stored here;
+/// `hide_terminal_on_start` only chooses how the panel starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutPrefs {
     #[serde(default = "default_true")]
@@ -49,6 +50,11 @@ pub struct LayoutPrefs {
     /// How wide the centred editor is, in columns (#1585).
     #[serde(default = "default_centered_layout_width")]
     pub centered_layout_width: u16,
+    /// Start with the terminal panel hidden (#2951), as if `Ctrl+J` had been
+    /// pressed once the window opened. Off by default: croft opens with the
+    /// terminal showing. `Ctrl+J` brings it back for the session.
+    #[serde(default)]
+    pub hide_terminal_on_start: bool,
 }
 
 fn default_centered_layout_width() -> u16 {
@@ -68,6 +74,7 @@ impl Default for LayoutPrefs {
             centered_layout: false,
             zen_center_layout: true,
             centered_layout_width: default_centered_layout_width(),
+            hide_terminal_on_start: false,
         }
     }
 }
@@ -85,6 +92,24 @@ pub enum MultilinePasteWarning {
     Always,
     /// Never.
     Never,
+}
+
+/// Which chords grow a column (box) selection and which run Expand / Shrink
+/// Selection and Copy Line (`column_select_mode`, #1560). The two schemes
+/// trade the same keys, so one setting switches them together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColumnSelectMode {
+    /// VS Code's: Cmd/Ctrl+Shift+Alt with the arrows and PageUp/PageDown
+    /// select a column; Shift+Alt+Right/Left expand and shrink the selection
+    /// and Shift+Alt+Up/Down copy the line.
+    #[default]
+    #[serde(rename = "vscode")]
+    VsCode,
+    /// Visual Studio's: Shift+Alt with the arrows and PageUp/PageDown select
+    /// a column; Expand / Shrink Selection move to Cmd/Ctrl+Shift+Alt
+    /// +Right/Left and Copy Line to Cmd/Ctrl+Shift+Up/Down.
+    #[serde(rename = "shift_alt")]
+    ShiftAlt,
 }
 
 /// Which of the Explorer's stacked sub-views are shown, toggled from the
@@ -208,6 +233,15 @@ pub const LANGUAGE_KEYS: &[&str] = &[
     "disable_inlay_hints",
     "disable_auto_close_pairs",
 ];
+
+/// What the user sets for one language server (`lsp.<server>` in
+/// `config.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LspServerPrefs {
+    /// Extra command-line arguments, after croft's own.
+    #[serde(default)]
+    pub args: Vec<String>,
+}
 
 /// The on-disk preferences document. New fields must default so an older
 /// config still parses; `#[serde(default)]` covers that.
@@ -364,6 +398,13 @@ pub struct Prefs {
     /// only while the `vim` extension is enabled.
     #[serde(default)]
     pub vim_mode: bool,
+    /// Keep every caret through ordinary movement (arrows, Home/End,
+    /// word-wise moves, Enter), as VS Code does, instead of collapsing to
+    /// one caret on the first move. Off by default, so croft's own
+    /// collapse-on-move behaviour is what people get unless they ask for
+    /// this; Esc and a mouse click still collapse either way.
+    #[serde(default)]
+    pub multi_cursor_persist: bool,
     /// Whitespace rendering mode (#133): "selection" (VS Code's default,
     /// also what the empty string an older config deserializes to means),
     /// "all", or "none". Parsed by `WhitespaceMode::from_pref`.
@@ -422,11 +463,22 @@ pub struct Prefs {
     /// matching VS Code.
     #[serde(default)]
     pub copy_on_select: bool,
+    /// Which chords select a column, expand the selection and copy a line:
+    /// `"vscode"` (the default) or `"shift_alt"`; see [`ColumnSelectMode`].
+    #[serde(default)]
+    pub column_select_mode: ColumnSelectMode,
     /// Globs hidden from the Explorer, Go to File and Search (VS Code's
     /// `files.exclude`, #1345). Matched against workspace-relative paths;
     /// a folder's match hides everything inside it.
     #[serde(default)]
     pub files_exclude: Vec<String>,
+    /// Per language server settings, by server name (`"clangd"`, `"gopls"`):
+    /// `"lsp": { "clangd": { "args": ["--background-index"] } }`. `args` are
+    /// added after the arguments croft starts the server with, the next time
+    /// the server starts. User layers only: a repository cannot choose what a
+    /// server is run with.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lsp: std::collections::BTreeMap<String, LspServerPrefs>,
     /// Globs kept out of Search, Replace All and Go to File, on top of
     /// `files_exclude` (VS Code's `search.exclude`, #1345).
     #[serde(default)]
@@ -500,8 +552,8 @@ pub struct Prefs {
     /// run executes arbitrary text on every host in the set, so a group is a
     /// list of machines to run commands on. A repo-controlled layer naming
     /// one could add a production box to a group the user then broadcasts
-    /// to. `WORKSPACE_ALLOWED_KEYS` refuses it, and the refusal is visible
-    /// rather than silent.
+    /// to. Its `Scope::User` row in `crate::settings_table` refuses it, and
+    /// the refusal is visible rather than silent.
     ///
     /// Ordered, so the hosts a group names come back in the same order on
     /// every run: a HashMap would shuffle them, and a fleet comparison is
@@ -523,7 +575,7 @@ pub struct Prefs {
     /// The colour depth croft draws for (#1433): "truecolor", "256" or
     /// "16". Unset, it is read from the terminal's environment; set it for
     /// a terminal that draws 24-bit colour without saying so (often over
-    /// SSH, where `COLORTERM` is not passed on). Read at startup.
+    /// SSH, where `COLORTERM` is not passed on). Applies when changed (#2907).
     #[serde(default)]
     pub color_depth: Option<String>,
     /// Scrollback lines kept per terminal pane (VS Code's
@@ -561,6 +613,13 @@ pub struct Prefs {
     /// default.
     #[serde(default)]
     pub screen_reader: bool,
+    /// Draw the caret blink inside croft (a full redraw twice a second)
+    /// instead of leaving it to the terminal's own blinking caret. Off by
+    /// default: the terminal blinks the caret, croft redraws nothing while
+    /// idle. Turn it on for a terminal whose "blinking cursor" setting is off
+    /// but where you still want a blink. User layers only.
+    #[serde(default)]
+    pub software_cursor_blink: bool,
     /// A speech program croft runs with each screen reader line as its last
     /// argument (`spd-say`, `say`). User layers only: it names a command.
     #[serde(default)]
@@ -573,9 +632,9 @@ pub struct Prefs {
     /// `LC_ALL` / `LC_MESSAGES` / `LANG`.
     #[serde(default)]
     pub locale: Option<String>,
-    /// Notification sinks; see [`NotificationSink`]. User layers only: not
-    /// in `WORKSPACE_ALLOWED_KEYS`, so a cloned repo cannot make croft run
-    /// a command or post to a URL.
+    /// Notification sinks; see [`NotificationSink`]. User layers only
+    /// (`Scope::User` in `crate::settings_table`), so a cloned repo cannot
+    /// make croft run a command or post to a URL.
     #[serde(default)]
     pub notifications: Vec<NotificationSink>,
     /// The file as it was read, kept so a save rewrites only what changed.
@@ -1222,14 +1281,67 @@ pub fn save_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
 }
 
 /// Forget a recorded first-run consent under an explicit config dir; see
-/// [`save_mcp_consent_in`] for why the dir is a parameter.
+/// [`save_mcp_consent_in`] for why the dir is a parameter. Every user
+/// settings file that grants it forgets it (#2920 review): `config.json`,
+/// where croft records consents, `config.local.json` beside it, whose list
+/// adds to that one, any file either `extends`, and the platform blocks in
+/// each, so an uninstalled extension asks again when it is added back.
+/// Each file is edited in place, so its other keys and comments stay; the
+/// first file that cannot be written is the error, after the rest are
+/// done.
 pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
-    let path = prefs_file_in(config_dir);
-    let mut prefs = Prefs::load_for_update(&path)?;
-    if !prefs.mcp_consented.remove(ext_id) {
-        return Ok(());
+    let prefs_path = prefs_file_in(config_dir);
+    let user_dir = prefs_path.parent().unwrap_or(config_dir);
+    let merged = crate::config_layers::load_merged_with(
+        user_dir,
+        config_dir,
+        None,
+        crate::config_layers::current_platform(),
+    );
+    let mut files: Vec<&PathBuf> = Vec::new();
+    for path in &merged.chain {
+        if !files.contains(&path) {
+            files.push(path);
+        }
     }
-    prefs.save(&path)
+    let mut first_error = None;
+    for path in files {
+        if let Err(e) = forget_mcp_consent_at(path, ext_id) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Take `ext_id` out of the `mcp_consented` lists of the settings file at
+/// `path` (the top level and each platform block), editing the file in
+/// place; nothing is written when it does not list it or does not exist.
+///
+/// Read as the settings loader reads a layer: a file it refused (a named
+/// pipe or a device such as `/dev/zero` named by an `extends`, or one past
+/// its size limit) gave no consent to forget, and reading it here would hang
+/// or never end (#2920 review).
+fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
+    let Some(text) = crate::config_layers::read_layer_file(path, &mut Vec::new()) else {
+        return Ok(());
+    };
+    let Some(edited) = crate::settings_editor::remove_from_list(&text, "mcp_consented", ext_id)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("editing {}", path.display()))?
+    else {
+        return Ok(());
+    };
+    let tmp = path.with_extension(format!(
+        "json.{}.{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    write_keeping_mode(&tmp, path, edited.as_bytes())
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("replacing {}", path.display())
+    })
 }
 
 /// Trust-on-first-use check of the tool a command calls, under an explicit
@@ -1451,6 +1563,15 @@ pub fn save_vim_mode_in(config_dir: &Path, enabled: bool) -> Result<()> {
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
     prefs.vim_mode = enabled;
+    prefs.save(&path)
+}
+
+/// Persist the multi-cursor persistence toggle, under an explicit config dir
+/// so a test can point it at a scratch dir.
+pub fn save_multi_cursor_persist_in(config_dir: &Path, enabled: bool) -> Result<()> {
+    let path = prefs_file_in(config_dir);
+    let mut prefs = Prefs::load_for_update(&path)?;
+    prefs.multi_cursor_persist = enabled;
     prefs.save(&path)
 }
 
@@ -1918,6 +2039,7 @@ mod tests {
                 centered_layout: true,
                 zen_center_layout: false,
                 centered_layout_width: 100,
+                hide_terminal_on_start: true,
             },
             ..Prefs::default()
         };
@@ -1938,6 +2060,10 @@ mod tests {
         assert_eq!(old.quick_input_position, QuickInputPosition::Top);
         // #1585: no centred layout outside Zen, a centred Zen, 120 columns.
         assert!(!old.centered_layout && old.zen_center_layout);
+        assert!(
+            !old.hide_terminal_on_start,
+            "an older config opens with the terminal"
+        );
         assert_eq!(old.centered_layout_width, 120);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2045,6 +2171,24 @@ mod tests {
         let old = Prefs::load(&path).expect("load old");
         assert!(!old.copy_on_select);
         assert_eq!(old.terminal_scrollback, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Multi-cursor persistence is off unless the user asks for it: a fresh
+    /// config, and one written before the field existed, both read false.
+    #[test]
+    fn round_trips_multi_cursor_persist_and_defaults_off() {
+        assert!(!Prefs::default().multi_cursor_persist, "off by default");
+        let dir = std::env::temp_dir().join(format!("croft-prefs-mcp-test-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let prefs = Prefs {
+            multi_cursor_persist: true,
+            ..Prefs::default()
+        };
+        prefs.save(&path).expect("save");
+        assert!(Prefs::load(&path).expect("load").multi_cursor_persist);
+        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
+        assert!(!Prefs::load(&path).expect("load old").multi_cursor_persist);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2161,6 +2305,25 @@ mod tests {
         assert!(
             Prefs::load_for_update(&path).unwrap().format_on_save,
             "JSONC reads"
+        );
+    }
+}
+
+#[cfg(test)]
+mod column_select_mode_tests {
+    use super::*;
+
+    #[test]
+    fn column_select_mode_reads_both_spellings_and_defaults_to_vscode() {
+        let parse = |s: &str| serde_json::from_str::<Prefs>(s).unwrap().column_select_mode;
+        assert_eq!(parse("{}"), ColumnSelectMode::VsCode);
+        assert_eq!(
+            parse(r#"{"column_select_mode":"vscode"}"#),
+            ColumnSelectMode::VsCode
+        );
+        assert_eq!(
+            parse(r#"{"column_select_mode":"shift_alt"}"#),
+            ColumnSelectMode::ShiftAlt
         );
     }
 }

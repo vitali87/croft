@@ -6,17 +6,17 @@ use super::*;
 #[test]
 fn explorer_boots_with_gradient_focus_under_the_default_theme() {
     // Regression: the explorer auto-focuses at startup, but the brand-theme
-    // gradient focus used to arm only on the first focus change because
-    // `sync_focus_flags` never ran during construction. `App::new` now syncs
-    // once before returning, so the initial focus already carries the gradient.
+    // gradient focus used to arm only on the first focus change, because the
+    // tree kept its own copy that `sync_focus_flags` filled in. The tree now
+    // draws with the frame's context, built from the app's theme and focus
+    // as they are when it draws, so the first frame has both.
     let tmp = tempfile::tempdir().unwrap();
     let app = App::new(tmp.path().to_path_buf()).unwrap();
     assert_eq!(app.theme, crate::theme::Theme::LOCH);
     assert!(app.theme.gradient(), "the default is a brand theme");
-    assert!(app.tree.focused, "explorer should boot focused");
     assert!(
-        app.tree.focus_gradient,
-        "the gradient focus must arm at startup, not just after a focus change"
+        side_view_has_keys(&app, SidebarView::Explorer),
+        "explorer should boot focused"
     );
 }
 
@@ -1252,6 +1252,41 @@ fn cmd_p_index_refreshes_after_a_new_file_lands_on_disk() {
     );
 }
 
+/// #2618: a Go to File index rebuild asked for while another was running
+/// still runs when the running one crashes, instead of waiting for the next
+/// file change.
+#[test]
+fn a_rebuild_queued_behind_a_crashed_index_build_still_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join(".git")).unwrap();
+    std::fs::write(tmp.path().join("alpha.rs"), b"").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // A build whose thread crashes.
+    app.file_finder_index_job = Some(
+        crate::jobs::Job::spawn(
+            "file-index",
+            crate::jobs::Start::Now,
+            || -> Vec<crate::file_index::FileEntry> {
+                panic!("the index build crashed (on purpose, in a test)")
+            },
+        )
+        .unwrap(),
+    );
+    // A file lands while it runs, and asks for a rebuild.
+    std::fs::write(tmp.path().join("beta.rs"), b"").unwrap();
+    app.kick_file_finder_index_rebuild();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the rebuild queued behind the crashed build to land",
+        || {
+            app.poll_file_finder_index();
+            app.file_finder_index
+                .as_ref()
+                .is_some_and(|index| index.iter().any(|e| e.rel == "beta.rs"))
+        },
+    );
+}
+
 #[test]
 fn click_on_tree_row_aligned_with_terminal_splitter_y_selects_the_row_not_the_splitter() {
     // Regression for the user's "I can't click on the last two files,
@@ -1283,12 +1318,12 @@ fn click_on_tree_row_aligned_with_terminal_splitter_y_selects_the_row_not_the_sp
         width: 32,
         height: 12,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 5,
         y: 1,
         width: 30,
         height: 10,
-    };
+    });
     app.sidebar_splitter_x = Some(36);
     // Splitter sits inside the tree's rendered row band.
     app.terminal_splitter_y = Some(6);
@@ -1309,7 +1344,7 @@ fn click_on_tree_row_aligned_with_terminal_splitter_y_selects_the_row_not_the_sp
     };
     app.handle_mouse(click);
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "click in the LEFT (tree) column must never arm a splitter drag, even when the row y lines up with the editor/terminal splitter that lives in the RIGHT column"
     );
     assert_eq!(
@@ -1330,12 +1365,12 @@ fn double_clicking_directory_toggles_only_once() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let sub_idx = app
         .tree
         .nodes
@@ -1516,12 +1551,12 @@ fn drag_drop_moves_marked_paths_to_target_dir() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let src_idx = app
         .tree
         .nodes
@@ -1570,12 +1605,12 @@ fn alt_drag_copies_instead_of_moves() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let src_idx = app
         .tree
         .nodes
@@ -1616,6 +1651,129 @@ fn alt_drag_copies_instead_of_moves() {
 }
 
 #[test]
+fn dragging_an_explorer_item_out_onto_the_editor_cancels_the_drop_and_does_not_select_text() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("src.txt");
+    std::fs::write(&f, "alpha\nbeta\ngamma\n").unwrap();
+    std::fs::create_dir(tmp.path().join("dest")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    draw(&mut app, 120, 40);
+
+    let src_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("src.txt"))
+        .unwrap();
+    let dest_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("dest"))
+        .unwrap();
+    let col = app.tree.last_inner.x + 2;
+    let src_row = app.tree.last_inner.y + src_idx as u16;
+    let dest_row = app.tree.last_inner.y + dest_idx as u16;
+    let ed_col = app.editor.last_inner.x + app.editor.last_gutter_width + 2;
+    let ed_row = app.editor.last_inner.y + 1;
+    assert!(
+        rect_contains(app.editor.last_inner, ed_col, ed_row)
+            && !rect_contains(app.tree.last_area, ed_col, ed_row),
+        "precondition: editor drop point must sit inside the editor and outside the tree"
+    );
+
+    // Start dragging `src.txt` over `dest/`.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, src_row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        dest_row,
+    ));
+    assert_eq!(
+        app.tree.drag_target,
+        Some(dest_idx),
+        "precondition: hovering dest/ highlights it as drop target"
+    );
+
+    // Drag out of Explorer into the editor and release there.
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        ed_col,
+        ed_row,
+    ));
+    assert_eq!(
+        app.tree.drag_target, None,
+        "leaving Explorer onto the editor must clear the drop target"
+    );
+    assert!(
+        app.editor.selection.is_none_or(|s| !s.has_area()),
+        "dragging an Explorer item over the editor must not start an editor selection"
+    );
+
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), ed_col, ed_row));
+    assert!(
+        tmp.path().join("src.txt").exists() && !tmp.path().join("dest/src.txt").exists(),
+        "dropping over the editor must cancel instead of moving into the last hovered folder"
+    );
+    assert_eq!(app.status, "Drop cancelled");
+    assert!(app.gesture.is_none());
+}
+
+#[test]
+fn a_lost_release_on_an_explorer_drag_is_abandoned_by_a_new_press_without_moving_files() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("src.txt");
+    std::fs::write(&f, "alpha\nbeta\n").unwrap();
+    std::fs::create_dir(tmp.path().join("dest")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    draw(&mut app, 120, 40);
+
+    let src_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("src.txt"))
+        .unwrap();
+    let dest_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("dest"))
+        .unwrap();
+    let col = app.tree.last_inner.x + 2;
+    let src_row = app.tree.last_inner.y + src_idx as u16;
+    let dest_row = app.tree.last_inner.y + dest_idx as u16;
+
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, src_row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        dest_row,
+    ));
+    assert_eq!(app.tree.drag_target, Some(dest_idx));
+
+    // Lost release: next press lands on the sidebar splitter instead.
+    let seam = app.sidebar_splitter_x.expect("sidebar splitter drawn");
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), seam, 5));
+    assert_eq!(
+        app.tree.drag_target, None,
+        "a new press abandons the Explorer drag and clears its target highlight"
+    );
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
+
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), seam, 5));
+    assert!(
+        tmp.path().join("src.txt").exists() && !tmp.path().join("dest/src.txt").exists(),
+        "releasing the replacement gesture must not drop the abandoned Explorer drag"
+    );
+    assert!(app.gesture.is_none());
+}
+
+#[test]
 fn shift_click_extends_marks_from_anchor() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("a.txt"), "").unwrap();
@@ -1628,12 +1786,12 @@ fn shift_click_extends_marks_from_anchor() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let first_idx = 1usize;
     let last_idx = app.tree.nodes.len() - 1;
     let first_row = app.tree.last_inner.y + first_idx as u16;
@@ -1672,12 +1830,12 @@ fn alt_click_toggles_individual_mark_on_release() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let a_idx = app
         .tree
         .nodes
@@ -1722,12 +1880,12 @@ fn ctrl_click_also_toggles_individual_mark() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let a_idx = app
         .tree
         .nodes
@@ -1764,12 +1922,12 @@ fn alt_click_does_not_open_the_file() {
         width: 40,
         height: 8,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 1,
         y: 1,
         width: 38,
         height: 6,
-    };
+    });
     let idx = app.tree.nodes.iter().position(|n| n.path == f).unwrap();
     let row = app.tree.last_inner.y + idx as u16;
     app.handle_mouse(crossterm::event::MouseEvent {
@@ -2069,6 +2227,185 @@ fn explorer_views_menu_labels_dependencies_for_the_detected_ecosystem() {
         "a Cargo root labels the view 'Rust Dependencies': {:?}",
         menu.items
     );
+}
+
+/// An app on a Node folder whose `package.json` lists `left-pad`, with the
+/// DEPENDENCIES section shown and open.
+fn left_pad_app() -> (tempfile::TempDir, App) {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("package.json"),
+        r#"{ "dependencies": { "left-pad": "1.3.0" } }"#,
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    if !app.explorer_views.is_visible(ExplorerView::Dependencies) {
+        app.explorer_views.toggle(ExplorerView::Dependencies);
+    }
+    app.dependencies.collapsed = false;
+    (tmp, app)
+}
+
+/// The DEPENDENCIES section as it draws.
+fn dependencies_text(app: &mut App) -> String {
+    let area = ratatui::layout::Rect::new(0, 0, 40, 6);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let cx = app.view_cx(app.focus == Pane::Tree && app.sidebar_view == SidebarView::Explorer);
+    app.dependencies.draw(&cx, area, &mut buf);
+    (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect()
+}
+
+/// #2572: a dependency lookup whose thread crashed settles the
+/// section on saying so, instead of "Loading" until the folder changes.
+#[test]
+fn a_dependency_lookup_whose_thread_crashed_says_it_could_not_list() {
+    let (_tmp, mut app) = left_pad_app();
+    app.sync_explorer_panels();
+    app.deps_fetch = Some(
+        crate::jobs::Job::spawn(
+            "dependencies",
+            crate::jobs::Start::Now,
+            || -> Vec<crate::dependencies::Dependency> {
+                panic!("the lookup crashed (on purpose, in a test)")
+            },
+        )
+        .unwrap(),
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the crashed lookup to settle",
+        || {
+            app.sync_explorer_panels();
+            app.deps_fetch.is_none()
+        },
+    );
+    let text = dependencies_text(&mut app);
+    assert!(text.contains("Could not list dependencies"), "got:\n{text}");
+    assert!(!text.contains("Loading"), "got:\n{text}");
+}
+
+/// #2573: a lookup still out for the folder just left is dropped, so
+/// its list can never land in the new folder's section, even when it
+/// answers last.
+#[test]
+fn a_lookup_for_the_folder_just_left_never_lands_in_the_new_one() {
+    let (_tmp, mut app) = left_pad_app();
+    // The folder just left still has its lookup out, and it has answered.
+    app.deps_fetch = Some(crate::jobs::Job::finished(vec![
+        crate::dependencies::Dependency {
+            name: "serde".into(),
+            version: "1.0.0".into(),
+            ecosystem: crate::dependencies::Ecosystem::Rust,
+        },
+    ]));
+    // The re-root that left it.
+    app.deps_fetched = None;
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "this folder's list to land",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("left-pad")
+        },
+    );
+    let text = dependencies_text(&mut app);
+    assert!(!text.contains("serde"), "got:\n{text}");
+}
+
+/// An app on a repo whose committed `seed.txt` is open, with the TIMELINE
+/// section shown and open.
+fn seed_timeline_app() -> (tempfile::TempDir, App, PathBuf) {
+    let tmp = make_committed_repo();
+    let file = tmp.path().join("seed.txt");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.open_file_at_launch(&file);
+    if !app.explorer_views.is_visible(ExplorerView::Timeline) {
+        app.explorer_views.toggle(ExplorerView::Timeline);
+    }
+    app.timeline.collapsed = false;
+    (tmp, app, file)
+}
+
+/// The TIMELINE section as it draws.
+fn timeline_text(app: &mut App) -> String {
+    let area = ratatui::layout::Rect::new(0, 0, 40, 8);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let cx = app.view_cx(app.focus == Pane::Tree && app.sidebar_view == SidebarView::Explorer);
+    app.timeline.draw(&cx, area, &mut buf);
+    (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect()
+}
+
+/// #2574: a TIMELINE lookup whose thread crashed settles the section on
+/// saying so, instead of "Loading" until another file is opened.
+#[test]
+fn a_timeline_lookup_whose_thread_crashed_says_it_could_not_load() {
+    let (_tmp, mut app, _file) = seed_timeline_app();
+    app.sync_explorer_panels();
+    app.timeline_fetch = Some(
+        crate::jobs::Job::spawn(
+            "timeline",
+            crate::jobs::Start::Now,
+            || -> (PathBuf, Vec<crate::git::FileHistoryEntry>) {
+                panic!("the lookup crashed (on purpose, in a test)")
+            },
+        )
+        .unwrap(),
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the crashed lookup to settle",
+        || {
+            app.sync_explorer_panels();
+            app.timeline_fetch.is_none()
+        },
+    );
+    let text = timeline_text(&mut app);
+    assert!(text.contains("Could not load history"), "got:\n{text}");
+    assert!(!text.contains("Loading"), "got:\n{text}");
+}
+
+/// #2575: starting a lookup drops the one still out, so an older list for
+/// the same file, read before the newest version existed, can never
+/// replace the newer one, even when it answers last.
+#[test]
+fn an_older_timeline_lookup_never_replaces_a_newer_one() {
+    let (_tmp, mut app, file) = seed_timeline_app();
+    // An older lookup for this file is still out, and has answered.
+    app.timeline_fetch = Some(crate::jobs::Job::finished((
+        file,
+        vec![crate::git::FileHistoryEntry {
+            short_hash: "0ld0ld0".into(),
+            summary: "an older list".into(),
+            author: "someone".into(),
+            age_secs: 60,
+        }],
+    )));
+    // A save's new version asks for the history again.
+    app.timeline_fetched = None;
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the newer list to land",
+        || {
+            app.sync_explorer_panels();
+            timeline_text(&mut app).contains("init")
+        },
+    );
+    let text = timeline_text(&mut app);
+    assert!(!text.contains("an older list"), "got:\n{text}");
 }
 
 #[test]
@@ -2438,7 +2775,7 @@ fn focusing_a_secondary_roots_file_rebinds_the_test_runner_and_tasks() {
     app.editor
         .open_pinned(&proj_canon.join("src/main.rs"))
         .unwrap();
-    let _ = app.drain_git_responses();
+    settle_test_root(&mut app);
     assert_eq!(
         app.active_test_root, proj_canon,
         "the Testing stack follows"
@@ -2696,6 +3033,88 @@ fn delete_filters_workspace_roots_out_of_a_mixed_selection() {
         "a roots-only batch is refused outright"
     );
     assert_eq!(app.status, "Workspace roots cannot be deleted");
+}
+
+#[test]
+fn f2_and_direct_rename_refuse_primary_and_secondary_workspace_roots() {
+    // #968: F2 on a workspace root row used to rename the workspace folder on
+    // disk while leaving the open session pointing at the vanished path.
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("root-a");
+    let b = tmp.path().join("root-b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    std::fs::write(a.join("app.py"), "print('hi')\n").unwrap();
+
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    app.focus_pane(Pane::Tree);
+
+    // Primary root row selected -> F2 refuses without opening a rename prompt.
+    let a_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == a)
+        .expect("primary root row");
+    app.tree.select(a_idx);
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.prompt.is_none(),
+        "F2 on primary root must not open rename prompt"
+    );
+    assert_eq!(app.status, "Workspace roots cannot be renamed");
+    assert!(a.exists());
+
+    // Secondary root row selected -> F2 also refuses cleanly.
+    // (`add_workspace_folder` canonicalizes the added root, e.g. `/var` -> `/private/var` on macOS.)
+    let b_canon = b.canonicalize().unwrap();
+    let b_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == b_canon || n.path == b)
+        .expect("secondary root row");
+    app.tree.select(b_idx);
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.prompt.is_none(),
+        "F2 on secondary root must not open rename prompt"
+    );
+    assert_eq!(app.status, "Workspace roots cannot be renamed");
+    assert!(b.exists());
+
+    // Direct FileMove::Rename on a workspace root (including a non-canonical
+    // alias path like `/var/...` for `/private/var/...`) is also refused
+    // without touching the filesystem.
+    for root_path in [a.clone(), b.clone()] {
+        assert!(!app.run_file_move(FileMove::Rename {
+            parent: tmp.path().to_path_buf(),
+            old: root_path,
+            new_name: String::from("renamed-root"),
+        }));
+        assert_eq!(app.status, "Workspace roots cannot be renamed");
+    }
+    assert!(a.exists());
+    assert!(b.exists());
+    assert!(!tmp.path().join("renamed-root").exists());
+
+    // Non-root child entry still opens the rename prompt normally.
+    let file_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == a.join("app.py"))
+        .expect("child file row");
+    app.tree.select(file_idx);
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.prompt.is_some(),
+        "F2 on a regular file must still open the rename prompt"
+    );
 }
 
 #[test]

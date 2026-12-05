@@ -57,17 +57,38 @@ pub fn init() {
             path,
             start,
             start_cpu: thread_cpu(),
-            marks: Vec::with_capacity(32),
+            marks: Vec::with_capacity(64),
         });
         ON.store(true, Ordering::Relaxed);
     }
 }
 
 /// Note that the startup step `label` has just finished.
+///
+/// The first frame's own steps are marked from the main loop and the frame's
+/// render, which keep running long after it: there every call finds the
+/// trace finished and costs one load.
+#[inline]
 pub fn mark(label: &'static str) {
-    if !ON.load(Ordering::Relaxed) {
-        return;
+    if ON.load(Ordering::Relaxed) {
+        record(label);
     }
+}
+
+/// Mark `label` once `value` is computed, and hand `value` back: a step that
+/// runs inside an expression, such as one field of `App::new`'s struct
+/// literal, gets a mark of its own where it runs. Taking the step out of the
+/// literal to mark it would move it: the literal runs its fields top to
+/// bottom, and that order is the order startup does them in.
+#[inline]
+pub fn after<T>(label: &'static str, value: T) -> T {
+    mark(label);
+    value
+}
+
+/// [`mark`]'s work, while the trace is still recording.
+#[cold]
+fn record(label: &'static str) {
     let mark = Mark {
         label,
         at: Instant::now(),

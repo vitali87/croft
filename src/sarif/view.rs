@@ -561,6 +561,8 @@ pub struct SarifView {
     pub tab: Tab,
     pub filters: Filters,
     pub query_text: String,
+    /// Caret inside `query_text` as a char index; `None` follows the end (#2009).
+    query_caret: Option<usize>,
     pub sort: (Column, bool),
     pub collapsed: HashSet<String>,
     pub selected: usize,
@@ -611,6 +613,7 @@ impl SarifView {
             tab: Tab::Locations,
             filters: Filters::default(),
             query_text: String::new(),
+            query_caret: None,
             sort: (Column::Line, true),
             collapsed: HashSet::new(),
             selected: 0,
@@ -670,6 +673,7 @@ impl SarifView {
         self.tab = old.tab;
         self.filters = old.filters.clone();
         self.query_text = old.query_text.clone();
+        self.query_caret = None;
         self.sort = old.sort;
         self.collapsed = old.collapsed.clone();
         self.detail_tab = old.detail_tab;
@@ -776,7 +780,10 @@ impl SarifView {
             if let Ok(cwd) = std::env::current_dir() {
                 roots.push(cwd);
             }
-            let d = super::details::details(run, result, &roots);
+            let mut d = super::details::details(run, result, &roots);
+            // Entries carry the baseline state computed by `apply_baseline`
+            // when the producer omitted `result.baselineState` (#1095).
+            d.baseline = e.baseline;
             self.details_cache = Some((idx, d));
             self.nav_cursor = None;
             self.link_cursor = None;
@@ -1562,11 +1569,55 @@ impl SarifView {
         self.reselect(keep);
     }
 
+    /// Caret position in `query_text`, as a char index.
+    pub fn query_caret(&self) -> usize {
+        crate::line_edit::opt_caret(&self.query_text, self.query_caret)
+    }
+
+    /// Move the query caret with `step(query, caret)`.
+    pub fn move_query_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::line_edit::walk_opt(&self.query_text, &mut self.query_caret, step);
+    }
+
+    /// Insert `c` at the query caret, keeping the selection on the same result
+    /// when it is still visible.
+    pub fn type_query_char(&mut self, c: char) {
+        let keep = self.selected_index();
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        if crate::line_edit::edit_opt(&mut self.query_text, &mut self.query_caret, |t, at| {
+            crate::line_edit::insert_at(t, at, s)
+        }) {
+            self.reselect(keep);
+        }
+    }
+
+    /// Delete one cluster (or word) before the query caret.
+    pub fn backspace_query(&mut self, word: bool) {
+        let keep = self.selected_index();
+        if crate::line_edit::edit_opt(&mut self.query_text, &mut self.query_caret, |t, at| {
+            crate::line_edit::delete_before(t, at, word)
+        }) {
+            self.reselect(keep);
+        }
+    }
+
+    /// Delete one cluster (or word) at the query caret.
+    pub fn delete_query(&mut self, word: bool) {
+        let keep = self.selected_index();
+        if crate::line_edit::edit_opt(&mut self.query_text, &mut self.query_caret, |t, at| {
+            crate::line_edit::delete_at(t, at, word)
+        }) {
+            self.reselect(keep);
+        }
+    }
+
     /// Replace the keyword query, keeping the selection on the same result
     /// when it is still visible.
     pub fn set_query(&mut self, text: &str) {
         let keep = self.selected_index();
         self.query_text = text.to_string();
+        self.query_caret = None;
         self.reselect(keep);
     }
 
@@ -1579,6 +1630,7 @@ impl SarifView {
     pub fn clear_filters(&mut self) {
         let keep = self.selected_index();
         self.query_text.clear();
+        self.query_caret = None;
         self.filters = Filters {
             hidden_levels: HashSet::new(),
             hidden_baselines: HashSet::new(),
@@ -1588,8 +1640,10 @@ impl SarifView {
         self.reselect(keep);
     }
 
-    /// Per-level counts over results passing everything but the level chips,
-    /// for the chip badges.
+    /// Per-level counts over current (non-absent) results passing everything
+    /// but the level chips, for the chip badges (#1095). Absent findings are
+    /// fixed results from the baseline and are counted separately by
+    /// [`SarifView::absent_count`].
     pub fn level_counts(&self) -> [(Level, usize); 4] {
         let q = parse_query(&self.query_text);
         let mut out = [
@@ -1599,7 +1653,8 @@ impl SarifView {
             (Level::None, 0),
         ];
         for e in &self.entries {
-            if self.passes_chips(e, false)
+            if e.baseline != BaselineState::Absent
+                && self.passes_chips(e, false)
                 && matches(&q, e)
                 && let Some(slot) = out.iter_mut().find(|(l, _)| *l == e.level)
             {
@@ -1607,6 +1662,19 @@ impl SarifView {
             }
         }
         out
+    }
+
+    /// Number of absent (fixed vs. baseline) results currently shown by the
+    /// filter chips and query (#1095). Returns `0` while absent results are
+    /// hidden.
+    pub fn absent_count(&self) -> usize {
+        let q = parse_query(&self.query_text);
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.baseline == BaselineState::Absent && self.passes_chips(e, true) && matches(&q, e)
+            })
+            .count()
     }
 }
 
@@ -2375,5 +2443,68 @@ mod tests {
         v.move_selection(3);
         v.set_tab(Tab::Rules);
         assert_eq!(v.selected, 0);
+    }
+
+    /// #1095: Comparing against a baseline log (`b`) must propagate the
+    /// computed baseline state (`new` / `unchanged` / `updated` / `absent`)
+    /// into `details().baseline`, and showing absent results (`a`) must not
+    /// inflate current `level_counts()`.
+    #[test]
+    fn baseline_comparison_propagates_to_details_and_excludes_absent_from_level_counts() {
+        let old_json = r#"{"version":"2.1.0","runs":[{
+            "tool":{"driver":{"name":"ruff"}},
+            "results":[
+                {"ruleId":"F401","level":"error","message":{"text":"unused os"},
+                 "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.py"},"region":{"startLine":1}}}]},
+                {"ruleId":"E501","level":"warning","message":{"text":"line too long"},
+                 "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.py"},"region":{"startLine":5}}}]}
+            ]}]}"#;
+        let new_json = r#"{"version":"2.1.0","runs":[{
+            "tool":{"driver":{"name":"ruff"}},
+            "results":[
+                {"ruleId":"E501","level":"warning","message":{"text":"line too long"},
+                 "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.py"},"region":{"startLine":5}}}]},
+                {"ruleId":"F821","level":"error","message":{"text":"undefined name"},
+                 "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.py"},"region":{"startLine":10}}}]}
+            ]}]}"#;
+        let old_log = crate::sarif::load::parse_log(old_json).unwrap();
+        let new_log = crate::sarif::load::parse_log(new_json).unwrap();
+        let mut v = SarifView::open(std::path::Path::new("/ws/new.sarif"), new_log);
+        assert!(v.set_baseline(std::path::Path::new("/ws/old.sarif"), old_log));
+        // Show absent entries (`a`).
+        v.filters.hidden_baselines.remove(&BaselineState::Absent);
+
+        // Current level counts exclude the fixed `F401` absent error, while
+        // `absent_count()` reports it separately.
+        assert_eq!(
+            v.level_counts(),
+            [
+                (Level::Error, 1),
+                (Level::Warning, 1),
+                (Level::Note, 0),
+                (Level::None, 0),
+            ]
+        );
+        assert_eq!(v.absent_count(), 1);
+
+        // Every selectable row's details pane must match its entry's computed
+        // baseline state rather than falling back to Unspecified ("no baseline").
+        let row_count = v.rows().len();
+        let mut seen = Vec::new();
+        for row in 0..row_count {
+            v.selected = row;
+            if let Some(entry) = v.selected_entry().cloned() {
+                let details = v.details().expect("item row has details");
+                assert_eq!(
+                    details.baseline, entry.baseline,
+                    "details baseline disagreed with entry for {}",
+                    entry.rule_id
+                );
+                seen.push((entry.rule_id, details.baseline));
+            }
+        }
+        assert!(seen.contains(&(String::from("F821"), BaselineState::New)));
+        assert!(seen.contains(&(String::from("E501"), BaselineState::Unchanged)));
+        assert!(seen.contains(&(String::from("F401"), BaselineState::Absent)));
     }
 }

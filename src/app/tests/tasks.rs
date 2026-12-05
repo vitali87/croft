@@ -51,22 +51,36 @@ fn cmd_shift_b_runs_the_projects_build_task_in_a_named_pane() {
 #[test]
 fn rerunning_a_task_reuses_its_pane_instead_of_stacking_new_ones() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("Makefile"), "build:\n\ttrue\n").unwrap();
+    // The recipe prints a sum only the build's shell works out, so the
+    // pane shows `built_42` once the build has run and never before: the
+    // typed `make build` line cannot contain it.
+    std::fs::write(
+        tmp.path().join("Makefile"),
+        "build:\n\t@echo built_$$((40 + 2))\n",
+    )
+    .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let chord = key(
         KeyCode::Char('B'),
         KeyModifiers::SUPER | KeyModifiers::SHIFT,
     );
     app.handle_key(chord).unwrap();
-    // Wait for the pane's shell to come back to its prompt so the rerun
-    // path sees an idle pane (a busy pane legitimately gets a new one).
-    // Load-scaled and LOUD (#397): the fixed 5000ms loop broke out silently
-    // on timeout, so under suite load the next step met a pane still busy
-    // and the assertion after it misreported the timeout as its own failure.
+    // Wait for the build to finish and the pane's shell to come back to
+    // its prompt, so the rerun path sees an idle pane (a busy pane
+    // legitimately gets a new one). The shell alone is not enough: a fresh
+    // pane's shell owns the foreground before it has even started the
+    // build, so under load the wait passed at once and the rerun met the
+    // build still running. Load-scaled and LOUD (#397): the fixed 5000ms
+    // loop broke out silently on timeout, so under suite load the next step
+    // met a pane still busy and the assertion after it misreported the
+    // timeout as its own failure.
     crate::test_budget::await_spawned(
         crate::test_budget::tests::TASK_PANE_PROMPT_BASE,
-        "the task pane's shell to return to its prompt",
-        || app.terminals[app.active_terminal].foreground_is_shell(),
+        "the build to run and the task pane's shell to return to its prompt",
+        || {
+            let pane = &app.terminals[app.active_terminal];
+            pane.visible_text().contains("built_42") && pane.foreground_is_shell()
+        },
     );
     let after_first = app.terminals.len();
     app.handle_key(chord).unwrap();
@@ -1138,17 +1152,17 @@ fn resident_seating_never_replays_a_persisted_task() {
     let socket = tmp.path().join("collab.sock");
     let seen_task = std::rc::Rc::new(std::cell::RefCell::new(Some(String::from("sentinel"))));
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
-    app.pair_socket = socket.clone();
-    app.pair_host_lock_path = tmp.path().join("x.pair-host.lock");
-    app.collab_config = Some((socket, crate::collab::CollabRole::Owner));
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.socket = socket.clone();
+    app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
+    app.collab.config = Some((socket, crate::collab::CollabRole::Owner));
     let seen2 = seen_task.clone();
-    app.pair_spawn_override = Some(Box::new(move |cfg| {
+    app.pair.spawn_override = Some(Box::new(move |cfg| {
         *seen2.borrow_mut() = cfg.task.clone();
         anyhow::bail!("stop before a real child");
     }));
     crate::session::write_pair_record(
-        &app.pair_record_path,
+        &app.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "nav".into(),
@@ -1159,7 +1173,7 @@ fn resident_seating_never_replays_a_persisted_task() {
         },
     )
     .unwrap();
-    app.last_pair_check = None;
+    app.pair.last_check = None;
     app.maybe_seat_navigator();
     assert_eq!(
         *seen_task.borrow(),
@@ -1278,7 +1292,14 @@ fn a_task_problem_matcher_owns_its_pane_and_watch_publishes_win() {
 #[test]
 fn a_task_pane_whose_shell_left_the_directory_is_not_reused() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("Makefile"), "build:\n\ttrue\n").unwrap();
+    // Only the build's own shell works out the sum, so the pane shows
+    // `built_42` once the build has run and never before: the typed
+    // `make build` line cannot contain it.
+    std::fs::write(
+        tmp.path().join("Makefile"),
+        "build:\n\t@echo built_$$((40 + 2))\n",
+    )
+    .unwrap();
     std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let chord = key(
@@ -1287,15 +1308,21 @@ fn a_task_pane_whose_shell_left_the_directory_is_not_reused() {
     );
     app.handle_key(chord).unwrap();
 
-    // Wait for the pane's shell to reach its prompt, as the reuse path
-    // requires an idle pane.
+    // Wait for the build to finish and the pane's shell to come back to its
+    // prompt in the task's folder, as the reuse path requires an idle pane.
+    // The shell alone is not enough: a fresh pane's shell owns the
+    // foreground before it has even started the build, so under load the
+    // wait could pass at once and the check below meet `make` running
+    // (#2650; #2167 fixed the same race in the rerun test).
     let root = tmp.path().canonicalize().unwrap();
     crate::test_budget::await_spawned(
         std::time::Duration::from_secs(10),
-        "the task pane's shell",
+        "the build to run and the task pane's shell to return to its prompt",
         || {
             let t = &app.terminals[app.active_terminal];
-            t.foreground_is_shell() && t.kernel_shell_cwd() == Some(root.clone())
+            t.visible_text().contains("built_42")
+                && t.foreground_is_shell()
+                && t.kernel_shell_cwd() == Some(root.clone())
         },
     );
     let idx = app.active_terminal;
@@ -1338,11 +1365,11 @@ fn a_task_pane_whose_shell_left_the_directory_is_not_reused() {
 #[test]
 fn stopping_a_session_runs_its_post_debug_task_once() {
     let (_tmp, mut app) = app_with_cleanup_task();
-    app.debug_sessions.push("A", stub_member(false));
-    app.debug_post_tasks = vec![String::from("cleanup")];
+    app.debug.sessions.push("A", stub_member(false));
+    app.debug.post_tasks = vec![String::from("cleanup")];
     app.debug_stop_by_user();
     assert_eq!(last_task_label(&app).as_deref(), Some("cleanup"));
-    assert!(app.debug_post_tasks.is_empty(), "it runs once, not again");
+    assert!(app.debug.post_tasks.is_empty(), "it runs once, not again");
 }
 
 /// With nothing running there is no session to clean up after: a launch
@@ -1350,7 +1377,7 @@ fn stopping_a_session_runs_its_post_debug_task_once() {
 #[test]
 fn stopping_with_no_session_runs_no_post_debug_task() {
     let (_tmp, mut app) = app_with_cleanup_task();
-    app.debug_post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![String::from("cleanup")];
     app.debug_stop_by_user();
     assert_eq!(last_task_label(&app), None);
 }
@@ -1359,10 +1386,10 @@ fn stopping_with_no_session_runs_no_post_debug_task() {
 #[test]
 fn a_session_ending_on_its_own_runs_its_post_debug_task() {
     let (_tmp, mut app) = app_with_cleanup_task();
-    app.debug_sessions.push("A", stub_member(true));
-    app.debug_post_tasks = vec![String::from("cleanup")];
+    app.debug.sessions.push("A", stub_member(true));
+    app.debug.post_tasks = vec![String::from("cleanup")];
     poll_until_shrinks(&mut app, 1);
-    assert!(app.debug_sessions.is_empty(), "the stub terminated");
+    assert!(app.debug.sessions.is_empty(), "the stub terminated");
     assert_eq!(last_task_label(&app).as_deref(), Some("cleanup"));
 }
 
@@ -1372,10 +1399,10 @@ fn a_session_ending_on_its_own_runs_its_post_debug_task() {
 fn a_post_debug_task_message_outlives_the_end_message() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug_sessions.push("out.py", stub_member(true));
-    app.debug_post_tasks = vec![String::from("missing")];
+    app.debug.sessions.push("out.py", stub_member(true));
+    app.debug.post_tasks = vec![String::from("missing")];
     poll_until_shrinks(&mut app, 1);
-    assert!(app.debug_sessions.is_empty(), "the stub terminated");
+    assert!(app.debug.sessions.is_empty(), "the stub terminated");
     assert!(
         app.status
             .starts_with("postDebugTask \"missing\" not found"),
@@ -1444,6 +1471,82 @@ fn live_run_lands_a_real_run_on_the_tab() {
         Some("\u{25b8} 6")
     );
     assert!(app.status.starts_with("Live Run: ok"), "{}", app.status);
+}
+
+/// Tick Live Run until `done`, within a load-scaled five seconds.
+fn tick_live_run_until(app: &mut App, what: &str, mut done: impl FnMut(&App) -> bool) {
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), what, || {
+        app.tick_live_run();
+        done(app)
+    });
+}
+
+/// #2597: Live Run's runner crashing on the armed file's run is started
+/// again, and the file is sent to the fresh one, so its values land
+/// instead of staying frozen for good.
+#[test]
+fn live_run_whose_runner_crashed_runs_the_file_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.py", "x = 1\n");
+    app.live_run_runner = Some(crate::live_run::Runner::crashing(1));
+    app.run_command(crate::widgets::command_palette::Command::ToggleLiveRun);
+    tick_live_run_until(&mut app, "the run after the crash", |app| {
+        app.editor.live_run.is_some()
+    });
+    assert_eq!(app.status, "Live Run: ok (stand-in)");
+}
+
+/// #2597: a runner that crashes again soon after its restart stops and
+/// says so, and turning Live Run on for a file starts it again.
+#[test]
+fn live_run_whose_runner_crashed_twice_stops_until_turned_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.py", "x = 1\n");
+    app.live_run_runner = Some(crate::live_run::Runner::crashing(2));
+    app.run_command(crate::widgets::command_palette::Command::ToggleLiveRun);
+    tick_live_run_until(&mut app, "the runner to stop", |app| {
+        app.status == LIVE_RUN_STOPPED
+    });
+    assert!(app.editor.live_run.is_none(), "no run landed");
+    app.status.clear();
+    app.tick_live_run();
+    assert_eq!(app.status, "", "it says so once");
+    app.run_command(crate::widgets::command_palette::Command::ToggleLiveRun);
+    app.run_command(crate::widgets::command_palette::Command::ToggleLiveRun);
+    tick_live_run_until(&mut app, "the run after turning it on", |app| {
+        app.editor.live_run.is_some()
+    });
+}
+
+/// Codex's finding on #2600: a runner whose second crash no tick has seen
+/// yet is started again when Live Run is turned on for a file, and the
+/// file runs, instead of the next tick finding it stopped with the file
+/// marked as sent.
+#[test]
+fn live_run_turned_on_after_a_crash_no_tick_saw_runs_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.py", "x = 1\n");
+    app.live_run_runner = Some(crate::live_run::Runner::crashing(2));
+    let thread_ends = |app: &mut App| {
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the runner's thread to end",
+            || app.live_run_runner.as_mut().unwrap().has_ended(),
+        );
+    };
+    app.run_command(crate::widgets::command_palette::Command::ToggleLiveRun);
+    app.tick_live_run();
+    thread_ends(&mut app);
+    // This tick sees the first crash, starts a fresh thread and sends the
+    // file again, which crashes it too, unseen.
+    app.tick_live_run();
+    thread_ends(&mut app);
+    app.run_command(crate::widgets::command_palette::Command::ToggleLiveRun);
+    app.run_command(crate::widgets::command_palette::Command::ToggleLiveRun);
+    tick_live_run_until(&mut app, "the run after turning it on", |app| {
+        app.editor.live_run.is_some()
+    });
+    assert_ne!(app.status, LIVE_RUN_STOPPED);
 }
 
 /// #856 (comment): a task set "Running <label>" and kept it after its pane

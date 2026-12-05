@@ -149,6 +149,42 @@ fn off_the_strip_tab_commands_still_act_on_the_active_tab() {
     assert_eq!(tab_names(&app), ["a.py"], "from the keyboard too");
 }
 
+/// #2747: a tab-strip binding for Move or Copy into New Window acts on the
+/// clicked tab, as every other tab command does. Over SSH neither can open a
+/// window, so the refusal tells which tab each took: the clicked untitled
+/// tab has no file to hand over, while the active a.py would be refused for
+/// SSH.
+#[test]
+fn a_tab_strip_binding_opens_the_clicked_tab_in_a_new_window() {
+    use crossterm::event::MouseButton;
+    for command in ["move_editor_to_new_window", "copy_editor_to_new_window"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.new_untitled_file();
+        let f = tmp.path().join("a.py");
+        std::fs::write(&f, "a\n").unwrap();
+        app.editor.open_pinned(&f).unwrap();
+        app.session.is_remote = true;
+        app.keymap = crate::keymap::Keymap::from_json(&format!(
+            r#"[{{"key": "middle_click", "command": "{command}", "when": "tab_strip"}}]"#
+        ));
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|frame| app.render(frame)).unwrap();
+        let untitled = (0..app.editor.tab_count())
+            .find(|&i| app.editor.tab_path(i).is_none())
+            .unwrap();
+        assert_ne!(untitled, app.editor.active_index(), "a background tab");
+        let cell = tab_cell(&app, untitled);
+        press(&mut app, MouseButton::Middle, cell);
+        assert!(
+            app.status.contains("save the file first"),
+            "{command} took the clicked tab: {}",
+            app.status
+        );
+    }
+}
+
 /// #1635 negative: moving focus to another editor group showing another
 /// file is not a file switch. A history entry holds no group, so Go Back
 /// would reopen the left group's file in the focused one.
@@ -339,8 +375,9 @@ fn close_all_closes_every_split_group() {
     app.split_editor(); // right group (focused) duplicates a.rs
     app.editor.open_pinned(&b).unwrap();
     assert!(app.editor_layout.is_split(), "two groups before Close All");
-    let total: usize = std::iter::once(&app.editor)
-        .chain(app.editor_layout.inactive_groups())
+    let total: usize = app
+        .editor_layout
+        .all_groups(&app.editor)
         .map(|g| g.editors.len())
         .sum();
     assert!(total >= 2, "tabs are spread over both groups");
@@ -986,6 +1023,8 @@ fn open_tab_menu_on_split_and_move(app: &mut App) {
         crumb: None,
         scroll: Default::default(),
         submenu_scroll: Default::default(),
+        look: MenuLook::Panel,
+        keyed: true,
         origin: (0, 0),
         items,
         selected: sub_idx,
@@ -1143,7 +1182,7 @@ fn split_editor_duplicates_active_file_into_a_focused_right_group() {
         "the new group holds exactly the file, with no stray blank tab"
     );
     // The original group survives in the left column.
-    let groups = app.editor_layout.inactive_groups();
+    let groups = app.editor_layout.inactive_groups().collect::<Vec<_>>();
     assert_eq!(groups[0].path.as_deref(), Some(path.as_path()));
 }
 
@@ -1167,7 +1206,7 @@ fn split_down_makes_a_vertical_split_with_the_new_group_active_below() {
         "the new (focused) group is the LOWER leaf"
     );
     assert_eq!(app.editor.path.as_deref(), Some(path.as_path()));
-    let groups = app.editor_layout.inactive_groups();
+    let groups = app.editor_layout.inactive_groups().collect::<Vec<_>>();
     assert_eq!(groups[0].path.as_deref(), Some(path.as_path()));
 }
 
@@ -1259,7 +1298,7 @@ fn move_right_with_no_neighbor_creates_a_new_group_with_the_moved_tab() {
         Some(b.as_path()),
         "the moved tab is active in the new group"
     );
-    let groups = app.editor_layout.inactive_groups();
+    let groups = app.editor_layout.inactive_groups().collect::<Vec<_>>();
     assert_eq!(groups.len(), 1);
     assert!(
         groups[0]
@@ -1304,7 +1343,7 @@ fn split_in_group_opens_a_second_view_of_the_active_file_beside_it() {
     app.split_in_group();
     assert_eq!(app.editor_layout.leaf_count(), 2, "a second group appears");
     assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
-    let groups = app.editor_layout.inactive_groups();
+    let groups = app.editor_layout.inactive_groups().collect::<Vec<_>>();
     assert_eq!(
         groups[0].path.as_deref(),
         Some(a.as_path()),
@@ -1399,7 +1438,7 @@ fn opening_a_file_in_the_split_replaces_the_duplicate_instead_of_stacking() {
     );
     assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
     // The left column is untouched, giving a true side-by-side of two files.
-    let groups = app.editor_layout.inactive_groups();
+    let groups = app.editor_layout.inactive_groups().collect::<Vec<_>>();
     let left = groups[0];
     assert_eq!(left.tab_count(), 1);
     assert_eq!(
@@ -1429,7 +1468,7 @@ fn focus_editor_group_swaps_focus_but_keeps_physical_columns_fixed() {
         "after the swap `editor` is the original left group"
     );
     assert!(
-        app.editor.focused && !app.editor_layout.inactive_groups()[0].focused,
+        app.editor.focused && !app.editor_layout.inactive_groups().next().unwrap().focused,
         "only the focused group's border lights up"
     );
 
@@ -1489,7 +1528,7 @@ fn clicking_the_output_tab_switches_the_panel_view() {
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let r = app.output_tab_rect;
+    let r = app.panel_hits.output_tab;
     assert!(r.width > 0, "the OUTPUT tab must have a hit rect");
     left_click(&mut app, r.x, r.y);
     assert_eq!(
@@ -1572,7 +1611,6 @@ fn a_second_dump_closes_the_stale_tab_in_every_editor_group() {
     let stale_elsewhere = app
         .editor_layout
         .inactive_groups()
-        .iter()
         .any(|g| g.find_tab_with_path(&path).is_some());
     assert!(
         !stale_elsewhere,
@@ -1588,7 +1626,6 @@ fn a_second_dump_closes_the_stale_tab_in_every_editor_group() {
     assert!(
         app.editor_layout
             .inactive_groups()
-            .iter()
             .all(|g| !g.is_blank_initial()),
         "an inactive group emptied by the close is pruned, not left blank"
     );
@@ -1638,7 +1675,6 @@ fn a_tab_switch_disarms_the_background_tabs_on_type_trigger() {
     let armed = app
         .editor_layout
         .inactive_groups_mut()
-        .iter()
         .any(|g| g.editors.iter().any(|e| e.last_typed.is_some()));
     assert!(
         !armed,
@@ -1674,7 +1710,7 @@ fn one_tab_speaks_for_a_file_to_the_language_server() {
     let mut seen = Vec::new();
     for _ in 0..3 {
         app.sync_lsp();
-        seen.push(app.lsp_last_seen.get(&path).copied());
+        seen.push(app.lsp.last_seen.get(&path).copied());
     }
     let active = Some(app.editor.edit_seq);
     assert_eq!(seen, vec![active, active, active], "no tick resends");
@@ -1745,7 +1781,7 @@ fn a_rename_reaches_the_files_tab_in_another_split_group() {
         "greet(1);\ngreet(2);\n// todo\n",
         "the open tab takes the rename; the disk waits for its save"
     );
-    let other = app.editor_layout.inactive_groups()[0];
+    let other = app.editor_layout.inactive_groups().next().unwrap();
     let tab = &other.editors[other.find_buffer_tab(&main).unwrap()];
     assert_eq!(tab.lines[..3], ["welcome(1);", "welcome(2);", "x// todo"]);
     assert!(tab.dirty);
@@ -1787,13 +1823,18 @@ fn a_rename_keeps_the_unsaved_edits_of_a_file_open_in_the_other_split_group() {
     app.sync_lsp();
 
     assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
-    let seq = app.editor_layout.inactive_groups()[0].edit_seq;
+    let seq = app.editor_layout.inactive_groups().next().unwrap().edit_seq;
     assert_eq!(
-        app.lsp_last_seen.get(&store),
+        app.lsp.last_seen.get(&store),
         Some(&seq),
         "the other group's file stays open on the server"
     );
-    let held = app.lsp.as_ref().unwrap().synced_text_for_test(&store);
+    let held = app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .synced_text_for_test(&store);
     assert_eq!(
         held.as_deref(),
         Some(unsaved.as_str()),
@@ -1814,7 +1855,7 @@ fn a_rename_keeps_the_unsaved_edits_of_a_file_open_in_the_other_split_group() {
 
     assert_eq!(app.status, "Renamed 3 occurrence(s) across 2 file(s)");
     assert_eq!(app.editor.lines[0], "from store import read_items");
-    let other = app.editor_layout.inactive_groups()[0];
+    let other = app.editor_layout.inactive_groups().next().unwrap();
     assert_eq!(
         other.document_text(),
         unsaved.replace("load_items", "read_items"),
@@ -1895,7 +1936,7 @@ fn moving_a_file_repoints_its_tab_in_every_split() {
         &[root.join("a.txt")],
         ExplorerClipMode::Cut
     ));
-    let groups = app.editor_layout.inactive_groups_mut();
+    let groups = app.editor_layout.inactive_groups_mut().collect::<Vec<_>>();
     let paths: Vec<_> = groups[0]
         .editors
         .iter()
@@ -1935,7 +1976,6 @@ fn a_split_preview_follows_the_source_pane_scroll() {
     let preview_pane = app
         .editor_layout
         .inactive_groups()
-        .into_iter()
         .find_map(|g| g.editors.get(g.active_index()))
         .and_then(|t| t.markdown_preview.as_ref())
         .expect("the other pane still shows the preview");
@@ -1952,7 +1992,7 @@ fn a_split_preview_follows_the_source_pane_scroll() {
 #[test]
 fn a_side_preview_follows_the_typing_and_stays_a_preview_across_a_save() {
     fn side(app: &App) -> (String, bool) {
-        let groups = app.editor_layout.inactive_groups();
+        let groups = app.editor_layout.inactive_groups().collect::<Vec<_>>();
         let tab = &groups[0].editors[groups[0].active_index()];
         let md = tab
             .markdown_preview
@@ -2481,7 +2521,7 @@ fn move_editor_into_next_group_splits_then_previous_brings_it_back() {
     );
     assert_eq!(app.editor_layout.active_dfs_index(), 1, "to the right");
     assert_eq!(app.editor.path.as_deref(), Some(c.as_path()));
-    let left = &app.editor_layout.inactive_groups()[0];
+    let left = &app.editor_layout.inactive_groups().next().unwrap();
     assert_eq!(
         tab_names_852(left),
         ["a.py", "b.py"],
@@ -2524,9 +2564,56 @@ fn status_bar_go_to_line_drops_the_selection_it_leaves_behind() {
     );
 }
 
+/// Go to Line takes `line:column` too, the column as the status bar counts
+/// it, tabs included; a bare line leaves the caret's column alone.
+#[test]
+fn go_to_line_accepts_a_column() {
+    let tmp = tempfile::tempdir().unwrap();
+    let long = "x".repeat(300);
+    let body = format!("short\n{long}\n\tabc\n");
+    let mut app = app_with_open_file(tmp.path(), "a.txt", &body);
+    let go = |app: &mut App, v: &str| {
+        app.open_go_to_line_prompt();
+        app.input_prompt.as_mut().unwrap().value = v.to_string();
+        app.submit_input_prompt();
+    };
+    app.editor.cursor_row = 2;
+    app.editor.cursor_col = 2;
+    app.open_go_to_line_prompt();
+    assert_eq!(
+        app.input_prompt.as_ref().unwrap().value,
+        "3:6",
+        "the prompt opens on the caret's line and status-bar column"
+    );
+    app.submit_input_prompt();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (2, 2));
+    go(&mut app, "2:250");
+    assert_eq!(app.editor.cursor_row, 1);
+    assert_eq!(app.editor.cursor_col, 249);
+    assert_eq!(app.editor.cursor_visual_col(), 250);
+    assert_eq!(app.status, "Line 2, column 250");
+    go(&mut app, "1:99");
+    assert_eq!(app.editor.cursor_col, 5, "past the end lands at the end");
+    go(&mut app, "2:0");
+    assert_eq!(app.editor.cursor_col, 0, "column 0 counts as 1");
+    go(&mut app, "3:6");
+    assert_eq!(app.editor.cursor_row, 2);
+    assert_eq!(app.editor.cursor_visual_col(), 6);
+    assert_eq!(app.editor.cursor_col, 2, "column 6 is after the tab and a");
+    app.editor.cursor_col = 3;
+    go(&mut app, "1");
+    assert_eq!(app.editor.cursor_row, 0);
+    assert_eq!(app.editor.cursor_col, 3, "a bare line keeps the column");
+    go(&mut app, "2:x");
+    assert!(app.status.starts_with("Not a line number"));
+}
+
 /// A wheel burst over a PDF in a background split steps one page, as it does
-/// in the focused group: every step is a synchronous rasterise, and without
-/// the cooldown a flick froze the UI for one render per queued event.
+/// in the focused group: without the cooldown a flick raced through a page
+/// per queued event. A flick's ticks arrive before the first page is drawn
+/// (drawing is a background job, #2824), so the burst is sent back to back:
+/// waiting for the drawing between its ticks would let the cooldown run out
+/// on a slow machine and turn the second tick into a fresh step (#2892).
 #[test]
 fn a_wheel_burst_over_a_background_split_pdf_steps_one_page() {
     require_pdf_backend();
@@ -2543,24 +2630,34 @@ fn a_wheel_burst_over_a_background_split_pdf_steps_one_page() {
         width: 50,
         height: 30,
     };
-    app.editor_layout.inactive_groups_mut()[0].last_full_area = area;
-    let page = |app: &App| {
-        app.editor_layout.inactive_groups()[0]
+    app.editor_layout
+        .inactive_groups_mut()
+        .next()
+        .unwrap()
+        .last_full_area = area;
+    let page = |app: &mut App| {
+        settle_pdf(app);
+        app.editor_layout
+            .inactive_groups()
+            .next()
+            .unwrap()
             .image
             .as_ref()
             .and_then(|i| i.pdf.as_ref())
             .expect("the background group shows the PDF")
             .current_page
     };
-    assert_eq!(page(&app), 1);
+    assert_eq!(page(&mut app), 1);
     // The mouse handlers pass three text lines per wheel tick.
     assert!(app.scroll_inactive_group_at(10, 10, 3));
-    assert_eq!(page(&app), 2, "one tick steps one page, not three");
-    assert!(app.scroll_inactive_group_at(10, 10, 3));
-    assert_eq!(page(&app), 2, "a same-direction burst steps one page");
-    // A reversal is deliberate and always passes.
+    assert_eq!(page(&mut app), 2, "one tick steps one page, not three");
+    // A reversal is deliberate and always passes, however soon it comes.
     assert!(app.scroll_inactive_group_at(10, 10, -3));
-    assert_eq!(page(&app), 1);
+    assert_eq!(page(&mut app), 1, "a reversal turns back a page");
+    // A flick: two same-direction ticks before the first page is drawn.
+    assert!(app.scroll_inactive_group_at(10, 10, 3));
+    assert!(app.scroll_inactive_group_at(10, 10, 3));
+    assert_eq!(page(&mut app), 2, "a same-direction burst steps one page");
 }
 
 /// With a submenu open, the wheel over the parent panel drives the parent:
@@ -2618,7 +2715,7 @@ fn the_wheel_finds_a_background_group_from_the_whole_editor_area() {
     app.editor_layout_area = whole;
     app.editor.last_full_area = rects[active];
     {
-        let mut groups = app.editor_layout.inactive_groups_mut();
+        let mut groups = app.editor_layout.inactive_groups_mut().collect::<Vec<_>>();
         groups[0].last_full_area = Rect::default();
         // Its text view has a height, so a scroll can land.
         groups[0].active_editor_mut().last_inner = Rect {
@@ -2628,7 +2725,10 @@ fn the_wheel_finds_a_background_group_from_the_whole_editor_area() {
     }
     let (col, row) = (other.x + other.width / 2, other.y + other.height / 2);
     assert!(app.scroll_inactive_group_at(col, row, 3));
-    assert_eq!(app.editor_layout.inactive_groups()[0].scroll, 3);
+    assert_eq!(
+        app.editor_layout.inactive_groups().next().unwrap().scroll,
+        3
+    );
 }
 
 /// Go to Line from the status bar takes the keyboard to the editor (the
@@ -2680,5 +2780,183 @@ fn the_gutter_menus_toggle_bookmark_leaves_the_caret_and_selection_alone() {
             .get(&path)
             .is_some_and(|s| s.contains(&8)),
         "line 8 is bookmarked"
+    );
+}
+
+/// #2072: Cmd+K Shift+X closes the other tabs of the group, and it is the
+/// key the tab menu's Close Others shows. The menu said ⌥⌘T, which iTerm2
+/// keeps for New Tab and many Linux desktops for a new terminal, so the key
+/// it named never reached croft. A key the user binds to Close Others shows
+/// in the menu instead, and plain Cmd+K X keeps its own meaning.
+#[test]
+fn cmd_k_shift_x_closes_the_other_tabs_and_the_menu_names_it() {
+    let (mut app, _tmp) = tabs_app_852(&["a.rs", "b.rs", "c.rs"]);
+    app.editor.select(1);
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        tab_names_852(&app.editor),
+        ["a.rs", "b.rs", "c.rs"],
+        "plain Cmd+K X is not Close Others"
+    );
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('X'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(tab_names_852(&app.editor), ["b.rs"]);
+
+    let menu = |app: &App| menu_hint(&MenuAction::CloseOtherTabs(0), &app.keymap).unwrap();
+    assert_eq!(
+        platform_shortcut_for(&MenuAction::CloseOtherTabs(0), true).as_deref(),
+        Some("⌘K ⇧X")
+    );
+    assert!(
+        menu(&app).contains('X'),
+        "the menu names the chord: {}",
+        menu(&app)
+    );
+    app.keymap = crate::keymap::Keymap::from_json(
+        r#"[{ "key": "ctrl+alt+o", "command": "close_other_editors" }]"#,
+    );
+    assert!(
+        menu(&app).to_lowercase().contains('o') && !menu(&app).contains('X'),
+        "a bound key shows instead: {}",
+        menu(&app)
+    );
+}
+
+/// `a.rs`, `b.rs`, `c.rs` open, split right so both groups show `c.rs`, and
+/// the keys back on the left group with all three tabs (#2745).
+fn twin_groups(root: &std::path::Path) -> App {
+    let names = ["a.rs", "b.rs", "c.rs"];
+    for name in names {
+        std::fs::write(root.join(name), "fn main() {}\n").unwrap();
+    }
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    for name in names {
+        app.editor.open_pinned(&root.join(name)).unwrap();
+    }
+    app.focus_pane(Pane::Editor);
+    app.split_editor();
+    app.focus_editor_group(true);
+    app
+}
+
+/// The focused group's tabs, then the other group's.
+fn two_groups(app: &App) -> (Vec<String>, Vec<String>) {
+    let other = app
+        .editor_layout
+        .inactive_groups()
+        .next()
+        .map(|g| g.tab_display_labels())
+        .unwrap_or_default();
+    (app.editor.tab_display_labels(), other)
+}
+
+/// #2745: a tab moved into a group that already shows its file lands on
+/// that group's tab, as in VS Code, rather than opening the file there a
+/// second time. Both the tab menu's Move Right and View: Move Editor into
+/// Next Group.
+#[test]
+fn a_tab_moved_into_a_group_that_shows_its_file_lands_on_that_tab() {
+    use crate::widgets::command_palette::Command;
+    for by_menu in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = twin_groups(tmp.path());
+        if by_menu {
+            app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+        } else {
+            app.run_command(Command::MoveEditorToNextGroup);
+        }
+        assert_eq!(
+            two_groups(&app),
+            (
+                vec!["c.rs".to_string()],
+                vec!["a.rs".to_string(), "b.rs".to_string()]
+            ),
+            "by the menu: {by_menu}"
+        );
+        assert_eq!(
+            app.editor.path.as_deref(),
+            Some(tmp.path().join("c.rs").as_path())
+        );
+    }
+}
+
+/// #2745: the moved copy's unsaved edits are not lost: they take the place
+/// of the group's clean copy.
+#[test]
+fn unsaved_edits_moved_onto_a_clean_copy_take_its_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = twin_groups(tmp.path());
+    type_keys(&mut app, "z");
+    app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+    let (here, _) = two_groups(&app);
+    assert_eq!(here, ["● c.rs"], "one tab, its unsaved dot showing");
+    assert!(app.editor.dirty, "the edits came along");
+    assert_eq!(app.editor.lines[0], "zfn main() {}");
+}
+
+/// #2745: a clean copy moved onto a copy with unsaved edits leaves those
+/// edits in place.
+#[test]
+fn a_clean_tab_moved_onto_unsaved_edits_keeps_the_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = twin_groups(tmp.path());
+    app.focus_editor_group(false);
+    type_keys(&mut app, "y");
+    app.focus_editor_group(true);
+    app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+    let (here, _) = two_groups(&app);
+    assert_eq!(here, ["● c.rs"], "one tab, its unsaved dot showing");
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "yfn main() {}");
+}
+
+/// #2745: unsaved work the text does not show still counts. A changed
+/// line ending leaves the lines as they were, but the moved copy holds it,
+/// so it takes the clean copy's place rather than being dropped.
+#[test]
+fn a_moved_copys_unsaved_line_ending_is_not_dropped() {
+    use crate::widgets::editor::LineEnding;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = twin_groups(tmp.path());
+    app.dispatch_menu_action(
+        MenuAction::SetLineEnding(LineEnding::Crlf),
+        tmp.path().to_path_buf(),
+    );
+    assert!(app.editor.dirty, "setup: the change is unsaved");
+    app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+    let (here, _) = two_groups(&app);
+    assert_eq!(here, ["● c.rs"], "one tab, its unsaved dot showing");
+    assert!(
+        app.editor.eol == LineEnding::Crlf,
+        "the new line ending came along"
+    );
+}
+
+/// #2745: when both copies hold unsaved edits, one tab cannot
+/// keep them both: the move is refused, says why, and moves nothing.
+#[test]
+fn different_unsaved_edits_in_both_copies_refuse_the_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = twin_groups(tmp.path());
+    type_keys(&mut app, "z");
+    app.focus_editor_group(false);
+    type_keys(&mut app, "y");
+    app.focus_editor_group(true);
+    let before = two_groups(&app);
+    app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+    assert_eq!(two_groups(&app), before, "nothing moved");
+    assert_eq!(app.editor.lines[0], "zfn main() {}");
+    assert!(
+        app.status
+            .contains("c.rs has other unsaved changes in that group"),
+        "{}",
+        app.status
     );
 }

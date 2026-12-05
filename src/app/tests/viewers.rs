@@ -383,6 +383,68 @@ fn markdown_preview_computes_image_anchor_frame_truth() {
     );
 }
 
+/// Whether poppler can render pages and read their links here; says why
+/// not when it cannot.
+fn pdf_links_readable() -> bool {
+    let readable = crate::pdf::detect_backend() == Some(crate::pdf::PdfBackend::PdftoppmCli)
+        && !crate::pdf::page_links(std::path::Path::new("/nonexistent"), 1)
+            .err()
+            .is_some_and(|e| e.to_string().contains("install poppler"));
+    if !readable {
+        eprintln!("skipping: poppler (pdftoppm + pdftohtml) not installed");
+    }
+    readable
+}
+
+/// A click that waits for its page's links acts on the preview in front
+/// (#2824): one made just before the user left the tab is dropped, and never
+/// turns the page behind their back or when they come back.
+#[test]
+fn a_pdf_link_click_is_dropped_when_its_tab_is_left_before_the_links_are_in() {
+    if !pdf_links_readable() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf = tmp.path().join("linked.pdf");
+    std::fs::write(&pdf, two_page_pdf_with_internal_link()).unwrap();
+    let notes = tmp.path().join("notes.txt");
+    std::fs::write(&notes, "notes\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&pdf).unwrap();
+    settle_pdf(&mut app);
+    // Over "go to two" (x 30..103 of 300, y 62..79 of 150 in pdftohtml's
+    // space).
+    let on_the_link = (0.2, 0.45, 0.25, 0.5);
+
+    app.editor.read_pdf_links_for(on_the_link);
+    settle_pdf(&mut app);
+    assert_eq!(
+        app.editor.pdf_page(),
+        Some(2),
+        "a click on the link in front acts once the links are in; status: {}",
+        app.status
+    );
+
+    app.jump_pdf_page(1);
+    settle_pdf(&mut app);
+    app.editor.read_pdf_links_for(on_the_link);
+    app.editor.open_pinned(&notes).unwrap();
+    settle_pdf(&mut app);
+    let pdf_tab = app
+        .editor
+        .editors
+        .iter()
+        .position(|ed| ed.pdf_page().is_some())
+        .expect("the PDF tab stays open");
+    app.editor.select(pdf_tab);
+    settle_pdf(&mut app);
+    assert_eq!(
+        app.editor.pdf_page(),
+        Some(1),
+        "a click left behind on a tab must not act when the user returns"
+    );
+}
+
 /// A minimal two-page PDF whose page 1 carries the text "go to two" under a
 /// GoTo link annotation targeting page 2. Hand-assembled (correct xref
 /// offsets included) so the test needs no pdflatex, only poppler to read it.
@@ -445,12 +507,7 @@ fn two_page_pdf_with_internal_link() -> Vec<u8> {
 #[test]
 fn clicking_an_internal_pdf_link_flips_to_its_page() {
     use crossterm::event::{MouseButton, MouseEventKind};
-    if crate::pdf::detect_backend() != Some(crate::pdf::PdfBackend::PdftoppmCli)
-        || crate::pdf::page_links(std::path::Path::new("/nonexistent"), 1)
-            .err()
-            .is_some_and(|e| e.to_string().contains("install poppler"))
-    {
-        eprintln!("skipping: poppler (pdftoppm + pdftohtml) not installed");
+    if !pdf_links_readable() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -462,6 +519,7 @@ fn clicking_an_internal_pdf_link_flips_to_its_page() {
     app.cell_pixel = Some((10, 20));
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     app.editor.open_pinned(&pdf).unwrap();
+    settle_pdf(&mut app);
     let backend = ratatui::backend::TestBackend::new(120, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|frame| app.render(frame)).unwrap();
@@ -496,6 +554,14 @@ fn clicking_an_internal_pdf_link_flips_to_its_page() {
     assert!(col > 0, "some cell must cover the link's page position");
     assert_eq!(app.editor.pdf_page(), Some(1));
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+    // The page's links are read on a job (#2824): the click returns at once
+    // and acts when they are in.
+    assert_eq!(
+        app.editor.pdf_page(),
+        Some(1),
+        "the click must not wait for the links"
+    );
+    settle_pdf(&mut app);
     assert_eq!(
         app.editor.pdf_page(),
         Some(2),
@@ -559,7 +625,12 @@ fn xlsx_grid_editing_saves_cells_and_holds_formulas_for_consent() {
     ws.cell_mut((2u32, 1u32)).set_value("qty");
     ws.cell_mut((1u32, 2u32)).set_value("apples");
     ws.cell_mut((2u32, 2u32)).set_value_number(3);
-    ws.cell_mut((2u32, 3u32)).set_formula("SUM(B2)");
+    // With its cached result, as Excel saves it: calamine 0.38 reads a
+    // formula whose cached value is a bare `<v/>` as empty, which would
+    // leave this row out of the used range and so out of the grid.
+    ws.cell_mut((2u32, 3u32))
+        .set_formula("SUM(B2)")
+        .set_formula_result_default("3");
     umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -1302,8 +1373,9 @@ extensions = ["csv"]
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.config_dir = croft.clone();
     app.consented_extensions = consent_on_disk(&croft);
-    let viewer = crate::mcp::registry::viewer_by_id_in_dir(&croft, "tviewer/sh")
-        .expect("the scratch viewer");
+    let viewer =
+        crate::mcp::registry::viewer_by_id_in_dir(&croft, &app.disabled_extensions, "tviewer/sh")
+            .expect("the scratch viewer");
     let before = app.terminals.len();
     app.open_in_viewer(&viewer, &data);
     assert!(
@@ -1367,15 +1439,7 @@ extensions = ["csv"]
     app.consented_extensions = consent_on_disk(&croft);
     app.consented_extensions.insert("tviewer".into());
     let n = file_node(&csv);
-    let items = build_tree_context_menu_items_in_dir(
-        &croft,
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&csv),
-        tmp.path(),
-        None,
-        None,
-    );
+    let items = app.tree_context_menu_items(Some(&n), std::slice::from_ref(&csv), tmp.path());
     let row = items
         .iter()
         .find_map(|(label, a)| match a {
@@ -1394,10 +1458,11 @@ extensions = ["csv"]
         before + 1,
         "and the row resolves and opens"
     );
-    let palette_ids: Vec<String> = crate::mcp::registry::contributed_viewer_commands_in_dir(&croft)
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
+    let palette_ids: Vec<String> =
+        crate::mcp::registry::contributed_viewer_commands_in_dir(&croft, &app.disabled_extensions)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
     assert!(
         palette_ids.iter().any(|id| id == "viewer:tviewer/sh"),
         "the palette row comes from the same dir: {palette_ids:?}"
@@ -1673,6 +1738,67 @@ fn editor_image_overlay_is_dual_slot_and_clear_ors_both_columns() {
         !app.consume_editor_image_clear(),
         "the latch is one-shot and both slots were consumed"
     );
+}
+
+/// #2859 review: a selection begun in the rendered Markdown view whose release
+/// was lost must not take the next press's drag. Here the next press lands on
+/// the status bar's problem counts, which take it before the preview could
+/// end its own selection; the drag after it left the preview selection
+/// following the pointer.
+#[test]
+fn a_press_after_a_lost_release_ends_a_markdown_preview_selection() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let md = tmp.path().join("doc.md");
+    std::fs::write(&md, "# Heading\n\nSome rendered body text here.\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&md).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.handle_key(key(
+        KeyCode::Char('v'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|frame| app.render(frame)).unwrap();
+    let (area, row_idx, text) = {
+        let md = app.editor.markdown_preview.as_ref().unwrap();
+        let (i, t) = md
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, cells)| (i as u16, cells.concat()))
+            .find(|(_, r)| r.contains("rendered body"))
+            .expect("the body text must be rendered");
+        (md.last_area, i, t)
+    };
+    let start_col = text.find("rendered").unwrap() as u16;
+    let y = area.y + row_idx;
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        area.x + start_col,
+        y,
+    ));
+    let begun = app.editor.markdown_preview.as_ref().unwrap().selection;
+    assert!(begun.is_some(), "the press starts a preview selection");
+    // That press's release never arrives. The next press is on the status
+    // bar's problem counts.
+    let diag = app.status_hits.diagnostics;
+    assert!(!diag.is_empty(), "the status bar shows the problem counts");
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        diag.x,
+        diag.y,
+    ));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        area.x + start_col + 6,
+        y,
+    ));
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    assert!(!md.dragging, "the new press ended the lost selection drag");
+    assert_eq!(md.selection, begun, "the later drag did not extend it");
 }
 
 /// Issue #215: text in the rendered Markdown view must be selectable.
@@ -2028,7 +2154,9 @@ fn editor_image_preview_sits_below_text_so_popups_paint_over_it() {
     );
 }
 
-fn current_pdf_page(app: &App) -> u32 {
+/// The page the focused PDF preview shows once its work has landed.
+fn current_pdf_page(app: &mut App) -> u32 {
+    settle_pdf(app);
     app.editor
         .image
         .as_ref()
@@ -2059,27 +2187,315 @@ fn arrow_keys_page_through_an_open_pdf() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&path).unwrap();
     app.focus_pane(Pane::Editor);
-    assert_eq!(current_pdf_page(&app), 1);
+    assert_eq!(current_pdf_page(&mut app), 1);
 
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(current_pdf_page(&app), 2, "Right must go to the next page");
+    assert_eq!(
+        current_pdf_page(&mut app),
+        2,
+        "Right must go to the next page"
+    );
 
     app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(current_pdf_page(&app), 1, "Left must go back a page");
+    assert_eq!(current_pdf_page(&mut app), 1, "Left must go back a page");
 
     app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(current_pdf_page(&app), 2, "PageDown pages forward");
+    assert_eq!(current_pdf_page(&mut app), 2, "PageDown pages forward");
 
     app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(current_pdf_page(&app), 3, "End jumps to the last page");
+    assert_eq!(current_pdf_page(&mut app), 3, "End jumps to the last page");
 
     app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(current_pdf_page(&app), 1, "Home jumps back to page 1");
+    assert_eq!(current_pdf_page(&mut app), 1, "Home jumps back to page 1");
+}
+
+/// A page turn returns at once (#2824): the page renders on a job, the one
+/// on screen stays until it lands, and a second press while the first
+/// renders moves on from the page asked for.
+#[test]
+fn a_pdf_page_turn_does_not_wait_for_the_render() {
+    require_pdf_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("doc.pdf");
+    write_three_page_pdf(&path);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+    settle_pdf(&mut app);
+    let page_one = app.editor.image.as_ref().unwrap().bytes.clone();
+
+    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.editor.pdf_page(),
+        Some(1),
+        "the key press must not wait for page 2 to render"
+    );
+    assert!(
+        app.editor.image.as_ref().unwrap().bytes == page_one,
+        "page 1 stays on screen until page 2 lands"
+    );
+    assert_eq!(app.editor.pdf_target_page(), Some(2));
+    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.editor.pdf_target_page(),
+        Some(3),
+        "a second press moves on from the page asked for"
+    );
+    assert_eq!(current_pdf_page(&mut app), 3);
+}
+
+/// Holding a page key renders one page at a time (#2824 review): the page
+/// asked for last waits for the one rendering, instead of a renderer per key
+/// repeat piling up.
+#[test]
+fn holding_a_pdf_page_key_renders_one_page_at_a_time() {
+    require_pdf_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("doc.pdf");
+    write_three_page_pdf(&path);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+    settle_pdf(&mut app);
+    for _ in 0..2 {
+        app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(
+        app.editor.pdf_jobs.rendering_page(),
+        Some(2),
+        "the first press's page is the only one rendering"
+    );
+    assert_eq!(app.editor.pdf_target_page(), Some(3));
+    assert_eq!(
+        current_pdf_page(&mut app),
+        3,
+        "the last page asked for lands"
+    );
+}
+
+/// End pressed before the page count is in, then Home: Home is the newer
+/// wish and wins (#2824 review).
+#[test]
+fn home_after_an_early_end_stays_on_the_first_pdf_page() {
+    require_pdf_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("doc.pdf");
+    write_three_page_pdf(&path);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(current_pdf_page(&mut app), 1, "Home came after End");
+}
+
+/// Opening a PDF from the Explorer returns at once (#2827): the tab comes
+/// up saying page 1 is rendering, and the page shows when it lands.
+#[test]
+fn opening_a_pdf_does_not_wait_for_its_first_page() {
+    require_pdf_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    write_three_page_pdf(&tmp.path().join("doc.pdf"));
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    open_from_explorer(&mut app, "doc.pdf");
+    assert!(
+        app.editor.image.as_ref().is_some_and(|i| i.pdf.is_some()),
+        "the PDF tab is open at once"
+    );
+    assert!(
+        !app.editor.pdf_page_shown(),
+        "the open must not wait for page 1 to render"
+    );
+    assert!(app.editor.pdf_jobs.rendering());
+    settle_pdf(&mut app);
+    assert!(app.editor.pdf_page_shown(), "page 1 shows once it lands");
+    assert_eq!(app.editor.pdf_page(), Some(1));
+}
+
+/// A PDF whose first page fails in the background says so in the status
+/// line, as the open that waited for it did: a `.pdf` names the failure, and
+/// a file only sniffed as a PDF says why it went to the hex viewer (#2829
+/// review). The open had said "Opened …" long before.
+#[test]
+fn a_pdf_whose_first_page_fails_says_why_once_it_lands() {
+    require_pdf_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("half.pdf"), b"%PDF-1.4\nnot really a pdf\n").unwrap();
+    std::fs::write(tmp.path().join("broken"), b"%PDF-1.4\nnot really a pdf\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    open_from_explorer(&mut app, "half.pdf");
+    settle_pdf(&mut app);
+    assert!(
+        app.status.contains("PDF page 1 failed"),
+        "the failure is said: {}",
+        app.status
+    );
+    open_from_explorer(&mut app, "broken");
+    settle_pdf(&mut app);
+    assert!(app.editor.hex.is_some(), "status: {}", app.status);
+    assert!(
+        app.status.contains("in the hex viewer") && app.status.contains("could not render"),
+        "why it went to hex is said: {}",
+        app.status
+    );
+}
+
+/// A PDF rebuilt on disk reloads without the sweep waiting for the render,
+/// and the status says so once it lands (#2827).
+#[test]
+fn a_pdf_rebuilt_on_disk_reloads_without_waiting_and_says_so() {
+    require_pdf_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("doc.pdf");
+    write_three_page_pdf(&path);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    settle_pdf(&mut app);
+    write_three_page_pdf(&path);
+    let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(newer)
+        .unwrap();
+    app.status.clear();
+    app.reload_open_file_after_external_change();
+    assert!(
+        app.editor.pdf_jobs.reloading(),
+        "the rebuild renders on a job, not in the sweep"
+    );
+    assert!(!app.status.contains("Reloaded"), "{}", app.status);
+    settle_pdf(&mut app);
+    assert!(
+        app.status.contains("Reloaded") && app.status.contains("doc.pdf"),
+        "the reload is said once it lands: {}",
+        app.status
+    );
+}
+
+/// Push `path`'s modified time `secs` into the future, so the next look at
+/// it sees a new version whatever the clock's resolution.
+fn bump_mtime(path: &std::path::Path, secs: u64) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// A PDF written again while its rebuild renders shows the newer file once
+/// that rebuild lands, with nothing else changing on disk: the sweeps
+/// meanwhile leave it alone, one rebuild at a time, so the landing has to
+/// look again (#2830 review). The first rebuild is made to fail, so it
+/// cannot happen to read the newer file itself.
+#[test]
+fn a_pdf_written_again_while_its_rebuild_renders_shows_the_newer_file() {
+    require_pdf_backend();
+    let one_page = concat!(
+        "%PDF-1.4\n",
+        "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n",
+        "2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n",
+        "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R>>endobj\n",
+        "4 0 obj<</Length 27>>stream\n0 0 1 rg 10 10 100 100 re f\nendstream endobj\n",
+        "trailer<</Root 1 0 R/Size 5>>\n%%EOF\n",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("doc.pdf");
+    write_three_page_pdf(&path);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    settle_pdf(&mut app);
+    write_three_page_pdf(&path);
+    bump_mtime(&path, 2);
+    *crate::pdf::FAIL_RASTERIZE_ONCE_FOR_TEST.lock().unwrap() = Some((path.clone(), 1));
+    app.reload_open_file_after_external_change();
+    assert!(app.editor.pdf_jobs.reloading());
+    std::fs::write(&path, one_page).unwrap();
+    bump_mtime(&path, 4);
+    // The watcher's sweep meanwhile: it leaves the rebuild rendering alone.
+    app.reload_open_file_after_external_change();
+    settle_pdf(&mut app);
+    let count = app
+        .editor
+        .image
+        .as_ref()
+        .and_then(|i| i.pdf.as_ref())
+        .and_then(|pdf| pdf.page_count);
+    assert_eq!(count, Some(1), "the newer file is shown: {}", app.status);
+}
+
+/// A file in another tab written while a PDF rebuild renders reloads when
+/// the rebuild lands (#2830 review): the landing took in every open file's
+/// new version without looking at any of them, so that write was never
+/// noticed.
+#[test]
+fn a_file_written_while_a_pdf_rebuild_renders_still_reloads() {
+    require_pdf_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    let notes = tmp.path().join("notes.txt");
+    std::fs::write(&notes, "old\n").unwrap();
+    let pdf = tmp.path().join("doc.pdf");
+    write_three_page_pdf(&pdf);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&notes).unwrap();
+    app.editor.open_pinned(&pdf).unwrap();
+    settle_pdf(&mut app);
+    write_three_page_pdf(&pdf);
+    bump_mtime(&pdf, 2);
+    app.reload_open_file_after_external_change();
+    assert!(app.editor.pdf_jobs.reloading());
+    std::fs::write(&notes, "new\n").unwrap();
+    bump_mtime(&notes, 2);
+    settle_pdf(&mut app);
+    let tab = app
+        .editor
+        .iter_tabs()
+        .find(|t| t.path.as_deref() == Some(notes.as_path()))
+        .expect("the notes tab");
+    assert_eq!(
+        tab.lines.first().map(String::as_str),
+        Some("new"),
+        "{}",
+        app.status
+    );
+}
+
+/// End pressed right after the open, before the page count is in, goes to
+/// the last page once it is: the count is read on a job (#2824).
+#[test]
+fn end_before_the_pdf_page_count_is_in_goes_to_the_last_page() {
+    require_pdf_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("doc.pdf");
+    write_three_page_pdf(&path);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+    let count = |app: &App| {
+        app.editor
+            .image
+            .as_ref()
+            .and_then(|i| i.pdf.as_ref())
+            .and_then(|pdf| pdf.page_count)
+    };
+    assert_eq!(count(&app), None, "the open must not wait for the count");
+
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(current_pdf_page(&mut app), 3, "End lands on the last page");
+    assert_eq!(count(&app), Some(3));
 }
 
 #[test]
@@ -2098,7 +2514,7 @@ fn a_pdf_opened_from_the_explorer_pages_with_the_arrow_keys() {
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(
-        current_pdf_page(&app),
+        current_pdf_page(&mut app),
         2,
         "a PDF opened from the Explorer must page with Right"
     );
@@ -2116,16 +2532,15 @@ fn the_wheel_pages_a_pdf_under_the_pointer() {
     let (col, row) = place_editor_pane(&mut app);
 
     wheel(&mut app, MouseEventKind::ScrollDown, col, row);
-    assert_eq!(current_pdf_page(&app), 2, "wheel down pages forward");
+    assert_eq!(current_pdf_page(&mut app), 2, "wheel down pages forward");
     wheel(&mut app, MouseEventKind::ScrollUp, col, row);
-    assert_eq!(current_pdf_page(&app), 1, "wheel up pages back");
+    assert_eq!(current_pdf_page(&mut app), 1, "wheel up pages back");
 }
 
-/// A momentum flick delivers a burst of same-direction wheel events, and
-/// every PDF page step is a synchronous rasteriser run on the UI thread: the
-/// burst must coalesce (rate-limited per direction) instead of queueing
-/// dozens of blocking renders. A reversal is deliberate and passes through
-/// immediately (the paging test above depends on that).
+/// A momentum flick delivers a burst of same-direction wheel events: the
+/// burst must coalesce (rate-limited per direction) into one page step
+/// instead of racing through a page per event. A reversal is deliberate and
+/// passes through immediately (the paging test above depends on that).
 #[test]
 fn a_wheel_flick_over_a_pdf_coalesces_to_one_page_step() {
     require_pdf_backend();
@@ -2139,7 +2554,7 @@ fn a_wheel_flick_over_a_pdf_coalesces_to_one_page_step() {
     wheel(&mut app, MouseEventKind::ScrollDown, col, row);
     wheel(&mut app, MouseEventKind::ScrollDown, col, row);
     assert_eq!(
-        current_pdf_page(&app),
+        current_pdf_page(&mut app),
         2,
         "a same-direction burst steps one page, not one per event"
     );
@@ -2159,14 +2574,14 @@ fn the_wheel_does_not_wrap_a_pdf_at_its_ends() {
     let (col, row) = place_editor_pane(&mut app);
     wheel(&mut app, MouseEventKind::ScrollUp, col, row);
     assert_eq!(
-        current_pdf_page(&app),
+        current_pdf_page(&mut app),
         1,
         "wheel up on page 1 must not wrap"
     );
     app.jump_pdf_page(3);
     wheel(&mut app, MouseEventKind::ScrollDown, col, row);
     assert_eq!(
-        current_pdf_page(&app),
+        current_pdf_page(&mut app),
         3,
         "wheel down on the last page must not wrap"
     );
@@ -2187,7 +2602,7 @@ fn the_wheel_cooldown_does_not_leak_across_pdf_documents() {
     app.editor.open(&a).unwrap();
     let (col, row) = place_editor_pane(&mut app);
     wheel(&mut app, MouseEventKind::ScrollDown, col, row);
-    assert_eq!(current_pdf_page(&app), 2);
+    assert_eq!(current_pdf_page(&mut app), 2);
     app.editor.open(&b).unwrap();
     let (col, row) = place_editor_pane(&mut app);
     // Pin the cooldown stamp to "just now, same direction, other document"
@@ -2196,7 +2611,7 @@ fn the_wheel_cooldown_does_not_leak_across_pdf_documents() {
     app.last_pdf_wheel = Some((std::time::Instant::now(), 1, Some(a.clone())));
     wheel(&mut app, MouseEventKind::ScrollDown, col, row);
     assert_eq!(
-        current_pdf_page(&app),
+        current_pdf_page(&mut app),
         2,
         "the second document's first wheel tick must not be dropped"
     );
@@ -2327,6 +2742,7 @@ fn turning_a_pdf_page_rebakes_the_inline_image_overlay() {
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     app.cell_pixel = Some((8, 16));
     app.editor.open(&path).unwrap();
+    settle_pdf(&mut app);
     let area = Rect {
         x: 0,
         y: 0,
@@ -2339,7 +2755,8 @@ fn turning_a_pdf_page_rebakes_the_inline_image_overlay() {
         .map(|(osc, _)| osc.to_string())
         .expect("page 1 must bake");
 
-    assert!(app.editor.change_pdf_page(1));
+    app.editor.change_pdf_page(1);
+    settle_pdf(&mut app);
     app.update_editor_image_overlay(0, area);
     let page2 = app
         .editor_image_payload(0)
@@ -2363,7 +2780,7 @@ fn a_pdf_opened_with_one_click_in_the_explorer_pages_with_the_arrow_keys() {
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "doc.pdf");
-    assert_eq!(current_pdf_page(&app), 1, "the click must open the PDF");
+    assert_eq!(current_pdf_page(&mut app), 1, "the click must open the PDF");
     assert!(
         matches!(app.focus, Pane::Editor),
         "one click on a file must hand the keyboard to the editor, as VS Code does"
@@ -2371,10 +2788,10 @@ fn a_pdf_opened_with_one_click_in_the_explorer_pages_with_the_arrow_keys() {
 
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(current_pdf_page(&app), 2, "Right must turn the page");
+    assert_eq!(current_pdf_page(&mut app), 2, "Right must turn the page");
     app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(current_pdf_page(&app), 3, "Space must turn the page");
+    assert_eq!(current_pdf_page(&mut app), 3, "Space must turn the page");
 }
 
 /// A click on a spreadsheet must leave the arrow keys scrolling the grid, not
@@ -2392,6 +2809,170 @@ fn a_spreadsheet_opened_with_one_click_scrolls_with_the_arrow_keys() {
         sheet_cursor(&app).0,
         1,
         "Down must act on the grid (cell cursor), not the file list"
+    );
+}
+
+/// One click on a Markdown file, Cmd+Shift+V for its rendered preview, then
+/// one click on `next`: the preview tab now shows `next`, and its keys must
+/// reach it. The rendered preview used to survive the swap hidden under the
+/// new view, so it took every key and Cmd+W did nothing (#2069).
+fn markdown_preview_then_one_click(
+    next: &str,
+    write_next: impl FnOnce(&std::path::Path),
+) -> (tempfile::TempDir, App) {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("notes.md"), "# Notes\n\nSome text.\n").unwrap();
+    write_next(&tmp.path().join(next));
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    click_open_in_explorer(&mut app, "notes.md");
+    app.toggle_markdown_preview();
+    assert!(
+        app.editor.markdown_preview.is_some(),
+        "setup: the rendered Markdown must be showing"
+    );
+    click_open_in_explorer(&mut app, next);
+    assert_eq!(
+        app.editor.tab_count(),
+        1,
+        "setup: {next} must reuse the preview tab"
+    );
+    assert!(
+        app.editor.markdown_preview.is_none(),
+        "opening {next} in the preview tab must drop the rendered Markdown it showed"
+    );
+    (tmp, app)
+}
+
+#[test]
+fn a_spreadsheet_opened_over_a_markdown_preview_takes_the_keys() {
+    let (_tmp, mut app) =
+        markdown_preview_then_one_click("data.csv", |p| std::fs::write(p, csv_body(40)).unwrap());
+
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        sheet_cursor(&app).0,
+        1,
+        "Down must move the grid's cell cursor"
+    );
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(app.editor.sheet.is_none(), "Cmd+W must close the sheet tab");
+}
+
+#[test]
+fn a_pdf_opened_over_a_markdown_preview_pages_with_the_keys() {
+    require_pdf_backend();
+    let (_tmp, mut app) = markdown_preview_then_one_click("doc.pdf", write_three_page_pdf);
+
+    app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(current_pdf_page(&mut app), 2, "PageDown must turn the page");
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(app.editor.image.is_none(), "Cmd+W must close the PDF tab");
+}
+
+#[test]
+fn an_image_opened_over_a_markdown_preview_closes_with_cmd_w() {
+    let (_tmp, mut app) = markdown_preview_then_one_click("pic.png", write_test_png);
+
+    assert!(app.editor.image.is_some(), "the image must be showing");
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(app.editor.image.is_none(), "Cmd+W must close the image tab");
+}
+
+/// Cmd+W on a tab showing rendered Markdown closes it. The rendered view
+/// takes every key and returned before the close-tab check, so the tab could
+/// not be closed from the keyboard (#2069).
+#[test]
+fn cmd_w_closes_a_rendered_markdown_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let md = tmp.path().join("notes.md");
+    std::fs::write(&md, "# Notes\n\nSome text.\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&md).unwrap();
+    app.focus = Pane::Editor;
+    app.toggle_markdown_preview();
+    assert!(
+        app.editor.markdown_preview.is_some(),
+        "setup: the rendered Markdown must be showing"
+    );
+
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
+        .unwrap();
+
+    assert_ne!(
+        app.editor.path.as_deref(),
+        Some(md.as_path()),
+        "Cmd+W on rendered Markdown must close the tab"
+    );
+    assert!(app.editor.markdown_preview.is_none());
+}
+
+/// A cell typed into a spreadsheet opened with one click pins its tab, as an
+/// edit in a text tab does: the next one-click open goes beside it, and the
+/// unsaved cell stays (#2073).
+#[test]
+fn a_cell_edited_in_a_preview_sheet_pins_the_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("data.csv"), csv_body(5)).unwrap();
+    std::fs::write(tmp.path().join("notes.txt"), "notes\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    click_open_in_explorer(&mut app, "data.csv");
+    assert_eq!(app.editor.preview_index(), Some(0), "setup: a preview tab");
+    app.handle_key(key(KeyCode::Char('9'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.dirty, "setup: Enter commits the cell");
+    assert!(
+        !app.editor.editors[0].preview,
+        "a committed cell must pin the tab"
+    );
+
+    click_open_in_explorer(&mut app, "notes.txt");
+    assert_eq!(
+        app.editor.tab_count(),
+        2,
+        "the next one-click open must not replace the edited sheet"
+    );
+    assert!(app.editor.editors[0].dirty, "the unsaved cell must stay");
+}
+
+/// A cell still being typed into, not yet committed with Enter, is unsaved
+/// work too: a one-click open of another file pins the sheet's tab instead
+/// of replacing it, and the half-typed value stays (#2073 review).
+#[test]
+fn a_cell_being_typed_in_a_preview_sheet_survives_a_one_click_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("data.csv"), csv_body(5)).unwrap();
+    std::fs::write(tmp.path().join("notes.txt"), "notes\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    click_open_in_explorer(&mut app, "data.csv");
+    assert_eq!(app.editor.preview_index(), Some(0), "setup: a preview tab");
+    app.handle_key(key(KeyCode::Char('9'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.editor.sheet_pending_cell().is_some(),
+        "setup: the cell is being typed into"
+    );
+
+    click_open_in_explorer(&mut app, "notes.txt");
+    assert_eq!(
+        app.editor.tab_count(),
+        2,
+        "the one-click open must not replace the sheet being typed into"
+    );
+    let sheet = &app.editor.editors[0];
+    assert!(!sheet.preview, "the sheet's tab is pinned");
+    assert!(
+        sheet.sheet_pending_cell().is_some() || sheet.dirty,
+        "the typed value must stay"
     );
 }
 
@@ -3820,4 +4401,294 @@ fn a_wal_reload_keeps_the_sqlite_table_page_and_cell() {
     assert_eq!((data.cur_row, data.cur_col), (4, 1));
     assert!(data.scroll_row <= data.cur_row);
     drop(writer);
+}
+
+/// #2076: with a profile active, an extension is on or off as the
+/// Extensions panel shows it, which is the app's own set, saved to the
+/// profile's settings. The Explorer's viewer row, opening a viewer, the
+/// palette's rows and running a command all follow that set. They read the
+/// Default profile's config.json instead, so a viewer turned off in a
+/// profile was still offered, and a command the palette listed would not run.
+#[test]
+fn an_extension_is_on_or_off_as_the_app_s_own_set_says_everywhere() {
+    const VIEWER: &str = r#"
+id = "tviewer"
+name = "tviewer"
+api_version = 1
+[[viewers]]
+id = "sh"
+label = "Open in sh"
+command = "/bin/sh"
+args = ["-c", "sleep 30", "sh", "{file}"]
+extensions = ["csv"]
+"#;
+    const COMMAND: &str = r#"
+id = "tcmd"
+name = "tcmd"
+api_version = 1
+[[mcp_servers]]
+id = "srv"
+command = "/bin/true"
+[[commands]]
+id = "tcmd.now"
+title = "TCmd: Now"
+server = "srv"
+tool = "now"
+"#;
+    let (_scratch, croft) = scratch_config(&[("tviewer", VIEWER), ("tcmd", COMMAND)]);
+    // The Default profile's file: tcmd off, tviewer on.
+    std::fs::write(
+        croft.join("config.json"),
+        r#"{"disabled_extensions": ["tcmd"]}"#,
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = tmp.path().join("data.csv");
+    std::fs::write(&csv, "a,b\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    // The active profile's set, as the Extensions panel holds it: the other
+    // way round, tviewer off and tcmd on.
+    app.disabled_extensions = std::collections::BTreeSet::from([String::from("tviewer")]);
+
+    let n = file_node(&csv);
+    let items = app.tree_context_menu_items(Some(&n), std::slice::from_ref(&csv), tmp.path());
+    assert!(
+        !items
+            .iter()
+            .any(|(_, a)| matches!(a, MenuAction::OpenInViewer(..))),
+        "the turned-off viewer gets no Explorer row: {items:?}"
+    );
+
+    app.open_command_palette();
+    let listed: Vec<String> = app
+        .command_palette
+        .as_ref()
+        .expect("the palette opens")
+        .extensions
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    app.command_palette = None;
+    assert!(
+        listed.iter().any(|id| id == "tcmd.now"),
+        "the turned-on command is listed: {listed:?}"
+    );
+    assert!(
+        !listed.iter().any(|id| id.contains("tviewer")),
+        "the turned-off viewer is not: {listed:?}"
+    );
+
+    let before = app.terminals.len();
+    app.dispatch_menu_action(
+        MenuAction::OpenInViewer(String::from("tviewer/sh"), csv.clone()),
+        tmp.path().to_path_buf(),
+    );
+    assert_eq!(
+        app.terminals.len(),
+        before,
+        "the turned-off viewer never opens"
+    );
+
+    app.status.clear();
+    app.run_extension_command("tcmd.now");
+    assert!(
+        !app.status.contains("unavailable"),
+        "the listed command runs (here, asks for consent first): {}",
+        app.status
+    );
+}
+
+/// #2062: every inline picture sent on its own goes out through one writer,
+/// which sends exactly the bytes each of the nine copies it replaced sent: the
+/// caret hidden and its place saved, a move to the picture's cell (row then
+/// column, each counted from 1), the picture, the caret put back where it
+/// was, and the caret shown again only when it should be visible.
+#[test]
+fn an_inline_picture_goes_out_inside_the_caret_guard() {
+    let mut shown = Vec::new();
+    write_inline_image(&mut shown, 4, 2, b"PICTURE", true);
+    assert_eq!(
+        shown,
+        b"\x1b[?25l\x1b[s\x1b[3;5HPICTURE\x1b[u\x1b[?25h".to_vec()
+    );
+    let mut hidden = Vec::new();
+    write_inline_image(&mut hidden, 0, 0, b"PICTURE", false);
+    assert_eq!(hidden, b"\x1b[?25l\x1b[s\x1b[1;1HPICTURE\x1b[u".to_vec());
+    let mut far = Vec::new();
+    write_inline_image(&mut far, 239, 66, b"", true);
+    assert_eq!(far, b"\x1b[?25l\x1b[s\x1b[67;240H\x1b[u\x1b[?25h".to_vec());
+}
+
+/// #2062: the activity bar's icons and badges go out through the same
+/// writer, together inside one caret guard (one hide-and-save before the
+/// first, one restore after the last), exactly as its own copy sent them; a
+/// batch with nothing on screen still sends the guard, as that copy did; and
+/// one picture on its own is the same bytes as a batch of one.
+#[test]
+fn the_activity_bar_pictures_share_one_caret_guard() {
+    let mut icons = Vec::new();
+    write_inline_images(
+        &mut icons,
+        [
+            (0, 1, &b"FILES"[..]),
+            (0, 3, &b"SEARCH"[..]),
+            (2, 3, &b"7"[..]),
+        ],
+        false,
+    );
+    assert_eq!(
+        icons,
+        b"\x1b[?25l\x1b[s\x1b[2;1HFILES\x1b[4;1HSEARCH\x1b[4;3H7\x1b[u".to_vec()
+    );
+    let mut none = Vec::new();
+    write_inline_images(&mut none, [], true);
+    assert_eq!(none, b"\x1b[?25l\x1b[s\x1b[u\x1b[?25h".to_vec());
+    let mut one = Vec::new();
+    write_inline_image(&mut one, 5, 9, b"PICTURE", true);
+    let mut batch_of_one = Vec::new();
+    write_inline_images(&mut batch_of_one, [(5, 9, &b"PICTURE"[..])], true);
+    assert_eq!(one, batch_of_one);
+}
+
+/// #2062: every activity-bar icon's pictures come out of the icon table
+/// exactly as the per-icon code baked them: its own picture and Kitty id,
+/// the view icons centered, the gear and the heart lower, the heart in its
+/// own ink and with no selected picture.
+#[test]
+fn every_activity_icon_bakes_as_it_did_before_the_table() {
+    use crate::iterm2_inline as ki;
+    let input = ChromeBakeInput {
+        protocol: ki::InlineImageProtocol::Kitty,
+        cell: (8, 16),
+        is_tmux: false,
+        icon_bg: ::image::Rgba([30, 30, 30, 255]),
+        icon_ink: ki::IconInk::default(),
+        sponsor_ink: ki::IconInk::new((200, 60, 120), (230, 90, 150), (0, 0, 0)),
+    };
+    let images = App::bake_chrome_images(&input)
+        .activity
+        .expect("the activity icons bake");
+    let (w, h) = (ACTIVITY_BAR_WIDTH, ACTIVITY_ICON_HEIGHT);
+    let canvas = (8 * u32::from(w), 16 * u32::from(h));
+    let lower = i64::from(canvas.1);
+    let picture = |src: &[u8], state: ki::IconState, ink: ki::IconInk, bias: i64, id: u32| {
+        let png =
+            ki::compose_icon_svg(src, canvas.0, canvas.1, state, ink, input.icon_bg, bias).unwrap();
+        let raw = ki::build_inline_image(input.protocol, &png, w, h, false, id).unwrap();
+        ki::maybe_tmux_wrap(input.protocol, false, raw)
+    };
+    // The recipe each icon had before the table: picture, offset, Kitty id.
+    let before = [
+        (ki::EXPLORER_SRC_SVG, 0, ki::KITTY_ID_EXPLORER),
+        (ki::SEARCH_SRC_SVG, 0, ki::KITTY_ID_SEARCH),
+        (ki::SOURCE_CONTROL_SRC_SVG, 0, ki::KITTY_ID_SOURCE_CONTROL),
+        (ki::REMOTE_SRC_SVG, 0, ki::KITTY_ID_REMOTE),
+        (ki::RUN_DEBUG_SRC_SVG, 0, ki::KITTY_ID_RUN_DEBUG_BAR),
+        (ki::EXTENSIONS_SRC_SVG, 0, ki::KITTY_ID_EXTENSIONS),
+        (ki::TESTING_SRC_SVG, 0, ki::KITTY_ID_TESTING),
+        (ki::CODEQL_SRC_SVG, 0, ki::KITTY_ID_CODEQL),
+        (ki::SPONSOR_HEART_SRC_SVG, lower, ki::KITTY_ID_SPONSOR),
+        (ki::SETTINGS_GEAR_SRC_SVG, lower, ki::KITTY_ID_SETTINGS),
+    ];
+    for (icon, (src, bias, id)) in ActivityIcon::ALL.into_iter().zip(before) {
+        let ink = if icon == ActivityIcon::Sponsor {
+            input.sponsor_ink
+        } else {
+            input.icon_ink
+        };
+        let baked = &images.icons[icon as usize];
+        let active = (icon != ActivityIcon::Sponsor)
+            .then(|| picture(src, ki::IconState::Active, ink, bias, id));
+        assert_eq!(baked.active, active, "{icon:?} selected");
+        assert_eq!(
+            baked.inactive,
+            picture(src, ki::IconState::Inactive, ink, bias, id),
+            "{icon:?} at rest"
+        );
+        assert_eq!(
+            baked.hovered,
+            picture(src, ki::IconState::Hovered, ink, bias, id),
+            "{icon:?} hovered"
+        );
+    }
+}
+
+/// A tab with two views filled fails the test-only check (#2062), even in a
+/// group without focus, and the check runs on every key: the hex view and
+/// the rendered log here sit on one tab of the group the split left behind.
+#[test]
+#[should_panic(expected = "shows 2 views at once: hex, log")]
+fn two_views_on_one_tab_fail_the_check_in_any_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("notes.txt");
+    std::fs::write(&f, "one\ntwo\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.split_editor();
+    let left = app
+        .editor_layout
+        .inactive_groups_mut()
+        .next()
+        .expect("staging: the split leaves one group without focus");
+    left.hex = Some(crate::hex::HexView::open(&f).unwrap());
+    left.log = Some(crate::log_view::LogView::open(&f).unwrap());
+
+    let _ = app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+}
+
+/// A zip past the listing cap opens as hex, and the status says why (#2711),
+/// whichever way it was opened: Quick Open and `croft <file>` from croft's
+/// terminal wrote their own "Opened big.zip" over the reason the Explorer
+/// shows.
+#[test]
+fn every_open_route_says_why_a_file_landed_in_hex() {
+    let tmp = tempfile::tempdir().unwrap();
+    let big = tmp.path().join("big.zip");
+    std::fs::write(&big, b"").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_len(crate::archive::ZIP_LIST_CAP + 1)
+        .unwrap();
+    let why = "in the hex viewer: Archive open failed: zip too large to list";
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let _ = app.apply_view_request(&big);
+    assert!(app.editor.hex.is_some(), "staging: the zip opens as hex");
+    assert!(app.status.contains(why), "croft <file>: {:?}", app.status);
+    // Asking again only switches to the tab, whose status line has moved on
+    // since (a hex save or undo writes there): the reason still comes back.
+    app.editor.status = String::from("No pending byte edits");
+    let _ = app.apply_view_request(&big);
+    assert!(
+        app.status.contains(why),
+        "croft <file> again: {:?}",
+        app.status
+    );
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
+        .unwrap();
+    type_keys(&mut app, "big.zip");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.hex.is_some(), "staging: the zip opens as hex");
+    assert!(app.status.contains(why), "Quick Open: {:?}", app.status);
+
+    // A line hint is for text: the reason wins over it too.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
+        .unwrap();
+    type_keys(&mut app, "big.zip:1");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.hex.is_some(), "staging: the zip opens as hex");
+    assert!(
+        app.status.contains(why),
+        "Quick Open big.zip:1: {:?}",
+        app.status
+    );
 }

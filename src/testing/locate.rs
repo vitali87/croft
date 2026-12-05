@@ -196,7 +196,7 @@ pub fn enclosing_fn_name(lines: &[String], cursor_row: usize) -> Option<String> 
     let start = cursor_row.min(lines.len().checked_sub(1)?);
     for line in lines[..=start].iter().rev() {
         if let Some(name) = fn_name_in(line) {
-            return Some(name);
+            return Some(name.to_owned());
         }
     }
     None
@@ -210,7 +210,11 @@ pub fn enclosing_fn_name(lines: &[String], cursor_row: usize) -> Option<String> 
 /// ...) in the contiguous attribute block directly above the `fn`. `path` is
 /// the buffer's file: an unsaved buffer gets no beads (nothing could run
 /// them), and the extension picks the language rules.
-pub fn test_fn_on_line(path: Option<&Path>, lines: &[String], idx: usize) -> Option<String> {
+pub fn test_fn_on_line<'a>(
+    path: Option<&Path>,
+    lines: &'a [String],
+    idx: usize,
+) -> Option<&'a str> {
     let file = path?.file_name()?.to_str()?;
     let line = lines.get(idx)?;
     if file.ends_with(".py") {
@@ -269,18 +273,19 @@ fn attr_marks_test(attr_line: &str) -> bool {
 /// Python, `func ` for Go) in a single line, or `None`. Deliberately simple: it does not skip
 /// keywords inside comments or strings, which is a rare enough case for a
 /// run-at-cursor convenience that it isn't worth a parser.
-fn fn_name_in(line: &str) -> Option<String> {
+fn fn_name_in(line: &str) -> Option<&str> {
     ["fn ", "def ", "func "]
         .iter()
         .find_map(|kw| name_after(line, kw))
 }
 
-fn name_after(line: &str, keyword: &str) -> Option<String> {
+fn name_after<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
     let idx = line.find(keyword)?;
-    let name: String = line[idx + keyword.len()..]
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
+    let rest = &line[idx + keyword.len()..];
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
     // The keyword must sit on a word boundary (start of line or after
     // whitespace), and the name non-empty — guards against `define_fn foo`.
     let before = &line[..idx];
@@ -549,17 +554,14 @@ mod tests {
         .map(String::from)
         .to_vec();
         let go = Some(Path::new("foo/foo_test.go"));
-        assert_eq!(test_fn_on_line(go, &lines, 1).as_deref(), Some("TestAdd"));
+        assert_eq!(test_fn_on_line(go, &lines, 1), Some("TestAdd"));
         assert_eq!(
             test_fn_on_line(go, &lines, 4),
             None,
             "a method is not a test"
         );
         assert_eq!(test_fn_on_line(go, &lines, 5), None);
-        assert_eq!(
-            test_fn_on_line(go, &lines, 6).as_deref(),
-            Some("ExampleAdd")
-        );
+        assert_eq!(test_fn_on_line(go, &lines, 6), Some("ExampleAdd"));
         assert_eq!(
             test_fn_on_line(Some(Path::new("foo/foo.go")), &lines, 1),
             None,
@@ -606,12 +608,9 @@ mod tests {
             None,
             "no attribute, no test"
         );
+        assert_eq!(test_fn_on_line(rs, &lines, 2), Some("plain_case"));
         assert_eq!(
-            test_fn_on_line(rs, &lines, 2).as_deref(),
-            Some("plain_case")
-        );
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 5).as_deref(),
+            test_fn_on_line(rs, &lines, 5),
             Some("async_case"),
             "tokio::test in a stacked attribute block must count"
         );
@@ -687,7 +686,7 @@ mod tests {
             "#[mytest] merely ends in `test`"
         );
         assert_eq!(
-            test_fn_on_line(rs, &lines, 5).as_deref(),
+            test_fn_on_line(rs, &lines, 5),
             Some("qualified_case"),
             "a path-qualified exact `test` segment still counts"
         );
@@ -704,21 +703,15 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         let tf = Some(Path::new("test_app.py"));
-        assert_eq!(
-            test_fn_on_line(tf, &lines, 0).as_deref(),
-            Some("test_first")
-        );
+        assert_eq!(test_fn_on_line(tf, &lines, 0), Some("test_first"));
         assert_eq!(
             test_fn_on_line(tf, &lines, 1),
             None,
             "pytest only collects test_*"
         );
+        assert_eq!(test_fn_on_line(tf, &lines, 2), Some("test_inner"));
         assert_eq!(
-            test_fn_on_line(tf, &lines, 2).as_deref(),
-            Some("test_inner")
-        );
-        assert_eq!(
-            test_fn_on_line(Some(Path::new("app_test.py")), &lines, 0).as_deref(),
+            test_fn_on_line(Some(Path::new("app_test.py")), &lines, 0),
             Some("test_first"),
             "the *_test.py collection form counts too"
         );

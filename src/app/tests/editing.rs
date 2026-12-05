@@ -50,6 +50,23 @@ fn ctrl_c_is_editor_copy_key() {
 }
 
 #[test]
+fn ctrl_insert_is_editor_copy_key() {
+    assert!(is_editor_copy_key(key(
+        KeyCode::Insert,
+        KeyModifiers::CONTROL
+    )));
+    // Plain Insert toggles overwrite; none of the other combinations copy.
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+    ] {
+        assert!(!is_editor_copy_key(key(KeyCode::Insert, mods)), "{mods:?}");
+    }
+}
+
+#[test]
 fn cmd_c_is_editor_copy_key() {
     assert!(is_editor_copy_key(key(
         KeyCode::Char('c'),
@@ -142,16 +159,19 @@ fn shift_cmd_z_reserved_for_redo_not_undo() {
 /// real macOS clipboard. This is the user-visible regression test
 /// for the long-standing "I copied from croft and pbpaste shows the
 /// previous value" bug, where the old OSC 52 path was silently
-/// dropped by the host terminal. The contract: writing through
-/// `copy_to_clipboard` puts the text on the system pasteboard such
+/// dropped by the host terminal. The contract: a copy through
+/// `App::copy_where_pasted`, which every copy croft makes goes through
+/// (#2070), puts the text on the system pasteboard such
 /// that `clipboard::read_string` (which is what Cmd+V uses) returns
 /// the same bytes. If this ever fails again, copy/paste between
 /// croft and other apps is broken and the test must catch it before
 /// the binary ships.
 #[cfg(target_os = "macos")]
 #[test]
-fn copy_to_clipboard_writes_text_to_the_macos_system_pasteboard() {
+fn a_copy_writes_text_to_the_macos_system_pasteboard() {
     let _g = crate::clipboard::lock_clipboard_for_test();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let sentinel = format!(
         "croft-copy-helper-{}-{}",
         std::process::id(),
@@ -160,10 +180,10 @@ fn copy_to_clipboard_writes_text_to_the_macos_system_pasteboard() {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
-    let used_native = copy_to_clipboard(&sentinel);
-    assert!(
-        used_native,
-        "on macOS, copy_to_clipboard must succeed via NSPasteboard and return true so the call site can skip the OSC 52 fallback (and the host terminal's quirks can't silently drop the write)"
+    assert_eq!(
+        app.copy_where_pasted(&sentinel),
+        CopyLanding::Clipboard,
+        "on macOS, a copy must land via NSPasteboard rather than fall back to OSC 52 (whose host-terminal quirks can silently drop the write)"
     );
     let got = crate::clipboard::read_string().expect("read_string must see what we just wrote");
     assert_eq!(
@@ -974,6 +994,27 @@ fn cmd_v_is_recognised_as_editor_paste_key() {
     )));
 }
 
+#[test]
+fn shift_insert_is_a_paste_key_and_only_shift_insert() {
+    assert!(is_editor_paste_key(key(
+        KeyCode::Insert,
+        KeyModifiers::SHIFT
+    )));
+    assert!(is_search_paste_key(key(
+        KeyCode::Insert,
+        KeyModifiers::SHIFT
+    )));
+    // Plain Insert toggles overwrite and Ctrl+Insert copies.
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::CONTROL,
+        KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+        KeyModifiers::SHIFT | KeyModifiers::ALT,
+    ] {
+        assert!(!is_editor_paste_key(key(KeyCode::Insert, mods)), "{mods:?}");
+    }
+}
+
 /// #933: where the host clipboard can't be read (Linux with no wl-paste,
 /// xclip or xsel, as over SSH), Ctrl+V pastes what croft itself last
 /// copied. Before, a copy went out by OSC 52 only and Ctrl+V found nothing.
@@ -1449,6 +1490,69 @@ fn column_select_keys_make_a_box_that_typing_fills() {
     assert_eq!(&app.editor.lines[..3], ["Ypha = 1", "Yta  = 2", "Ymma = 3"]);
 }
 
+/// `column_select_mode: "shift_alt"` (#1560) gives Shift+Alt+arrows to Column
+/// Select, and moves Expand / Shrink Selection to Ctrl+Shift+Alt+Right/Left
+/// and Copy Line to Ctrl+Shift+Up/Down, the keys it traded them for.
+#[test]
+fn shift_alt_mode_selects_columns_on_shift_alt_and_moves_the_other_chords() {
+    use crate::prefs::ColumnSelectMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "s.py", COLUMN_PY);
+    app.column_select_mode = ColumnSelectMode::ShiftAlt;
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    for code in [KeyCode::Down, KeyCode::Down, KeyCode::Right, KeyCode::Right] {
+        app.handle_key(column_chord(code, KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(app.editor.carets.len(), 2, "Shift+Alt makes the box");
+    type_keys(&mut app, "Y");
+    assert_eq!(&app.editor.lines[..3], ["Ypha = 1", "Yta  = 2", "Ymma = 3"]);
+
+    // Ctrl+Shift+Alt Up/Down still make a box; Left/Right expand instead.
+    let mut app = app_with_open_file(tmp.path(), "s.py", COLUMN_PY);
+    app.column_select_mode = ColumnSelectMode::ShiftAlt;
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 1;
+    app.handle_key(column_chord(KeyCode::Down, KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.editor.cursor_row, 1, "Down moved the box head a row");
+    app.handle_key(column_chord(KeyCode::Right, KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.editor.carets.len() < 2,
+        "Right expands the selection here, it does not grow a box"
+    );
+
+    // Copy Line: Ctrl+Shift+Down copies, Shift+Alt+Down no longer does.
+    let mut app = app_with_open_file(tmp.path(), "c.py", "a\nb\n");
+    app.column_select_mode = ColumnSelectMode::ShiftAlt;
+    app.editor.cursor_row = 0;
+    app.handle_key(key(
+        KeyCode::Down,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(&app.editor.lines[..3], ["a", "a", "b"]);
+}
+
+/// The default `vscode` mode keeps Shift+Alt+Down copying the line, so the
+/// column keys are Ctrl+Shift+Alt only.
+#[test]
+fn the_default_mode_leaves_shift_alt_arrows_to_copy_line_and_expand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "c.py", "a\nb\n");
+    assert_eq!(
+        app.column_select_mode,
+        crate::prefs::ColumnSelectMode::VsCode
+    );
+    app.editor.cursor_row = 0;
+    app.handle_key(column_chord(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(&app.editor.lines[..3], ["a", "a", "b"]);
+    assert!(app.editor.carets.is_empty(), "not a column move");
+}
+
 /// #1560: macOS's Cmd+Shift+Opt arrows do the same.
 #[test]
 fn cmd_shift_opt_arrows_make_the_same_box() {
@@ -1583,6 +1687,296 @@ fn column_select_commands_are_in_the_palette() {
     app.run_command(Command::ColumnSelectDown);
     app.run_command(Command::ColumnSelectRight);
     assert_eq!(app.editor.carets.len(), 1);
+}
+
+/// AC2: with `multi_cursor_persist` read from config, three carets on three
+/// lines survive two Downs, type at all three, split all three lines on
+/// Enter, and Esc collapses them back to one.
+#[test]
+fn multi_cursor_persist_keeps_every_caret_through_moves_typing_and_enter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.py", "aaa\nbbb\nccc\nddd\neee");
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: true,
+        ..Default::default()
+    });
+    assert!(app.multi_cursor_persist, "read from the merged settings");
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 3);
+    app.editor.carets = vec![
+        crate::widgets::editor::EditorSelection::new(1, 3),
+        crate::widgets::editor::EditorSelection::new(2, 3),
+    ];
+    for _ in 0..2 {
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+            .unwrap();
+    }
+    let mut places = vec![(app.editor.cursor_row, app.editor.cursor_col)];
+    places.extend(app.editor.carets.iter().map(|c| c.head));
+    assert_eq!(places, vec![(2, 3), (3, 3), (4, 3)]);
+
+    type_char(&mut app, 'X');
+    assert_eq!(app.editor.lines, ["aaa", "bbb", "cccX", "dddX", "eeeX"]);
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.editor.lines,
+        ["aaa", "bbb", "cccX", "", "dddX", "", "eeeX", ""]
+    );
+    assert_eq!(app.editor.carets.len() + 1, 3, "still three carets");
+
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.has_multi_cursor(), "Esc collapses to one");
+}
+
+/// Enter keeps each caret's indentation, as one caret's Enter does: the
+/// smart rule, not a bare line split.
+#[test]
+fn multi_cursor_enter_keeps_every_carets_indentation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.py", "def f():\n    a = 1\n    b = 2");
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: true,
+        ..Default::default()
+    });
+    (app.editor.cursor_row, app.editor.cursor_col) = (1, 9);
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(2, 9)];
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.editor.lines,
+        ["def f():", "    a = 1", "    ", "    b = 2", "    "],
+        "both new lines carry the indentation of the line they split"
+    );
+}
+
+/// The user's own sequence: carets added from the palette, `End` to put each
+/// one at its line end, two characters selected leftwards, then Align Cursors
+/// from the palette. Every selection must start in the same column.
+#[test]
+fn aligning_after_end_and_two_chars_moves_every_selection_into_one_column() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "t.txt", "aaa\nbbbbb\ncc\ndddddd");
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: true,
+        ..Default::default()
+    });
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+    app.run_command(Command::AddCursorBelow);
+    app.run_command(Command::AddCursorBelow);
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    for _ in 0..2 {
+        app.handle_key(key(KeyCode::Left, KeyModifiers::SHIFT))
+            .unwrap();
+    }
+    app.run_command(Command::AlignCursors);
+    assert_eq!(
+        app.editor.lines,
+        ["a  aa", "bbbbb", "   cc", "dddddd"],
+        "every selection starts in column 3"
+    );
+}
+
+/// A command that does nothing must say so: silence reads as a broken
+/// shortcut, which is exactly how it was reported to us.
+#[test]
+fn align_cursors_says_in_the_status_bar_what_it_did() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "t.txt", "aaa\nbbbbb\ncc");
+    app.run_command(Command::AlignCursors);
+    assert_eq!(app.status, "Align Cursors needs more than one caret");
+
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 3);
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(1, 3)];
+    app.run_command(Command::AlignCursors);
+    assert_eq!(
+        app.status, "Align Cursors: nothing to align",
+        "two carets in one column have nothing to do"
+    );
+
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(1, 5)];
+    app.run_command(Command::AlignCursors);
+    assert_eq!(
+        app.status, "Aligned every caret",
+        "lines now: {:?}",
+        app.editor.lines
+    );
+}
+
+/// The palette runs the same command as the chord, so "Align Cursors" from
+/// the palette pads every caret exactly as `Alt+A` does.
+#[test]
+fn aligning_cursors_from_the_command_palette_pads_every_caret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.py", "abc\ndefgh\nij");
+    // The primary caret carries the first selection; the other two ride in
+    // `carets`, as every multi-caret edit sees them.
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 3);
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (0, 1),
+        head: (0, 3),
+    });
+    app.editor.carets = vec![
+        crate::widgets::editor::EditorSelection {
+            anchor: (1, 3),
+            head: (1, 5),
+        },
+        crate::widgets::editor::EditorSelection {
+            anchor: (2, 0),
+            head: (2, 1),
+        },
+    ];
+    app.run_command(crate::widgets::command_palette::Command::AlignCursors);
+    // Starts 1, 3 and 0 with lengths 2, 2 and 1: every start moves to column
+    // 3 and every selection is padded to the longest, two.
+    assert_eq!(app.editor.lines, ["a  bc", "defgh", "   i j"]);
+    assert!(
+        app.editor.has_multi_cursor(),
+        "aligning leaves every caret in place"
+    );
+}
+
+/// Negative: with the pref off, the first movement still drops every extra
+/// caret and falls through to single-caret handling, as it always has.
+#[test]
+fn without_multi_cursor_persist_a_move_still_collapses_to_one_caret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.py", "aaa\nbbb\nccc");
+    assert!(!app.multi_cursor_persist, "off unless the user asks");
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+    app.editor.carets = vec![
+        crate::widgets::editor::EditorSelection::new(1, 0),
+        crate::widgets::editor::EditorSelection::new(2, 0),
+    ];
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.has_multi_cursor());
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 0));
+}
+
+/// Cmd+K Shift+K toggles multi-cursor persistence in both shifted-char and
+/// CSI-u lowercase+SHIFT forms, while plain Cmd+K K still clears the terminal.
+#[test]
+fn cmd_k_shift_k_toggles_multi_cursor_persist_without_taking_cmd_k_k() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.py", "aaa\nbbb\n");
+    assert!(!app.multi_cursor_persist);
+
+    // Classic terminal encoding: uppercase 'K' + SHIFT.
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('K'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(app.multi_cursor_persist, "{}", app.status);
+    assert_eq!(app.status, "Multi-Cursor Persistence: on");
+
+    // CSI-u encoding: lowercase 'k' + SHIFT.
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(!app.multi_cursor_persist, "{}", app.status);
+    assert_eq!(app.status, "Multi-Cursor Persistence: off");
+
+    // Negative: plain Cmd+K K keeps clearing the terminal and leaves the toggle alone.
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.multi_cursor_persist, "plain Cmd+K K must not toggle");
+}
+
+/// With `multi_cursor_persist` on, PageDown and Shift+PageUp move and extend
+/// every caret by one page instead of collapsing to one; with it off,
+/// PageDown still collapses extra carets.
+#[test]
+fn multi_cursor_persist_pages_every_caret_and_extends_with_shift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body: String = (0..40).map(|i| format!("line-{i:02}-abcdef\n")).collect();
+    let mut app = app_with_open_file(tmp.path(), "pages.txt", &body);
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: true,
+        ..Default::default()
+    });
+    // Use a 5-row viewport and two carets 10 rows apart so Shift+PageUp
+    // produces two disjoint page-sized selections instead of overlapping.
+    app.editor.last_inner = ratatui::layout::Rect::new(0, 0, 80, 5);
+    let page = app.editor.page_size();
+    assert_eq!(page, 5);
+    (app.editor.cursor_row, app.editor.cursor_col) = (1, 2);
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(11, 5)];
+
+    let all_carets = |app: &App| -> Vec<(usize, usize)> {
+        std::iter::once((app.editor.cursor_row, app.editor.cursor_col))
+            .chain(app.editor.carets.iter().map(|c| c.head))
+            .collect()
+    };
+    app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        all_carets(&app),
+        vec![(1 + page, 2), (11 + page, 5)],
+        "PageDown moves every caret by one page"
+    );
+
+    app.handle_key(key(KeyCode::PageUp, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(
+        app.editor.selection.unwrap().normalised(),
+        ((1, 2), (1 + page, 2))
+    );
+    assert_eq!(app.editor.carets.len(), 1);
+    assert_eq!(app.editor.carets[0].normalised(), ((11, 5), (11 + page, 5)));
+
+    // Negative: with persistence off, PageDown still collapses extra carets.
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: false,
+        ..Default::default()
+    });
+    app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        !app.editor.has_multi_cursor(),
+        "with persistence off, PageDown collapses extra carets"
+    );
+}
+
+/// Repeating Add Cursor Below/Above (Ctrl+Alt+Down/Up) keeps every existing
+/// caret and adds another instead of collapsing back to one first.
+#[test]
+fn repeating_add_cursor_below_and_above_keeps_existing_carets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "lines.txt", "a0\na1\na2\na3\na4\n");
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: true,
+        ..Default::default()
+    });
+    (app.editor.cursor_row, app.editor.cursor_col) = (2, 1);
+
+    let all_carets = |app: &App| -> Vec<(usize, usize)> {
+        std::iter::once((app.editor.cursor_row, app.editor.cursor_col))
+            .chain(app.editor.carets.iter().map(|c| c.head))
+            .collect()
+    };
+    let add_down = key(KeyCode::Down, KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let add_up = key(KeyCode::Up, KeyModifiers::CONTROL | KeyModifiers::ALT);
+    app.handle_key(add_down).unwrap();
+    app.handle_key(add_down).unwrap();
+    assert_eq!(
+        all_carets(&app),
+        vec![(2, 1), (3, 1), (4, 1)],
+        "two Add Cursor Below chords yield three carets"
+    );
+    app.handle_key(add_up).unwrap();
+    assert_eq!(
+        all_carets(&app),
+        vec![(2, 1), (3, 1), (4, 1), (1, 1)],
+        "Add Cursor Above adds on row 1 without dropping existing carets"
+    );
 }
 
 #[test]
@@ -2387,7 +2781,15 @@ fn a_multi_line_validated_range_falls_back_to_the_word_prompt() {
     app.focus_pane(Pane::Editor);
     app.editor.cursor_row = 1;
     app.editor.cursor_col = 9; // inside `value`
-    app.prepare_rename_request = Some((4, path.clone(), 1, 9, app.editor.edit_seq));
+    app.prepare_rename_request = Some(CaretRequest {
+        id: 4,
+        at: CaretSpot {
+            path: path.clone(),
+            row: 1,
+            col: 9,
+            seq: app.editor.edit_seq,
+        },
+    });
     assert!(app.apply_prepare_rename_verdict(PrepareRenameResult {
         request_id: 4,
         unsupported: false,
@@ -2792,7 +3194,7 @@ fn once_the_paste_is_answered_clicks_and_pastes_work_again() {
         .unwrap();
     app.handle_paste("echo again");
     assert_eq!(pasted(&app), "echo again");
-    let other = app.terminal_rail_rects[1];
+    let other = app.panel_hits.rail_rows[1];
     left_click(&mut app, other.x + 1, other.y);
     assert_eq!(app.active_terminal, 1, "the rail row switches panes again");
 }
@@ -2970,5 +3372,147 @@ fn tab_expands_each_word_of_an_array_prefix() {
     assert_eq!(
         expand_with_array_prefix_snippets("main"),
         "if __name__ == '__main__':"
+    );
+}
+
+/// Alt (Option) is the word modifier for ←/→ on the single-caret path, so a
+/// persisted multi-caret move has to word-step every caret rather than fall
+/// through to the collapse that used to leave just the primary moving.
+#[test]
+fn multi_cursor_alt_arrows_word_step_every_caret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.py", "foo bar\nfoo bar\nfoo bar");
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: true,
+        ..Default::default()
+    });
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 7);
+    app.editor.carets = vec![
+        crate::widgets::editor::EditorSelection::new(1, 7),
+        crate::widgets::editor::EditorSelection::new(2, 7),
+    ];
+    app.handle_key(key(KeyCode::Left, KeyModifiers::ALT))
+        .unwrap();
+    let mut places = vec![(app.editor.cursor_row, app.editor.cursor_col)];
+    places.extend(app.editor.carets.iter().map(|c| c.head));
+    assert_eq!(
+        places,
+        vec![(0, 4), (1, 4), (2, 4)],
+        "Alt+Left steps every caret one word left"
+    );
+    app.handle_key(key(KeyCode::Right, KeyModifiers::ALT))
+        .unwrap();
+    let mut places = vec![(app.editor.cursor_row, app.editor.cursor_col)];
+    places.extend(app.editor.carets.iter().map(|c| c.head));
+    assert_eq!(
+        places,
+        vec![(0, 7), (1, 7), (2, 7)],
+        "Alt+Right steps every caret one word right"
+    );
+    app.handle_key(key(KeyCode::Left, KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.editor.has_multi_cursor(),
+        "Ctrl word motion keeps every caret too"
+    );
+}
+
+/// Shift+Alt+←/→ is still the smart-select chord: with carets live it
+/// collapses to one and expands, rather than word-moving every caret.
+#[test]
+fn multi_cursor_shift_alt_arrow_still_expands_the_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.py", "foo bar\nbaz qux");
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        multi_cursor_persist: true,
+        ..Default::default()
+    });
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(1, 0)];
+    app.handle_key(key(KeyCode::Right, KeyModifiers::ALT | KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(
+        !app.editor.has_multi_cursor(),
+        "smart-select stays a single-caret gesture"
+    );
+}
+
+/// Ctrl+Alt+U runs Align Cursors Using Indentation Settings: tabs on a
+/// tab-indented buffer, spaces on a space-indented buffer, and reports when
+/// fewer than two carets are present.
+#[test]
+fn ctrl_alt_u_aligns_using_indentation_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "t.rs", "a = 1\nlong = 2\n");
+    app.editor
+        .set_indent_style(crate::widgets::editor::IndentStyle {
+            use_spaces: true,
+            width: 4,
+        });
+    // Negative: one caret reports and leaves text untouched.
+    app.handle_key(key(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    assert_eq!(
+        app.status,
+        "Align Cursors Using Indentation Settings needs more than one caret"
+    );
+    assert_eq!(app.editor.lines, vec!["a = 1", "long = 2"]);
+
+    // Two carets on `=`: aligns with spaces when `use_tabs` is false.
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 2);
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(1, 5)];
+    app.handle_key(key(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    assert_eq!(app.status, "Aligned every caret");
+    assert_eq!(app.editor.lines, vec!["a    = 1", "long = 2"]);
+}
+
+#[test]
+fn vim_j_and_k_carry_the_column_across_short_lines_and_l_clears_it() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    let mut app = editor_app_with_lines(&[long, "abc", long]);
+    app.vim.enabled = true;
+    app.editor.cursor_col = 20;
+
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (2, 20),
+        "Vim j must keep the carried column across a short line"
+    );
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (0, 20),
+        "Vim k must keep the carried column across a short line"
+    );
+
+    // Negative check: a horizontal Vim motion clears the carried column even at
+    // the end of a short line where cursor_col does not change.
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (2, 3),
+        "horizontal Vim motion must drop the carried column"
     );
 }

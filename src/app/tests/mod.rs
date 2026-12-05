@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::gradient::lerp_rgb;
+use crate::test_git::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 mod agents;
@@ -24,6 +25,7 @@ mod input;
 #[cfg(target_os = "linux")]
 mod key_ledger;
 mod keybindings;
+mod keyboard_routes;
 mod layout;
 mod lsp;
 mod menus;
@@ -31,9 +33,12 @@ mod misc;
 mod navigation;
 mod notebook;
 mod palette;
+mod popups;
 mod problems;
 mod remote;
 mod review;
+#[cfg(target_os = "linux")]
+mod right_click;
 mod sarif;
 mod scm;
 mod search;
@@ -43,6 +48,7 @@ mod tasks;
 mod terminal;
 mod terminal_panes;
 mod testing;
+mod tick;
 mod updates;
 mod viewers;
 mod vim;
@@ -105,8 +111,81 @@ fn app_source() -> String {
     all
 }
 
+/// The crash notice's slot is one for the whole process: tests that fill it,
+/// read it, or run a background pass (which takes what is in it) take turns.
+fn crash_slot_lock() -> std::sync::MutexGuard<'static, ()> {
+    static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SLOT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `TestBackend`, plus whether the caret is shown, which it keeps private:
+/// the screen snapshots and the caret tests read both.
+pub(super) struct CaretBackend {
+    pub(super) inner: ratatui::backend::TestBackend,
+    pub(super) caret_shown: bool,
+}
+
+impl ratatui::backend::Backend for CaretBackend {
+    type Error = std::convert::Infallible;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        ratatui::backend::Backend::draw(&mut self.inner, content)
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.caret_shown = false;
+        ratatui::backend::Backend::hide_cursor(&mut self.inner)
+    }
+
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.caret_shown = true;
+        ratatui::backend::Backend::show_cursor(&mut self.inner)
+    }
+
+    fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, Self::Error> {
+        ratatui::backend::Backend::get_cursor_position(&mut self.inner)
+    }
+
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        position: P,
+    ) -> Result<(), Self::Error> {
+        ratatui::backend::Backend::set_cursor_position(&mut self.inner, position)
+    }
+
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        ratatui::backend::Backend::clear(&mut self.inner)
+    }
+
+    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> Result<(), Self::Error> {
+        ratatui::backend::Backend::clear_region(&mut self.inner, clear_type)
+    }
+
+    fn size(&self) -> Result<ratatui::layout::Size, Self::Error> {
+        ratatui::backend::Backend::size(&self.inner)
+    }
+
+    fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> {
+        ratatui::backend::Backend::window_size(&mut self.inner)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        ratatui::backend::Backend::flush(&mut self.inner)
+    }
+}
+
 fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, mods)
+}
+
+/// Whether side-bar `view` has the keyboard: the side bar has focus and
+/// shows it, which is what the side bar draws the view's focus from.
+fn side_view_has_keys(app: &App, view: SidebarView) -> bool {
+    app.focus == Pane::Tree && app.sidebar_view == view
 }
 
 /// A key check of the key router.
@@ -146,6 +225,12 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_toggle_line_comment_key,
         is_toggle_block_comment_key,
         is_toggle_wrap_key,
+        is_align_cursors_key,
+        is_align_cursors_pad_front_key,
+        is_align_cursors_using_tabs_key,
+        is_align_cursors_using_auto_key,
+        is_align_line_last_cursors_key,
+        is_run_selected_text_key,
         is_switch_header_source_key,
         is_tree_zoxide_jump_key,
         is_tree_new_file_key,
@@ -160,7 +245,6 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_run_debug_jump_key,
         is_remote_jump_key,
         is_extensions_jump_key,
-        is_drop_to_local_key,
         is_run_build_task_key,
         is_markdown_preview_key,
         is_run_fence_key,
@@ -233,6 +317,7 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_peek_definition_key,
         is_go_to_references_key,
         is_run_to_cursor_key,
+        is_show_context_menu_key,
         is_peek_references_key,
         is_go_to_declaration_key,
         is_go_to_type_definition_key,
@@ -303,6 +388,30 @@ fn await_terminal_probe(app: &mut App, probe: &str) {
     );
 }
 
+/// `text` with every word that reads as a commit id (7 to 40 lowercase hex
+/// digits, letters among them or not) as `<id>`: a commit's id changes with
+/// the clock. Only the Linux-only ledgers use it.
+#[cfg(target_os = "linux")]
+fn no_commit_ids(text: &str) -> String {
+    let id = |w: &str| {
+        (7..=40).contains(&w.len())
+            && w.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in text.chars().map(Some).chain([None]) {
+        if let Some(c) = c.filter(char::is_ascii_alphanumeric) {
+            word.push(c);
+            continue;
+        }
+        out.push_str(if id(&word) { "<id>" } else { &word });
+        word.clear();
+        out.extend(c);
+    }
+    out
+}
+
 /// Display label of a menu entry ("---" for a divider) — test helper for the
 /// `MenuEntry`-based context menus.
 fn menu_label(e: &MenuEntry) -> &str {
@@ -331,7 +440,8 @@ fn menu_action_of<'a>(items: &'a [MenuEntry], label: &str) -> Option<&'a MenuAct
 /// Explorer menus over `file` (with a copied file to paste and another to
 /// compare with), and of the rows with a shortcut in the menus built where
 /// they open: the editor's, its gutter's, the Outline's, a folder's in the
-/// Explorer, the terminal's, a finished command's and a CAPTURES row's. These
+/// Explorer, the terminal's, the status bar's indentation menu's, a finished
+/// command's and a CAPTURES row's. These
 /// are the rows whose shortcuts the menus advertise (#885).
 fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
     fn actions(entries: Vec<MenuEntry>) -> Vec<MenuAction> {
@@ -430,6 +540,8 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         MenuAction::ToggleMaximizeTerminal(0),
         MenuAction::KillTerminal(0),
         MenuAction::ClearTerminal(0),
+        MenuAction::ConvertIndentation(true),
+        MenuAction::ConvertIndentation(false),
     ]);
     let finished = crate::widgets::terminal::CommandDecoration {
         id: 0,
@@ -449,38 +561,29 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
     all
 }
 
+/// Activity-bar pictures that are all empty, for tests that only need
+/// croft to be drawing pictures. The sponsor heart has no active picture,
+/// as when it is baked.
+fn empty_activity_images() -> ActivityBarImages {
+    ActivityBarImages {
+        icons: ActivityIcon::ALL.map(|icon| ActivityIconImages {
+            active: (icon != ActivityIcon::Sponsor).then(String::new),
+            inactive: String::new(),
+            hovered: String::new(),
+        }),
+        ..ActivityBarImages::default()
+    }
+}
+
 fn dummy_activity_images() -> ActivityBarImages {
     let s = || String::from("\x1b]1337;File=inline=1:Zm9v\x07");
     ActivityBarImages {
-        explorer_active: s(),
-        explorer_inactive: s(),
-        explorer_hovered: s(),
-        search_active: s(),
-        search_inactive: s(),
-        search_hovered: s(),
-        source_control_active: s(),
-        source_control_inactive: s(),
-        source_control_hovered: s(),
-        remote_active: s(),
-        remote_inactive: s(),
-        remote_hovered: s(),
-        run_debug_active: s(),
-        run_debug_inactive: s(),
-        run_debug_hovered: s(),
-        extensions_active: s(),
-        extensions_inactive: s(),
-        extensions_hovered: s(),
-        testing_active: s(),
-        testing_inactive: s(),
-        testing_hovered: s(),
-        codeql_active: s(),
-        codeql_inactive: s(),
-        codeql_hovered: s(),
-        sponsor_inactive: s(),
-        sponsor_hovered: s(),
-        settings_active: s(),
-        settings_inactive: s(),
-        settings_hovered: s(),
+        // The sponsor heart is never selected, so it has no active picture.
+        icons: ActivityIcon::ALL.map(|icon| ActivityIconImages {
+            active: (icon != ActivityIcon::Sponsor).then(s),
+            inactive: s(),
+            hovered: s(),
+        }),
         layout_sidebar_on: s(),
         layout_sidebar_on_hover: s(),
         layout_sidebar_off: s(),
@@ -700,92 +803,6 @@ fn nav_switch_fixture() -> (tempfile::TempDir, App, PathBuf, PathBuf) {
     app.focus_pane(Pane::Editor);
     app.editor.cursor_row = 39;
     (tmp, app, a, b)
-}
-
-/// The author and committer of every commit a test makes with
-/// [`test_git`]. [`git_init_with_identity`] also writes it into the
-/// repository's own config, for fixtures where the app commits; a fixture
-/// that writes an identity of its own keeps that one for the app's commits.
-const TEST_GIT_NAME: &str = "a";
-const TEST_GIT_EMAIL: &str = "a@b";
-
-/// `git -C dir`, shut off from the developer's own git setup. Every git
-/// command a test runs itself, to build a fixture or to read one back,
-/// starts here. It inherits no `GIT_*` variable: no setting passed in the
-/// environment (`GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` entries, a
-/// template dir, a hash, dates, pathspec modes), and no `GIT_DIR`,
-/// `GIT_WORK_TREE` or `GIT_INDEX_FILE` that would point it at another
-/// repository (git exports those to a hook that runs the tests). It reads
-/// no global or system config (so no default branch, signing, hooks,
-/// aliases or identity of theirs) and no global ignore or attributes file.
-/// Commits are made as [`TEST_GIT_NAME`] and no editor opens. All of it is
-/// set on the command, never on the process. The app's own git calls are
-/// production code and never come here.
-fn test_git(dir: &Path) -> std::process::Command {
-    let mut git = std::process::Command::new("git");
-    for (name, _) in std::env::vars_os() {
-        if name.as_encoded_bytes().starts_with(b"GIT_") {
-            git.env_remove(name);
-        }
-    }
-    git.arg("-C")
-        .arg(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        // Where git finds the global `ignore` and `attributes` files, which
-        // it reads whatever `GIT_CONFIG_GLOBAL` says.
-        .env("XDG_CONFIG_HOME", "/dev/null")
-        .env("GIT_AUTHOR_NAME", TEST_GIT_NAME)
-        .env("GIT_AUTHOR_EMAIL", TEST_GIT_EMAIL)
-        .env("GIT_COMMITTER_NAME", TEST_GIT_NAME)
-        .env("GIT_COMMITTER_EMAIL", TEST_GIT_EMAIL)
-        .env("GIT_EDITOR", "true");
-    git
-}
-
-/// `git init -q -b main` in `dir`: the first branch is `main` whatever the
-/// developer's `init.defaultBranch` says.
-fn git_init(dir: &Path) {
-    git_ok(dir, &["init", "-q", "-b", "main"]);
-}
-
-/// [`git_init`], then [`TEST_GIT_NAME`] as the repository's own identity,
-/// so the app's own commits there do not need the developer's.
-fn git_init_with_identity(dir: &Path) {
-    git_init(dir);
-    git_ok(dir, &["config", "user.email", TEST_GIT_EMAIL]);
-    git_ok(dir, &["config", "user.name", TEST_GIT_NAME]);
-}
-
-/// Runs [`test_git`] in `dir`, failing the test with git's error unless it
-/// succeeds; its stdout, trimmed.
-fn git_ok(dir: &Path, args: &[&str]) -> String {
-    let out = test_git(dir).args(args).output().unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?} in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// Runs [`test_git`] in `dir`; true when it succeeded. A git that cannot
-/// start fails the test. A caller that ignores the answer tolerates a step
-/// that fails.
-fn git_succeeds(dir: &Path, args: &[&str]) -> bool {
-    test_git(dir).args(args).output().unwrap().status.success()
-}
-
-/// Runs [`test_git`] in `dir`, succeeding or not; its stdout, trimmed.
-fn git_stdout(dir: &Path, args: &[&str]) -> String {
-    git_stdout_untrimmed(dir, args).trim().to_string()
-}
-
-/// [`git_stdout`] with git's trailing newline kept.
-fn git_stdout_untrimmed(dir: &Path, args: &[&str]) -> String {
-    let out = test_git(dir).args(args).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn file_node(path: &Path) -> crate::widgets::file_tree::Node {
@@ -1031,6 +1048,24 @@ fn wait_for_git_net(app: &mut App) {
     );
 }
 
+/// Tick the follow until the Testing folder for the current focus, worked
+/// out off the UI thread (#1973), has landed and been applied.
+fn settle_test_root(app: &mut App) {
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "the Testing folder to be worked out",
+        || {
+            app.drain_git_responses();
+            let key = (app.active_workspace_root(), app.editor.path.clone());
+            app.test_root_pending.is_none()
+                && app
+                    .test_root_follow
+                    .as_ref()
+                    .is_some_and(|(k, _)| *k == key)
+        },
+    );
+}
+
 /// The issue's repo (#1356): `main` and `feat` both change `f` from
 /// `base`, so merging, rebasing or cherry-picking one onto the other stops
 /// on a conflict.
@@ -1169,6 +1204,22 @@ fn own_settings(app: &mut App) -> tempfile::TempDir {
     dir
 }
 
+/// Run `copy` on a relay session and return what it sent home to the local
+/// clipboard, or `None` when nothing went over the relay.
+fn relay_copied(app: &mut App, copy: impl FnOnce(&mut App)) -> Option<String> {
+    let home = tempfile::tempdir().unwrap();
+    app.session.relay_key = Some(String::from("testrelay"));
+    let (log, inbox) = with_relay_home(home.path(), || {
+        let log = app.relay_log_path().expect("relay log path derivable");
+        let inbox = app.relay_inbox_path().expect("relay inbox path derivable");
+        copy(app);
+        (log, inbox)
+    });
+    let written = std::fs::read_to_string(&log).ok()?;
+    let id = written.lines().last()?.strip_prefix("copy\t")?.to_string();
+    std::fs::read_to_string(inbox.join(format!("{id}.txt"))).ok()
+}
+
 fn with_relay_home<T>(home: &std::path::Path, body: impl FnOnce() -> T) -> T {
     // The cache dir is redirected through its test override instead of
     // repointing the process-global `$HOME` (#37): unrelated test threads
@@ -1305,11 +1356,15 @@ fn search_hit_paths(app: &mut App, root: &std::path::Path, query: &str) -> Vec<S
     app.search.query = String::from(query);
     app.submit_search_query();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !app.search.complete && std::time::Instant::now() < deadline {
+    while app.search.progress != SearchProgress::Finished && std::time::Instant::now() < deadline {
         app.drain_search_results();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(app.search.complete, "the search must finish");
+    assert_eq!(
+        app.search.progress,
+        SearchProgress::Finished,
+        "the search must finish"
+    );
     let mut paths: Vec<String> = app
         .search
         .hits
@@ -1350,7 +1405,7 @@ fn python_module(defs: usize) -> String {
 /// outline keys on it.
 fn note_edit_for_outline(app: &mut App) {
     let path = app.editor.path.clone().unwrap();
-    app.lsp_last_seen.insert(path, app.editor.edit_seq);
+    app.lsp.last_seen.insert(path, app.editor.edit_seq);
 }
 
 fn diag(
@@ -1633,10 +1688,10 @@ fn owner_and_pilot_on(tmp: &tempfile::TempDir, text: &str) -> (App, crate::colla
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab_config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     owner.open_file_at_launch(&file);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while owner.collab.is_none() {
+    while owner.collab.session.is_none() {
         assert!(Instant::now() < deadline, "owner never joined the relay");
         owner.poll_collab();
         std::thread::sleep(Duration::from_millis(5));
@@ -1758,6 +1813,30 @@ fn wheel(app: &mut App, kind: crossterm::event::MouseEventKind, col: u16, row: u
     app.handle_mouse(mouse(kind, col, row));
 }
 
+/// Let the PDF previews' work that runs off the UI thread land (#2824): a
+/// page turn, the page count and a click's link read are jobs, and the tick
+/// shows what finished.
+fn settle_pdf(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        app.poll_pdf_previews();
+        let busy = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|group| group.editors.iter())
+            .any(|ed| ed.pdf_jobs.busy() || ed.pdf_jobs.waiting_click.is_some());
+        if !busy {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the PDF work must land; status: {}",
+            app.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn require_pdf_backend() {
     assert!(
         crate::pdf::detect_backend().is_some(),
@@ -1774,12 +1853,12 @@ fn click_open_in_explorer(app: &mut App, name: &str) {
         width: 32,
         height: 20,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 5,
         y: 1,
         width: 30,
         height: 18,
-    };
+    });
     app.focus_pane(Pane::Tree);
     let idx = app
         .tree
@@ -2012,22 +2091,24 @@ fn linked_wake(app: &mut App) -> Option<u64> {
 
 /// The tick alone, the answer left to the caller.
 fn linked_tick_only(app: &mut App) -> Option<u64> {
-    let before = app.linked_request.as_ref().map(|r| r.0);
+    let before = app.linked_request.as_ref().map(|r| r.id);
     app.linked_observed_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
     app.tick_linked_editing();
     app.linked_request
         .as_ref()
-        .map(|r| r.0)
+        .map(|r| r.id)
         .filter(|id| Some(*id) != before)
 }
 
 fn answer_linked(app: &App, id: u64, ranges: Vec<(u32, u32, u32, u32)>) {
-    app.lsp.as_ref().unwrap().push_linked_editing_for_test(
-        crate::lsp::manager::LinkedEditingResult {
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .push_linked_editing_for_test(crate::lsp::manager::LinkedEditingResult {
             request_id: id,
             ranges,
-        },
-    );
+        });
 }
 
 /// A file with two functions, `fn b` the LAST thing in it (no trailing
@@ -2338,7 +2419,7 @@ fn app_with_breakpoints() -> (tempfile::TempDir, App, PathBuf, PathBuf) {
 /// Poll until the set shrinks below `from` members or two seconds pass.
 fn poll_until_shrinks(app: &mut App, from: usize) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while app.debug_sessions.len() >= from && std::time::Instant::now() < deadline {
+    while app.debug.sessions.len() >= from && std::time::Instant::now() < deadline {
         app.poll_dap();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -2619,7 +2700,7 @@ fn fake_codeql(dir: &std::path::Path, body: &str, code: i32, err: &str) -> std::
 /// Drain the query run until it lands, or fail after a few seconds.
 fn wait_for_codeql(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.codeql_run.is_some() {
+    while app.codeql_jobs.run.is_some() {
         app.drain_codeql_run();
         assert!(
             std::time::Instant::now() < deadline,
@@ -2800,7 +2881,7 @@ fn settle_viewed_writes(app: &mut App) {
         "the viewed mutations",
         || {
             app.poll_pr_gh();
-            app.pr_viewed_queue.is_empty() && app.pr_viewed_write.is_none()
+            app.review.pr_viewed_queue.is_empty() && app.review.pr_viewed_write.is_none()
         },
     );
 }
@@ -2989,7 +3070,7 @@ fn tabs_snapshot_852(app: &App) -> TabsSnapshot852 {
             .collect::<Vec<_>>()
     };
     let mut groups = vec![group(&app.editor)];
-    groups.extend(app.editor_layout.inactive_groups().into_iter().map(group));
+    groups.extend(app.editor_layout.inactive_groups().map(group));
     (
         groups,
         app.editor.active_index(),
@@ -3227,7 +3308,7 @@ fn run_project_check(tmp: &tempfile::TempDir) -> (String, String) {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.run_command(crate::widgets::command_palette::Command::ProblemsCheckProject);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while app.project_check_running && std::time::Instant::now() < deadline {
+    while app.project_check.is_some() && std::time::Instant::now() < deadline {
         if !app.drain_project_check() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

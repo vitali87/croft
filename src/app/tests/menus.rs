@@ -50,7 +50,7 @@ fn tooltip_repaints_over_the_hero_without_hiding_it() {
         (hero.x, hero.y),
     ));
     app.ui_tooltip_area = Some(hero);
-    app.flush_no_repo_hero_overlay();
+    app.flush_no_repo_hero_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
     app.flush_tooltip_over_image();
     assert!(
         !app.consume_no_repo_hero_image_clear(),
@@ -314,7 +314,7 @@ fn dismissing_a_strips_menu_never_leaves_focus_on_the_strip() {
     let (_tmp, mut app, mut term) = app_with_terminal_panes(3);
     app.toggle_terminal_collapse(1);
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.terminal_strip_rects[1];
+    let strip = app.panel_hits.collapsed_strips[1];
     assert_eq!(strip.width, 1, "precondition: the strip is painted");
 
     app.handle_mouse(mouse(
@@ -494,4 +494,53 @@ fn the_editor_menu_without_a_selection_offers_only_paste() {
         !labels.contains(&"Cut") && !labels.contains(&"Copy"),
         "{labels:?}"
     );
+}
+
+/// #2643: the status bar's indentation menu shows the chords that run its
+/// Convert Indentation rows, spelled as the palette spells them: the Mac's
+/// glyphs there, `Ctrl+Alt+Shift` elsewhere. The rows showed none.
+#[test]
+fn the_convert_indentation_rows_show_the_chords_that_run_them() {
+    use crate::command_registry::{Command, hint_for_platform};
+    for (to_spaces, command, glyphs) in [
+        (true, Command::IndentationToSpaces, "⌥⇧⌘S"),
+        (false, Command::IndentationToTabs, "⌥⇧⌘T"),
+    ] {
+        let row = MenuAction::ConvertIndentation(to_spaces);
+        assert_eq!(platform_shortcut_for(&row, true).as_deref(), Some(glyphs));
+        assert_eq!(
+            platform_shortcut_for(&row, false).as_deref(),
+            Some(hint_for_platform(command.keybinding_hint(), false).as_ref()),
+            "{command:?}"
+        );
+    }
+}
+
+/// The user's menu opens as a drop-down over the editor, lists its rows and
+/// runs the chosen command through the real menu key path.
+#[test]
+fn the_user_menu_opens_as_a_drop_down_and_runs_the_chosen_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "one\ntwo\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.open_user_menu_with(crate::user_menu::UserMenu::from_json(
+        r#"[{"command":"fold_all","label":"Fold it"},{"command":"select_all"}]"#,
+    ));
+    let menu = app.context_menu.as_ref().expect("the user menu opened");
+    assert_eq!(menu_labels(&menu.items), vec!["Fold it", "Select All"]);
+    app.context_menu.as_mut().unwrap().selected = 1;
+    app.handle_menu_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.context_menu.is_none());
+    assert!(app.editor.selection.is_some(), "Select All ran");
+}
+
+#[test]
+fn an_empty_user_menu_says_so_instead_of_opening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.open_user_menu_with(crate::user_menu::UserMenu::from_json("[]"));
+    assert!(app.context_menu.is_none());
+    assert!(app.status.contains("User menu is empty"), "{}", app.status);
 }

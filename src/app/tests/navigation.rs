@@ -321,11 +321,11 @@ fn outline_scrollbar_drag_is_not_hijacked_by_the_sidebar_splitter() {
         bar.y + bar.height - 1,
     ));
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "pressing the outline scrollbar must not start a sidebar splitter drag"
     );
     assert!(
-        app.outline_scrollbar_drag,
+        app.gesture == Some(Gesture::Scrollbar(Bar::Outline)),
         "pressing the outline scrollbar must arm the outline scrollbar drag"
     );
 }
@@ -960,12 +960,25 @@ fn typing_in_a_large_file_does_not_reparse_its_outline_on_the_ui_thread() {
         app.editor.insert_char(c);
     }
     note_edit_for_outline(&mut app);
+    // What an inline re-parse would cost, measured here and now, so the
+    // check below holds on a busy machine: a fixed 250 ms failed on a CI
+    // runner, where the buffer's copy for the worker alone took about that
+    // long in this unoptimised build (#2672).
+    let path = app.editor.path.clone().unwrap();
+    let started = std::time::Instant::now();
+    let parsed = crate::outline_syntax::symbols_for_lines(&path, &app.editor.lines);
+    let parse = started.elapsed();
+    assert!(
+        parsed.iter().any(|s| s.name == "added"),
+        "the reference parse sees the edit"
+    );
     let started = std::time::Instant::now();
     app.sync_outline();
     let took = started.elapsed();
     assert!(
-        took < std::time::Duration::from_millis(250),
-        "a keystroke's outline sync took {took:?}"
+        took * 2 < parse,
+        "a keystroke's outline sync took {took:?}, against {parse:?} for one parse: \
+         the parse ran on the UI thread"
     );
     assert!(
         app.outline.symbols().iter().any(|s| s.name == "f59999"),
@@ -1172,7 +1185,7 @@ fn alt_o_resolves_against_the_root_that_owns_the_file() {
     let mut app = App::new(primary.path().to_path_buf()).unwrap();
     app.roots.add(secondary.path().to_path_buf());
     app.file_finder_index = Some(std::sync::Arc::new(Vec::new()));
-    app.file_finder_index_rx = None;
+    app.file_finder_index_job = None;
     app.editor
         .open(&secondary.path().join("src/foo.cpp"))
         .unwrap();
@@ -1193,7 +1206,7 @@ fn alt_o_resolves_against_the_root_that_owns_the_file() {
 fn alt_o_builds_the_index_when_it_has_not_landed() {
     let (tmp, mut app) = c_workspace(&["lib/geom.cpp", "api/geom.hpp"], "lib/geom.cpp");
     app.file_finder_index = None;
-    app.file_finder_index_rx = None;
+    app.file_finder_index_job = None;
     app.handle_key(key(KeyCode::Char('o'), KeyModifiers::ALT))
         .unwrap();
     assert_eq!(
@@ -1570,7 +1583,7 @@ fn stale_document_symbol_reply_must_not_replace_the_fresher_outline() {
     app.open_file_at_launch(&file);
     // The LSP manager tracks this file at edit seq 7; the newest outline
     // request was issued for that seq.
-    app.lsp_last_seen.insert(file.clone(), 7);
+    app.lsp.last_seen.insert(file.clone(), 7);
     app.sync_outline();
     assert!(
         app.outline
@@ -1672,7 +1685,10 @@ fn a_file_open_in_two_splits_keeps_one_set_of_bookmarks() {
         "the new split starts from the file's marks"
     );
     let other = |app: &App| {
-        app.editor_layout.inactive_groups()[0]
+        app.editor_layout
+            .inactive_groups()
+            .next()
+            .unwrap()
             .editors
             .iter()
             .find(|e| e.path.as_deref() == Some(a.as_path()))
@@ -1730,7 +1746,11 @@ fn a_mark_shared_between_two_splits_lands_on_its_line_in_each() {
     app.editor.cursor_row = 2;
     app.toggle_bookmark();
     assert_eq!(app.editor.bookmarked_lines(), vec![2, 3]);
-    let first = app.editor_layout.inactive_groups()[0]
+    let first = app
+        .editor_layout
+        .inactive_groups()
+        .next()
+        .unwrap()
         .editors
         .iter()
         .find(|e| e.path.as_deref() == Some(a.as_path()))
@@ -1772,6 +1792,60 @@ fn a_files_bookmarks_outlive_its_last_tab() {
     app.editor.open_in_new_tab(&a).unwrap();
     assert!(app.settle_bookmarks(), "the new tab takes the mark back");
     assert_eq!(app.editor.bookmarked_lines(), vec![2]);
+}
+
+/// A diff opened over a file's own tab replaces that tab; the file's marks
+/// are kept as if the tab had been closed.
+#[test]
+fn a_diff_replacing_a_files_tab_keeps_its_bookmarks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&a).unwrap();
+    app.editor.cursor_row = 1;
+    app.toggle_bookmark();
+    app.editor
+        .open_head_diff_with_text(PathBuf::from("a.txt@HEAD"), "one\nthree\n", &a, true)
+        .unwrap();
+    app.settle_bookmarks();
+    let saved = app.capture_session_state().bookmarks;
+    assert_eq!(
+        saved.get(&a).map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![2]),
+        "the session keeps a.txt's mark"
+    );
+}
+
+/// A diff that replaced the only tab of a split group, then moved to the
+/// other group, empties the group the layout prunes: the marks the
+/// replaced tab left must be kept before the group goes.
+#[test]
+fn moving_a_diff_out_of_its_group_keeps_the_marks_its_tab_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    std::fs::write(&b, "x\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&b).unwrap();
+    app.split_editor_dir(crate::app::editor_layout::SplitDir::Horizontal, true);
+    // The new, active group holds a.txt alone.
+    app.editor.open_in_new_tab(&a).unwrap();
+    assert!(app.editor.close_tab(0));
+    app.editor.cursor_row = 1;
+    app.toggle_bookmark();
+    app.editor
+        .open_head_diff_with_text(PathBuf::from("a.txt@HEAD"), "one\nthree\n", &a, true)
+        .unwrap();
+    app.move_active_editor_to_group(Some(0), crate::app::editor_layout::Dir::Left);
+    app.settle_bookmarks();
+    let saved = app.capture_session_state().bookmarks;
+    assert_eq!(
+        saved.get(&a).map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![2]),
+        "the session keeps a.txt's mark"
+    );
 }
 
 /// A tab closed on unsaved edits leaves its marks on their lines as saved,
@@ -2273,9 +2347,9 @@ fn a_symbol_tab_minimap_draws_and_maps_only_its_symbol() {
     assert_eq!(app.editor.minimap_span(), (3, 6));
     // `  fn b`: column 0 is indentation.
     assert!(!lit(&app.editor.minimap_rgba(4, 3, 3, bg, fg)));
-    app.minimap_img_rect = Rect::new(0, 0, 2, 3);
+    app.minimap.img_rect = Rect::new(0, 0, 2, 3);
     app.cell_pixel = Some((1, 1));
-    app.minimap_content_h = 3;
+    app.minimap.content_h = 3;
     app.minimap_scroll_to_row(0);
     assert_eq!(
         app.editor.cursor_row, 3,
@@ -2359,10 +2433,10 @@ fn switching_between_same_length_symbol_tabs_repaints_the_minimap() {
     let strip = Rect::new(100, 1, 6, 20);
     app.editor.select(a);
     app.update_minimap_overlay(strip);
-    assert_eq!(app.minimap_base.as_ref().map(|m| m.sig.5), Some((0, 3)));
+    assert_eq!(app.minimap.base.as_ref().map(|m| m.sig.5), Some((0, 3)));
     app.editor.select(b);
     app.update_minimap_overlay(strip);
-    assert_eq!(app.minimap_base.as_ref().map(|m| m.sig.5), Some((3, 6)));
+    assert_eq!(app.minimap.base.as_ref().map(|m| m.sig.5), Some((3, 6)));
     app.editor.selection = Some(crate::widgets::editor::EditorSelection {
         anchor: (3, 0),
         head: (4, 2),
@@ -3022,18 +3096,26 @@ fn one_symbols_tabs_in_two_groups_keep_a_single_file_tab() {
     };
     let i = file_tab(&app.editor);
     app.editor.close_tab(i);
-    let other = &mut app.editor_layout.inactive_groups_mut()[0];
+    let other = &mut app.editor_layout.inactive_groups_mut().next().unwrap();
     let i = file_tab(other);
     other.close_tab(i);
     assert_eq!(app.editor.editors.len(), 1);
-    assert_eq!(app.editor_layout.inactive_groups()[0].editors.len(), 1);
+    assert_eq!(
+        app.editor_layout
+            .inactive_groups()
+            .next()
+            .unwrap()
+            .editors
+            .len(),
+        1
+    );
     app.focus_pane(Pane::Editor);
     app.handle_key(key(KeyCode::Char('a'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
         .unwrap();
     assert!(
-        app.editor_layout.inactive_groups().is_empty(),
+        app.editor_layout.inactive_groups().next().is_none(),
         "the other copy closed and its group folded away"
     );
     assert_eq!(app.editor.editors.len(), 1);
@@ -3177,11 +3259,12 @@ fn settle_scrub_outline(app: &mut App) {
         app.drain_scrub_views();
         app.sync_outline();
         let commit = app
+            .scrub
             .scrubber
             .as_ref()
             .and_then(|s| s.commit())
             .map(|c| c.hash.clone());
-        if commit.is_some() && app.outline_scrub_key.as_ref().map(|(_, c)| c.clone()) == commit {
+        if commit.is_some() && app.scrub.outline_key.as_ref().map(|(_, c)| c.clone()) == commit {
             return;
         }
         assert!(
@@ -3238,7 +3321,7 @@ fn the_outline_and_breadcrumbs_follow_the_scrubbed_commit() {
     // and the breadcrumbs name it from there.
     let target = app.outline.jump_target(0).unwrap().1;
     assert!(app.jump_in_scrub_view(target));
-    assert_eq!(app.scrub_view.as_ref().unwrap().cursor_row, 0);
+    assert_eq!(app.scrub.view.as_ref().unwrap().cursor_row, 0);
     app.editor.cursor_row = 7; // the live caret, inside `gamma`
     let crumbs: Vec<String> = app
         .build_breadcrumbs()
@@ -3385,6 +3468,7 @@ fn an_empty_jump_reply_says_nothing_was_found_and_clears_the_request() {
     app.request_definition_at_cursor();
     let id = app.definition_request_id.expect("F12 sent a request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_definition_for_test(DefinitionResult {
@@ -3399,6 +3483,7 @@ fn an_empty_jump_reply_says_nothing_was_found_and_clears_the_request() {
     app.request_declaration_at_cursor();
     let id = app.declaration_request_id.expect("a declaration request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_declaration_for_test(DeclarationResult {
@@ -3415,6 +3500,7 @@ fn an_empty_jump_reply_says_nothing_was_found_and_clears_the_request() {
         .type_definition_request_id
         .expect("a type definition request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_type_definition_for_test(TypeDefinitionResult {
@@ -3438,6 +3524,7 @@ fn a_stale_jump_reply_changes_nothing_and_a_found_target_still_jumps() {
     app.request_definition_at_cursor();
     let id = app.definition_request_id.expect("F12 sent a request");
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_definition_for_test(DefinitionResult {
@@ -3449,6 +3536,7 @@ fn a_stale_jump_reply_changes_nothing_and_a_found_target_still_jumps() {
     assert_eq!(app.definition_request_id, Some(id), "still waiting");
 
     app.lsp
+        .manager
         .as_ref()
         .unwrap()
         .push_definition_for_test(DefinitionResult {
@@ -3566,4 +3654,108 @@ fn a_new_breadcrumb_picker_starts_unfiltered() {
     assert_eq!(crumb_picker_labels(&app).len(), 1);
     app.open_breadcrumb_picker(0);
     assert_eq!(crumb_picker_labels(&app).len(), 2, "the old text is gone");
+}
+
+/// #2062, a guard before the LSP reply mailbox (card 7): F12 and Alt+F12
+/// share one definition reply channel. A reply to the peek request opens the
+/// peek popup and leaves the caret where it was; a reply to the F12 request
+/// jumps.
+#[test]
+fn a_peek_definition_reply_opens_the_peek_popup_instead_of_jumping() {
+    use crate::lsp::manager::DefinitionResult;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = jump_app(tmp.path());
+    let path = app.editor.path.clone().unwrap();
+    let caret = (app.editor.cursor_row, app.editor.cursor_col);
+    app.handle_key(key(KeyCode::F(12), KeyModifiers::ALT))
+        .unwrap();
+    let peek = app
+        .peek_definition_request_id
+        .expect("Alt+F12 sent a peek request");
+    assert_eq!(app.definition_request_id, None, "and no jump request");
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .push_definition_for_test(DefinitionResult {
+            request_id: peek,
+            target: Some((path.clone(), 0, 0)),
+        });
+    assert!(app.drain_lsp_definition());
+    assert!(app.peek_popup.is_some(), "the peek reply opens the popup");
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        caret,
+        "and does not move the caret"
+    );
+    assert_eq!(app.peek_definition_request_id, None);
+
+    app.peek_popup = None;
+    app.peek_target = None;
+    app.request_definition_at_cursor();
+    let jump = app.definition_request_id.expect("F12 sent a request");
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .push_definition_for_test(DefinitionResult {
+            request_id: jump,
+            target: Some((path, 0, 0)),
+        });
+    assert!(app.drain_lsp_definition());
+    assert!(app.peek_popup.is_none(), "an F12 reply opens no popup");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 0));
+}
+
+/// #2062, a guard before the LSP reply mailbox (card 7): a caret resting on
+/// one spot asks for its highlights once, after the idle wait, and not again
+/// on every tick, whether or not the reply has come back.
+#[test]
+fn a_resting_caret_asks_for_its_highlights_once() {
+    use crate::lsp::manager::{DocumentHighlightsResult, OccurrenceItem};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = jump_app(tmp.path());
+    app.tick_occurrences();
+    assert!(
+        app.occurrences_request.is_none(),
+        "nothing is asked before the caret has rested"
+    );
+    app.occ_observed_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    app.tick_occurrences();
+    let id = app
+        .occurrences_request
+        .as_ref()
+        .map(|r| r.id)
+        .expect("one request once the caret has rested");
+    for _ in 0..20 {
+        app.tick_occurrences();
+    }
+    assert_eq!(
+        app.occurrences_request.as_ref().map(|r| r.id),
+        Some(id),
+        "no second request while the reply is out"
+    );
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .push_document_highlights_for_test(DocumentHighlightsResult {
+            request_id: id,
+            items: vec![OccurrenceItem {
+                start_line: 1,
+                start_char: 14,
+                end_line: 1,
+                end_char: 28,
+                write: false,
+            }],
+        });
+    assert!(app.drain_lsp_document_highlights(), "the reply paints");
+    for _ in 0..20 {
+        app.tick_occurrences();
+    }
+    assert_eq!(
+        app.occurrences_request.as_ref().map(|r| r.id),
+        Some(id),
+        "and none after it, while the caret stays put"
+    );
 }

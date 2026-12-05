@@ -413,14 +413,17 @@ impl ActivityOverlay {
 
 #[derive(Default)]
 pub struct OverlayManager {
-    pub shortcuts_clear: ClearLatch,
-    pub file_finder_clear: ClearLatch,
-    pub command_palette_clear: ClearLatch,
-    pub process_picker_clear: ClearLatch,
-    pub zoxide_jump_clear: ClearLatch,
-    pub branch_picker_clear: ClearLatch,
-    pub input_prompt_clear: ClearLatch,
-    pub list_picker_clear: ClearLatch,
+    /// Set when a pop-up that pictures must make way for opens or closes:
+    /// F1, Quick Open, the palette and both symbol pickers, the process,
+    /// directory and branch pickers, the input prompt and the list picker.
+    /// The main loop only asks whether any of them fired, so one latch
+    /// serves them all.
+    pub popup_clear: ClearLatch,
+    /// Whether any listed modal pop-up (`App::popup_open`) was open on the last
+    /// image-clear check (#2419). Detecting transitions here guarantees every
+    /// modal in `Popup::ALL` evicts Kitty-layer graphics on open and re-arms
+    /// them on close without each opener remembering to touch `popup_clear`.
+    pub last_popup_open: bool,
     /// Inline-image overlay state, one slot per editor split column
     /// (`[0]` = left pane, `[1]` = right pane). When the editor is not
     /// split only `[0]` is used and `[1]` stays disabled. Keyed by
