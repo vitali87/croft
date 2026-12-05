@@ -60,6 +60,7 @@ mod hot_exit;
 mod http_file;
 mod i18n;
 mod icons;
+mod idle_wait;
 mod import_vscode;
 mod inline_complete;
 mod install_session;
