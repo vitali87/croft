@@ -3345,7 +3345,7 @@ fn color_capability_shapes_and_channel_scaling() {
     assert!(!color_provider_supported(&None));
     assert!(!color_provider_supported(&Some(C::Simple(false))));
     assert!(color_provider_supported(&Some(C::Simple(true))));
-    let ci = lsp_types::ColorInformation {
+    let ci = crate::lsp::client::WireColorInformation {
         range: lsp_types::Range {
             start: lsp_types::Position {
                 line: 3,
@@ -3356,17 +3356,17 @@ fn color_capability_shapes_and_channel_scaling() {
                 character: 14,
             },
         },
-        color: lsp_types::Color {
+        color: crate::lsp::client::WireColor {
             red: 1.0,
             green: 0.5,
             blue: 0.0,
-            alpha: 1.0,
+            alpha: 0.6,
         },
     };
     let item = color_item(&ci);
     assert_eq!((item.line, item.character), (3, 7));
     assert_eq!((item.red, item.green, item.blue), (255, 128, 0));
-    assert_eq!(item.raw.3, 1.0);
+    assert_eq!(item.raw.3, 0.6);
 }
 
 /// The presentation picker defers on the reply, so an unroutable

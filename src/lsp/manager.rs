@@ -234,7 +234,7 @@ enum Cmd {
     RequestColorPresentations {
         request_id: u64,
         path: PathBuf,
-        color: (f32, f32, f32, f32),
+        color: (f64, f64, f64, f64),
         start: (u32, u32),
         end: (u32, u32),
     },

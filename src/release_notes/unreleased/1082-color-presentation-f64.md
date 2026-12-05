@@ -1,0 +1,1 @@
+fix: Change Color Presentation now preserves full 64-bit floating-point color channels from language servers instead of introducing float32 noise in alpha values (e.g. `0.6` becoming `0.6000000238418579`).
