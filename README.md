@@ -2,9 +2,9 @@
   <img src="docs/images/logo.png" alt="croft" width="180">
 
   <p>
-    <a href="https://crates.io/crates/croft-software"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/crates/v/croft-software?style=flat-square&color=E58545&labelColor=rgba%280%2C0%2C0%2C0%29"><img src="https://img.shields.io/crates/v/croft-software?style=flat-square&color=E58545&labelColor=rgba%28255%2C255%2C255%2C0%29" alt="crates.io"></picture></a>
-    <a href="https://github.com/vitali87/croft/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/downloads/vitali87/croft/total?style=flat-square&color=14B8A6&labelColor=rgba%280%2C0%2C0%2C0%29"><img src="https://img.shields.io/github/downloads/vitali87/croft/total?style=flat-square&color=14B8A6&labelColor=rgba%28255%2C255%2C255%2C0%29" alt="GitHub downloads"></picture></a>
-    <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/license/vitali87/croft?style=flat-square&color=4B5563&labelColor=rgba%280%2C0%2C0%2C0%29"><img src="https://img.shields.io/github/license/vitali87/croft?style=flat-square&color=4B5563&labelColor=rgba%28255%2C255%2C255%2C0%29" alt="MIT license"></picture></a>
+    <a href="https://crates.io/crates/croft-software"><kbd><img src="https://img.shields.io/crates/v/croft-software?style=flat&color=E58545" alt="crates.io"></kbd></a>
+    <a href="https://github.com/vitali87/croft/releases"><kbd><img src="https://img.shields.io/github/downloads/vitali87/croft/total?style=flat&color=14B8A6" alt="GitHub downloads"></kbd></a>
+    <a href="LICENSE"><kbd><img src="https://img.shields.io/github/license/vitali87/croft?style=flat&color=4B5563" alt="MIT license"></kbd></a>
   </p>
 </div>
 
