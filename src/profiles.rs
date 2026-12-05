@@ -65,14 +65,27 @@ pub fn is_reserved_name(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(DEFAULT_PROFILE_NAME)
 }
 
+/// Label a user-created profile for display in the Switch Profile picker and
+/// status bar: if a user already created a profile directory named `Default`
+/// before that name was reserved (#1096), disambiguate it from the built-in
+/// `Default` entry without hiding or dropping their saved profile.
+pub fn display_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if is_reserved_name(name) {
+        std::borrow::Cow::Owned(format!("{name} (custom)"))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
 /// A profile name croft will use as a directory: non-empty, no path
-/// separators or dots at the front, nothing a shell would trip on, and not
-/// the reserved built-in `Default` name.
+/// separators or dots at the front, nothing a shell would trip on.
+/// Note: `create_in` additionally refuses [`is_reserved_name`] (`Default`) for
+/// new profiles while keeping `valid_name` permissive so pre-existing saved
+/// profiles on disk continue to load (#1096).
 pub fn valid_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
-        && !is_reserved_name(name)
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || " -_".contains(c))
@@ -213,14 +226,15 @@ mod tests {
         assert!(!valid_name("../etc"));
         assert!(!valid_name(".hidden"));
         assert!(!valid_name("a/b"));
-        assert!(!valid_name("Default"));
-        assert!(!valid_name("default"));
-        assert!(!valid_name("DEFAULT"));
-        assert!(!valid_name(" default "));
+        assert!(is_reserved_name("Default"));
+        assert!(is_reserved_name("default"));
+        assert!(is_reserved_name("DEFAULT"));
+        assert!(is_reserved_name(" default "));
+        assert!(!is_reserved_name("Python"));
     }
 
     #[test]
-    fn creating_a_profile_named_default_is_refused_with_a_clear_message() {
+    fn creating_a_profile_named_default_is_refused_while_existing_ones_still_load() {
         let tmp = tempfile::tempdir().unwrap();
         let current = tmp.path().join("current");
         std::fs::create_dir(&current).unwrap();
@@ -234,10 +248,13 @@ mod tests {
             );
             assert!(!profiles.join(bad.trim()).exists());
         }
-        // An existing directory named Default on disk is also not listed so
-        // the picker cannot show two identical "Default" rows.
+        // A pre-existing directory named Default on disk keeps loading instead
+        // of silently disappearing on upgrade, and `display_name` distinguishes
+        // it from the built-in Default row.
         std::fs::create_dir_all(profiles.join("Default")).unwrap();
-        assert!(list_in(&profiles).is_empty());
+        assert_eq!(list_in(&profiles), vec![String::from("Default")]);
+        assert_eq!(display_name("Default"), "Default (custom)");
+        assert_eq!(display_name("Python"), "Python");
     }
 
     #[test]
