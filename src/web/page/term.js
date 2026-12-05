@@ -100,6 +100,7 @@
       mouse: 0, mouseSgr: false, bracketedPaste: false, focus: false
     };
     this.cursorShape = 'block';
+    this.cursorBlink = false;
     this.kittyFlags = [0];
     this.kittyChunks = null;
     this.dirty = new Array(rows).fill(true);
@@ -353,6 +354,7 @@
 
     if (inter === ' ' && final === 'q') {
       this.cursorShape = p0 === 3 || p0 === 4 ? 'underline' : p0 === 5 || p0 === 6 ? 'bar' : 'block';
+      this.cursorBlink = p0 === 1 || p0 === 3 || p0 === 5;
       this.touch(s.y);
       return;
     }

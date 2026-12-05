@@ -134,6 +134,14 @@ pub fn render(
         buf.set_stringn(x, bar_y, &chip, w, style);
         x += chip.chars().count() as u16 + 1;
     }
+    let absent = view.absent_count();
+    if absent > 0 {
+        let chip = format!("· {absent} absent ");
+        if (x - inner.x) as usize + chip.chars().count() < w {
+            buf.set_stringn(x, bar_y, &chip, w, dim);
+            x += chip.chars().count() as u16;
+        }
+    }
     let filter = if view.editing_query {
         let at = crate::line_edit::byte_of(&view.query_text, view.query_caret());
         format!("/ {}▏{}", &view.query_text[..at], &view.query_text[at..])

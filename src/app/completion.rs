@@ -1176,7 +1176,10 @@ impl App {
                     changed = true;
                 }
                 Ok(_) => {}
-                Err(e) => self.status = format!("Inline suggestion: {e}"),
+                Err(e) => {
+                    self.status = format!("Inline suggestion: {e}");
+                    changed = true;
+                }
             }
         }
         // Its thread crashed, and the crash notice said so. The request it

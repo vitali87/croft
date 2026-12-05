@@ -875,9 +875,10 @@ impl App {
             label: format!("Default{}", mark(active.is_none())),
         }];
         for name in crate::profiles::list() {
+            let shown = crate::profiles::display_name(&name);
             rows.push(ListRow {
                 id: format!("profile:{name}"),
-                label: format!("{name}{}", mark(active.as_deref() == Some(name.as_str()))),
+                label: format!("{shown}{}", mark(active.as_deref() == Some(name.as_str()))),
             });
         }
         rows.push(ListRow {
@@ -916,9 +917,14 @@ impl App {
         let (map, _) = crate::keymap::Keymap::load_with_warnings(&self.keybindings_file);
         self.keymap = map;
         self.snippets = load_all_snippets(self.roots.iter());
+        let shown = name
+            .as_deref()
+            .map(crate::profiles::display_name)
+            .unwrap_or(std::borrow::Cow::Borrowed(
+                crate::profiles::DEFAULT_PROFILE_NAME,
+            ));
         self.status = format!(
-            "Profile: {}; keybindings and snippets applied, settings apply at the next launch",
-            name.as_deref().unwrap_or("Default")
+            "Profile: {shown}; keybindings and snippets applied, settings apply at the next launch",
         );
     }
 
@@ -1403,6 +1409,7 @@ impl App {
         self.default_formatter = p.default_formatter.clone();
         self.language_formatters = p.language_formatters.clone();
         self.format_on_type = p.format_on_type;
+        self.column_select_mode = p.column_select_mode;
         let old_languages = std::mem::replace(&mut self.language_prefs, p.languages.clone());
         self.auto_save = p.auto_save;
         self.auto_save_on_focus_change = p.auto_save_on_focus_change;
@@ -1598,6 +1605,9 @@ impl App {
         }
         if old.screen_reader != p.screen_reader {
             self.set_screen_reader(p.screen_reader);
+        }
+        if old.software_cursor_blink != p.software_cursor_blink {
+            self.software_cursor_blink = p.software_cursor_blink;
         }
         if old.screen_reader_command != p.screen_reader_command {
             self.screen_reader_command = p.screen_reader_command.clone();
