@@ -11,14 +11,12 @@
 
 use serde_json::Value;
 
-/// Room kept for the model's answer (matches the transport's `max_tokens`).
-pub(crate) const RESERVE_TOKENS: usize = 8192;
-
-/// The room kept for the answer under `limit`: [`RESERVE_TOKENS`], or a
-/// quarter of a window too small for that. The request's `max_tokens` is
+/// The room kept for the answer under `limit`: the configured reply cap
+/// (8192 unless `--max-tokens` says otherwise), or a quarter of a window
+/// too small for it. The request's `max_tokens` is
 /// this same number, so prompt plus answer never exceeds the window.
 pub(crate) fn reserve(limit: usize) -> usize {
-    RESERVE_TOKENS.min(limit / 4)
+    (super::local::configured_reply_cap() as usize).min(limit / 4)
 }
 
 /// Estimated tokens for `text`.

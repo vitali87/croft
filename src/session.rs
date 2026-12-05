@@ -78,21 +78,29 @@ pub(crate) fn meta_path(socket: &Path) -> PathBuf {
 /// at startup) and seats the pilot in-process. Same keying as the other
 /// workspace sidecars.
 pub(crate) fn pair_record_path(workspace: &Path) -> PathBuf {
-    let name = format!("{}.pair.json", socket_name(workspace));
-    let path = pair_record_dir().join(&name);
-    // A record an older croft left in the cache's sessions folder moves over
-    // once; the cache is what a cleaner deletes, the record is the user's
-    // own choice of backend.
-    let legacy = sessions_dir().join(&name);
-    if legacy != path && !path.exists() && legacy.is_file() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if std::fs::rename(&legacy, &path).is_err() && std::fs::copy(&legacy, &path).is_ok() {
-            let _ = std::fs::remove_file(&legacy);
-        }
+    // Pure path arithmetic: this runs while the app is built, before the
+    // first frame. An older croft's record moves over on first read instead
+    // (see [`read_pair_record`]).
+    pair_record_dir().join(format!("{}.pair.json", socket_name(workspace)))
+}
+
+/// A record an older croft left in the cache's sessions folder moves over
+/// once; the cache is what a cleaner deletes, the record is the user's own
+/// choice of backend.
+fn migrate_legacy_pair_record(path: &Path) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let legacy = sessions_dir().join(name);
+    if legacy == path || path.exists() || !legacy.is_file() {
+        return;
     }
-    path
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::rename(&legacy, path).is_err() && std::fs::copy(&legacy, path).is_ok() {
+        let _ = std::fs::remove_file(&legacy);
+    }
 }
 
 /// Where the pair records live: `~/.local/state/croft/pair`, or the cache's
@@ -251,7 +259,14 @@ pub(crate) fn write_pair_record(path: &Path, record: &PairRecord) -> Result<()> 
 }
 
 pub(crate) fn read_pair_record(path: &Path) -> Option<PairRecord> {
-    let json = std::fs::read_to_string(path).ok()?;
+    let json = match std::fs::read_to_string(path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            migrate_legacy_pair_record(path);
+            std::fs::read_to_string(path).ok()?
+        }
+        Err(_) => return None,
+    };
     serde_json::from_str(&json).ok()
 }
 

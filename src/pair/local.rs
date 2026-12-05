@@ -45,6 +45,21 @@ enum Api {
     OpenAi,
 }
 
+/// The reply cap the user's settings ask for (8192 unless set), before the
+/// model's own limits or a small context window lower it.
+pub(crate) fn configured_reply_cap() -> u64 {
+    max_tokens()
+}
+
+/// Whether a record pins the OpenAI wire, which the inline-suggestion worker
+/// (Anthropic `/v1/messages` only) cannot speak.
+pub(crate) fn pins_openai(tuning: &crate::session::PairTuning) -> bool {
+    tuning
+        .api
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case("openai"))
+}
+
 /// Endpoints whose `/v1/messages` was a route-level 404 this session; their
 /// turns go straight to `/v1/chat/completions`.
 static OPENAI_ENDPOINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -312,9 +327,12 @@ fn stream_turn_with(
             .build()
             .header("content-type", "application/json");
         if api == Api::Anthropic {
-            post = post
-                .header("anthropic-version", "2023-06-01")
-                .header("x-api-key", &api_key);
+            post = post.header("anthropic-version", "2023-06-01");
+        }
+        // Some gateways authenticate by this header on either wire, so a
+        // pinned or fallen-back OpenAI request carries it too.
+        if api == Api::Anthropic || !api_key.is_empty() {
+            post = post.header("x-api-key", &api_key);
         }
         if let Some(bearer) = &bearer {
             post = post.header("authorization", bearer);

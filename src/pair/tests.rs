@@ -3246,7 +3246,7 @@ fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
 #[test]
 fn a_small_context_window_caps_the_reply_it_asks_for() {
     assert_eq!(context::reserve(4096), 1024);
-    assert_eq!(context::reserve(131_072), context::RESERVE_TOKENS);
+    assert_eq!(context::reserve(131_072), 8192);
 }
 
 /// History holds whole buffers: nobody else on the machine may read it.
