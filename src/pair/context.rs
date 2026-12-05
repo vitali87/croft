@@ -14,6 +14,13 @@ use serde_json::Value;
 /// Room kept for the model's answer (matches the transport's `max_tokens`).
 pub(crate) const RESERVE_TOKENS: usize = 8192;
 
+/// The room kept for the answer under `limit`: [`RESERVE_TOKENS`], or a
+/// quarter of a window too small for that. The request's `max_tokens` is
+/// this same number, so prompt plus answer never exceeds the window.
+pub(crate) fn reserve(limit: usize) -> usize {
+    RESERVE_TOKENS.min(limit / 4)
+}
+
 /// Estimated tokens for `text`.
 pub(crate) fn estimate_text(text: &str) -> usize {
     text.len().div_ceil(3)
@@ -42,7 +49,7 @@ pub(crate) enum Fit {
 /// still opens on a user message) until the request fits `limit` minus the
 /// answer reserve. The LAST message (the new user turn) is never dropped.
 pub(crate) fn fit(system: &str, messages: &mut Vec<Value>, limit: usize) -> Fit {
-    let budget = limit.saturating_sub(RESERVE_TOKENS.min(limit / 4));
+    let budget = limit.saturating_sub(reserve(limit));
     let mut dropped = 0;
     while estimate(system, messages) > budget && messages.len() > 1 {
         let n = if messages.len() >= 3 { 2 } else { 1 };
