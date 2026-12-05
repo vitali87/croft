@@ -237,7 +237,7 @@ fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
     app.sync_sarif_selection_to_cursor();
     app.sync_sarif_step_marks();
     app.refresh_sarif_preview();
-    app.poll_sarif_download();
+    let sarif_download_changed = app.poll_sarif_download();
     app.sync_git_gutters();
     app.sync_blame();
     let provenance_changed = app.sync_provenance();
@@ -246,7 +246,11 @@ fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
         | app.drain_git_view()
         | app.drain_git_file_lookup();
     crate::startup_trace::mark("lint, gutters and blame synced");
-    markdown_lint_changed || sarif_diagnostics_changed || provenance_changed || blame_changed
+    markdown_lint_changed
+        || sarif_diagnostics_changed
+        || sarif_download_changed
+        || provenance_changed
+        || blame_changed
 }
 
 /// The OUTLINE, workspace symbols, and the Explorer's other views.
@@ -342,8 +346,8 @@ fn tick_debugger_and_tests(app: &mut App) -> bool {
     let dap_changed = app.poll_dap() | app.poll_debug_build() | app.poll_debug_setups();
     let tests_changed = app.test_worker.drain(&mut app.testing)
         | app.drain_pending_test_debug()
-        | app.drain_pending_cargo_launch();
-    app.say_why_test_runs_ended();
+        | app.drain_pending_cargo_launch()
+        | app.say_why_test_runs_ended();
     // One notification per red run (#358), from the latch the panel
     // sets when a run ends, never per test case.
     let coverage_changed = app.sync_coverage();
@@ -409,17 +413,31 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
 }
 
 impl App {
-    /// Elapsed-second counter for live status-bar and sidebar clocks (active
-    /// CodeQL queries and terminal asciicast recordings) so disabling software
-    /// cursor-blink redraws does not freeze their `M:SS` readouts. Returns `0`
-    /// while neither is running, adding zero wakeups when idle.
+    /// Elapsed/remaining-second counter for live status-bar and sidebar clocks
+    /// (active CodeQL queries, terminal asciicast recordings, agent
+    /// auto-approval countdowns, and collaborator caret name fadeouts) so
+    /// disabling software cursor-blink redraws does not freeze their readouts.
+    /// Returns `0` while none are active, adding zero wakeups when idle.
     pub(super) fn live_clock_phase(&self) -> u128 {
+        let now = std::time::Instant::now();
         let codeql = self.codeql_jobs.run.as_ref().map_or(0u128, |(_, since)| {
             u128::from(since.elapsed().as_secs()) + 1
         });
         let cast = self.recording.as_ref().map_or(0u128, |(_, _, started)| {
             u128::from(started.elapsed().as_secs()) + 1
         });
-        (codeql << 64) | ((cast & 0xffff_ffff) << 32)
+        let auto_approve = self.auto_approve.as_ref().map_or(0u128, |(_, until)| {
+            u128::from(until.saturating_duration_since(now).as_secs()) + 1
+        });
+        let collab_labels = self
+            .collab
+            .carets
+            .values()
+            .filter(|c| !c.name.is_empty() && now.duration_since(c.last_moved) < CARET_LABEL_FADE)
+            .count() as u128;
+        (codeql << 96)
+            | ((cast & 0xffff_ffff) << 64)
+            | ((auto_approve & 0xff_ffff) << 40)
+            | ((collab_labels & 0xff) << 32)
     }
 }

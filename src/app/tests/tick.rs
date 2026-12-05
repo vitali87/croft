@@ -622,4 +622,49 @@ fn live_clock_phase_advances_only_for_active_codeql_or_recording() {
 
     app.codeql_jobs.run = None;
     assert_eq!(app.live_clock_phase(), 0);
+
+    // Auto-approval countdown ticks every second and returns to 0 when cleared.
+    app.auto_approve = Some((
+        String::from("claude"),
+        std::time::Instant::now() + std::time::Duration::from_secs(120),
+    ));
+    let a1 = app.live_clock_phase();
+    assert_ne!(a1, 0);
+    app.auto_approve = Some((
+        String::from("claude"),
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    ));
+    let a2 = app.live_clock_phase();
+    assert_ne!(a2, a1, "auto-approval countdown must advance clock phase");
+    app.auto_approve = None;
+    assert_eq!(app.live_clock_phase(), 0);
+}
+
+#[test]
+fn failed_sarif_download_marks_background_pass_changed() {
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let_startup_land(&mut app);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(SarifDownload {
+        uri: String::from("https://example.invalid/src/lib.rs"),
+        line: 1,
+        col: 1,
+        body: Err(String::from("connection refused")),
+    })
+    .unwrap();
+    app.sarif_download = Some(rx);
+
+    let pass = tick_background(&mut app);
+    assert!(
+        pass.changed,
+        "failed SARIF download must request a redraw so the status error paints"
+    );
+    assert!(
+        app.status.contains("Could not download"),
+        "unexpected status: {}",
+        app.status
+    );
 }
