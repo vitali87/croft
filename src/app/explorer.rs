@@ -2168,6 +2168,18 @@ impl App {
     /// Compare anchor / clipboard / marks are reset because they point
     /// into the old workspace.
     pub fn change_workspace_root(&mut self, new_root: PathBuf) {
+        self.change_workspace_root_inner(new_root, true);
+    }
+
+    /// Re-root the workspace without seeding `cd` into the user's terminals,
+    /// saving or restoring terminal layouts. Used by the guided tour so it
+    /// never touches existing user shells or writes scratch paths into the
+    /// terminal session store.
+    pub(super) fn change_workspace_root_without_terminal_sync(&mut self, new_root: PathBuf) {
+        self.change_workspace_root_inner(new_root, false);
+    }
+
+    fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
         // The review queue being left is saved under its own root first.
         self.persist_agent_ledger(true);
         let display = new_root.display().to_string();
@@ -2180,20 +2192,25 @@ impl App {
         // names it — every save after the swap keys on the new root, which
         // both discarded this layout on re-root and filed the old panes
         // under the new workspace's entry (#137).
-        let panel_pristine = self.terminals.len() == 1 && self.terminals[0].is_pristine();
-        self.save_terminal_session();
         let mut shell_synced = true;
-        if let Some(active) = self.terminals.get_mut(self.active_terminal) {
-            // cwd_seed_is_safe, not foreground_is_shell: a pane whose shell
-            // is still starting up (rc files own the tty, no input ever
-            // written, no prompt yet) must still get the seed — it queues as
-            // type-ahead for the first prompt (#94).
-            if active.cwd_seed_is_safe() {
-                active.change_cwd(&new_root);
-            } else {
-                shell_synced = false;
+        let panel_pristine = if sync_terminals {
+            let pristine = self.terminals.len() == 1 && self.terminals[0].is_pristine();
+            self.save_terminal_session();
+            if let Some(active) = self.terminals.get_mut(self.active_terminal) {
+                // cwd_seed_is_safe, not foreground_is_shell: a pane whose shell
+                // is still starting up (rc files own the tty, no input ever
+                // written, no prompt yet) must still get the seed — it queues as
+                // type-ahead for the first prompt (#94).
+                if active.cwd_seed_is_safe() {
+                    active.change_cwd(&new_root);
+                } else {
+                    shell_synced = false;
+                }
             }
-        }
+            pristine
+        } else {
+            false
+        };
         // The hot-exit backup is keyed by the workspace: this croft's goes
         // with it to the new root at the next tick, rather than staying
         // where the old workspace's next launch would restore it (#862).

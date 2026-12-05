@@ -1344,6 +1344,19 @@ pub struct TourRun {
     /// The current step opened a palette, Quick Open or a picker, whose Esc
     /// then leaves the tour rather than only closing it (#863).
     pub step_opened_modal: bool,
+    /// The active terminal pane the tour itself spawned in `scratch` for
+    /// `Terminal`, `Run` and `JumpToError`, so the tour never touches a user
+    /// pane (idle or running an interactive app).
+    terminal_uid: Option<u64>,
+    /// Every terminal pane the tour spawned (including an earlier one that
+    /// became busy before a later `Run` step), ended on exit so nothing is
+    /// left standing in the deleted scratch folder.
+    terminal_uids: Vec<u64>,
+    /// Terminal panel state captured before the tour started and restored
+    /// when the tour finishes or is left.
+    previous_active_terminal_uid: Option<u64>,
+    previous_show_terminal: bool,
+    previous_bottom_panel_tab: BottomPanelTab,
 }
 
 /// The live ssh-pane workspace offer (#364): which pane's foreground became

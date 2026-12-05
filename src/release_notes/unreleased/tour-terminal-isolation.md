@@ -1,0 +1,1 @@
+fix: The guided tour now uses its own isolated terminal pane in the demo folder instead of typing commands or `cd` into existing user terminals, cleans up tour terminals on exit, and skips saving throwaway scratch paths to the terminal session store.
