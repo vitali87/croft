@@ -57,6 +57,8 @@
   var term = new T.Terminal(80, 24, send);
   var socket = null;
   var lastCursor = null;
+  var lastCursorState = '';
+  var blinkOrigin = performance.now();
 
   function measure() {
     dpr = window.devicePixelRatio || 1;
@@ -83,10 +85,17 @@
   }
 
   // ---- Painting ----------------------------------------------------------
-  function paint() {
+  function paint(now) {
     requestAnimationFrame(paint);
     var s = term.screen;
-    var cursor = term.modes.cursorVisible ? s.y : -1;
+    var cursorState = s.x + ',' + s.y + ',' + term.cursorShape + ',' + term.cursorBlink + ',' + term.modes.cursorVisible;
+    if (cursorState !== lastCursorState) {
+      lastCursorState = cursorState;
+      blinkOrigin = typeof now === 'number' ? now : performance.now();
+    }
+    var elapsed = Math.max(0, (typeof now === 'number' ? now : performance.now()) - blinkOrigin);
+    var blinkOn = !term.cursorBlink || (((elapsed / 530) | 0) % 2) === 0;
+    var cursor = term.modes.cursorVisible && blinkOn ? s.y : -1;
     if (lastCursor !== null) term.touch(lastCursor);
     if (cursor >= 0) term.touch(cursor);
     var any = false;

@@ -21252,8 +21252,19 @@ fn emmet_drops_any_active_selection() {
 #[test]
 fn indentation_to_spaces_converts_only_leading_tabs() {
     let mut e = editor_with("\tfoo\n\t\tbar\nbaz\ta");
+    e.set_indent_style(IndentStyle {
+        use_spaces: false,
+        width: 4,
+    });
     e.indentation_to_spaces();
     assert_eq!(e.lines, vec!["    foo", "        bar", "baz\ta"]);
+    assert_eq!(
+        e.indent_style(),
+        IndentStyle {
+            use_spaces: true,
+            width: 4,
+        }
+    );
 }
 
 #[test]
@@ -21262,6 +21273,72 @@ fn indentation_to_tabs_converts_leading_space_groups() {
     e.indentation_to_tabs();
     // 4 spaces -> 1 tab; 6 spaces -> 1 tab + 2 leftover; interior spaces stay.
     assert_eq!(e.lines, vec!["\tfoo", "\t  bar", "b  c"]);
+    assert_eq!(
+        e.indent_style(),
+        IndentStyle {
+            use_spaces: false,
+            width: 4,
+        }
+    );
+}
+
+/// #1087: Converting indentation to tabs must switch the buffer into Tabs
+/// mode so subsequent Enter / Tab keep using tabs, and Tab in Spaces mode must
+/// pad from the caret's visual column (counting `\t` up to its tab stop).
+#[test]
+fn convert_indentation_updates_style_and_tab_pads_by_visual_column() {
+    let mut e = editor_with("def f(x):\n    if x:\n        return 1");
+    assert!(e.indent_style().use_spaces);
+    e.indentation_to_tabs();
+    assert!(!e.indent_style().use_spaces);
+    assert_eq!(e.indent_style().width, 4);
+    // Pressing Tab now inserts a tab, not spaces.
+    e.cursor_row = 1;
+    e.cursor_col = 0;
+    e.indent_at_cursor();
+    assert_eq!(e.lines[1], "\t\tif x:");
+
+    // Even a flat buffer with no leading whitespace still switches indent style.
+    let mut flat = editor_with("plain");
+    flat.indentation_to_tabs();
+    assert!(!flat.indent_style().use_spaces);
+    flat.indentation_to_spaces();
+    assert!(flat.indent_style().use_spaces);
+
+    // Tab in Spaces mode after a leading `\t` (visual col 4) pads 4 spaces to
+    // visual col 8, not 3 spaces to char col 4.
+    let mut mixed = editor_with("\tb = 2");
+    mixed.set_indent_style(IndentStyle {
+        use_spaces: true,
+        width: 4,
+    });
+    mixed.cursor_row = 0;
+    mixed.cursor_col = 1;
+    mixed.indent_at_cursor();
+    assert_eq!(mixed.lines[0], "\t    b = 2");
+
+    // A tab after 1 space reaches visual col 4, so the next Tab adds 4 spaces.
+    let mut lead_space_tab = editor_with(" \tx");
+    lead_space_tab.set_indent_style(IndentStyle {
+        use_spaces: true,
+        width: 4,
+    });
+    lead_space_tab.cursor_row = 0;
+    lead_space_tab.cursor_col = 2;
+    lead_space_tab.indent_at_cursor();
+    assert_eq!(lead_space_tab.lines[0], " \t    x");
+
+    // A multi-codepoint emoji grapheme (`👍🏽`, 2 display cells) pads 2 spaces
+    // to column 4, matching how the renderer measures the cluster.
+    let mut emoji = editor_with("👍🏽x");
+    emoji.set_indent_style(IndentStyle {
+        use_spaces: true,
+        width: 4,
+    });
+    emoji.cursor_row = 0;
+    emoji.cursor_col = 2; // after `👍` + skin-tone modifier
+    emoji.indent_at_cursor();
+    assert_eq!(emoji.lines[0], "👍🏽  x");
 }
 
 /// Issue #211: VS Code's editor.detectIndentation. Opening a file

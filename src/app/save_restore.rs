@@ -1942,25 +1942,30 @@ impl App {
     /// Keep the hot-exit backup (#862) in step with the unsaved buffers.
     /// Runs every tick, but writes only once they changed since the last
     /// backup and [`Self::HOT_EXIT_DELAY`] has passed since the newest edit,
-    /// and removes the backup once nothing is unsaved.
-    pub fn tick_hot_exit(&mut self, now: std::time::Instant) {
+    /// and removes the backup once nothing is unsaved. Returns `true` when the
+    /// status bar was updated (e.g. a backup write or cleanup failed).
+    pub fn tick_hot_exit(&mut self, now: std::time::Instant) -> bool {
         if self.hot_exit_dir.is_none() {
-            return;
+            return false;
         }
         let stamp = self.unsaved_stamp();
         if stamp == self.hot_exit_written && self.hot_exit_consumed.is_empty() {
-            return;
+            return false;
         }
         if self.hot_exit_retry_at.is_some_and(|at| now < at) {
-            return;
+            return false;
         }
         let settling = stamp.is_some()
             && self
                 .newest_unsaved_edit()
                 .is_some_and(|t| now.saturating_duration_since(t) < Self::HOT_EXIT_DELAY);
         if !settling {
-            self.write_hot_exit();
+            let had_retry = self.hot_exit_retry_at.is_some();
+            let prev_unremoved = self.hot_exit_unremoved.len();
+            let ok = self.write_hot_exit();
+            return (!ok && !had_retry) || self.hot_exit_unremoved.len() > prev_unremoved;
         }
+        false
     }
 
     /// When the most recently edited unsaved buffer last changed.

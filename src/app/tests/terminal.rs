@@ -1328,6 +1328,130 @@ fn cmd_k_i_broadcasts_input_to_every_pane_with_confirm_and_auto_off() {
     );
 }
 
+/// #1107: Broadcast input must never deliver keystrokes or pastes into hidden
+/// terminal panes (collapsed strips or panes hidden behind a maximized pane),
+/// and the confirm/status counts must match the visible receiving panes.
+#[test]
+fn broadcast_input_skips_collapsed_and_maximized_hidden_panes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mk = || {
+        crate::widgets::terminal::PtyTerminal::new_running(
+            "/bin/sh",
+            &[
+                String::from("-c"),
+                String::from("while IFS= read -r line; do echo got-$line; done"),
+            ],
+            tmp.path(),
+        )
+        .unwrap()
+    };
+    app.terminals[0] = mk();
+    app.terminals.push(mk());
+    app.terminals.push(mk());
+    app.active_terminal = 0;
+    app.focus_pane(Pane::Terminal);
+
+    // Collapse pane 2: only panes 0 and 1 are visible.
+    app.terminals[2].collapsed = true;
+    assert_eq!(app.broadcast_target_count(), 2);
+
+    // Enable broadcast input: confirm succeeds for the 2 visible panes.
+    app.toggle_broadcast_input();
+    assert!(app.pending_broadcast_enable);
+    app.confirm_pending_broadcast();
+    assert!(app.broadcast_input);
+    assert!(
+        app.status.contains("2 panes"),
+        "expected visible pane count in status, got: {}",
+        app.status
+    );
+    assert!(app.pane_receives_broadcast(0, 0));
+    assert!(app.pane_receives_broadcast(1, 0));
+    assert!(
+        !app.pane_receives_broadcast(2, 0),
+        "collapsed pane must not receive broadcast"
+    );
+
+    // Keystrokes and pastes reach panes 0 and 1, never collapsed pane 2.
+    for c in ['o', 'k'] {
+        app.handle_terminal_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_terminal_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "visible panes to receive broadcast keystrokes",
+        || {
+            app.terminals[0]
+                .grid_lines()
+                .0
+                .iter()
+                .any(|l| l.contains("got-ok"))
+                && app.terminals[1]
+                    .grid_lines()
+                    .0
+                    .iter()
+                    .any(|l| l.contains("got-ok"))
+        },
+    );
+    assert!(
+        !app.terminals[2]
+            .grid_lines()
+            .0
+            .iter()
+            .any(|l| l.contains("got-ok")),
+        "collapsed pane 2 must not receive broadcast keystrokes"
+    );
+
+    // Maximize pane 0: panes 1 and 2 are hidden behind it, so neither receives
+    // broadcast keystrokes or pastes.
+    app.terminal_pane_maximized = true;
+    assert_eq!(app.broadcast_target_count(), 1);
+    assert!(app.pane_receives_broadcast(0, 0));
+    assert!(!app.pane_receives_broadcast(1, 0));
+    assert!(!app.pane_receives_broadcast(2, 0));
+
+    app.paste_terminal_input_now(b"maxonly\n");
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "maximized active pane to receive paste",
+        || {
+            app.terminals[0]
+                .grid_lines()
+                .0
+                .iter()
+                .any(|l| l.contains("got-maxonly"))
+        },
+    );
+    assert!(
+        !app.terminals[1]
+            .grid_lines()
+            .0
+            .iter()
+            .any(|l| l.contains("got-maxonly")),
+        "pane hidden behind maximized pane must not receive broadcast paste"
+    );
+    assert!(
+        !app.terminals[2]
+            .grid_lines()
+            .0
+            .iter()
+            .any(|l| l.contains("got-maxonly")),
+        "collapsed pane must not receive broadcast paste"
+    );
+
+    // Turning off broadcast and trying to re-enable while maximized is refused
+    // because fewer than two panes are visible.
+    app.toggle_broadcast_input();
+    assert!(!app.broadcast_input);
+    app.toggle_broadcast_input();
+    assert!(
+        !app.pending_broadcast_enable,
+        "broadcast enable must be refused when only one pane is visible"
+    );
+    assert!(app.status.contains("two visible terminal panes"));
+}
+
 #[test]
 fn trigger_hits_surface_in_the_status_bar_via_the_drain_tick() {
     let tmp = tempfile::tempdir().unwrap();

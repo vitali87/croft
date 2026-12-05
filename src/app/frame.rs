@@ -455,7 +455,9 @@ impl App {
     pub(super) fn cursor_visible_phase(&self) -> bool {
         // A screen reader follows the cursor; one that vanishes half the
         // time is lost half the time.
-        self.screen_reader || self.cursor_blink.visible_phase()
+        // Without `software_cursor_blink` the terminal blinks its own caret
+        // (see `sync_caret_style`), so the frame never changes to blink.
+        self.screen_reader || !self.software_cursor_blink || self.cursor_blink.visible_phase()
     }
 
     /// Croft Loch's seams: a hairline on each boundary between two surfaces,
@@ -1544,8 +1546,7 @@ impl App {
                             // keep the normal pill. The marker paints even
                             // while the pane's auto-label is still empty.
                             let receiving = self.broadcast_input
-                                && (i == self.active_terminal
-                                    || !self.terminals[i].broadcast_excluded);
+                                && self.pane_receives_broadcast(i, self.active_terminal);
                             // An agent pane wears its badge in the pill
                             // (`◆ claude ◐`, #344); the badge takes the room
                             // first and the label is clipped to what is left.
@@ -3006,12 +3007,7 @@ impl App {
             ));
         }
         if self.pending_broadcast_enable {
-            let receiving = self
-                .terminals
-                .iter()
-                .filter(|t| !t.broadcast_excluded)
-                .count()
-                .max(1);
+            let receiving = self.broadcast_target_count().max(1);
             return Some(said(
                 "Broadcast input to all panes?",
                 &[format!(

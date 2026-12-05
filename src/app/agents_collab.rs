@@ -888,8 +888,10 @@ impl App {
         // fresh host, which a detach + reattach of the last participant
         // produces. Checked before the presence-mtime early-return: a
         // roster that never changes must not hide the hint.
+        let mut host_stale_raised = false;
         if !self.session_host_stale_seen && channel.stale_marker.exists() {
             self.session_host_stale_seen = true;
+            host_stale_raised = true;
             self.status = String::from(
                 "Session host runs a pre-update binary; detach and reattach (all participants) to pick up the update",
             );
@@ -897,7 +899,7 @@ impl App {
         let path = channel.presence.clone();
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if mtime == self.session_presence_mtime {
-            return false;
+            return host_stale_raised;
         }
         self.session_presence_mtime = mtime;
         let roster = crate::session_host::read_presence(&path).unwrap_or_default();
@@ -924,7 +926,7 @@ impl App {
         if roster == self.session_participants {
             // Unchanged roster: redraw only for a newly raised notice.
             let Some(notice) = stale else {
-                return false;
+                return host_stale_raised;
             };
             self.status = notice;
             return true;

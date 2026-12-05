@@ -94,6 +94,37 @@ impl App {
         });
     }
 
+    /// Whether terminal pane `idx` is visible and eligible to receive broadcast
+    /// input mirroring for `target` (#1107). Collapsed panes and panes hidden
+    /// behind a maximized pane show no `⇶` marker and never receive mirrored
+    /// keystrokes or pastes.
+    pub(super) fn pane_receives_broadcast(&self, idx: usize, target: usize) -> bool {
+        if idx == target {
+            return true;
+        }
+        if !self.broadcast_input || self.terminal_pane_maximized {
+            return false;
+        }
+        self.terminals
+            .get(idx)
+            .is_some_and(|t| !t.broadcast_excluded && !t.collapsed)
+    }
+
+    /// Number of visible terminal panes that will receive broadcast input
+    /// (#1107): the active pane plus every other visible, non-excluded pane.
+    /// Collapsed panes and panes hidden behind a maximized pane are excluded.
+    pub(super) fn broadcast_target_count(&self) -> usize {
+        if self.terminal_pane_maximized {
+            return usize::from(!self.terminals.is_empty());
+        }
+        let active = self.active_terminal;
+        self.terminals
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i == active || (!t.broadcast_excluded && !t.collapsed))
+            .count()
+    }
+
     /// Cmd+K I: toggle broadcast input. Turning it ON goes through a confirm
     /// popup (iTerm2 warns the same way); turning it OFF is immediate.
     pub(super) fn toggle_broadcast_input(&mut self) {
@@ -107,17 +138,24 @@ impl App {
                 String::from("Broadcast input needs at least two terminal panes (Cmd+T splits)");
             return;
         }
+        let visible = if self.terminal_pane_maximized {
+            usize::from(!self.terminals.is_empty())
+        } else {
+            self.terminals.iter().filter(|t| !t.collapsed).count()
+        };
+        if visible < 2 {
+            self.status = String::from(
+                "Broadcast input needs at least two visible terminal panes (unfold collapsed panes or restore the maximized pane)",
+            );
+            return;
+        }
         self.pending_broadcast_enable = true;
     }
 
     pub(super) fn confirm_pending_broadcast(&mut self) {
         self.pending_broadcast_enable = false;
         self.broadcast_input = true;
-        let receiving = self
-            .terminals
-            .iter()
-            .filter(|t| !t.broadcast_excluded)
-            .count();
+        let receiving = self.broadcast_target_count();
         self.status = format!(
             "Broadcast input ON: keystrokes go to {receiving} panes (Cmd+K I to stop, Cmd+K Shift+I excludes a pane)"
         );
@@ -262,10 +300,11 @@ impl App {
         match self.multiline_paste_warning {
             MultilinePasteWarning::Never => false,
             MultilinePasteWarning::Always => true,
-            MultilinePasteWarning::Auto => self.terminals.iter().enumerate().any(|(i, t)| {
-                let receives = i == target || (self.broadcast_input && !t.broadcast_excluded);
-                receives && !t.bracketed_paste()
-            }),
+            MultilinePasteWarning::Auto => self
+                .terminals
+                .iter()
+                .enumerate()
+                .any(|(i, t)| self.pane_receives_broadcast(i, target) && !t.bracketed_paste()),
         }
     }
 
@@ -313,9 +352,9 @@ impl App {
 
     fn paste_terminal_input_to_now(&mut self, target: usize, payload: &[u8]) {
         if self.broadcast_input {
-            for (i, t) in self.terminals.iter_mut().enumerate() {
-                if i == target || !t.broadcast_excluded {
-                    t.paste_input(payload);
+            for i in 0..self.terminals.len() {
+                if self.pane_receives_broadcast(i, target) {
+                    self.terminals[i].paste_input(payload);
                 }
             }
         } else if let Some(t) = self.terminals.get_mut(target) {
@@ -338,12 +377,7 @@ impl App {
             inset: Inset::Wide,
         };
         draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
-            let receiving = self
-                .terminals
-                .iter()
-                .filter(|t| !t.broadcast_excluded)
-                .count()
-                .max(1);
+            let receiving = self.broadcast_target_count().max(1);
             let body = ratatui::text::Text::from(vec![
                 ratatui::text::Line::from(ratatui::text::Span::styled(
                     format!(
@@ -806,11 +840,11 @@ impl App {
     pub(super) fn write_terminal_key(&mut self, key: KeyEvent) {
         if self.broadcast_input {
             let active = self.active_terminal;
-            for (i, t) in self.terminals.iter_mut().enumerate() {
-                if i == active || !t.broadcast_excluded {
-                    let bytes = key_to_bytes(key, t.app_cursor_keys());
+            for i in 0..self.terminals.len() {
+                if self.pane_receives_broadcast(i, active) {
+                    let bytes = key_to_bytes(key, self.terminals[i].app_cursor_keys());
                     if !bytes.is_empty() {
-                        t.write_input(&bytes);
+                        self.terminals[i].write_input(&bytes);
                     }
                 }
             }
