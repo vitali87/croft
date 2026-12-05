@@ -489,6 +489,7 @@ fn pair_off_and_reactivation_keep_the_recorded_backend() {
             .arg("--workspace")
             .arg(ws.path())
             .env("HOME", home.path())
+            .env_remove("XDG_STATE_HOME")
             .assert()
             .success();
     };
@@ -544,7 +545,11 @@ fn pair_off_and_reactivation_keep_the_recorded_backend() {
 /// in the cache's sessions folder moves over on the next `croft pair`.
 #[test]
 fn pair_record_moves_from_the_cache_to_the_state_directory() {
-    let home = tempfile::tempdir().unwrap();
+    // A SHORT home, as above: the relay socket lives under it.
+    let home = tempfile::Builder::new()
+        .prefix("h")
+        .tempdir_in("/tmp")
+        .unwrap();
     let ws = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         Command::cargo_bin("croft")
@@ -632,6 +637,7 @@ fn pair_rerun_without_name_keeps_the_recorded_name() {
             .arg("--workspace")
             .arg(ws.path())
             .env("HOME", home.path())
+            .env_remove("XDG_STATE_HOME")
             .assert()
             .success();
         String::from_utf8(out.get_output().stdout.clone()).unwrap()
