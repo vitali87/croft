@@ -24,10 +24,23 @@ pub(super) struct BackgroundTick {
     pub(super) spinner_phase: u128,
 }
 
+/// Zero-allocation FNV-1a fingerprint of the status line so `tick_background`
+/// catches any background step that updates `app.status` without setting its
+/// own dirty return flag.
+fn status_fingerprint(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ (s.len() as u64)
+}
+
 /// Run one background pass: every poll and drain, in the order the main loop
 /// has always run them. Each call's own effects (the status line, a panel's
 /// state) happen here; the answer says only whether the screen needs drawing.
 pub(super) fn tick_background(app: &mut App) -> BackgroundTick {
+    let status_before = status_fingerprint(&app.status);
     let (mut changed, symbol_views_settled) = tick_file_changes(app);
     // Peek without clearing so we can coalesce PTY-only redraws without
     // losing bytes that the reader thread has already advanced into the
@@ -52,6 +65,7 @@ pub(super) fn tick_background(app: &mut App) -> BackgroundTick {
     changed |= tick_debugger_and_tests(app);
     changed |= tick_ai_tools(app);
     changed |= tick_timers_and_installs(app);
+    changed |= status_fingerprint(&app.status) != status_before;
     BackgroundTick {
         changed,
         pty_pending,
@@ -419,6 +433,7 @@ impl App {
     /// - active CodeQL query runs (`M:SS` elapsed clock)
     /// - active terminal asciicast recordings (`M:SS` elapsed clock)
     /// - agent auto-approval countdowns (`M:SS` remaining)
+    /// - visible F8 performance HUD 1-second samples
     /// - unanswered manual approval checks crossing `CHECK_PATIENCE` (one-shot)
     /// - active SSH workspace offers crossing `SSH_OFFER_TTL` (one-shot)
     /// - collaborator caret name fadeouts (`CARET_LABEL_FADE`, one-shot)
@@ -437,6 +452,7 @@ impl App {
         let auto_approve = self.auto_approve.as_ref().map_or(0u128, |(_, until)| {
             u128::from(until.saturating_duration_since(now).as_secs()) + 1
         });
+        let perf_seq = u128::from(self.perf.visible_sample_seq());
         let approval_waiting = u128::from(self.approval_check.as_ref().is_some_and(|c| {
             !c.heard() && now.duration_since(c.started) < crate::agent_approval::CHECK_PATIENCE
         }));
@@ -485,12 +501,13 @@ impl App {
         } else {
             (0, 0)
         };
-        ((codeql & 0x7f_ffff) << 105)
-            | ((cast & 0x7f_ffff) << 82)
-            | ((auto_approve & 0x1f_ffff) << 61)
-            | (approval_waiting << 60)
-            | (ssh_offer_live << 59)
-            | ((collab_labels & 0x7f) << 52)
+        ((codeql & 0xf_ffff) << 108)
+            | ((cast & 0xf_ffff) << 88)
+            | ((auto_approve & 0xffff) << 72)
+            | ((perf_seq & 0xfff) << 60)
+            | (approval_waiting << 59)
+            | (ssh_offer_live << 58)
+            | ((collab_labels & 0x3f) << 52)
             | ((progress_tick & 0xffff) << 36)
             | ((connect_tick & 0xffff) << 20)
     }

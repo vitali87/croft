@@ -694,6 +694,17 @@ fn live_clock_phase_advances_only_for_active_codeql_or_recording() {
         "crossing SSH_OFFER_TTL must flip phase once so render expires the offer"
     );
     app.ssh_offer = None;
+
+    // Visible F8 performance HUD advances phase on each 1-second sample and
+    // returns to 0 when hidden.
+    app.perf.toggle();
+    let h1 = app.live_clock_phase();
+    assert_ne!(h1, 0);
+    app.perf.record_window(1, 0, 25, 100, 40_000);
+    let h2 = app.live_clock_phase();
+    assert_ne!(h2, h1, "perf HUD sample must advance live_clock_phase");
+    app.perf.toggle();
+    assert_eq!(app.live_clock_phase(), 0);
 }
 
 #[test]

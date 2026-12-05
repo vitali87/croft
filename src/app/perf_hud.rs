@@ -18,6 +18,9 @@ pub struct PerfHud {
     /// Memory readout (#694), sampled only while the HUD shows: the
     /// process's resident set, and what terminal rewind holds of its budget.
     memory: Option<MemorySample>,
+    /// Incremented each 1-second sample taken while the HUD is visible so the
+    /// main loop can redraw the HUD without counting it as user activity.
+    sample_seq: u64,
 }
 
 /// One reading of where croft's memory is, for the HUD.
@@ -81,6 +84,17 @@ impl PerfHud {
         self.last_poll_us = poll_us;
         if self.visible {
             self.memory = Some(MemorySample::take());
+            self.sample_seq = self.sample_seq.wrapping_add(1);
+        }
+    }
+
+    /// Monotonic counter of 1-second samples recorded while the HUD is shown,
+    /// or `0` while hidden.
+    pub fn visible_sample_seq(&self) -> u64 {
+        if self.visible {
+            (self.sample_seq % 0xfff) + 1
+        } else {
+            0
         }
     }
 
