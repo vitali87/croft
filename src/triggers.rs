@@ -655,87 +655,145 @@ pub struct TriggerScanner {
     /// or the tracking (and the string state machine) desyncs.
     in_alt: bool,
     /// Streaming DECSET/DECRST parameter state for the CSI currently being
-    /// consumed, so alt-screen detection handles leading zeros and
-    /// arbitrarily long parameter lists in O(1) memory (#1168).
-    csi: CsiAltTracker,
+    /// consumed, matching `vte 0.15.0`'s 32-slot parameter limit while handling
+    /// leading zeros and arbitrarily long byte lists in O(1) memory (#1168).
+    csi: CsiTracker,
 }
 
-/// Streaming parser for CSI private-mode parameters (`ESC [ ? Ps ; ... h/l`)
-/// that recognizes alternate-screen transitions (`47`, `1047`, `1049`) with
-/// leading zeros and arbitrary parameter list lengths without a fixed byte cap
-/// (#1168).
+/// Exact CSI parameter/subparameter slot limit of the locked `vte 0.15.0`
+/// parser (`vte::Params::MAX_PARAMS`): a 33rd slot sets `ignoring = true` and
+/// causes `vte::ansi::Processor::csi_dispatch` to reject the entire sequence.
+const VTE_MAX_PARAMS: usize = 32;
+
+/// Outcome of a finished CSI sequence relevant to trigger scanning and
+/// destructive-wipe detection (#1168).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CsiAction {
+    /// DECSET (`true`) or DECRST (`false`) toggling the alternate screen
+    /// (`47`, `1047`, or `1049`).
+    AltScreen(bool),
+    /// `ED 2` (`ESC[2J`): erase the visible display.
+    EraseDisplay,
+    /// `ED 3` (`ESC[3J`): erase scrollback history.
+    EraseScrollback,
+}
+
+/// Streaming CSI parameter tracker matching `vte 0.15.0` in O(1) memory:
+/// handles arbitrary leading zeros and chunk splits without a byte-length cap,
+/// ignores executable C0 controls / DEL inside CSI, and rejects sequences that
+/// overflow `vte`'s 32 parameter/subparameter slots or carry invalid
+/// intermediates (#1168).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CsiAltTracker {
-    started: bool,
+pub(crate) struct CsiTracker {
+    /// Entered past the `CsiEntry` prefix-marker slot (after `?`, a digit,
+    /// `;`, or `:`).
+    past_entry: bool,
+    /// Saw the single DEC private marker `?` in `CsiEntry`.
     private: bool,
-    param: u32,
-    has_digits: bool,
+    /// Disqualified (`CsiIgnore`, extra intermediate, or >32 parameter slots).
+    ignored: bool,
+    /// Number of parameter/subparameter slots already committed into `vte`'s
+    /// 32-slot `Params` array.
+    slots: usize,
+    /// Current parameter/subparameter value (saturated at `u16::MAX` like `vte`).
+    param: u16,
+    /// True after a `:` inside the current parameter (subparameters do not
+    /// become `param[0]` in `vte::ansi`, though each still occupies one of the
+    /// 32 slots).
     in_subparam: bool,
+    /// First primary parameter (`params[0][0]`), used for `ED 2` / `ED 3`.
+    first_param: Option<u16>,
+    /// True if any primary parameter in this private CSI was `47`, `1047`, or
+    /// `1049`.
     saw_alt: bool,
 }
 
-impl CsiAltTracker {
-    fn reset(&mut self) {
+impl CsiTracker {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 
-    fn flush_param(&mut self) {
-        if self.private && self.has_digits && matches!(self.param, 47 | 1047 | 1049) {
-            self.saw_alt = true;
+    fn commit_slot(&mut self, next_is_subparam: bool) {
+        if self.slots >= VTE_MAX_PARAMS {
+            self.ignored = true;
+            return;
         }
+        if !self.in_subparam {
+            if self.first_param.is_none() {
+                self.first_param = Some(self.param);
+            }
+            if self.private && matches!(self.param, 47 | 1047 | 1049) {
+                self.saw_alt = true;
+            }
+        }
+        self.slots += 1;
         self.param = 0;
-        self.has_digits = false;
-        self.in_subparam = false;
+        self.in_subparam = next_is_subparam;
     }
 
-    fn push(&mut self, b: u8) {
-        // C0 controls (other than CAN/SUB/ESC handled by the caller) execute
-        // in place without disturbing CSI parameters under VT100 semantics.
+    pub(crate) fn push(&mut self, b: u8) {
+        // Executable C0 controls (CAN/SUB/ESC are handled by the caller) and
+        // DEL do not disturb CSI state under VT100 / `vte`.
         if b < 0x20 || b == 0x7f {
             return;
         }
-        if !self.started {
-            self.started = true;
-            if b == b'?' {
-                self.private = true;
-                return;
-            }
-            self.private = false;
+        if self.ignored {
             return;
         }
-        if !self.private {
-            return;
+        if !self.past_entry {
+            self.past_entry = true;
+            match b {
+                b'?' => {
+                    self.private = true;
+                    return;
+                }
+                b'0'..=b'9' | b';' | b':' => {}
+                // Any other prefix marker (`<`, `=`, `>`) or intermediate byte
+                // disqualifies both `('h'|'l', [b'?'])` and `('J', [])`.
+                _ => {
+                    self.ignored = true;
+                    return;
+                }
+            }
         }
         match b {
             b'0'..=b'9' => {
-                if !self.in_subparam {
+                if self.slots >= VTE_MAX_PARAMS {
+                    self.ignored = true;
+                } else {
                     self.param = self
                         .param
                         .saturating_mul(10)
-                        .saturating_add(u32::from(b - b'0'));
-                    self.has_digits = true;
+                        .saturating_add(u16::from(b - b'0'));
                 }
             }
-            b';' => self.flush_param(),
-            b':' => self.in_subparam = true,
-            // Intermediate bytes (0x20..=0x2f) or extra private markers
-            // disqualify the sequence from being plain DECSET/DECRST.
-            _ => {
-                self.private = false;
-                self.saw_alt = false;
-            }
+            b';' => self.commit_slot(false),
+            b':' => self.commit_slot(true),
+            // Intermediate bytes (`0x20..=0x2f`), repeated private markers
+            // (`0x3c..=0x3f`), or non-ASCII bytes invalidate plain DECSET / ED.
+            _ => self.ignored = true,
         }
     }
 
-    fn finish(&mut self, final_byte: u8) -> Option<bool> {
-        self.flush_param();
-        let transition = if self.private && self.saw_alt && matches!(final_byte, b'h' | b'l') {
-            Some(final_byte == b'h')
+    pub(crate) fn finish(&mut self, final_byte: u8) -> Option<CsiAction> {
+        if !self.ignored {
+            self.commit_slot(false);
+        }
+        let action = if self.ignored {
+            None
+        } else if self.private && self.saw_alt && matches!(final_byte, b'h' | b'l') {
+            Some(CsiAction::AltScreen(final_byte == b'h'))
+        } else if !self.private && final_byte == b'J' {
+            match self.first_param {
+                Some(2) => Some(CsiAction::EraseDisplay),
+                Some(3) => Some(CsiAction::EraseScrollback),
+                _ => None,
+            }
         } else {
             None
         };
         self.reset();
-        transition
+        action
     }
 }
 
@@ -817,7 +875,7 @@ impl TriggerScanner {
                 }
                 ScanState::Csi => {
                     if (0x40..=0x7e).contains(&b) {
-                        if let Some(alt) = self.csi.finish(b) {
+                        if let Some(CsiAction::AltScreen(alt)) = self.csi.finish(b) {
                             self.set_alt(alt);
                         }
                         self.state = ScanState::Ground;
@@ -1365,7 +1423,7 @@ mod tests {
         assert_eq!(out[0].line, "PRIMARY OK");
         out.clear();
 
-        // Non-DECSET sequences (missing `?`, intermediate bytes, u32 overflow)
+        // Non-DECSET sequences (missing `?`, intermediate bytes, u16 overflow)
         // must NOT enter the alt screen.
         sc.scan(
             b"\x1b[1049h\x1b[?1049 h\x1b[?4294968345hPRIMARY OK\n",
@@ -1376,6 +1434,38 @@ mod tests {
             out.len(),
             1,
             "non-DECSET wrongly entered alt screen: {out:?}"
+        );
+        assert_eq!(out[0].line, "PRIMARY OK");
+        out.clear();
+
+        // vte 0.15.0 accepts up to 32 parameter/subparameter slots and ignores
+        // the entire CSI once a 33rd slot arrives: an overflowed DECRST must
+        // NOT exit the alt screen and leak alt-screen secrets.
+        let mut overflow_exit = b"\x1b[?1049h\x1b[?".to_vec();
+        for _ in 0..32 {
+            overflow_exit.extend_from_slice(b"0;");
+        }
+        overflow_exit.extend_from_slice(b"1049lSECRET tok overflow\n\x1b[?1049lPRIMARY OK\n");
+        sc.scan(&overflow_exit, &s, &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "33-slot overflowed DECRST wrongly exited alt screen: {out:?}"
+        );
+        assert_eq!(out[0].line, "PRIMARY OK");
+        out.clear();
+
+        // Exactly 32 slots (31 prefixes + 1049) is accepted by vte 0.15.0.
+        let mut exact_32 = b"\x1b[?".to_vec();
+        for _ in 0..31 {
+            exact_32.extend_from_slice(b"1000;");
+        }
+        exact_32.extend_from_slice(b"1049hSECRET tok 32\n\x1b[?1049lPRIMARY OK\n");
+        sc.scan(&exact_32, &s, &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "32-slot DECSET must still suppress alt screen: {out:?}"
         );
         assert_eq!(out[0].line, "PRIMARY OK");
     }
