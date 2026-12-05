@@ -13,7 +13,7 @@
 //! on the spot and remembered for the session, and `CROFT_PAIR_API=openai`
 //! (or `anthropic`) pins the choice.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -24,6 +24,17 @@ use super::{FenceMachine, PairState, TurnEnd, apply_fence_event};
 /// Ceiling for one turn's reply; fenced edits are short, and local servers
 /// reject nothing under their context limit.
 const MAX_TOKENS: u64 = 8192;
+
+/// The reply cap sent as `max_tokens`. `CROFT_PAIR_MAX_TOKENS` raises it for
+/// reasoning models, whose hidden thinking eats the same budget as the answer
+/// ("reply truncated"); clamped so a typo cannot ask for nothing or the moon.
+fn max_tokens() -> u64 {
+    std::env::var("CROFT_PAIR_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or_else(|| TUNING.lock().ok().and_then(|t| t.1))
+        .map_or(MAX_TOKENS, |n| n.clamp(256, 200_000))
+}
 
 /// Which wire a local endpoint speaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,14 +52,24 @@ static OPENAI_ENDPOINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// `CROFT_PAIR_API`: `openai` or `anthropic` pins the wire; anything else
 /// (or unset) leaves it to the 404 probe.
 fn pinned_api() -> Option<Api> {
-    match std::env::var("CROFT_PAIR_API")
-        .ok()?
-        .to_lowercase()
-        .as_str()
-    {
+    let spelled = |s: &str| match s.to_lowercase().as_str() {
         "openai" => Some(Api::OpenAi),
         "anthropic" => Some(Api::Anthropic),
         _ => None,
+    };
+    std::env::var("CROFT_PAIR_API")
+        .ok()
+        .and_then(|v| spelled(&v))
+        .or_else(|| TUNING.lock().ok().and_then(|t| t.0.as_deref().and_then(spelled)))
+}
+
+/// The workspace record's wire and reply cap (`api`, `max_tokens`), set when
+/// the seat is created; the environment variables override them.
+static TUNING: Mutex<(Option<String>, Option<u64>)> = Mutex::new((None, None));
+
+pub(crate) fn configure(api: Option<&str>, max_tokens: Option<u64>) {
+    if let Ok(mut t) = TUNING.lock() {
+        *t = (api.map(str::to_owned), max_tokens);
     }
 }
 
@@ -72,6 +93,56 @@ pub(crate) fn auth_for(base_url: &str, token: Option<&str>) -> (String, Option<S
         Some(t) if credential_allowed(base_url) => (t.to_string(), Some(format!("Bearer {t}"))),
         _ => (String::from("croft"), None),
     }
+}
+
+/// `base_url` + the route, where `path` is spelled `/v1/...`. A base that
+/// already names an API version (`.../v1`, Gemini's `.../v1beta/openai`,
+/// Mistral/Together style `.../v1`) keeps it: the route's own `/v1` is dropped
+/// instead of doubled. A bare host or a plain prefix (`https://x/inference/go`,
+/// `http://localhost:11434`) gets the full `/v1/...` as before.
+pub(crate) fn endpoint_url(base_url: &str, path: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let versioned = url::Url::parse(base).is_ok_and(|u| {
+        u.path_segments().is_some_and(|mut segs| {
+            segs.any(|seg| {
+                seg.strip_prefix('v').is_some_and(|rest| {
+                    let digits = rest.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                    !digits.is_empty()
+                        && digits.chars().all(|c| c.is_ascii_digit())
+                        && rest[digits.len()..].chars().all(|c| c.is_ascii_alphabetic())
+                })
+            })
+        })
+    });
+    let route = if versioned {
+        path.strip_prefix("/v1").unwrap_or(path)
+    } else {
+        path
+    };
+    format!("{base}{route}")
+}
+
+/// Whether `base_url` is an OpenCode gateway, which refuses a request without
+/// a stable `x-opencode-session` ("MissingSessionID") so it can route a
+/// conversation to one backend and reuse its prompt cache. A real URL parse:
+/// the host must be `opencode.ai` or a subdomain of it.
+pub(crate) fn wants_session_header(base_url: &str) -> bool {
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| h == "opencode.ai" || h.ends_with(".opencode.ai"))
+}
+
+/// One opaque id for this croft run: every turn of the conversation carries
+/// the same value, a new run starts a new one. Nothing about the user in it.
+fn session_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!("croft-{}-{nanos:x}", std::process::id())
+    })
 }
 
 /// Whether the credential may travel to `base_url`: https anywhere, http
@@ -163,7 +234,7 @@ pub(crate) fn stream_turn_until(
                 "/v1/messages",
                 json!({
                     "model": model,
-                    "max_tokens": MAX_TOKENS,
+                    "max_tokens": max_tokens(),
                     "stream": true,
                     "system": system,
                     "messages": messages,
@@ -176,7 +247,7 @@ pub(crate) fn stream_turn_until(
                     "/v1/chat/completions",
                     json!({
                         "model": model,
-                        "max_tokens": MAX_TOKENS,
+                        "max_tokens": max_tokens(),
                         "stream": true,
                         "messages": all,
                     }),
@@ -184,7 +255,7 @@ pub(crate) fn stream_turn_until(
             }
         };
         let mut post = agent
-            .post(format!("{base_url}{path}"))
+            .post(endpoint_url(base_url, path))
             .config()
             // The whole exchange (headers, cold-model wait, every body read)
             // shares the turn's remaining wall-clock budget.
@@ -201,7 +272,35 @@ pub(crate) fn stream_turn_until(
         if let Some(bearer) = &bearer {
             post = post.header("authorization", bearer);
         }
+        if wants_session_header(base_url) {
+            post = post.header("x-opencode-session", session_id());
+        }
         post.send(req.to_string())
+    };
+    // A busy or flaky endpoint (free tiers especially) answers 429 / 5xx or
+    // drops the connection before any reply: retry with a growing pause while
+    // nothing has streamed yet, within the turn's budget. The last answer is
+    // handed back unchanged so its error text still names the real cause.
+    let send = |api: Api| {
+        let mut result = send(api);
+        for pause in RETRY_PAUSES {
+            if !should_retry(&result) {
+                break;
+            }
+            let wake = std::time::Instant::now() + pause;
+            if wake >= deadline {
+                break;
+            }
+            if let Ok(r) = result.as_mut() {
+                let _ = r.body_mut().read_to_string(); // drain before reuse
+            }
+            std::thread::sleep(pause);
+            if state.lock().unwrap().cancelled {
+                break;
+            }
+            result = send(api);
+        }
+        result
     };
     let pinned = pinned_api();
     let mut api = pinned.unwrap_or_else(|| {
@@ -413,7 +512,10 @@ pub(crate) fn stream_turn_until(
     let failure = if let Some(err) = stream_error {
         Some(err)
     } else if truncated {
-        Some(format!("reply truncated at the {MAX_TOKENS}-token limit"))
+        Some(format!(
+            "reply truncated at the {}-token limit (raise it with `croft pair --max-tokens`)",
+            max_tokens()
+        ))
     } else if !clean_end {
         Some(String::from(match api {
             Api::Anthropic => "stream ended before message_stop",
@@ -425,6 +527,14 @@ pub(crate) fn stream_turn_until(
     } else {
         None
     };
+    let asked = messages
+        .last()
+        .map(|m| match m["content"].as_str() {
+            Some(t) => t.to_string(),
+            None => m["content"].to_string(),
+        })
+        .unwrap_or_default();
+    log_reply(base_url, system, &asked, &assistant, failure.as_deref());
     match failure {
         Some(reason) => {
             messages.pop(); // balanced: the next ask starts a clean exchange
@@ -440,6 +550,57 @@ pub(crate) fn stream_turn_until(
             end_turn(state, turn_tx, false, assistant);
         }
     }
+}
+
+/// Pauses before each retry of a refused request (so up to three retries).
+const RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// Worth asking again: the endpoint is busy (429, 502-504, 529) or the
+/// connection failed outright before any reply. A 4xx other than 429 is the
+/// request's own fault and a timeout means the budget is gone; neither helps
+/// to repeat.
+fn should_retry(result: &Result<ureq3::http::Response<ureq3::Body>, ureq3::Error>) -> bool {
+    match result {
+        Ok(r) => matches!(r.status().as_u16(), 429 | 502 | 503 | 504 | 529),
+        Err(ureq3::Error::Timeout(_)) => false,
+        Err(ureq3::Error::Io(_) | ureq3::Error::ConnectionFailed | ureq3::Error::HostNotFound) => {
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// `CROFT_PAIR_LOG=<file>`: append every raw reply (before fence parsing) to
+/// that file, preceded by the request's last user message (the question plus
+/// the buffer it carried), with the endpoint and the turn's outcome. The
+/// system prompt is written once per run, before the first entry. Used to
+/// study how a model deviates from the fence protocol. Best effort: a write
+/// problem never affects the turn.
+fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Option<&str>) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SYSTEM_LOGGED: AtomicBool = AtomicBool::new(false);
+    let Some(path) = std::env::var_os("CROFT_PAIR_LOG").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let outcome = failure.unwrap_or("ok");
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    if !SYSTEM_LOGGED.swap(true, Ordering::Relaxed) {
+        let _ = writeln!(f, "===== system prompt =====\n{system}\n===== end =====");
+    }
+    let _ = writeln!(
+        f,
+        "===== request @{secs} {base_url} =====\n{asked}\n===== reply [{outcome}] =====\n{reply}\n===== end ====="
+    );
 }
 
 /// Total wall-clock ceiling for one turn, enforced by the transport's

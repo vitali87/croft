@@ -266,6 +266,18 @@ body), croft retries the turn on `/v1/chat/completions` and remembers that for t
 `CROFT_PAIR_API=openai` (or `anthropic`) pins the wire and skips the probe. Reasoning models'
 `reasoning_content` is ignored; only the answer is fenced.
 
+**OpenCode gateway.** `https://opencode.ai/inference/go` (with or without `/v1`; a base that already has a version, like Gemini's `.../v1beta/openai`, is used as given) needs
+`ANTHROPIC_AUTH_TOKEN` (the only thing that stays in the environment) and `--api openai`. The gateway also demands an `x-opencode-session` header
+(without it: `MissingSessionID`); croft sends one opaque id per run to `opencode.ai` hosts only.
+Reasoning models spend the reply budget on hidden thinking; when a turn ends with "reply truncated", raise the
+cap with `--max-tokens` (default 8192, range 256-200000). `--api` and `--max-tokens` are saved in the workspace's
+`pair.json` (`~/.local/state/croft/pair/`); `CROFT_PAIR_API` / `CROFT_PAIR_MAX_TOKENS` override them for one run.
+
+**Raw replies.** `CROFT_PAIR_LOG=/path/to/file` appends every local-model reply, exactly as streamed and before
+the fence parser sees it, preceded by the request's last user message (question plus buffer), with the endpoint
+and the turn's outcome; the system prompt is written once per run. Use it to see how a model deviates from the
+`<<<NOTE>>>` / `<<<EDIT>>>` protocol.
+
 **Context window.** A local model has a fixed window (whatever the server was started with) and
 croft cannot read it from every server, so declare it: `croft pair --provider local --model <m>
 --context 131072` (kept in the pair record; later `croft pair` runs inherit it). croft then keeps
