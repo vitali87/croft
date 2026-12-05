@@ -9,6 +9,7 @@
 //! the `App` also kept could not tell the two apart, and whatever it showed
 //! as in progress stayed that way until a restart (#2562).
 
+use crate::idle_wait::SendToUi;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
@@ -85,7 +86,7 @@ impl<T: Send + 'static> Job<T> {
                 if start == Start::AfterFirstFrame {
                     crate::startup_gate::wait();
                 }
-                let _ = tx.send(work());
+                let _ = tx.send_to_ui(work());
             })?;
         Ok(Self { rx, unwanted: None })
     }
@@ -206,7 +207,7 @@ impl<T> Sink<T> {
     /// Send one update. False once the reader has gone, so long work can
     /// stop early.
     pub fn send(&self, update: T) -> bool {
-        self.tx.send(StreamItem::Update(update)).is_ok()
+        self.tx.send_to_ui(StreamItem::Update(update)).is_ok()
     }
 }
 
@@ -229,7 +230,7 @@ impl<T: Send + 'static> Stream<T> {
                 }
                 let sink = Sink { tx };
                 work(&sink);
-                let _ = sink.tx.send(StreamItem::End);
+                let _ = sink.tx.send_to_ui(StreamItem::End);
             })?;
         Ok(Self {
             rx,

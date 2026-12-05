@@ -2417,9 +2417,19 @@ pub struct App {
     /// Transient click-only notification for a freshly detected browsable port,
     /// offering forward / open. `None` when nothing is pending.
     port_toast: Option<PortToast>,
-    /// Last time the socket poll was kicked off, so it fires on a low cadence
-    /// rather than every tick.
-    last_port_poll: std::time::Instant,
+    /// Adaptive socket scan cadence and the last complete observation.
+    /// Activity resets backoff; quiet background servers remain discoverable.
+    port_poll_cadence: crate::port_detect::PollCadence,
+    /// Last complete socket-poll snapshot, compared against the next one to
+    /// decide whether the cadence can back off.
+    port_poll_previous: Option<PortPoll>,
+    /// Cached shell PIDs across open terminals; changes reset the poll cadence
+    /// without allocating on steady-state idle passes.
+    port_poll_pids: Vec<i32>,
+    /// Last observed wrapping sum of monotonic PTY output bytes across open
+    /// terminals, so redraws draining `pty_pending_bytes` cannot hide activity
+    /// from the adaptive port-poll cadence.
+    port_poll_output_bytes: u64,
     /// The socket poll in flight, if one is: a one-shot background job (one
     /// complete listener set per cycle), so the blocking `lsof`/`ps` never
     /// runs on the event loop (keeps input at 0ms). A full set, not
@@ -3335,7 +3345,9 @@ pub struct MinimapLayout {
 /// One socket-poll result. `hits` is the pane-subtree scan that decides what to
 /// surface; `listening` is every loopback port on the box, the only set that can
 /// say a port has stopped. `None` when neither probe ran.
+#[derive(Clone, PartialEq, Eq)]
 struct PortPoll {
+    scoped_complete: bool,
     hits: Vec<crate::port_detect::PortHit>,
     listening: Option<std::collections::HashSet<u16>>,
 }
@@ -4079,7 +4091,10 @@ impl App {
             ports: crate::widgets::ports::PortsPanel::new(),
             captures: crate::widgets::captures::CapturesPanel::new(),
             port_toast: None,
-            last_port_poll: std::time::Instant::now(),
+            port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),
+            port_poll_previous: None,
+            port_poll_pids: Vec::new(),
+            port_poll_output_bytes: 0,
             port_poll: None,
             fleet_run: None,
             fleet_command: String::new(),
@@ -5719,6 +5734,9 @@ fn consume_any_image_clear(app: &mut App) -> bool {
 }
 
 fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
+    use std::os::fd::AsFd;
+
+    crate::idle_wait::init();
     // Force the very first frame to render so the user sees the UI even
     // before the first event arrives or any timer fires.
     let mut needs_redraw = true;
@@ -5760,15 +5778,6 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         .checked_sub(pty_min_interval)
         .unwrap_or_else(std::time::Instant::now);
 
-    // The poll below wakes the loop this often while something is going on
-    // (a key, a terminal, a background result); once the editor has been
-    // quiet for `IDLE_AFTER` it backs off to `IDLE_POLL`, because every wake
-    // runs the whole drain pass and an idle editor was burning ~6% of a core.
-    const ACTIVE_POLL: Duration = Duration::from_millis(8);
-    const IDLE_POLL: Duration = Duration::from_millis(40);
-    const IDLE_AFTER: Duration = Duration::from_millis(1500);
-    let mut last_activity = std::time::Instant::now();
-
     while !app.quit {
         iters_in_window += 1;
         if fps_window_start.elapsed() >= Duration::from_secs(1) {
@@ -5805,11 +5814,6 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         let spinner_changed = spinner_phase != last_spinner_phase;
 
         let non_pty_dirty = needs_redraw || pass.changed || blink_changed || spinner_changed;
-        // The cursor blink and a spinner tick alone are not activity: they
-        // fire while the editor idles and must not hold the fast poll.
-        if pty_pending || needs_redraw || pass.changed {
-            last_activity = std::time::Instant::now();
-        }
         let pty_eligible = pty_pending
             && (app.peek_terminals_pending_bytes() <= PTY_SMALL_UPDATE_BYTES
                 || last_pty_redraw.elapsed() >= pty_min_interval);
@@ -6071,18 +6075,42 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             last_spinner_phase = spinner_phase;
         }
 
-        // 8 ms (~125 Hz) keeps echo lag tight when the embedded pty is the
-        // hot path (remote-launched croft over SSH). Idle cost is still
-        // negligible because the redraw branch above gates on dirty flags;
-        // this poll just decides how often we wake up to *check*.
+        // This ceiling services timers and workers that still rely on a
+        // periodic tick. Input, IPC, and notifying workers wake it sooner.
+        let mut wait = Duration::from_millis(64);
+        if !do_redraw && pty_pending {
+            wait = wait.min(pty_min_interval.saturating_sub(last_pty_redraw.elapsed()));
+        }
+        if !app.screen_reader && app.software_cursor_blink {
+            wait = wait.min(app.cursor_blink.until_next_phase());
+        }
+        if matches!(
+            app.gesture,
+            Some(
+                Gesture::TerminalForwarded {
+                    autoscroll: Some(_),
+                    ..
+                } | Gesture::TerminalSelect {
+                    autoscroll: Some(_)
+                }
+            )
+        ) {
+            wait = wait.min(Duration::from_millis(8));
+        }
+        let sources = [
+            app.collab
+                .session
+                .as_ref()
+                .and_then(crate::collab::CollabSession::read_fd),
+            app.session_channel
+                .as_ref()
+                .and_then(crate::session_host::InnerChannel::read_fd),
+            app.view_listener.as_ref().map(AsFd::as_fd),
+            app.hook_listener.as_ref().map(AsFd::as_fd),
+        ];
         work_max_us = work_max_us.max(iter_start.elapsed().as_micros());
         let poll_start = std::time::Instant::now();
-        let poll_for = if last_activity.elapsed() < IDLE_AFTER {
-            ACTIVE_POLL
-        } else {
-            IDLE_POLL
-        };
-        if event::poll(poll_for)? {
+        if crate::idle_wait::poll(wait, sources)? {
             // Drain every event already queued so a click burst (Down + zero-
             // movement Drag + Up, all delivered in <50ms by the terminal)
             // coalesces into a single redraw. Otherwise each event triggers
@@ -6134,7 +6162,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         poll_max_us = poll_max_us.max(poll_start.elapsed().as_micros());
         // Drive edge auto-scroll for an in-progress terminal drag-selection
         // even when the pointer is held still (no fresh events): the poll
-        // above wakes us every 8 ms, and this advances the selection while
+        // above wakes us every 8 ms during the drag, advancing the selection while
         // the pointer stays pinned past the pane edge.
         if app.tick_terminal_autoscroll() {
             needs_redraw = true;

@@ -1,3 +1,4 @@
+use crate::idle_wait::SendToUi;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Stdio;
@@ -241,7 +242,7 @@ impl ClientState {
                 ));
                 output::push(&this.name, msg_level(params.typ), &params.message);
                 let (reply, answer) = tokio::sync::oneshot::channel();
-                let _ = this.progress_tx.send(ServerUpdate {
+                let _ = this.progress_tx.send_to_ui(ServerUpdate {
                     server: this.name.clone(),
                     event: ServerEvent::Question {
                         text: params.message,
@@ -259,7 +260,7 @@ impl ClientState {
             .request::<lsp_types::request::ShowDocument, _>(|this, params| {
                 log_file::log(&format!("lsp[{}] shows {}", this.name, params.uri));
                 let (reply, shown) = tokio::sync::oneshot::channel();
-                let _ = this.progress_tx.send(ServerUpdate {
+                let _ = this.progress_tx.send_to_ui(ServerUpdate {
                     server: this.name.clone(),
                     event: ServerEvent::ShowDocument {
                         uri: params.uri,
@@ -296,7 +297,7 @@ impl ClientState {
                         None
                     }
                 };
-                let _ = this.progress_tx.send(ServerUpdate {
+                let _ = this.progress_tx.send_to_ui(ServerUpdate {
                     server: this.name.clone(),
                     event: ServerEvent::Progress(message),
                 });
@@ -317,7 +318,7 @@ impl ClientState {
                         .iter()
                         .map(|d| convert_diagnostic(&this.name, d))
                         .collect();
-                    let _ = this.diagnostics_tx.send(DiagnosticsUpdate {
+                    let _ = this.diagnostics_tx.send_to_ui(DiagnosticsUpdate {
                         path,
                         server: this.name.clone(),
                         diagnostics,
@@ -333,7 +334,7 @@ impl ClientState {
                 ));
                 output::push(&this.name, msg_level(params.typ), &params.message);
                 if message_is_shown(params.typ, &params.message) {
-                    let _ = this.progress_tx.send(ServerUpdate {
+                    let _ = this.progress_tx.send_to_ui(ServerUpdate {
                         server: this.name.clone(),
                         event: ServerEvent::Message {
                             level: params.typ,

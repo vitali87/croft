@@ -3969,12 +3969,8 @@ fn arming_inside_zen_mode_does_not_collapse_the_sidebar_when_zen_exits() {
 /// the state the recovery needs, and the guard that was supposed to catch that
 /// COULD NOT, because it never ticked during the suppression.
 ///
-/// `main_loop` calls `tick_sidebar_auto_hide()` unconditionally on an 8ms
-/// cadence (mod.rs, `event::poll(Duration::from_millis(8))`). So in production
-/// a tick lands within 8ms of arming — and again, and again, for as long as the
-/// suppression lasts. Any design that cancels the dwell on a suppressed tick
-/// has cancelled it 8ms after it was armed, which is indistinguishable from
-/// refusing to arm at all.
+/// The main loop ticks even while the sidebar is suppressed. Cancelling the
+/// dwell on a suppressed tick would discard the state required for recovery.
 ///
 /// This test therefore TICKS DURING THE SUPPRESSED PERIOD, many times, exactly
 /// as the main loop would. That single property is what separates it from the
@@ -3997,7 +3993,7 @@ fn auto_hide_recovers_after_the_activity_bar_comes_back() {
     let t0 = std::time::Instant::now();
     app.focus_pane(Pane::Editor);
 
-    // The main loop, faithfully: ticks every 8ms while the bar stays hidden,
+    // Tick repeatedly while the bar stays hidden,
     // and — the part that makes this a real guard — PAST the grace delay.
     //
     // Ticking only within AUTO_HIDE_DWELL proves nothing: the tick returns at

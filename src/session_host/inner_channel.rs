@@ -4,6 +4,11 @@
 use super::*;
 
 impl InnerChannel {
+    pub fn read_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        (!self.is_dead()).then(|| self.stream.as_fd())
+    }
+
     /// Connect using the CROFT_SESSION_SOCKET / CROFT_SESSION_TOKEN pair the
     /// host put in the inner croft's environment; None when not running
     /// under a session host.

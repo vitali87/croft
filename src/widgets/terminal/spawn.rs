@@ -232,6 +232,8 @@ impl PtyTerminal {
         let pty_dirty_for_thread = pty_dirty.clone();
         let pty_pending_bytes = Arc::new(AtomicUsize::new(0));
         let pty_pending_bytes_for_thread = pty_pending_bytes.clone();
+        let pty_output_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let pty_output_bytes_for_thread = pty_output_bytes.clone();
         // Seeded with the spawn time, not zero: a pane that has not output
         // yet is quiet since it STARTED, so a just-launched agent reads as
         // working for its first seconds rather than as idle since 1970.
@@ -740,6 +742,7 @@ impl PtyTerminal {
                             let _ = trigger_tx.send(h);
                         }
                         pty_pending_bytes_for_thread.fetch_add(n, Ordering::Relaxed);
+                        pty_output_bytes_for_thread.fetch_add(n as u64, Ordering::Relaxed);
                         last_output_ms_for_thread.store(
                             std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -747,7 +750,9 @@ impl PtyTerminal {
                                 .unwrap_or(0),
                             Ordering::Relaxed,
                         );
-                        pty_dirty_for_thread.store(true, Ordering::Release);
+                        if !pty_dirty_for_thread.swap(true, Ordering::Release) {
+                            crate::idle_wait::notify();
+                        }
                     }
                     Err(_) => break,
                 }
@@ -757,7 +762,9 @@ impl PtyTerminal {
                 let mut t = term_for_thread.lock();
                 processor.advance(&mut *t, footer);
                 drop(t);
-                pty_dirty_for_thread.store(true, Ordering::Release);
+                if !pty_dirty_for_thread.swap(true, Ordering::Release) {
+                    crate::idle_wait::notify();
+                }
             }
         });
 
@@ -765,6 +772,7 @@ impl PtyTerminal {
             term,
             pty_dirty,
             pty_pending_bytes,
+            pty_output_bytes,
             last_output_ms,
             agent: None,
             program_status,

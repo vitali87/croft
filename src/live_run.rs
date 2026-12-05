@@ -28,6 +28,7 @@
 //! what ran. An edited line goes bare until the next run lands, rather than
 //! wearing a value its current text never produced.
 
+use crate::idle_wait::SendToUi;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -398,7 +399,7 @@ fn serve(
             lines: job.lines,
             outcome,
         };
-        if done_tx.send(done).is_err() {
+        if done_tx.send_to_ui(done).is_err() {
             return;
         }
     }

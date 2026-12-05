@@ -26,6 +26,57 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use regex::Regex;
 
+/// Idle scans back off, but never stop: a background job can listen long
+/// after the prompt returns, without printing another byte.
+pub(crate) struct PollCadence {
+    last: std::time::Instant,
+    interval: std::time::Duration,
+    activity: bool,
+    force_due: bool,
+}
+
+impl PollCadence {
+    pub(crate) const BASE: std::time::Duration = std::time::Duration::from_secs(3);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub(crate) fn new(now: std::time::Instant) -> Self {
+        Self {
+            last: now,
+            interval: Self::BASE,
+            activity: false,
+            force_due: false,
+        }
+    }
+
+    pub(crate) fn activity(&mut self) {
+        self.interval = Self::BASE;
+        self.activity = true;
+    }
+
+    pub(crate) fn request(&mut self) {
+        self.activity();
+        self.force_due = true;
+    }
+
+    pub(crate) fn due(&self, now: std::time::Instant) -> bool {
+        self.force_due || now.saturating_duration_since(self.last) >= self.interval
+    }
+
+    pub(crate) fn started(&mut self, now: std::time::Instant) {
+        self.last = now;
+        self.activity = false;
+        self.force_due = false;
+    }
+
+    pub(crate) fn completed(&mut self, unchanged: bool) {
+        self.interval = if unchanged && !self.activity {
+            (self.interval * 2).min(Self::MAX)
+        } else {
+            Self::BASE
+        };
+    }
+}
+
 /// A loopback listener we noticed, from either source. The app turns this into
 /// a registry entry and (on a remote session) an offer to forward.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,13 +491,13 @@ fn probe_fd_limit() -> Option<libc::rlimit> {
 
 /// PIDs in `root`'s process subtree (inclusive), from one `ps` snapshot. Used
 /// to scope the socket poll to the shell's own children so we don't surface
-/// every system daemon listening on loopback. Empty on `ps` failure (the poll
-/// then reports nothing, falling back to the output scrape).
-fn descendant_pids(root: i32) -> HashSet<i32> {
+/// every system daemon listening on loopback. Keep the root on `ps` failure
+/// but mark the subtree incomplete so the next scan retries promptly.
+fn descendant_pids(root: i32) -> (HashSet<i32>, bool) {
     let mut subtree: HashSet<i32> = HashSet::new();
     subtree.insert(root);
     let Ok(out) = probe("ps").args(["-axo", "pid=,ppid="]).output() else {
-        return subtree;
+        return (subtree, false);
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let pairs: Vec<(i32, i32)> = text
@@ -470,18 +521,52 @@ fn descendant_pids(root: i32) -> HashSet<i32> {
             break;
         }
     }
-    subtree
+    (subtree, out.status.success())
+}
+
+/// A childless shell with no socket descriptors cannot own a listener. Checking
+/// its procfs entries avoids two host-wide process scans on an idle Linux pane.
+#[cfg(target_os = "linux")]
+fn shell_has_no_possible_listener(root: &std::path::Path) -> std::io::Result<bool> {
+    // Linux records children against the thread that spawned them.
+    for task in std::fs::read_dir(root.join("task"))? {
+        if !std::fs::read_to_string(task?.path().join("children"))?
+            .trim()
+            .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    for entry in std::fs::read_dir(root.join("fd"))? {
+        if std::fs::read_link(entry?.path())?
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"socket:[")
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Listening loopback TCP ports owned by `shell_pid`'s subtree, via `lsof`
 /// (macOS + Linux) with an `ss` fallback (Linux without lsof). Best-effort:
-/// any failure yields an empty list and the output scrape carries the load.
-pub fn poll_listeners(shell_pid: i32) -> Vec<PortHit> {
-    let pids = descendant_pids(shell_pid);
-    if let Some(hits) = poll_via_lsof(&pids) {
-        return hits;
+/// retain available hits and report whether both probes completed cleanly.
+pub fn poll_listeners(shell_pid: i32) -> (Vec<PortHit>, bool) {
+    #[cfg(target_os = "linux")]
+    if shell_has_no_possible_listener(std::path::Path::new(&format!("/proc/{shell_pid}")))
+        .unwrap_or(false)
+    {
+        return (Vec::new(), true);
     }
-    poll_via_ss(&pids).unwrap_or_default()
+    let (pids, subtree_complete) = descendant_pids(shell_pid);
+    if let Some((hits, probe_complete)) = poll_via_lsof(&pids) {
+        return (hits, subtree_complete && probe_complete);
+    }
+    match poll_via_ss(&pids) {
+        Some(hits) => (hits, subtree_complete),
+        None => (Vec::new(), false),
+    }
 }
 
 /// Every loopback TCP port listening on this machine, whoever owns it. The
@@ -517,7 +602,10 @@ fn listening_snapshot(
                 .collect(),
         );
     }
-    let rows = lsof_rows(&lsof()?)?;
+    let (rows, complete) = lsof_rows(&lsof()?)?;
+    if !complete {
+        return None;
+    }
     Some(parse_lsof(&rows).into_iter().map(|h| h.port).collect())
 }
 
@@ -541,9 +629,9 @@ fn run_ss(args: &[&str]) -> Option<std::process::Output> {
     }
 }
 
-fn poll_via_lsof(pids: &HashSet<i32>) -> Option<Vec<PortHit>> {
+fn poll_via_lsof(pids: &HashSet<i32>) -> Option<(Vec<PortHit>, bool)> {
     if pids.is_empty() {
-        return Some(Vec::new());
+        return Some((Vec::new(), true));
     }
     let pid_arg = pids
         .iter()
@@ -555,19 +643,24 @@ fn poll_via_lsof(pids: &HashSet<i32>) -> Option<Vec<PortHit>> {
         .args(["-a", "-p", &pid_arg])
         .output()
         .ok()?;
-    Some(parse_lsof(&lsof_rows(&out)?))
+    let (rows, complete) = lsof_rows(&out)?;
+    Some((parse_lsof(&rows), complete))
 }
 
-/// What a finished `lsof` scan printed, or `None` when lsof failed. lsof
-/// exits 1 with nothing on either stream when no socket matches, which is
-/// the usual answer while no dev server runs: that is an empty scan, and
-/// reading it as a failure sent every poll on to `ss` as well (#1903). A
-/// real failure, a bad option or a denied read, says why on stderr, which
-/// `-w` keeps free of warnings.
-fn lsof_rows(out: &std::process::Output) -> Option<String> {
-    let no_match = out.status.code() == Some(1) && out.stderr.is_empty();
-    (out.status.success() || !out.stdout.is_empty() || no_match)
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+/// What a finished `lsof` scan printed and whether the probe completed
+/// cleanly, or `None` when lsof failed without usable rows. lsof exits 1 with
+/// nothing on either stream when no socket matches, which is the usual answer
+/// while no dev server runs: that is a complete empty scan, and reading it as
+/// a failure sent every poll on to `ss` as well (#1903). Non-empty stdout with
+/// a failing exit retains partial hits for surfacing, but reports
+/// `complete = false` so adaptive backoff retries promptly instead of caching
+/// an interrupted probe. A real failure, a bad option or a denied read, says
+/// why on stderr, which `-w` keeps free of warnings.
+fn lsof_rows(out: &std::process::Output) -> Option<(String, bool)> {
+    let no_match = out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty();
+    let complete = out.status.success() || no_match;
+    (complete || !out.stdout.is_empty())
+        .then(|| (String::from_utf8_lossy(&out.stdout).into_owned(), complete))
 }
 
 /// Parse `lsof` rows from a [`LSOF_LISTEN_ARGS`] scan. Field 0 is the
@@ -666,6 +759,67 @@ fn loopback_port(addr: &str) -> Option<u16> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_shell_probe_requires_readable_children_and_no_socket() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("task/1")).unwrap();
+        fs::create_dir_all(root.join("task/2")).unwrap();
+        fs::create_dir(root.join("fd")).unwrap();
+        fs::write(root.join("task/1/children"), "").unwrap();
+        assert!(shell_has_no_possible_listener(root).is_err());
+        fs::write(root.join("task/2/children"), "42 ").unwrap();
+        assert!(!shell_has_no_possible_listener(root).unwrap());
+        fs::write(root.join("task/2/children"), "").unwrap();
+        std::os::unix::fs::symlink("/dev/pts/1", root.join("fd/0")).unwrap();
+        assert!(shell_has_no_possible_listener(root).unwrap());
+        std::os::unix::fs::symlink("socket:[1234]", root.join("fd/3")).unwrap();
+        assert!(!shell_has_no_possible_listener(root).unwrap());
+    }
+
+    #[test]
+    fn idle_port_polling_backs_off_but_keeps_finding_silent_servers() {
+        use std::time::{Duration, Instant};
+        let mut now = Instant::now();
+        let mut cadence = PollCadence::new(now);
+        for seconds in [3, 6, 12, 24, 30, 30] {
+            assert!(!cadence.due(now + Duration::from_secs(seconds - 1)));
+            now += Duration::from_secs(seconds);
+            assert!(cadence.due(now), "silent background jobs still get a scan");
+            cadence.started(now);
+            cadence.completed(true);
+        }
+        cadence.completed(false); // A delayed listener appeared, or the probe failed.
+        assert!(cadence.due(now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn terminal_activity_and_manual_refresh_reset_port_backoff() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut cadence = PollCadence::new(now);
+        for _ in 0..5 {
+            cadence.completed(true);
+        }
+        cadence.activity();
+        assert!(cadence.due(now + Duration::from_secs(3)));
+        cadence.started(now);
+        cadence.activity(); // Output arriving during a scan must not be forgotten.
+        cadence.completed(true);
+        assert!(cadence.due(now + Duration::from_secs(3)));
+        cadence.started(now);
+        cadence.completed(true);
+        cadence.request();
+        assert!(cadence.due(now));
+        cadence.started(now);
+        assert!(!cadence.due(now));
+        cadence.request(); // Request arriving during a scan survives completion.
+        cadence.completed(true);
+        assert!(cadence.due(now));
+    }
+
     /// A kernel notice about a hung NFS mount is printed on the controlling
     /// tty of the process waiting on it. A socket probe runs every few
     /// seconds, so it must own no tty: it leads its own session.
@@ -692,7 +846,9 @@ mod tests {
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hits = poll_via_lsof(&HashSet::from([std::process::id() as i32])).expect("lsof ran");
+        let (hits, complete) =
+            poll_via_lsof(&HashSet::from([std::process::id() as i32])).expect("lsof ran");
+        assert!(complete, "successful lsof scan is marked complete");
         assert!(
             hits.iter().any(|h| h.port == port),
             "port {port} missing from {hits:?}"
@@ -720,10 +876,19 @@ mod tests {
             stdout: stdout.into(),
             stderr: stderr.into(),
         };
-        assert_eq!(lsof_rows(&out(1, "", "")).as_deref(), Some(""));
-        assert_eq!(lsof_rows(&out(0, "", "")).as_deref(), Some(""));
+        assert_eq!(lsof_rows(&out(1, "", "")), Some((String::new(), true)));
+        assert_eq!(lsof_rows(&out(0, "", "")), Some((String::new(), true)));
         let row = "COMMAND PID\nnode 7 u IPv4 TCP 127.0.0.1:3000 (LISTEN)\n";
-        assert_eq!(lsof_rows(&out(1, row, "")).as_deref(), Some(row));
+        assert_eq!(lsof_rows(&out(0, row, "")), Some((row.to_string(), true)));
+        assert_eq!(
+            lsof_rows(&out(1, row, "")),
+            Some((row.to_string(), false)),
+            "interrupted lsof retains partial hits but marks the scan incomplete"
+        );
+        assert_eq!(
+            lsof_rows(&out(1, row, "lsof: partial")),
+            Some((row.to_string(), false))
+        );
         assert_eq!(lsof_rows(&out(1, "", "lsof: illegal option")), None);
         assert_eq!(lsof_rows(&out(2, "", "")), None);
     }
@@ -761,6 +926,11 @@ mod tests {
             listening_snapshot(None, || Some(out(1, ""))),
             Some(HashSet::new())
         );
+        assert_eq!(
+            listening_snapshot(None, || Some(out(1, lsof))),
+            None,
+            "partial lsof output on non-zero exit must not drive reconciliation or backoff"
+        );
         assert_eq!(listening_snapshot(None, || None), None);
     }
 
@@ -776,7 +946,7 @@ mod tests {
         let hits = poll_via_lsof(&HashSet::from([child.id() as i32]));
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(hits, Some(Vec::new()));
+        assert_eq!(hits, Some((Vec::new(), true)));
     }
 
     /// Every poll helper is spawned through `probe`, so none can bring the

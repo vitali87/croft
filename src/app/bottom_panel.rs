@@ -18,10 +18,6 @@ pub(super) enum PortToastAction {
 /// How long the port-detection toast lingers before auto-dismissing.
 pub(super) const PORT_TOAST_TTL: Duration = Duration::from_secs(12);
 
-/// How often the socket-table poll runs (the output scrape is continuous;
-/// this is the backstop for servers that announce nothing).
-pub(super) const PORT_POLL_INTERVAL: Duration = Duration::from_secs(3);
-
 /// What activating a PORTS row (Enter / double-click) should do, computed from
 /// the entry and whether this is a remote (relay-active) session. Pure so it's
 /// testable without spawning a browser or standing up a relay.
@@ -1575,9 +1571,17 @@ impl App {
 
     /// Keys while the PORTS tab owns the panel pane. `⏎` opens (forwarding first
     /// on a remote port), `f` forwards without opening, `c` copies the address,
-    /// `x` stops watching (and tears the tunnel down).
+    /// `x` stops watching (and tears the tunnel down), `r` requests an
+    /// immediate socket scan.
     pub(super) fn handle_ports_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('r')
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                ) =>
+            {
+                self.port_poll_cadence.request();
+            }
             KeyCode::Up => self.ports.move_selection(-1),
             KeyCode::Down => self.ports.move_selection(1),
             KeyCode::Esc => self.focus_pane(Pane::Editor),
@@ -1607,6 +1611,26 @@ impl App {
     /// the PORTS tab silently. Returns whether anything changed (for redraw).
     pub(super) fn drain_ports_and_poll(&mut self) -> bool {
         let mut changed = false;
+        let now = std::time::Instant::now();
+        let output_bytes = self.total_terminals_output_bytes();
+        if output_bytes != self.port_poll_output_bytes {
+            self.port_poll_output_bytes = output_bytes;
+            self.port_poll_cadence.activity();
+        }
+        if !self
+            .terminals
+            .iter()
+            .filter_map(|t| t.pid().map(|p| p as i32))
+            .eq(self.port_poll_pids.iter().copied())
+        {
+            self.port_poll_pids.clear();
+            self.port_poll_pids.extend(
+                self.terminals
+                    .iter()
+                    .filter_map(|t| t.pid().map(|p| p as i32)),
+            );
+            self.port_poll_cadence.activity();
+        }
         if self
             .port_toast
             .as_ref()
@@ -1621,6 +1645,9 @@ impl App {
             .iter()
             .flat_map(|t| t.drain_ports())
             .collect();
+        if !scraped.is_empty() {
+            self.port_poll_cadence.activity();
+        }
         for hit in scraped {
             let port = hit.port;
             let process = hit.process.clone();
@@ -1650,10 +1677,20 @@ impl App {
             }
             Some(crate::jobs::Poll::Died) => {
                 self.port_poll = None;
+                self.port_poll_cadence.completed(false);
                 None
             }
         };
-        if let Some(poll) = polled {
+        if let Some(mut poll) = polled {
+            poll.hits.sort_by_key(|h| h.port);
+            // Failed scans are not evidence of stability. Keep retrying them
+            // at the base interval, and never retire ports on missing evidence.
+            let complete = poll.scoped_complete && poll.listening.is_some();
+            let unchanged = complete && self.port_poll_previous.as_ref() == Some(&poll);
+            self.port_poll_cadence.completed(unchanged);
+            if complete {
+                self.port_poll_previous = Some(poll.clone());
+            }
             for hit in poll.hits {
                 if self
                     .ports
@@ -1679,14 +1716,10 @@ impl App {
         }
         // On cadence, kick off a fresh poll off-thread — `lsof`/`ps` block for
         // tens of ms and must never run on the event loop. One in flight max.
-        if self.last_port_poll.elapsed() >= PORT_POLL_INTERVAL && self.port_poll.is_none() {
-            self.last_port_poll = std::time::Instant::now();
-            let pids: Vec<i32> = self
-                .terminals
-                .iter()
-                .filter_map(|t| t.pid().map(|p| p as i32))
-                .collect();
-            if !pids.is_empty() {
+        if self.port_poll_cadence.due(now) && self.port_poll.is_none() {
+            self.port_poll_cadence.started(now);
+            if !self.port_poll_pids.is_empty() {
+                let pids = self.port_poll_pids.clone();
                 // A poll that cannot start is tried again on the next
                 // cadence tick.
                 let job =
@@ -1696,17 +1729,28 @@ impl App {
                         // the unscoped one says what is still UP, which the subtree
                         // cannot answer for a port nobody in it owns.
                         let mut hits: Vec<crate::port_detect::PortHit> = Vec::new();
+                        let mut scoped_complete = true;
                         for pid in pids {
-                            for hit in crate::port_detect::poll_listeners(pid) {
+                            let (scoped_hits, complete) = crate::port_detect::poll_listeners(pid);
+                            scoped_complete &= complete;
+                            for hit in scoped_hits {
                                 if !hits.iter().any(|h| h.port == hit.port) {
                                     hits.push(hit);
                                 }
                             }
                         }
                         let listening = crate::port_detect::poll_all_listening();
-                        PortPoll { hits, listening }
+                        PortPoll {
+                            scoped_complete,
+                            hits,
+                            listening,
+                        }
                     });
-                self.port_poll = job.ok();
+                if let Ok(job) = job {
+                    self.port_poll = Some(job);
+                } else {
+                    self.port_poll_cadence.completed(false);
+                }
             }
         }
         changed

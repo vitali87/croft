@@ -553,7 +553,7 @@ fn a_port_poll_whose_thread_crashed_lets_the_next_one_run() {
         .unwrap(),
     );
     // Not yet time for the next poll, so only the crashed one settles.
-    app.last_port_poll = std::time::Instant::now();
+    app.port_poll_cadence.started(std::time::Instant::now());
     crate::test_budget::await_spawned(
         std::time::Duration::from_secs(1),
         "the crashed poll to settle",
@@ -562,11 +562,137 @@ fn a_port_poll_whose_thread_crashed_lets_the_next_one_run() {
             app.port_poll.is_none()
         },
     );
-    app.last_port_poll = std::time::Instant::now()
-        .checked_sub(crate::app::bottom_panel::PORT_POLL_INTERVAL)
-        .expect("the clock is past one poll interval");
+    app.port_poll_cadence.request();
     app.drain_ports_and_poll();
     assert!(app.port_poll.is_some(), "the next poll started");
+}
+
+#[test]
+fn idle_port_polling_still_accepts_delayed_listeners_and_manual_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Feed snapshots directly, without asynchronous shell output resetting the cadence.
+    app.terminals.clear();
+    let feed = |app: &mut App, now: std::time::Instant, snap: PortPoll| {
+        app.port_poll_cadence.started(now);
+        app.port_poll = Some(
+            crate::jobs::Job::spawn("port-poll", crate::jobs::Start::Now, move || snap).unwrap(),
+        );
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(1),
+            "injected port poll to land",
+            || {
+                app.drain_ports_and_poll();
+                app.port_poll.is_none()
+            },
+        );
+    };
+    let now = std::time::Instant::now();
+    let empty = PortPoll {
+        scoped_complete: true,
+        hits: Vec::new(),
+        listening: Some(std::collections::HashSet::new()),
+    };
+    for _ in 0..6 {
+        feed(&mut app, now, empty.clone());
+    }
+    assert!(!app.port_poll_cadence.due(now + Duration::from_secs(20)));
+    // A crashed poll thread is not evidence of stability: it resets backoff too.
+    app.port_poll_cadence.started(now);
+    app.port_poll = Some(
+        crate::jobs::Job::spawn("port-poll", crate::jobs::Start::Now, || -> PortPoll {
+            panic!("simulated probe crash")
+        })
+        .unwrap(),
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "crashed poll to settle",
+        || {
+            app.drain_ports_and_poll();
+            app.port_poll.is_none()
+        },
+    );
+    assert!(app.port_poll_cadence.due(now + Duration::from_secs(3)));
+    for _ in 0..6 {
+        feed(&mut app, now, empty.clone());
+    }
+    assert!(!app.port_poll_cadence.due(now + Duration::from_secs(20)));
+    for _ in 0..2 {
+        feed(
+            &mut app,
+            now,
+            PortPoll {
+                scoped_complete: false,
+                ..empty.clone()
+            },
+        );
+        assert!(app.port_poll_cadence.due(now + Duration::from_secs(3)));
+    }
+    feed(
+        &mut app,
+        now,
+        PortPoll {
+            scoped_complete: true,
+            hits: vec![crate::port_detect::PortHit {
+                port: 34567,
+                url: None,
+                process: Some("silent-server".into()),
+            }],
+            listening: Some(std::collections::HashSet::from([34567])),
+        },
+    );
+    assert!(
+        app.ports
+            .selected()
+            .is_some_and(|entry| entry.port == 34567),
+        "a silent listener still surfaces"
+    );
+    assert!(app.port_poll_cadence.due(now + Duration::from_secs(4)));
+    app.handle_ports_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.port_poll_cadence.due(std::time::Instant::now()));
+}
+
+#[test]
+fn pty_output_resets_port_poll_backoff_even_after_redraw_drains_pending_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[
+            String::from("-c"),
+            String::from("read line; echo \"$line\"; sleep 60"),
+        ],
+        tmp.path(),
+    )
+    .unwrap();
+    // Sync initial PIDs and baseline output counter, then back the cadence off to 30s.
+    app.drain_ports_and_poll();
+    let now = std::time::Instant::now();
+    for _ in 0..5 {
+        app.port_poll_cadence.started(now);
+        app.port_poll_cadence.completed(true);
+    }
+    assert!(!app.port_poll_cadence.due(now + Duration::from_secs(20)));
+    // Trigger PTY output and consume it via a redraw before drain_ports_and_poll runs.
+    let before = app.terminals[0].total_output_bytes();
+    app.terminals[0].write_input(b"hello\n");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(2),
+        "shell echo to reach PTY reader",
+        || app.terminals[0].total_output_bytes() > before,
+    );
+    app.drain_terminals_dirty();
+    assert_eq!(
+        app.peek_terminals_pending_bytes(),
+        0,
+        "redraw drained pending bytes before port polling ran"
+    );
+    app.drain_ports_and_poll();
+    assert!(
+        app.port_poll_cadence.due(now + Duration::from_secs(3)),
+        "monotonic output counter still resets backoff after redraw consumption"
+    );
 }
 
 #[test]
