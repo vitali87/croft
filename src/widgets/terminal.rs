@@ -222,6 +222,11 @@ pub struct PtyTerminal {
     /// stays native; large ones stay capped so they can't saturate the
     /// ssh pipe and starve input.
     pty_pending_bytes: Arc<AtomicUsize>,
+    /// Monotonic count of all PTY output bytes read by the reader thread,
+    /// never cleared by `take_dirty`. Lets adaptive pollers (such as port
+    /// scanning) notice terminal activity even when an unrelated redraw
+    /// drained `pty_pending_bytes` first.
+    pty_output_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// Epoch millis of the last PTY output byte, stamped by the reader (#344):
     /// "no output for N seconds" is half of what tells an agent's waiting
     /// from its working.

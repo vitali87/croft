@@ -2426,6 +2426,10 @@ pub struct App {
     /// Cached shell PIDs across open terminals; changes reset the poll cadence
     /// without allocating on steady-state idle passes.
     port_poll_pids: Vec<i32>,
+    /// Last observed wrapping sum of monotonic PTY output bytes across open
+    /// terminals, so redraws draining `pty_pending_bytes` cannot hide activity
+    /// from the adaptive port-poll cadence.
+    port_poll_output_bytes: u64,
     /// The socket poll in flight, if one is: a one-shot background job (one
     /// complete listener set per cycle), so the blocking `lsof`/`ps` never
     /// runs on the event loop (keeps input at 0ms). A full set, not
@@ -4090,6 +4094,7 @@ impl App {
             port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),
             port_poll_previous: None,
             port_poll_pids: Vec::new(),
+            port_poll_output_bytes: 0,
             port_poll: None,
             fleet_run: None,
             fleet_command: String::new(),
