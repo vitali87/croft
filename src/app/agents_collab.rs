@@ -1167,7 +1167,8 @@ impl App {
         // write stamps them, and mtime misses a same-grain rewrite on a
         // coarse-timestamp filesystem).
         let raw = std::fs::read(&self.pair.record_path).ok();
-        if self.pair.last_record_raw != raw {
+        let record_changed = self.pair.last_record_raw != raw;
+        if record_changed {
             if self.pair.last_record_raw.is_some() {
                 self.pair.navigator_down = false;
             }
@@ -1176,6 +1177,12 @@ impl App {
         let record: Option<crate::session::PairRecord> = raw
             .as_deref()
             .and_then(|bytes| serde_json::from_slice(bytes).ok());
+        // The wire, reply cap, reasoning and timeout are read per request, so
+        // a rewritten record reaches a seat that is already running: following
+        // the "raise it with `croft pair --max-tokens`" advice needs no reseat.
+        if record_changed && let Some(r) = &record {
+            crate::pair::local::configure(&r.tuning);
+        }
         let want = record.as_ref().is_some_and(|r| r.enabled);
         if !want {
             // Deactivation clears the death latch, so `croft pair --off`
