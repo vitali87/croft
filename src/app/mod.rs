@@ -3175,6 +3175,12 @@ pub struct App {
     /// The AI navigator's seat, pair record, host lock, turn and notes
     /// (see [`agents_collab::PairState`]).
     pair: agents_collab::PairState,
+    /// A comment box to scroll into view on the next frame, once the
+    /// snapshot that holds its new text has been merged.
+    reveal_box: Option<u64>,
+    /// The box whose reply the navigator is answering right now; its footer
+    /// shows a waiting hint until the turn ends.
+    reply_waiting: Option<u64>,
     /// Test seam: the kernel bridge Select Kernel starts, by kernel name
     /// (the real one runs Python).
     #[cfg(test)]
@@ -4288,6 +4294,8 @@ impl App {
             last_session_presence_poll: std::time::Instant::now(),
             collab: agents_collab::CollabState::new(),
             pair: agents_collab::PairState::new(&root, !built.disable_proactive_navigator),
+            reveal_box: None,
+            reply_waiting: None,
             #[cfg(test)]
             kernel_start_override: None,
             git_output_log: Vec::new(),

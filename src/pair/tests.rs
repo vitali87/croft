@@ -2235,7 +2235,11 @@ fn host_adds_appends_and_removes_notes_by_id() {
         expected
     );
 
-    host.append_to_note(id_a, "you: tell me more");
+    assert!(host.append_to_note(id_a, "you: tell me more"));
+    assert!(
+        !host.append_to_note(9999, "to a box that is gone"),
+        "a missing note reports the failed write"
+    );
     let expected = vec![
         (id_a, 0, "turn summary\nyou: tell me more".to_string()),
         (id_b, 1, "second thought".to_string()),
