@@ -2491,6 +2491,29 @@ impl App {
         self.delete_paths(paths);
     }
 
+    /// Whether `path` names any open workspace root (primary or secondary),
+    /// matching both verbatim and canonicalized paths (e.g. macOS `/var` vs
+    /// `/private/var`) while still allowing a symlink inside the tree whose
+    /// target happens to be a root to be renamed as a symlink (#968).
+    pub(super) fn is_workspace_root(&self, path: &Path) -> bool {
+        if self.tree.root_paths().any(|r| r == path) {
+            return true;
+        }
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return false;
+        }
+        let Ok(canon) = path.canonicalize() else {
+            return false;
+        };
+        self.tree
+            .root_paths()
+            .filter_map(|r| r.canonicalize().ok())
+            .any(|r| r == canon)
+    }
+
     pub(super) fn delete_paths(&mut self, paths: Vec<PathBuf>) {
         // No workspace root row is ever a delete target, whichever flow
         // assembled the set: the context menu forwards a mixed multi-
@@ -2873,28 +2896,34 @@ impl App {
                 parent,
                 old,
                 new_name,
-            } => match crate::widgets::file_tree::rename_in(&parent, &old, &new_name) {
-                Ok(new_path) => {
-                    self.status = format!("Renamed to {}", self.status_path(&new_path));
-                    if let Some(idx) = self.tree.index_of_dir(&parent) {
-                        self.tree.refresh_children(idx);
-                        if let Some(new_idx) =
-                            self.tree.nodes.iter().position(|n| n.path == new_path)
-                        {
-                            self.tree.select(new_idx);
+            } => {
+                if self.is_workspace_root(&old) {
+                    self.status = String::from("Workspace roots cannot be renamed");
+                    return false;
+                }
+                match crate::widgets::file_tree::rename_in(&parent, &old, &new_name) {
+                    Ok(new_path) => {
+                        self.status = format!("Renamed to {}", self.status_path(&new_path));
+                        if let Some(idx) = self.tree.index_of_dir(&parent) {
+                            self.tree.refresh_children(idx);
+                            if let Some(new_idx) =
+                                self.tree.nodes.iter().position(|n| n.path == new_path)
+                            {
+                                self.tree.select(new_idx);
+                            }
                         }
+                        self.rename_open_path_everywhere(&old, &new_path);
+                        self.rename_review_boxes_path(&old, &new_path);
+                        crate::history::move_path(&self.history_root, &old, &new_path);
+                        self.sync_open_file_poll_mtime();
+                        true
                     }
-                    self.rename_open_path_everywhere(&old, &new_path);
-                    self.rename_review_boxes_path(&old, &new_path);
-                    crate::history::move_path(&self.history_root, &old, &new_path);
-                    self.sync_open_file_poll_mtime();
-                    true
+                    Err(e) => {
+                        self.status = format!("Rename failed: {e}");
+                        false
+                    }
                 }
-                Err(e) => {
-                    self.status = format!("Rename failed: {e}");
-                    false
-                }
-            },
+            }
         }
     }
 
