@@ -34,9 +34,12 @@ pub(super) fn tick_background(app: &mut App) -> BackgroundTick {
     // terminal grid.
     let pty_pending = app.peek_terminals_dirty();
     let blink_visible = app.cursor_visible_phase();
-    // Either spinner advancing must wake a redraw; both stay 0 when idle.
-    let spinner_phase =
-        app.update_spinner_phase() + app.mcp_spinner_phase() + app.problems_fix_spinner_phase();
+    // Any active spinner or elapsed-second clock advancing must wake a redraw;
+    // all stay 0 when idle.
+    let spinner_phase = app.update_spinner_phase()
+        + app.mcp_spinner_phase()
+        + app.problems_fix_spinner_phase()
+        + app.live_clock_phase();
     changed |= tick_background_results(app);
     changed |= tick_agents_and_collaborators(app);
     changed |= tick_panes_and_saves(app, symbol_views_settled);
@@ -269,9 +272,10 @@ fn tick_language_server_replies(app: &mut App) -> bool {
     let lsp_changed = app.drain_lsp_completion();
     app.refresh_signature_help_if_moved();
     let sig_help_changed = app.drain_lsp_signature_help();
-    app.poll_hover();
-    let hover_changed =
-        app.drain_lsp_hover() | app.drain_lsp_rust_analyzer() | app.drain_blame_hover();
+    let hover_changed = app.poll_hover()
+        | app.drain_lsp_hover()
+        | app.drain_lsp_rust_analyzer()
+        | app.drain_blame_hover();
     let tab_hover_changed = app.poll_tab_hover();
     let ui_tooltip_changed = app.poll_ui_tooltip();
     let definition_changed = app.drain_lsp_definition();
@@ -402,4 +406,20 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
         || screencast_changed
         || zoxide_changed
         || install_status_changed
+}
+
+impl App {
+    /// Elapsed-second counter for live status-bar and sidebar clocks (active
+    /// CodeQL queries and terminal asciicast recordings) so disabling software
+    /// cursor-blink redraws does not freeze their `M:SS` readouts. Returns `0`
+    /// while neither is running, adding zero wakeups when idle.
+    pub(super) fn live_clock_phase(&self) -> u128 {
+        let codeql = self.codeql_jobs.run.as_ref().map_or(0u128, |(_, since)| {
+            u128::from(since.elapsed().as_secs()) + 1
+        });
+        let cast = self.recording.as_ref().map_or(0u128, |(_, _, started)| {
+            u128::from(started.elapsed().as_secs()) + 1
+        });
+        (codeql << 64) | ((cast & 0xffff_ffff) << 32)
+    }
 }

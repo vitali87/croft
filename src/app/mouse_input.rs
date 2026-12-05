@@ -385,36 +385,41 @@ impl App {
         }
     }
 
-    pub(super) fn poll_hover(&mut self) {
+    /// Fire the editor hover once its dwell crosses `HOVER_DELAY`. Returns
+    /// `true` when a hover popup changed synchronously (for example a
+    /// diagnostic over punctuation or a debugger variable value) so the frame
+    /// loop redraws even without software cursor-blink ticks.
+    pub(super) fn poll_hover(&mut self) -> bool {
         if !self.hover.dwell.due(std::time::Instant::now(), HOVER_DELAY) {
-            return;
+            return false;
         }
         self.hover.dwell.mark_fired();
         if self.completion.popup.is_some() {
-            return;
+            return false;
         }
         if self.editor.has_non_text_view() {
-            return;
+            return false;
         }
         let Some((col, row)) = self.hover.dwell.cell() else {
-            return;
+            return false;
         };
-        self.hover_at_cell(col, row);
+        self.hover_at_cell(col, row)
     }
 
     /// Resolve a hover at screen cell `(col, row)`: capture any diagnostic
     /// under the point synchronously and, for a real identifier, fire the
     /// async `textDocument/hover`. Split out of `poll_hover` so the dwell
-    /// timer doesn't have to be driven to test the resolution logic.
-    pub(super) fn hover_at_cell(&mut self, col: u16, row: u16) {
+    /// timer doesn't have to be driven to test the resolution logic. Returns
+    /// `true` when `self.hover.popup` changed synchronously.
+    pub(super) fn hover_at_cell(&mut self, col: u16, row: u16) -> bool {
         if let Some(hash) = self.editor.blame_commit_at(col, row) {
             self.hover_blame_card(col, row, hash.to_string());
-            return;
+            return false;
         }
         let Some((line, c)) = self.editor.buffer_pos_at(col, row) else {
-            return;
+            return false;
         };
-        self.hover_at(line, c, (col, row), false);
+        self.hover_at(line, c, (col, row), false)
     }
 
     /// Show or Focus Hover (#1518): the hover the pointer's rest would open,
@@ -452,13 +457,20 @@ impl App {
     }
 
     /// Resolve a hover at buffer `(line, c)` with its popup at screen cell
-    /// `anchor`, for the pointer or, with `at_caret`, the caret.
-    pub(super) fn hover_at(&mut self, line: usize, c: usize, anchor: (u16, u16), at_caret: bool) {
+    /// `anchor`, for the pointer or, with `at_caret`, the caret. Returns
+    /// `true` when `self.hover.popup` changed synchronously.
+    pub(super) fn hover_at(
+        &mut self,
+        line: usize,
+        c: usize,
+        anchor: (u16, u16),
+        at_caret: bool,
+    ) -> bool {
         let (col, row) = anchor;
         // The region (word, or else a diagnostic span over punctuation) the
         // popup belongs to. Nothing of interest under the point → no hover.
         let Some(region) = self.editor.hover_region_at(line, c) else {
-            return;
+            return false;
         };
         self.hover.anchor = Some((col, row));
         self.hover.word = Some(region);
@@ -475,7 +487,7 @@ impl App {
                 text,
                 (col, row),
             ));
-            return;
+            return true;
         }
         // Server diagnostics are already in the editor, so capture the
         // message synchronously; the squiggle's message must show even if the
@@ -493,11 +505,14 @@ impl App {
             (true, Some(path), Some(lsp)) => {
                 let id = lsp.request_hover(path, uline, uchar);
                 self.hover.request_id = Some(id);
+                false
             }
             _ => {
                 self.hover.request_id = None;
+                let had_popup = self.hover.popup.is_some();
                 self.hover.popup = compose_hover(self.hover.diagnostic.as_deref(), None)
                     .map(|text| crate::widgets::hover_popup::HoverPopup::new(text, (col, row)));
+                self.hover.popup.is_some() || had_popup
             }
         }
     }

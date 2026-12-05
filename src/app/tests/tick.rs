@@ -19,6 +19,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.update_spinner_phase",
     "app.mcp_spinner_phase",
     "app.problems_fix_spinner_phase",
+    "app.live_clock_phase",
     "app.drain_ext_index_refresh",
     "app.drain_codeql_run",
     "app.drain_codeql_ast",
@@ -551,4 +552,74 @@ fn a_line_written_to_the_shown_output_channel_redraws_with_it() {
         screen(&mut term, &mut app).contains("the second line"),
         "the redrawn OUTPUT shows the line"
     );
+}
+
+#[test]
+fn synchronous_diagnostic_hover_marks_background_pass_changed() {
+    use crate::lsp::manager::{Diagnostic, DiagnosticSeverity};
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("punct.rs");
+    std::fs::write(&file, "let x = ();\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.path = Some(file.clone());
+    app.editor.lines = vec![String::from("let x = ();")];
+    app.editor.last_inner = ratatui::layout::Rect::new(0, 0, 80, 25);
+    app.editor.last_gutter_width = 2;
+    app.focus_pane(Pane::Editor);
+    let_startup_land(&mut app);
+
+    // Attach a diagnostic over punctuation `()` (chars 8..10) so hover_at
+    // opens the popup synchronously without sending an LSP request.
+    app.editor.apply_diagnostics(
+        file,
+        vec![Diagnostic {
+            start_line: 0,
+            start_char: 8,
+            end_line: 0,
+            end_char: 10,
+            severity: DiagnosticSeverity::Error,
+            message: String::from("unexpected unit"),
+            tags: Default::default(),
+            code: None,
+            origin: None,
+        }],
+    );
+    // text_x = last_gutter_width(2) + 1 = 3, so screen col 11 is char 8 (`(`).
+    let past = std::time::Instant::now() - HOVER_DELAY * 2;
+    app.hover.dwell.on_move(past, 11, 0);
+
+    let pass = tick_background(&mut app);
+    assert!(
+        pass.changed,
+        "synchronous diagnostic hover must request a redraw even without software blink"
+    );
+    let popup = app.hover.popup.as_ref().expect("hover popup opened");
+    assert!(
+        popup.lines.iter().any(|l| l.contains("unexpected unit")),
+        "unexpected hover lines: {:?}",
+        popup.lines
+    );
+}
+
+#[test]
+fn live_clock_phase_advances_only_for_active_codeql_or_recording() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert_eq!(app.live_clock_phase(), 0, "idle app has zero clock phase");
+
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let t0 = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    app.codeql_jobs.run = Some((rx, t0));
+    let p1 = app.live_clock_phase();
+    assert_ne!(p1, 0);
+
+    let (_tx2, rx2) = std::sync::mpsc::channel();
+    let t1 = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    app.codeql_jobs.run = Some((rx2, t1));
+    let p2 = app.live_clock_phase();
+    assert_ne!(p2, p1, "elapsed CodeQL seconds must advance clock phase");
+
+    app.codeql_jobs.run = None;
+    assert_eq!(app.live_clock_phase(), 0);
 }
