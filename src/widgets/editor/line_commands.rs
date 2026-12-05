@@ -684,20 +684,14 @@ impl Editor {
             let byte = this.byte_index(row, this.cursor_col);
             let (ins, advance): (String, usize) = if style.use_spaces {
                 let unit_w = (style.width as usize).max(1);
-                // Measure the caret's display column before padding so a
-                // preceding `\t` counts up to its tab stop rather than 1 char
+                // Measure the caret's display column through the renderer's
+                // grapheme-aware tab-stop helper so preceding `\t` and
+                // multi-codepoint clusters (like `👍🏽`) match screen cells
                 // (#1087).
-                let visual_col =
-                    this.lines[row]
-                        .chars()
-                        .take(this.cursor_col)
-                        .fold(0usize, |col, c| {
-                            col + if c == '\t' {
-                                unit_w - (col % unit_w)
-                            } else {
-                                unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
-                            }
-                        });
+                this.sync_tab_cells();
+                let visual_col: usize = super::render::char_cells_from(&this.lines[row][..byte], 0)
+                    .map(|(_, w)| w)
+                    .sum();
                 let pad = unit_w - (visual_col % unit_w);
                 (" ".repeat(pad), pad)
             } else {

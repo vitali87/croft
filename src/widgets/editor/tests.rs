@@ -21327,6 +21327,18 @@ fn convert_indentation_updates_style_and_tab_pads_by_visual_column() {
     lead_space_tab.cursor_col = 2;
     lead_space_tab.indent_at_cursor();
     assert_eq!(lead_space_tab.lines[0], " \t    x");
+
+    // A multi-codepoint emoji grapheme (`👍🏽`, 2 display cells) pads 2 spaces
+    // to column 4, matching how the renderer measures the cluster.
+    let mut emoji = editor_with("👍🏽x");
+    emoji.set_indent_style(IndentStyle {
+        use_spaces: true,
+        width: 4,
+    });
+    emoji.cursor_row = 0;
+    emoji.cursor_col = 2; // after `👍` + skin-tone modifier
+    emoji.indent_at_cursor();
+    assert_eq!(emoji.lines[0], "👍🏽  x");
 }
 
 /// Issue #211: VS Code's editor.detectIndentation. Opening a file
