@@ -1333,10 +1333,11 @@ A port drops off the list when it stops listening. On a remote session, forwardi
 | `f` | Forward the selected remote port without opening |
 | `c` | Copy the selected port's address |
 | `x` | On a forwarded port, stop forwarding it; the row stays. Otherwise dismiss the row, which also stops croft re-detecting that port this session |
+| `r` | Request an immediate socket scan |
 | Click a port row | Select it; **double-click** opens it in your browser, same as `⏎` |
 | Click the toast buttons | `Forward & Open` / `Forward` / `Open` / dismiss, depending on whether the session is remote |
 
-* Ports are found from `http://localhost:PORT` banners and `listening on :PORT` lines, and from a periodic poll of each pane's own processes. A port outside them (one a container publishes) is found from terminal output only.
+* Ports are found from `http://localhost:PORT` banners and `listening on :PORT` lines, and from a periodic poll of each pane's own processes. Quiet socket scans back off from 3 seconds to at most 30 seconds; terminal activity or pressing `r` restores the 3-second cadence. A port outside them (one a container publishes) is found from terminal output only.
 
 * Remote forwarding opens no second connection. After `x` on a forwarded port you can forward it again.
 
@@ -1470,4 +1471,3 @@ The pane **border** is the exception: a binding there fires however the TUI is t
 * On the border, a wheel notch scrolls croft.
 
 `shift` is also part of a gesture's identity: over a tracking TUI a `ctrl+click` binding stays silent, and the row that fires when you hold shift is `ctrl+shift+click`. Bind that spelling for a gesture that works over a full-screen TUI.
-
