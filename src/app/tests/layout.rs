@@ -873,6 +873,51 @@ fn sidebar_drag_clamps_to_minimum() {
     assert_eq!(app.sidebar_width, SIDEBAR_WIDTH_MIN);
 }
 
+/// #1139: a transient narrow terminal clamps the sidebar for that frame only
+/// and restores the user's preferred width when the window widens again.
+#[test]
+fn transient_narrow_window_preserves_preferred_sidebar_width() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.sidebar_width = 32;
+
+    let mut wide = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    wide.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_sidebar_area.unwrap().width, 32);
+
+    // Narrow to 36 columns for one frame: sidebar clamps to SIDEBAR_WIDTH_MIN
+    // so the editor keeps its minimum width, but preferred width is preserved.
+    let mut narrow = ratatui::Terminal::new(ratatui::backend::TestBackend::new(36, 40)).unwrap();
+    narrow.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_sidebar_area.unwrap().width, SIDEBAR_WIDTH_MIN);
+    assert_eq!(app.sidebar_width, 32);
+
+    // Back to 120 columns: sidebar automatically returns to 32 columns.
+    wide.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_sidebar_area.unwrap().width, 32);
+    assert_eq!(app.sidebar_width, 32);
+
+    // Dragging the splitter on a right-docked sidebar while temporarily clamped
+    // still computes width from the real rendered frame width, not the inflated
+    // preferred width.
+    app.side_bar_position = SideBarPosition::Right;
+    narrow.draw(|f| app.render(f)).unwrap();
+    let splitter = app.sidebar_splitter_x.expect("right-docked splitter");
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: splitter,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+        column: splitter.saturating_sub(2),
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.sidebar_width, SIDEBAR_WIDTH_MIN);
+}
+
 /// The same invariant through the PUBLIC gesture rather than the flag, so a
 /// regression that stops `toggle_terminal_pane_maximize` reaching this state
 /// is caught too. Setting `terminal_pane_maximized` directly pins the render

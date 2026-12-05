@@ -2131,11 +2131,17 @@ impl App {
                 } else {
                     0
                 };
-                // Reconstruct the content width from the live regions rather
-                // than the frame, so the drag is correct even before a real
-                // render has stamped `last_frame_area`.
+                // Prefer the last rendered frame width so a clamped sidebar
+                // (whose preferred `self.sidebar_width` exceeds the rendered
+                // width on a narrow window, #1139) does not inflate `total`;
+                // fall back to reconstructing from the live regions before a
+                // real render has stamped `last_frame_area`.
                 let frame_x = self.last_frame_area.x;
-                let total = activity_w + secondary_w + self.sidebar_width + self.last_content_width;
+                let total = if self.last_frame_area.width > 0 {
+                    self.last_frame_area.width
+                } else {
+                    activity_w + secondary_w + self.sidebar_width + self.last_content_width
+                };
                 let new_w = match self.side_bar_position {
                     // Left: sidebar starts after the activity bar; the seam is
                     // its right edge, so width = column - activity offset.
