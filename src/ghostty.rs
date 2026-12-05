@@ -126,6 +126,9 @@ const CHORDS: &[(&str, &str)] = &[
     ("cmd+alt+shift+arrow_down", pl::CMD_OPT_SHIFT_DOWN_HEX),
     ("cmd+alt+shift+arrow_left", pl::CMD_OPT_SHIFT_LEFT_HEX),
     ("cmd+alt+shift+arrow_right", pl::CMD_OPT_SHIFT_RIGHT_HEX),
+    // Copy Line Up / Down when column_select_mode is shift_alt (#1560).
+    ("cmd+shift+arrow_up", pl::CMD_SHIFT_UP_HEX),
+    ("cmd+shift+arrow_down", pl::CMD_SHIFT_DOWN_HEX),
     // Command Palette.
     ("cmd+shift+p", pl::CMD_SHIFT_P_HEX),
     ("cmd+f12", pl::CMD_F12_HEX),
@@ -377,6 +380,10 @@ mod tests {
         let block = render_keybind_block();
         for (key, end) in [("up", 'A'), ("down", 'B'), ("left", 'D'), ("right", 'C')] {
             let line = format!("keybind = cmd+alt+shift+arrow_{key}=csi:1;12{end}");
+            assert!(block.contains(&line), "{line} missing:\n{block}");
+        }
+        for (key, end) in [("up", 'A'), ("down", 'B')] {
+            let line = format!("keybind = cmd+shift+arrow_{key}=csi:1;10{end}");
             assert!(block.contains(&line), "{line} missing:\n{block}");
         }
     }
