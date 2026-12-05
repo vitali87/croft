@@ -341,9 +341,10 @@ impl HexView {
         text(q)
     }
 
-    /// Streaming forward search from `from` (exclusive of a match AT
-    /// `from` only when wrapping lands back on it), wrapping at EOF, byte
-    /// budget capped at [`FIND_SCAN_CAP`].
+    /// Streaming forward search over the effective bytes (disk overlaid with
+    /// pending unsaved edits) from `from` (exclusive of a match AT `from` only
+    /// when wrapping lands back on it), wrapping at EOF, byte budget capped at
+    /// [`FIND_SCAN_CAP`].
     pub fn find_forward(&mut self, needle: &[u8], from: u64) -> std::io::Result<FindOutcome> {
         if needle.is_empty() || self.file_len == 0 || needle.len() as u64 > self.file_len {
             return Ok(FindOutcome::NotFound);
@@ -365,6 +366,10 @@ impl HexView {
                 let mut chunk = vec![0u8; want];
                 self.handle.seek(SeekFrom::Start(pos))?;
                 self.handle.read_exact(&mut chunk)?;
+                let chunk_end = pos + want as u64;
+                for (&off, &b) in self.edits.range(pos..chunk_end) {
+                    chunk[(off - pos) as usize] = b;
+                }
                 scanned += want as u64;
                 let hay = if carry.is_empty() {
                     chunk.clone()
@@ -816,6 +821,55 @@ mod tests {
         match v.find_forward(b"ABSENT", 0).unwrap() {
             FindOutcome::NotFound => {}
             _ => panic!("absent needle reports NotFound"),
+        }
+    }
+
+    #[test]
+    fn find_searches_unsaved_edits_instead_of_overwritten_disk_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("patch.bin");
+        let mut data = vec![0u8; 3 * FIND_CHUNK / 2];
+        data[0x200..0x20b].copy_from_slice(b"VERSION=1.0");
+        // Half on disk right before the chunk boundary; the other half will be
+        // overwritten via pending edits right after the boundary.
+        let boundary = FIND_CHUNK - 2;
+        data[boundary..boundary + 4].copy_from_slice(b"ABxx");
+        std::fs::write(&p, &data).unwrap();
+
+        let mut v = HexView::open(&p).unwrap();
+        // Overwrite "1.0" with "2.5" without saving.
+        v.apply_edit(0x208, b'2');
+        v.apply_edit(0x209, b'.');
+        v.apply_edit(0x20a, b'5');
+        // Overwrite "xx" with "CD" across the chunk boundary.
+        v.apply_edit((boundary + 2) as u64, b'C');
+        v.apply_edit((boundary + 3) as u64, b'D');
+
+        match v.find_forward(b"VERSION=2.5", 0).unwrap() {
+            FindOutcome::Found(off) => assert_eq!(off, 0x200),
+            _ => panic!("must find unsaved edited text"),
+        }
+        match v.find_forward(b"VERSION=1.0", 0).unwrap() {
+            FindOutcome::NotFound => {}
+            _ => panic!("must not match overwritten disk text"),
+        }
+        match v.find_forward(b"VERSION=2.5", 0x201).unwrap() {
+            FindOutcome::Found(off) => assert_eq!(off, 0x200),
+            _ => panic!("must wrap to unsaved edited text"),
+        }
+        match v.find_forward(b"ABCD", 0).unwrap() {
+            FindOutcome::Found(off) => assert_eq!(off, boundary as u64),
+            _ => panic!("must match needles straddling chunk boundary + unsaved edits"),
+        }
+        // Reverting the edits restores disk bytes to search results.
+        v.discard_edits();
+        match v.find_forward(b"VERSION=1.0", 0).unwrap() {
+            FindOutcome::Found(off) => assert_eq!(off, 0x200),
+            _ => panic!("reverted edits must match disk bytes again"),
+        }
+        match v.find_forward(b"VERSION=2.5", 0).unwrap() {
+            FindOutcome::NotFound => {}
+            _ => panic!("reverted edits must not linger in search"),
         }
     }
 
