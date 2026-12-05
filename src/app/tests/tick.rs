@@ -19,6 +19,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.update_spinner_phase",
     "app.mcp_spinner_phase",
     "app.problems_fix_spinner_phase",
+    "app.live_clock_phase",
     "app.drain_ext_index_refresh",
     "app.drain_codeql_run",
     "app.drain_codeql_ast",
@@ -551,5 +552,187 @@ fn a_line_written_to_the_shown_output_channel_redraws_with_it() {
     assert!(
         screen(&mut term, &mut app).contains("the second line"),
         "the redrawn OUTPUT shows the line"
+    );
+}
+
+#[test]
+fn synchronous_diagnostic_hover_marks_background_pass_changed() {
+    use crate::lsp::manager::{Diagnostic, DiagnosticSeverity};
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("punct.rs");
+    std::fs::write(&file, "let x = ();\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.path = Some(file.clone());
+    app.editor.lines = vec![String::from("let x = ();")];
+    app.editor.last_inner = ratatui::layout::Rect::new(0, 0, 80, 25);
+    app.editor.last_gutter_width = 2;
+    app.focus_pane(Pane::Editor);
+    let_startup_land(&mut app);
+
+    // Attach a diagnostic over punctuation `()` (chars 8..10) so hover_at
+    // opens the popup synchronously without sending an LSP request.
+    app.editor.apply_diagnostics(
+        file,
+        vec![Diagnostic {
+            start_line: 0,
+            start_char: 8,
+            end_line: 0,
+            end_char: 10,
+            severity: DiagnosticSeverity::Error,
+            message: String::from("unexpected unit"),
+            tags: Default::default(),
+            code: None,
+            origin: None,
+        }],
+    );
+    // text_x = last_gutter_width(2) + 1 = 3, so screen col 11 is char 8 (`(`).
+    let past = std::time::Instant::now() - HOVER_DELAY * 2;
+    app.hover.dwell.on_move(past, 11, 0);
+
+    let pass = tick_background(&mut app);
+    assert!(
+        pass.changed,
+        "synchronous diagnostic hover must request a redraw even without software blink"
+    );
+    let popup = app.hover.popup.as_ref().expect("hover popup opened");
+    assert!(
+        popup.lines.iter().any(|l| l.contains("unexpected unit")),
+        "unexpected hover lines: {:?}",
+        popup.lines
+    );
+}
+
+#[test]
+fn live_clock_phase_advances_only_for_active_codeql_or_recording() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert_eq!(app.live_clock_phase(), 0, "idle app has zero clock phase");
+
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let t0 = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    app.codeql_jobs.run = Some((rx, t0));
+    let p1 = app.live_clock_phase();
+    assert_ne!(p1, 0);
+
+    let (_tx2, rx2) = std::sync::mpsc::channel();
+    let t1 = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    app.codeql_jobs.run = Some((rx2, t1));
+    let p2 = app.live_clock_phase();
+    assert_ne!(p2, p1, "elapsed CodeQL seconds must advance clock phase");
+
+    app.codeql_jobs.run = None;
+    assert_eq!(app.live_clock_phase(), 0);
+
+    // Auto-approval countdown ticks every second and returns to 0 when cleared.
+    app.auto_approve = Some((
+        String::from("claude"),
+        std::time::Instant::now() + std::time::Duration::from_secs(120),
+    ));
+    let a1 = app.live_clock_phase();
+    assert_ne!(a1, 0);
+    app.auto_approve = Some((
+        String::from("claude"),
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    ));
+    let a2 = app.live_clock_phase();
+    assert_ne!(a2, a1, "auto-approval countdown must advance clock phase");
+    app.auto_approve = None;
+    assert_eq!(app.live_clock_phase(), 0);
+
+    // Unanswered approval check flips once when crossing CHECK_PATIENCE.
+    let now = std::time::Instant::now();
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: now,
+        started: now,
+        path: tmp.path().join("a.rs"),
+        opened: true,
+        by_server: Default::default(),
+    });
+    let w1 = app.live_clock_phase();
+    assert_ne!(w1, 0);
+    app.approval_check.as_mut().unwrap().started =
+        now - crate::agent_approval::CHECK_PATIENCE - std::time::Duration::from_secs(1);
+    assert_eq!(
+        app.live_clock_phase(),
+        0,
+        "crossing CHECK_PATIENCE must flip phase once and then stay idle"
+    );
+    app.approval_check = None;
+
+    // Active remote connect dialog ticks while non-terminal, stops when failed.
+    let mut dlg = crate::widgets::connect_dialog::ConnectDialog::new(String::from("box"));
+    dlg.phase = crate::widgets::connect_dialog::DialogPhase::Installing;
+    app.connect_dialog = Some(dlg);
+    assert_ne!(app.live_clock_phase(), 0);
+    app.connect_dialog.as_mut().unwrap().phase =
+        crate::widgets::connect_dialog::DialogPhase::Failed;
+    assert_eq!(app.live_clock_phase(), 0);
+    app.connect_dialog = None;
+
+    // Visible terminal pane with OSC 9;4 indeterminate progress (state 3)
+    // ticks; hiding the terminal stops wakeups.
+    app.terminals[0].set_progress_for_test(Some((3, 0)));
+    app.show_terminal = true;
+    app.bottom_panel_tab = BottomPanelTab::Terminal;
+    assert_ne!(app.live_clock_phase(), 0);
+    app.show_terminal = false;
+    assert_eq!(app.live_clock_phase(), 0);
+    app.terminals[0].set_progress_for_test(None);
+
+    // Active SSH workspace offer flips once when crossing SSH_OFFER_TTL.
+    app.ssh_offer = Some(SshOffer {
+        pane: app.terminals[0].uid(),
+        host: String::from("devbox"),
+        since: now,
+        cwd_at_offer: None,
+    });
+    assert_ne!(app.live_clock_phase(), 0);
+    app.ssh_offer.as_mut().unwrap().since = now - SSH_OFFER_TTL - std::time::Duration::from_secs(1);
+    assert_eq!(
+        app.live_clock_phase(),
+        0,
+        "crossing SSH_OFFER_TTL must flip phase once so render expires the offer"
+    );
+    app.ssh_offer = None;
+
+    // Visible F8 performance HUD advances phase on each 1-second sample and
+    // returns to 0 when hidden.
+    app.perf.toggle();
+    let h1 = app.live_clock_phase();
+    assert_ne!(h1, 0);
+    app.perf.record_window(1, 0, 25, 100, 40_000);
+    let h2 = app.live_clock_phase();
+    assert_ne!(h2, h1, "perf HUD sample must advance live_clock_phase");
+    app.perf.toggle();
+    assert_eq!(app.live_clock_phase(), 0);
+}
+
+#[test]
+fn failed_sarif_download_marks_background_pass_changed() {
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let_startup_land(&mut app);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(SarifDownload {
+        uri: String::from("https://example.invalid/src/lib.rs"),
+        line: 1,
+        col: 1,
+        body: Err(String::from("connection refused")),
+    })
+    .unwrap();
+    app.sarif_download = Some(rx);
+
+    let pass = tick_background(&mut app);
+    assert!(
+        pass.changed,
+        "failed SARIF download must request a redraw so the status error paints"
+    );
+    assert!(
+        app.status.contains("Could not download"),
+        "unexpected status: {}",
+        app.status
     );
 }

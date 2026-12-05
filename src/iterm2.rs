@@ -342,6 +342,15 @@ const CMD_OPT_SHIFT_LEFT_KEY: &str = "0xf702-0x1a0000";
 const CMD_OPT_SHIFT_LEFT_HEX: &str = "0x1b 0x5b 0x31 0x3b 0x31 0x32 0x44";
 const CMD_OPT_SHIFT_RIGHT_KEY: &str = "0xf703-0x1a0000";
 const CMD_OPT_SHIFT_RIGHT_HEX: &str = "0x1b 0x5b 0x31 0x3b 0x31 0x32 0x43";
+/// `Cmd+Shift+Up` / `Cmd+Shift+Down` -> Copy Line Up / Down when
+/// `column_select_mode` is `shift_alt` (#1560). Same 2-part function-key
+/// form as the Cmd+Opt arrow forwarders with the Cmd+Shift mask `0x120000`
+/// (`Cmd 0x100000 | Shift 0x20000`); payload `ESC [ 1 ; 10 (A|B)` (modifier
+/// byte 10 = 1 base + Shift(1) + Super(8)) decodes to Up/Down + SHIFT | SUPER.
+const CMD_SHIFT_UP_KEY: &str = "0xf700-0x120000";
+const CMD_SHIFT_UP_HEX: &str = "0x1b 0x5b 0x31 0x3b 0x31 0x30 0x41";
+const CMD_SHIFT_DOWN_KEY: &str = "0xf701-0x120000";
+const CMD_SHIFT_DOWN_HEX: &str = "0x1b 0x5b 0x31 0x3b 0x31 0x30 0x42";
 /// `Cmd+Shift+P` -> Command Palette. Mirrors the `Cmd+Shift+F` forwarder:
 /// `kVK_ANSI_P` = 0x23, char 'P' = 0x50, modifier mask 0x120000 (Cmd | Shift).
 /// CSI-u `ESC [ 80 ; 10 u` (codepoint 80 = 'P', modifier 10 = Super(8) +
@@ -560,6 +569,8 @@ pub(crate) mod payloads {
     pub(crate) const CMD_OPT_SHIFT_DOWN_HEX: &str = super::CMD_OPT_SHIFT_DOWN_HEX;
     pub(crate) const CMD_OPT_SHIFT_LEFT_HEX: &str = super::CMD_OPT_SHIFT_LEFT_HEX;
     pub(crate) const CMD_OPT_SHIFT_RIGHT_HEX: &str = super::CMD_OPT_SHIFT_RIGHT_HEX;
+    pub(crate) const CMD_SHIFT_UP_HEX: &str = super::CMD_SHIFT_UP_HEX;
+    pub(crate) const CMD_SHIFT_DOWN_HEX: &str = super::CMD_SHIFT_DOWN_HEX;
     pub(crate) const CMD_SHIFT_P_HEX: &str = super::CMD_SHIFT_P_HEX;
     pub(crate) const CMD_P_HEX: &str = super::CMD_P_HEX;
     pub(crate) const CMD_R_HEX: &str = super::CMD_R_HEX;
@@ -875,6 +886,8 @@ pub fn apply_croft_key_settings(plist: &mut Value) -> Result<(), ITerm2Error> {
         (CMD_OPT_SHIFT_DOWN_KEY, CMD_OPT_SHIFT_DOWN_HEX),
         (CMD_OPT_SHIFT_LEFT_KEY, CMD_OPT_SHIFT_LEFT_HEX),
         (CMD_OPT_SHIFT_RIGHT_KEY, CMD_OPT_SHIFT_RIGHT_HEX),
+        (CMD_SHIFT_UP_KEY, CMD_SHIFT_UP_HEX),
+        (CMD_SHIFT_DOWN_KEY, CMD_SHIFT_DOWN_HEX),
         (CMD_SHIFT_P_KEY, CMD_SHIFT_P_HEX),
         (CMD_DOT_KEY, CMD_DOT_HEX),
     ] {
@@ -1896,6 +1909,8 @@ mod tests {
             (CMD_OPT_SHIFT_DOWN_KEY, CMD_OPT_SHIFT_DOWN_HEX),
             (CMD_OPT_SHIFT_LEFT_KEY, CMD_OPT_SHIFT_LEFT_HEX),
             (CMD_OPT_SHIFT_RIGHT_KEY, CMD_OPT_SHIFT_RIGHT_HEX),
+            (CMD_SHIFT_UP_KEY, CMD_SHIFT_UP_HEX),
+            (CMD_SHIFT_DOWN_KEY, CMD_SHIFT_DOWN_HEX),
         ] {
             assert_eq!(action_text(global, key), hex, "{key}");
         }

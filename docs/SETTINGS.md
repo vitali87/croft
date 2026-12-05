@@ -127,7 +127,7 @@ which croft runs only when it has it), `insert_final_newline`, `trim_trailing_wh
 per-language editor keys; see below), `files_encoding`.
 
 Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `code_scanning`, `lane_agent`,
-`mcp_tool_fingerprints`, `host_accents`, `notifications`, `screen_reader`, `screen_reader_command`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
+`mcp_tool_fingerprints`, `host_accents`, `notifications`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
 `disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.
 Extending the allowlist is a deliberate review decision, not a default.
@@ -235,6 +235,20 @@ All). All are off by default, as in VS Code, and need no `.editorconfig`:
   wins over the setting for its files, whether it turns the clean-up on or
   off.
 - All three appear in **Preferences: Open Settings (UI)**.
+
+## Column Select chords
+
+`column_select_mode` picks which keys select a column, expand the selection
+and copy a line. The two schemes trade the same chords:
+
+| `column_select_mode` | Column Select | Expand / Shrink Selection | Copy Line Up / Down |
+|---|---|---|---|
+| `"vscode"` (default) | `Cmd/Ctrl+Shift+Alt` + arrows, `PageUp`, `PageDown` | `Shift+Alt+Right` / `Left` | `Shift+Alt+Up` / `Down` |
+| `"shift_alt"` (Visual Studio) | `Shift+Alt` + arrows, `PageUp`, `PageDown` | `Cmd/Ctrl+Shift+Alt+Right` / `Left` | `Cmd/Ctrl+Shift+Up` / `Down` |
+
+The Command Palette hints and the F1 shortcuts list show the default
+scheme; in `shift_alt` mode, rebind or check the table above. Column
+Selection Mode (plain `Shift`+arrows) works in both.
 
 ## Language server arguments
 
@@ -592,7 +606,7 @@ Profiles live in `~/.config/croft/profiles/<name>/`. History, macros and session
 
 ## Accessibility and language
 
-All three settings below are user-config only.
+All four settings below are user-config only.
 
 ### `screen_reader`
 
@@ -618,6 +632,17 @@ also in Settings):
 
 `"screen_reader_command": "spd-say"` (or `"say"` on macOS) also speaks each
 line through that program, with the line as its last argument.
+
+### `software_cursor_blink`
+
+`"software_cursor_blink": true` makes croft blink the caret itself,
+redrawing the screen twice a second.
+
+- By default (`false`) croft sets the terminal's blinking caret and redraws
+  nothing while idle, which saves the CPU.
+- The blink then follows your terminal's own "blinking cursor" setting, so a
+  terminal with that off shows a steady caret.
+- Screen reader mode always keeps the caret steady.
 
 ### `locale`
 

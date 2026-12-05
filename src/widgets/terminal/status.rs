@@ -149,4 +149,17 @@ impl PtyTerminal {
     pub fn is_pristine(&self) -> bool {
         !self.run_pane && !self.input_seen && !self.manual_name_seen
     }
+
+    /// Whether this pane carries an indeterminate OSC `9;4` progress gauge
+    /// (state `3`), whose sweeping segment advances from the wall clock.
+    pub fn has_indeterminate_progress(&self) -> bool {
+        self.progress
+            .lock()
+            .is_ok_and(|p| matches!(*p, Some((3, _))))
+    }
+
+    #[cfg(test)]
+    pub fn set_progress_for_test(&self, progress: Option<(u8, u8)>) {
+        *self.progress.lock().unwrap() = progress;
+    }
 }
