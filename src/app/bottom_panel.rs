@@ -1612,7 +1612,9 @@ impl App {
     pub(super) fn drain_ports_and_poll(&mut self) -> bool {
         let mut changed = false;
         let now = std::time::Instant::now();
-        if self.peek_terminals_pending_bytes() > 0 {
+        let output_bytes = self.total_terminals_output_bytes();
+        if output_bytes != self.port_poll_output_bytes {
+            self.port_poll_output_bytes = output_bytes;
             self.port_poll_cadence.activity();
         }
         if !self

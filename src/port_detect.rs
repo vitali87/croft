@@ -526,10 +526,13 @@ fn descendant_pids(root: i32) -> (HashSet<i32>, bool) {
 
 /// Listening loopback TCP ports owned by `shell_pid`'s subtree, via `lsof`
 /// (macOS + Linux) with an `ss` fallback (Linux without lsof). Best-effort:
-/// retain available hits and report whether both probes succeeded.
+/// retain available hits and report whether both probes completed cleanly.
 pub fn poll_listeners(shell_pid: i32) -> (Vec<PortHit>, bool) {
     let (pids, subtree_complete) = descendant_pids(shell_pid);
-    match poll_via_lsof(&pids).or_else(|| poll_via_ss(&pids)) {
+    if let Some((hits, probe_complete)) = poll_via_lsof(&pids) {
+        return (hits, subtree_complete && probe_complete);
+    }
+    match poll_via_ss(&pids) {
         Some(hits) => (hits, subtree_complete),
         None => (Vec::new(), false),
     }
@@ -568,7 +571,10 @@ fn listening_snapshot(
                 .collect(),
         );
     }
-    let rows = lsof_rows(&lsof()?)?;
+    let (rows, complete) = lsof_rows(&lsof()?)?;
+    if !complete {
+        return None;
+    }
     Some(parse_lsof(&rows).into_iter().map(|h| h.port).collect())
 }
 
@@ -592,9 +598,9 @@ fn run_ss(args: &[&str]) -> Option<std::process::Output> {
     }
 }
 
-fn poll_via_lsof(pids: &HashSet<i32>) -> Option<Vec<PortHit>> {
+fn poll_via_lsof(pids: &HashSet<i32>) -> Option<(Vec<PortHit>, bool)> {
     if pids.is_empty() {
-        return Some(Vec::new());
+        return Some((Vec::new(), true));
     }
     let pid_arg = pids
         .iter()
@@ -606,19 +612,24 @@ fn poll_via_lsof(pids: &HashSet<i32>) -> Option<Vec<PortHit>> {
         .args(["-a", "-p", &pid_arg])
         .output()
         .ok()?;
-    Some(parse_lsof(&lsof_rows(&out)?))
+    let (rows, complete) = lsof_rows(&out)?;
+    Some((parse_lsof(&rows), complete))
 }
 
-/// What a finished `lsof` scan printed, or `None` when lsof failed. lsof
-/// exits 1 with nothing on either stream when no socket matches, which is
-/// the usual answer while no dev server runs: that is an empty scan, and
-/// reading it as a failure sent every poll on to `ss` as well (#1903). A
-/// real failure, a bad option or a denied read, says why on stderr, which
-/// `-w` keeps free of warnings.
-fn lsof_rows(out: &std::process::Output) -> Option<String> {
-    let no_match = out.status.code() == Some(1) && out.stderr.is_empty();
-    (out.status.success() || !out.stdout.is_empty() || no_match)
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+/// What a finished `lsof` scan printed and whether the probe completed
+/// cleanly, or `None` when lsof failed without usable rows. lsof exits 1 with
+/// nothing on either stream when no socket matches, which is the usual answer
+/// while no dev server runs: that is a complete empty scan, and reading it as
+/// a failure sent every poll on to `ss` as well (#1903). Non-empty stdout with
+/// a failing exit retains partial hits for surfacing, but reports
+/// `complete = false` so adaptive backoff retries promptly instead of caching
+/// an interrupted probe. A real failure, a bad option or a denied read, says
+/// why on stderr, which `-w` keeps free of warnings.
+fn lsof_rows(out: &std::process::Output) -> Option<(String, bool)> {
+    let no_match = out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty();
+    let complete = out.status.success() || no_match;
+    (complete || !out.stdout.is_empty())
+        .then(|| (String::from_utf8_lossy(&out.stdout).into_owned(), complete))
 }
 
 /// Parse `lsof` rows from a [`LSOF_LISTEN_ARGS`] scan. Field 0 is the
@@ -784,7 +795,9 @@ mod tests {
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hits = poll_via_lsof(&HashSet::from([std::process::id() as i32])).expect("lsof ran");
+        let (hits, complete) =
+            poll_via_lsof(&HashSet::from([std::process::id() as i32])).expect("lsof ran");
+        assert!(complete, "successful lsof scan is marked complete");
         assert!(
             hits.iter().any(|h| h.port == port),
             "port {port} missing from {hits:?}"
@@ -812,10 +825,19 @@ mod tests {
             stdout: stdout.into(),
             stderr: stderr.into(),
         };
-        assert_eq!(lsof_rows(&out(1, "", "")).as_deref(), Some(""));
-        assert_eq!(lsof_rows(&out(0, "", "")).as_deref(), Some(""));
+        assert_eq!(lsof_rows(&out(1, "", "")), Some((String::new(), true)));
+        assert_eq!(lsof_rows(&out(0, "", "")), Some((String::new(), true)));
         let row = "COMMAND PID\nnode 7 u IPv4 TCP 127.0.0.1:3000 (LISTEN)\n";
-        assert_eq!(lsof_rows(&out(1, row, "")).as_deref(), Some(row));
+        assert_eq!(lsof_rows(&out(0, row, "")), Some((row.to_string(), true)));
+        assert_eq!(
+            lsof_rows(&out(1, row, "")),
+            Some((row.to_string(), false)),
+            "interrupted lsof retains partial hits but marks the scan incomplete"
+        );
+        assert_eq!(
+            lsof_rows(&out(1, row, "lsof: partial")),
+            Some((row.to_string(), false))
+        );
         assert_eq!(lsof_rows(&out(1, "", "lsof: illegal option")), None);
         assert_eq!(lsof_rows(&out(2, "", "")), None);
     }
@@ -853,6 +875,11 @@ mod tests {
             listening_snapshot(None, || Some(out(1, ""))),
             Some(HashSet::new())
         );
+        assert_eq!(
+            listening_snapshot(None, || Some(out(1, lsof))),
+            None,
+            "partial lsof output on non-zero exit must not drive reconciliation or backoff"
+        );
         assert_eq!(listening_snapshot(None, || None), None);
     }
 
@@ -868,7 +895,7 @@ mod tests {
         let hits = poll_via_lsof(&HashSet::from([child.id() as i32]));
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(hits, Some(Vec::new()));
+        assert_eq!(hits, Some((Vec::new(), true)));
     }
 
     /// Every poll helper is spawned through `probe`, so none can bring the

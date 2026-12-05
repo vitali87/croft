@@ -654,6 +654,48 @@ fn idle_port_polling_still_accepts_delayed_listeners_and_manual_refresh() {
 }
 
 #[test]
+fn pty_output_resets_port_poll_backoff_even_after_redraw_drains_pending_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[
+            String::from("-c"),
+            String::from("read line; echo \"$line\"; sleep 60"),
+        ],
+        tmp.path(),
+    )
+    .unwrap();
+    // Sync initial PIDs and baseline output counter, then back the cadence off to 30s.
+    app.drain_ports_and_poll();
+    let now = std::time::Instant::now();
+    for _ in 0..5 {
+        app.port_poll_cadence.started(now);
+        app.port_poll_cadence.completed(true);
+    }
+    assert!(!app.port_poll_cadence.due(now + Duration::from_secs(20)));
+    // Trigger PTY output and consume it via a redraw before drain_ports_and_poll runs.
+    let before = app.terminals[0].total_output_bytes();
+    app.terminals[0].write_input(b"hello\n");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(2),
+        "shell echo to reach PTY reader",
+        || app.terminals[0].total_output_bytes() > before,
+    );
+    app.drain_terminals_dirty();
+    assert_eq!(
+        app.peek_terminals_pending_bytes(),
+        0,
+        "redraw drained pending bytes before port polling ran"
+    );
+    app.drain_ports_and_poll();
+    assert!(
+        app.port_poll_cadence.due(now + Duration::from_secs(3)),
+        "monotonic output counter still resets backoff after redraw consumption"
+    );
+}
+
+#[test]
 fn opening_a_forwarded_remote_port_routes_to_the_local_browser_via_relay() {
     use crate::widgets::ports::{PortOrigin, PortsPanel};
     // On a remote session the local opener would run on the headless remote, so

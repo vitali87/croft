@@ -1290,6 +1290,15 @@ impl App {
         self.terminals.iter().map(|t| t.peek_pending_bytes()).sum()
     }
 
+    /// Monotonic wrapping sum of all PTY output bytes read across open
+    /// terminals, independent of `drain_terminals_dirty`.
+    pub(super) fn total_terminals_output_bytes(&self) -> u64 {
+        self.terminals
+            .iter()
+            .map(|t| t.total_output_bytes())
+            .fold(0u64, u64::wrapping_add)
+    }
+
     pub(super) fn terminal_at_pos(&self, col: u16, row: u16) -> Option<usize> {
         self.terminals
             .iter()
