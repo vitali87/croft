@@ -524,10 +524,41 @@ fn descendant_pids(root: i32) -> (HashSet<i32>, bool) {
     (subtree, out.status.success())
 }
 
+/// A childless shell with no socket descriptors cannot own a listener. Checking
+/// its procfs entries avoids two host-wide process scans on an idle Linux pane.
+#[cfg(target_os = "linux")]
+fn shell_has_no_possible_listener(root: &std::path::Path) -> std::io::Result<bool> {
+    // Linux records children against the thread that spawned them.
+    for task in std::fs::read_dir(root.join("task"))? {
+        if !std::fs::read_to_string(task?.path().join("children"))?
+            .trim()
+            .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    for entry in std::fs::read_dir(root.join("fd"))? {
+        if std::fs::read_link(entry?.path())?
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"socket:[")
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Listening loopback TCP ports owned by `shell_pid`'s subtree, via `lsof`
 /// (macOS + Linux) with an `ss` fallback (Linux without lsof). Best-effort:
 /// retain available hits and report whether both probes completed cleanly.
 pub fn poll_listeners(shell_pid: i32) -> (Vec<PortHit>, bool) {
+    #[cfg(target_os = "linux")]
+    if shell_has_no_possible_listener(std::path::Path::new(&format!("/proc/{shell_pid}")))
+        .unwrap_or(false)
+    {
+        return (Vec::new(), true);
+    }
     let (pids, subtree_complete) = descendant_pids(shell_pid);
     if let Some((hits, probe_complete)) = poll_via_lsof(&pids) {
         return (hits, subtree_complete && probe_complete);
@@ -727,6 +758,26 @@ fn loopback_port(addr: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_shell_probe_requires_readable_children_and_no_socket() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("task/1")).unwrap();
+        fs::create_dir_all(root.join("task/2")).unwrap();
+        fs::create_dir(root.join("fd")).unwrap();
+        fs::write(root.join("task/1/children"), "").unwrap();
+        assert!(shell_has_no_possible_listener(root).is_err());
+        fs::write(root.join("task/2/children"), "42 ").unwrap();
+        assert!(!shell_has_no_possible_listener(root).unwrap());
+        fs::write(root.join("task/2/children"), "").unwrap();
+        std::os::unix::fs::symlink("/dev/pts/1", root.join("fd/0")).unwrap();
+        assert!(shell_has_no_possible_listener(root).unwrap());
+        std::os::unix::fs::symlink("socket:[1234]", root.join("fd/3")).unwrap();
+        assert!(!shell_has_no_possible_listener(root).unwrap());
+    }
 
     #[test]
     fn idle_port_polling_backs_off_but_keeps_finding_silent_servers() {

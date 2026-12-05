@@ -10,6 +10,8 @@ Spreadsheets are editable, not just previewed. CSV and TSV grids get a cell curs
 
 `portable_pty::native_pty_system().openpty(...)` allocates a pseudoterminal and `spawn_command(...)` runs `$SHELL` on the slave side. A background thread reads the master fd and feeds the bytes to an `alacritty_terminal` `Processor::<StdSyncHandler>`, which applies them to an `alacritty_terminal` `Term` that maintains the screen cell grid in memory. The render path walks `term.grid()[point]` for every cell in the pane and emits styled cells to the ratatui buffer with proper foreground / background / bold / italic / underline / reverse styles.
 
+The UI waits on the input terminal and a socket shared with the PTY readers. The first dirty pane signals the socket, and later writes share the pending wake. An 8 ms timeout services timers and background work.
+
 Resizes call `master.resize(...)` and `term.resize(...)` so programs like `htop`, `vim`, or your shell prompt redraw to fit the pane. Keystrokes from `crossterm`'s `Event::Key` are translated back to the byte sequences real terminals send (arrow keys to `\x1b[A`, `Ctrl+letter` to `0x01..0x1a`, `Alt+x` to `\x1b<x>`) and written to the master writer.
 
 ## Project layout
@@ -1480,7 +1482,7 @@ Loopback-port detection behind the PORTS panel. A stateful output-stream scraper
 
 **The bare-announce regex needs a colon or the word `port`.** An announce verb followed by a plain count is ordinary output — `running 289 tests`, `Started 15 workers` — and fabricating a port from it offers to forward one nothing is listening on.
 
-**Idle polling.** The app backs unchanged socket snapshots off from 3 seconds to a maximum of 30 seconds. PTY output (including shell integration marks), terminal creation/removal, changed snapshots, failed/crashed scans, and the PORTS `r` refresh reset the cadence. The input loop and output scraper remain unchanged. A prompt does not prove that background descendants have exited, so polling never stops while terminals exist; silent delayed listeners remain discoverable within the capped interval.
+**Idle polling.** The app backs unchanged socket snapshots off from 3 seconds to a maximum of 30 seconds. PTY output (including shell integration marks), terminal creation/removal, changed snapshots, failed/crashed scans, and the PORTS `r` refresh reset the cadence. On Linux, a shell with no children and no socket descriptors can skip its scoped process and socket scans. Croft still checks machine-wide listeners to retire stale ports. A prompt does not prove that background descendants have exited, so polling never stops while terminals exist; silent delayed listeners remain discoverable within the capped interval.
 
 **Subtree scoping answers only one question.** It says what should be SURFACED, never what is still UP. `poll_all_listening` is the unscoped companion the reconciliation uses, and it returns `None` (no evidence) rather than an empty set when neither tool runs.
 
