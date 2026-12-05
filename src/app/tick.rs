@@ -420,6 +420,7 @@ impl App {
     /// - active terminal asciicast recordings (`M:SS` elapsed clock)
     /// - agent auto-approval countdowns (`M:SS` remaining)
     /// - unanswered manual approval checks crossing `CHECK_PATIENCE` (one-shot)
+    /// - active SSH workspace offers crossing `SSH_OFFER_TTL` (one-shot)
     /// - collaborator caret name fadeouts (`CARET_LABEL_FADE`, one-shot)
     /// - active remote connect/install dialogs (90 ms spinner + elapsed clock)
     /// - visible terminal panes with indeterminate OSC `9;4` progress (80 ms)
@@ -439,6 +440,11 @@ impl App {
         let approval_waiting = u128::from(self.approval_check.as_ref().is_some_and(|c| {
             !c.heard() && now.duration_since(c.started) < crate::agent_approval::CHECK_PATIENCE
         }));
+        let ssh_offer_live = u128::from(
+            self.ssh_offer
+                .as_ref()
+                .is_some_and(|o| now.duration_since(o.since) <= SSH_OFFER_TTL),
+        );
         let collab_labels = self
             .collab
             .carets
@@ -483,7 +489,8 @@ impl App {
             | ((cast & 0x7f_ffff) << 82)
             | ((auto_approve & 0x1f_ffff) << 61)
             | (approval_waiting << 60)
-            | ((collab_labels & 0xff) << 52)
+            | (ssh_offer_live << 59)
+            | ((collab_labels & 0x7f) << 52)
             | ((progress_tick & 0xffff) << 36)
             | ((connect_tick & 0xffff) << 20)
     }

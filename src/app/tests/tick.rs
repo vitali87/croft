@@ -678,6 +678,22 @@ fn live_clock_phase_advances_only_for_active_codeql_or_recording() {
     app.show_terminal = false;
     assert_eq!(app.live_clock_phase(), 0);
     app.terminals[0].set_progress_for_test(None);
+
+    // Active SSH workspace offer flips once when crossing SSH_OFFER_TTL.
+    app.ssh_offer = Some(SshOffer {
+        pane: app.terminals[0].uid(),
+        host: String::from("devbox"),
+        since: now,
+        cwd_at_offer: None,
+    });
+    assert_ne!(app.live_clock_phase(), 0);
+    app.ssh_offer.as_mut().unwrap().since = now - SSH_OFFER_TTL - std::time::Duration::from_secs(1);
+    assert_eq!(
+        app.live_clock_phase(),
+        0,
+        "crossing SSH_OFFER_TTL must flip phase once so render expires the offer"
+    );
+    app.ssh_offer = None;
 }
 
 #[test]
