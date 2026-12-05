@@ -316,6 +316,24 @@ connection is given up on sooner. There is no separate idle or first-token timeo
 **Reasoning.** `croft pair --reasoning low|high|...` (or `CROFT_PAIR_REASONING`) sends `reasoning_effort` on the OpenAI
 wire; `low` answers faster and leaves more of the reply cap for the answer. It is recorded with the workspace.
 
+**Wires and sampling.** Each wire gets its own request, built in one place: the OpenAI wire (`/v1/chat/completions`)
+carries the system prompt as the first message and never a top-level `system`; the Anthropic wire (`/v1/messages`)
+carries it top-level with only user/assistant messages, `max_tokens`, and `anthropic-version` as a header. A route-level
+404 on `/v1/messages` rebuilds the whole request for the OpenAI wire (pin it with `api = "openai"` / `--api openai` to
+skip the probe). Sampler settings are sent only when set — in an entry of `providers.toml`, as a flag, or as
+`CROFT_PAIR_<NAME>` — and each wire receives only what it supports:
+
+| setting | flag / env suffix | OpenAI wire | Anthropic wire |
+|---|---|---|---|
+| `temperature` | `--temperature` / `TEMPERATURE` | yes | yes (capped at 1) |
+| `top_p` | `--top-p` / `TOP_P` | yes | yes |
+| `top_k` | `--top-k` / `TOP_K` | only when set (non-standard) | yes |
+| `seed` | `--seed` / `SEED` | yes, best effort | no |
+| `presence_penalty`, `frequency_penalty` | `--presence-penalty`, `--frequency-penalty` | yes | no |
+
+Nothing is sent by default, so a server keeps its own defaults; `temperature = 0` in a server's entry makes its turns
+as repeatable as the server allows (a seed is best effort, not a guarantee).
+
 **Raw replies.** `CROFT_PAIR_LOG=/path/to/file` appends every local-model reply, exactly as streamed and before
 the fence parser sees it, preceded by the request's last user message (question plus buffer), with the endpoint
 and the turn's outcome; the system prompt is written once per run. Use it to see how a model deviates from the

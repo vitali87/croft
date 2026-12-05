@@ -311,6 +311,8 @@ pub enum CliCommand {
         /// workspace.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
+        #[command(flatten)]
+        sampler: Box<SamplerArgs>,
         /// Deactivate the navigator for the workspace instead.
         #[arg(long, default_value_t = false)]
         off: bool,
@@ -569,4 +571,30 @@ pub enum CliCommand {
     Status,
     /// Run the background Croft Cloud connector daemon for this machine.
     Daemon,
+}
+
+/// Sampler settings for a local endpoint. Each is sent only when set (here,
+/// in `providers.toml` or as `CROFT_PAIR_<NAME>`), and only on the wire that
+/// supports it; recorded with the workspace.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub(crate) struct SamplerArgs {
+    /// Sampling temperature (the Anthropic wire caps it at 1).
+    #[arg(long, value_name = "T")]
+    pub(crate) temperature: Option<f64>,
+    /// Nucleus sampling mass.
+    #[arg(long, value_name = "P")]
+    pub(crate) top_p: Option<f64>,
+    /// Top-k sampling. A vLLM/llama.cpp extension on the OpenAI wire: sent
+    /// there only because you asked for it.
+    #[arg(long, value_name = "K")]
+    pub(crate) top_k: Option<u32>,
+    /// Sampling seed (OpenAI wire; best effort, not a determinism guarantee).
+    #[arg(long, value_name = "N")]
+    pub(crate) seed: Option<u64>,
+    /// Presence penalty (OpenAI wire).
+    #[arg(long, value_name = "X", allow_negative_numbers = true)]
+    pub(crate) presence_penalty: Option<f64>,
+    /// Frequency penalty (OpenAI wire).
+    #[arg(long, value_name = "X", allow_negative_numbers = true)]
+    pub(crate) frequency_penalty: Option<f64>,
 }
