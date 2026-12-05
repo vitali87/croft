@@ -638,6 +638,46 @@ fn live_clock_phase_advances_only_for_active_codeql_or_recording() {
     assert_ne!(a2, a1, "auto-approval countdown must advance clock phase");
     app.auto_approve = None;
     assert_eq!(app.live_clock_phase(), 0);
+
+    // Unanswered approval check flips once when crossing CHECK_PATIENCE.
+    let now = std::time::Instant::now();
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: now,
+        started: now,
+        path: tmp.path().join("a.rs"),
+        opened: true,
+        by_server: Default::default(),
+    });
+    let w1 = app.live_clock_phase();
+    assert_ne!(w1, 0);
+    app.approval_check.as_mut().unwrap().started =
+        now - crate::agent_approval::CHECK_PATIENCE - std::time::Duration::from_secs(1);
+    assert_eq!(
+        app.live_clock_phase(),
+        0,
+        "crossing CHECK_PATIENCE must flip phase once and then stay idle"
+    );
+    app.approval_check = None;
+
+    // Active remote connect dialog ticks while non-terminal, stops when failed.
+    let mut dlg = crate::widgets::connect_dialog::ConnectDialog::new(String::from("box"));
+    dlg.phase = crate::widgets::connect_dialog::DialogPhase::Installing;
+    app.connect_dialog = Some(dlg);
+    assert_ne!(app.live_clock_phase(), 0);
+    app.connect_dialog.as_mut().unwrap().phase =
+        crate::widgets::connect_dialog::DialogPhase::Failed;
+    assert_eq!(app.live_clock_phase(), 0);
+    app.connect_dialog = None;
+
+    // Visible terminal pane with OSC 9;4 indeterminate progress (state 3)
+    // ticks; hiding the terminal stops wakeups.
+    app.terminals[0].set_progress_for_test(Some((3, 0)));
+    app.show_terminal = true;
+    app.bottom_panel_tab = BottomPanelTab::Terminal;
+    assert_ne!(app.live_clock_phase(), 0);
+    app.show_terminal = false;
+    assert_eq!(app.live_clock_phase(), 0);
+    app.terminals[0].set_progress_for_test(None);
 }
 
 #[test]

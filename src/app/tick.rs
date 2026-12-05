@@ -164,7 +164,7 @@ fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
         app.refresh_terminal_labels() | app.drain_agent_events() | app.drain_fleet_results();
     app.flush_terminal_session();
     let auto_save_changed = app.tick_auto_save();
-    app.tick_hot_exit(std::time::Instant::now());
+    let hot_exit_changed = app.tick_hot_exit(std::time::Instant::now());
     // OUTPUT follows its channel while on screen (#2861).
     let output_changed = app.sync_output_panel();
     crate::startup_trace::mark("terminal panes and saves ticked");
@@ -173,6 +173,7 @@ fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
         || captures_changed
         || labels_changed
         || auto_save_changed
+        || hot_exit_changed
         || output_changed
 }
 
@@ -413,10 +414,16 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
 }
 
 impl App {
-    /// Elapsed/remaining-second counter for live status-bar and sidebar clocks
-    /// (active CodeQL queries, terminal asciicast recordings, agent
-    /// auto-approval countdowns, and collaborator caret name fadeouts) so
-    /// disabling software cursor-blink redraws does not freeze their readouts.
+    /// Timer/animation phase for live UI elements that otherwise depended on
+    /// software cursor-blink redraws:
+    /// - active CodeQL query runs (`M:SS` elapsed clock)
+    /// - active terminal asciicast recordings (`M:SS` elapsed clock)
+    /// - agent auto-approval countdowns (`M:SS` remaining)
+    /// - unanswered manual approval checks crossing `CHECK_PATIENCE` (one-shot)
+    /// - collaborator caret name fadeouts (`CARET_LABEL_FADE`, one-shot)
+    /// - active remote connect/install dialogs (90 ms spinner + elapsed clock)
+    /// - visible terminal panes with indeterminate OSC `9;4` progress (80 ms)
+    ///
     /// Returns `0` while none are active, adding zero wakeups when idle.
     pub(super) fn live_clock_phase(&self) -> u128 {
         let now = std::time::Instant::now();
@@ -429,15 +436,55 @@ impl App {
         let auto_approve = self.auto_approve.as_ref().map_or(0u128, |(_, until)| {
             u128::from(until.saturating_duration_since(now).as_secs()) + 1
         });
+        let approval_waiting = u128::from(self.approval_check.as_ref().is_some_and(|c| {
+            !c.heard() && now.duration_since(c.started) < crate::agent_approval::CHECK_PATIENCE
+        }));
         let collab_labels = self
             .collab
             .carets
             .values()
             .filter(|c| !c.name.is_empty() && now.duration_since(c.last_moved) < CARET_LABEL_FADE)
             .count() as u128;
-        (codeql << 96)
-            | ((cast & 0xffff_ffff) << 64)
-            | ((auto_approve & 0xff_ffff) << 40)
-            | ((collab_labels & 0xff) << 32)
+        let connect_active = self
+            .connect_dialog
+            .as_ref()
+            .is_some_and(|d| !d.phase.is_terminal());
+        let indeterminate_progress = self.show_terminal
+            && self.bottom_panel_tab == BottomPanelTab::Terminal
+            && if self.terminal_pane_maximized {
+                self.terminals
+                    .get(self.active_terminal)
+                    .is_some_and(|t| t.has_indeterminate_progress())
+            } else {
+                self.terminals
+                    .iter()
+                    .any(|t| !t.collapsed && t.has_indeterminate_progress())
+            };
+        let (connect_tick, progress_tick) = if connect_active || indeterminate_progress {
+            let wall_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let ct = if connect_active {
+                ((wall_ms / 90) % 0xffff) + 1
+            } else {
+                0
+            };
+            let pt = if indeterminate_progress {
+                ((wall_ms / 80) % 0xffff) + 1
+            } else {
+                0
+            };
+            (ct, pt)
+        } else {
+            (0, 0)
+        };
+        ((codeql & 0x7f_ffff) << 105)
+            | ((cast & 0x7f_ffff) << 82)
+            | ((auto_approve & 0x1f_ffff) << 61)
+            | (approval_waiting << 60)
+            | ((collab_labels & 0xff) << 52)
+            | ((progress_tick & 0xffff) << 36)
+            | ((connect_tick & 0xffff) << 20)
     }
 }
