@@ -1037,6 +1037,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
 
     let crate::app::agents_collab::PairState {
         host,
+        models_rx,
         record_path,
         socket,
         host_lock_path,
@@ -1056,6 +1057,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         spawn_override,
     } = &app.pair;
     assert!(host.is_none());
+    assert!(models_rx.is_none());
     assert_eq!(*record_path, crate::session::pair_record_path(b.path()));
     assert_eq!(*socket, crate::session::collab_socket_path(b.path()));
     assert_eq!(
@@ -4463,4 +4465,59 @@ fn completing_an_approval_merge_approves_it_and_stages_nothing() {
         };
         assert_eq!(input["content"], "one\ntheirs\nthree\n");
     });
+}
+
+/// "Navigator: Choose Model": the picker lists the endpoint's usable chat
+/// models with the seat's current one marked, and a pick is recorded.
+#[test]
+fn choosing_a_navigator_model_records_it_in_the_pair_record() {
+    use crate::pair::models::{ModelInfo, Wire};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    // No local seat configured: say so instead of fetching.
+    app.choose_navigator_model();
+    assert!(app.status.contains("local endpoint"), "{}", app.status);
+    crate::session::write_pair_record(
+        &app.pair.record_path,
+        &crate::session::PairRecord {
+            model: Some("old".into()),
+            name: "navigator".into(),
+            enabled: false,
+            task: None,
+            provider: Some("local".into()),
+            base_url: Some("http://localhost:1".into()),
+            context: None,
+            tuning: Default::default(),
+        },
+    )
+    .unwrap();
+    let m = |id: &str, chat: bool, wire: Option<Wire>| ModelInfo {
+        id: id.into(),
+        chat,
+        wire,
+        wire_base: None,
+        context: Some(1_000_000),
+        output: None,
+        training: false,
+        free: false,
+    };
+    app.open_navigator_model_picker(&[
+        m("old", true, None),
+        m("new", true, Some(Wire::OpenAi)),
+        m("embed", false, None),
+        m("resp", true, Some(Wire::Unsupported("responses".into()))),
+    ]);
+    let picker = app.list_picker.as_ref().expect("picker opens");
+    assert_eq!(picker.rows.len(), 2, "embeddings and unsupported wires are left out");
+    assert!(picker.rows[0].label.starts_with("● old"), "{}", picker.rows[0].label);
+    assert!(picker.rows[1].label.starts_with("  new"), "{}", picker.rows[1].label);
+    // Columns line up: the context column ends at the same offset in both rows.
+    let end = |l: &str| l[..l.find("1M").unwrap()].chars().count() + 2;
+    assert_eq!(end(&picker.rows[0].label), end(&picker.rows[1].label));
+    app.set_navigator_model("new");
+    let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
+    assert_eq!(record.model.as_deref(), Some("new"));
+    assert_eq!(record.base_url.as_deref(), Some("http://localhost:1"), "the rest is kept");
+    assert!(app.status.contains("new"), "{}", app.status);
 }

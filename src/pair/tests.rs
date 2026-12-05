@@ -3237,3 +3237,65 @@ fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
     assert_eq!(one.len(), 1);
     assert!(too_big_message(100_000, 24_000).contains("--context"));
 }
+const MODEL_LIST: &str = r#"{"object":"list","data":[
+ {"id":"deepseek-v4.1-flash","type":"chat","recommended_api":"chat-completions",
+  "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
+  "limit":{"context":1000000,"output":384000},
+  "cost":{"text":{"input":{"price":0.15},"output":{"price":0.6}}},"go":{"training":false}},
+ {"id":"qwen3.8-flash","type":"chat","recommended_api":"messages",
+  "api":{"messages":{"base_url":"https://x.ai/go/anthropic/v1"}},
+  "limit":{"context":1000000,"output":131072},"go":{"training":false}},
+ {"id":"grok-4.7","type":"chat","recommended_api":"responses",
+  "api":{"responses":{"base_url":"https://x.ai/go/openai/v1"}},"limit":{"context":500000,"output":500000}},
+ {"id":"iceman-contributor-free","type":"chat","recommended_api":"chat-completions",
+  "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
+  "limit":{"context":262144,"output":131072},
+  "cost":{"text":{"input":{"price":0},"output":{"price":0}}},"go":{"training":true}},
+ {"id":"text-embedding-3-small","type":"embedding","recommended_api":"embeddings"},
+ {"id":"plain-model"}
+]}"#;
+
+/// The endpoint's list is read for wire, base, limits and the training flag;
+/// a plain OpenAI-style entry (id only) stays unclassified.
+#[test]
+fn the_model_list_is_parsed_for_wire_limits_and_flags() {
+    use super::models::{Wire, parse};
+    let models = parse(MODEL_LIST);
+    assert_eq!(models.len(), 6);
+    let ds = &models[0];
+    assert_eq!(ds.wire, Some(Wire::OpenAi));
+    assert_eq!(ds.wire_base.as_deref(), Some("https://x.ai/go/openai/v1"));
+    assert_eq!((ds.context, ds.output), (Some(1_000_000), Some(384_000)));
+    assert!(!ds.free && !ds.training && ds.usable());
+    assert_eq!(models[1].wire, Some(Wire::Anthropic));
+    assert!(!models[2].usable(), "the responses wire is not spoken");
+    assert!(models[3].free && models[3].training);
+    assert!(models[3].label().contains("trains on your data"));
+    assert!(!models[4].usable(), "an embedding model is not a chat model");
+    assert!(models[5].usable() && models[5].wire.is_none());
+    // Not a model list at all.
+    assert!(parse("<html>").is_empty() && parse("{\"error\":1}").is_empty());
+}
+
+/// The model's list entry picks the wire, its base and a reply cap; a pinned
+/// wire or an explicit cap wins.
+#[test]
+fn the_model_entry_configures_the_turn_unless_pinned() {
+    let models = super::models::parse(MODEL_LIST);
+    let given = "https://x.ai/go";
+    let p = local::plan_for_test(Some(&models[0]), given, None, None);
+    assert_eq!(p.0, "https://x.ai/go/openai/v1");
+    assert!(p.1 == Some("openai") && p.2 == 65_536 && p.3.is_none());
+    let p = local::plan_for_test(Some(&models[1]), given, None, None);
+    assert_eq!((p.0.as_str(), p.1), ("https://x.ai/go/anthropic/v1", Some("anthropic")));
+    assert_eq!(p.2, 65_536);
+    let p = local::plan_for_test(Some(&models[2]), given, None, None);
+    assert_eq!(p.3.as_deref(), Some("responses"));
+    // Pinned wire: the base stays, the list's wire is not applied.
+    let p = local::plan_for_test(Some(&models[1]), given, Some("openai"), Some(1000));
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 1000));
+    // No list: today's behaviour.
+    let p = local::plan_for_test(None, given, None, None);
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 8192));
+}
+

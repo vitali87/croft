@@ -335,6 +335,8 @@ impl Cli {
                 context,
                 api,
                 max_tokens,
+                reasoning,
+                timeout,
                 off,
                 repl,
             }) => {
@@ -397,6 +399,16 @@ impl Cli {
                             .then(|| current.as_ref().and_then(|r| r.tuning.max_tokens))
                             .flatten()
                     }),
+                    reasoning: reasoning.or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.reasoning.clone()))
+                            .flatten()
+                    }),
+                    timeout: timeout.or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
+                            .flatten()
+                    }),
                 };
                 let provider = provider.or(recorded);
                 let (provider, base_url) = resolve_pair_provider(provider, base_url)?;
@@ -428,7 +440,7 @@ impl Cli {
                      a local endpoint has no CLI default"
                 );
                 if repl {
-                    crate::pair::local::configure(tuning.api.as_deref(), tuning.max_tokens);
+                    crate::pair::local::configure(&tuning);
                     let socket = crate::session::collab_socket_path(&workspace);
                     crate::collab::ensure_relay(&socket)?;
                     return crate::pair::run(crate::pair::PairConfig {

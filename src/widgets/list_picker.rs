@@ -136,6 +136,8 @@ pub enum ListPurpose {
     /// Notebook: Select Kernel (#1377): the installed kernelspecs, `id`
     /// the kernel's name.
     NotebookKernel,
+    /// Navigator: Choose Model: the endpoint's chat models; `id` is the model id.
+    NavigatorModel,
     /// HTTP: Switch Environment (#924): `id` the named environment of the
     /// `.http` env files, or empty for none.
     HttpEnvironment,

@@ -491,10 +491,11 @@
 488 | SwitchHttpEnvironment | http_switch_environment | HTTP: Switch Environment |  |  |  |
 489 | YieldToNavigator | navigator_yield | Navigator: Yield the Turn |  | Cmd+K Y | Ctrl+K Y |
 490 | ToggleNavigator | navigator_toggle | Navigator: Activate or Deactivate |  |  |  |
-491 | ClearNavigatorNotes | navigator_clear_notes | Navigator: Clear Comments |  |  |  |
-492 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
-493 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
-494 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
+491 | ChooseNavigatorModel | navigator_choose_model | Navigator: Choose Model |  |  |  |
+492 | ClearNavigatorNotes | navigator_clear_notes | Navigator: Clear Comments |  |  |  |
+493 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
+494 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
+495 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

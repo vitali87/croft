@@ -856,6 +856,8 @@ fn parses_pair_subcommand() {
             context: None,
             api: None,
             max_tokens: None,
+            reasoning: None,
+            timeout: None,
             off: false,
             repl: true,
         }) => {
@@ -880,6 +882,8 @@ fn parses_pair_subcommand() {
             context: None,
             api: None,
             max_tokens: None,
+            reasoning: None,
+            timeout: None,
             off: false,
             repl: false,
         })

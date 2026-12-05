@@ -25,15 +25,14 @@ use super::{FenceMachine, PairState, TurnEnd, apply_fence_event};
 /// reject nothing under their context limit.
 const MAX_TOKENS: u64 = 8192;
 
-/// The reply cap sent as `max_tokens`. `CROFT_PAIR_MAX_TOKENS` raises it for
-/// reasoning models, whose hidden thinking eats the same budget as the answer
-/// ("reply truncated"); clamped so a typo cannot ask for nothing or the moon.
-fn max_tokens() -> u64 {
+/// The cap the user chose (environment, else the record); None = unset.
+/// `CROFT_PAIR_MAX_TOKENS` raises it for reasoning models, whose hidden
+/// thinking eats the same budget as the answer ("reply truncated").
+fn explicit_max_tokens() -> Option<u64> {
     std::env::var("CROFT_PAIR_MAX_TOKENS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.1))
-        .map_or(MAX_TOKENS, |n| n.clamp(256, 200_000))
+        .or_else(|| TUNING.lock().ok().and_then(|t| t.max_tokens))
 }
 
 /// Which wire a local endpoint speaks.
@@ -60,17 +59,86 @@ fn pinned_api() -> Option<Api> {
     std::env::var("CROFT_PAIR_API")
         .ok()
         .and_then(|v| spelled(&v))
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.0.as_deref().and_then(spelled)))
+        .or_else(|| TUNING.lock().ok().and_then(|t| t.api.as_deref().and_then(spelled)))
 }
 
-/// The workspace record's wire and reply cap (`api`, `max_tokens`), set when
-/// the seat is created; the environment variables override them.
-static TUNING: Mutex<(Option<String>, Option<u64>)> = Mutex::new((None, None));
+/// The workspace record's wire, reply cap and reasoning effort, set when the
+/// seat is created; the environment variables override them.
+static TUNING: Mutex<crate::session::PairTuning> = Mutex::new(crate::session::PairTuning {
+    api: None,
+    max_tokens: None,
+    reasoning: None,
+    timeout: None,
+});
 
-pub(crate) fn configure(api: Option<&str>, max_tokens: Option<u64>) {
+pub(crate) fn configure(tuning: &crate::session::PairTuning) {
     if let Ok(mut t) = TUNING.lock() {
-        *t = (api.map(str::to_owned), max_tokens);
+        *t = tuning.clone();
     }
+}
+
+/// `reasoning_effort` for the OpenAI wire: `CROFT_PAIR_REASONING`, else the
+/// workspace record. None leaves the model's own default.
+fn reasoning_effort() -> Option<String> {
+    std::env::var("CROFT_PAIR_REASONING")
+        .ok()
+        .map(|v| v.trim().to_lowercase())
+        .filter(|v| !v.is_empty())
+        .or_else(|| TUNING.lock().ok().and_then(|t| t.reasoning.clone()))
+}
+
+/// What the endpoint's model list says about the model, turned into this
+/// turn's settings. Explicit choices (a pinned wire, a reply cap from the
+/// environment or the record) always win over the list.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    /// The base URL to use (the list's own for the model's wire, else the given one).
+    base_url: String,
+    /// The wire the list names, unless one is pinned.
+    api: Option<Api>,
+    max_tokens: u64,
+    /// Set when the model's wire is one croft does not speak.
+    unsupported: Option<String>,
+}
+
+fn plan(
+    info: Option<&super::models::ModelInfo>,
+    base_url: &str,
+    pinned: Option<Api>,
+    explicit_max: Option<u64>,
+) -> Plan {
+    use super::models::Wire;
+    let mut plan = Plan {
+        base_url: base_url.to_string(),
+        api: None,
+        max_tokens: explicit_max.map_or(MAX_TOKENS, |n| n.clamp(256, 200_000)),
+        unsupported: None,
+    };
+    let Some(info) = info else {
+        return plan;
+    };
+    if pinned.is_none() {
+        match &info.wire {
+            Some(Wire::OpenAi) => plan.api = Some(Api::OpenAi),
+            Some(Wire::Anthropic) => plan.api = Some(Api::Anthropic),
+            Some(Wire::Unsupported(w)) => plan.unsupported = Some(w.clone()),
+            None => {}
+        }
+        // The list's base for that wire (OpenCode serves each wire under its own).
+        if let Some(wire_base) = &info.wire_base
+            && plan.api.is_some()
+        {
+            plan.base_url = wire_base.trim_end_matches('/').to_string();
+        }
+    }
+    if explicit_max.is_none()
+        && let Some(out) = info.output
+    {
+        // Reasoning models spend the cap on hidden thinking: use the model's
+        // own room (billed per token actually produced), within a sane ceiling.
+        plan.max_tokens = out.clamp(MAX_TOKENS, 65_536);
+    }
+    plan
 }
 
 /// Whether a 404 means "this server has no such route" rather than "the
@@ -135,7 +203,7 @@ pub(crate) fn wants_session_header(base_url: &str) -> bool {
 
 /// One opaque id for this croft run: every turn of the conversation carries
 /// the same value, a new run starts a new one. Nothing about the user in it.
-fn session_id() -> &'static str {
+pub(crate) fn session_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
         let nanos = std::time::SystemTime::now()
@@ -189,7 +257,7 @@ pub(crate) fn stream_turn(
         messages,
         state,
         turn_tx,
-        std::time::Instant::now() + TURN_DEADLINE,
+        std::time::Instant::now() + turn_timeout(),
     );
 }
 
@@ -226,6 +294,40 @@ pub(crate) fn stream_turn_until(
         .http_status_as_error(false)
         .build()
         .new_agent();
+    // What the endpoint's model list says about this model (wire, its own base
+    // URL, output room, whether it trains on requests); nothing when the
+    // endpoint has no list. A pinned wire or reply cap still wins.
+    let info = super::models::lookup(base_url, model);
+    let pinned = pinned_api();
+    let plan = plan(info.as_ref(), base_url, pinned, explicit_max_tokens());
+    if let Some(wire) = &plan.unsupported {
+        messages.pop();
+        end_turn(
+            state,
+            turn_tx,
+            true,
+            format!(
+                "model {model} is served on the `{wire}` API, which croft does not speak \
+                 yet; pick another one (Navigator: Choose Model)"
+            ),
+        );
+        return;
+    }
+    if info.as_ref().is_some_and(|i| i.training) {
+        static WARNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        if let Ok(mut warned) = WARNED.lock()
+            && !warned.iter().any(|m| m == model)
+        {
+            warned.push(model.to_string());
+            super::voice::diag(
+                state,
+                crate::output::OutputLevel::Warn,
+                &format!("[pair] {model} trains on the requests sent to it (provider setting)"),
+            );
+        }
+    }
+    let base_url = plan.base_url.as_str();
+    let max_tok = plan.max_tokens;
     let token = std::env::var("ANTHROPIC_AUTH_TOKEN").ok();
     let (api_key, bearer) = auth_for(base_url, token.as_deref());
     let send = |api: Api| {
@@ -234,7 +336,7 @@ pub(crate) fn stream_turn_until(
                 "/v1/messages",
                 json!({
                     "model": model,
-                    "max_tokens": max_tokens(),
+                    "max_tokens": max_tok,
                     "stream": true,
                     "system": system,
                     "messages": messages,
@@ -243,15 +345,16 @@ pub(crate) fn stream_turn_until(
             Api::OpenAi => {
                 let mut all = vec![json!({ "role": "system", "content": system })];
                 all.extend(messages.iter().cloned());
-                (
-                    "/v1/chat/completions",
-                    json!({
-                        "model": model,
-                        "max_tokens": max_tokens(),
-                        "stream": true,
-                        "messages": all,
-                    }),
-                )
+                let mut body = json!({
+                    "model": model,
+                    "max_tokens": max_tok,
+                    "stream": true,
+                    "messages": all,
+                });
+                if let Some(effort) = reasoning_effort() {
+                    body["reasoning_effort"] = json!(effort);
+                }
+                ("/v1/chat/completions", body)
             }
         };
         let mut post = agent
@@ -302,7 +405,7 @@ pub(crate) fn stream_turn_until(
         }
         result
     };
-    let pinned = pinned_api();
+    let pinned = pinned.or(plan.api);
     let mut api = pinned.unwrap_or_else(|| {
         if OPENAI_ENDPOINTS
             .lock()
@@ -514,7 +617,7 @@ pub(crate) fn stream_turn_until(
     } else if truncated {
         Some(format!(
             "reply truncated at the {}-token limit (raise it with `croft pair --max-tokens`)",
-            max_tokens()
+            max_tok
         ))
     } else if !clean_end {
         Some(String::from(match api {
@@ -603,18 +706,33 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
     );
 }
 
-/// Total wall-clock ceiling for one turn, enforced by the transport's
-/// global timeout.
-const TURN_DEADLINE: Duration = Duration::from_secs(600);
+/// Default total wall-clock ceiling for one turn.
+const TURN_DEADLINE_SECS: u64 = 600;
 
-/// The ceiling failure text, derived from [`TURN_DEADLINE`] so the message
-/// can never drift from the enforced value. (A test-supplied shorter
-/// deadline reuses it; those tests assert the outcome, not the wording.)
+/// Total wall-clock ceiling for one turn, enforced by the transport's global
+/// timeout: `CROFT_PAIR_TIMEOUT` (seconds), else the workspace record's, else
+/// ten minutes. A slow local model needs more; a cloud endpoint can use less
+/// so a dead connection is given up on sooner. Clamped to 10 s ..= 24 h.
+fn turn_timeout() -> Duration {
+    let secs = std::env::var("CROFT_PAIR_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or_else(|| TUNING.lock().ok().and_then(|t| t.timeout))
+        .unwrap_or(TURN_DEADLINE_SECS);
+    Duration::from_secs(secs.clamp(10, 86_400))
+}
+
+/// The ceiling failure text, derived from [`turn_timeout`] so the message can
+/// never drift from the enforced value. (A test-supplied shorter deadline
+/// reuses it; those tests assert the outcome, not the wording.)
 fn ceiling_msg() -> String {
-    format!(
-        "turn exceeded the {} minute ceiling",
-        TURN_DEADLINE.as_secs() / 60
-    )
+    let secs = turn_timeout().as_secs();
+    let span = if secs % 60 == 0 {
+        format!("{} minute", secs / 60)
+    } else {
+        format!("{secs} second")
+    };
+    format!("turn exceeded the {span} ceiling (raise it with `croft pair --timeout <seconds>`)")
 }
 
 /// The failure text for a transport error. HTTP statuses never land here
@@ -707,4 +825,18 @@ mod tests {
             "the ceiling text names the enforced duration: {global}"
         );
     }
+}
+
+/// Test view of [`plan`]: (base, wire spelled, max_tokens, unsupported wire).
+#[cfg(test)]
+pub(crate) fn plan_for_test(
+    info: Option<&super::models::ModelInfo>,
+    base_url: &str,
+    pinned: Option<&str>,
+    explicit_max: Option<u64>,
+) -> (String, Option<&'static str>, u64, Option<String>) {
+    let pinned = pinned.map(|p| if p == "openai" { Api::OpenAi } else { Api::Anthropic });
+    let p = plan(info, base_url, pinned, explicit_max);
+    let wire = p.api.map(|a| if a == Api::OpenAi { "openai" } else { "anthropic" });
+    (p.base_url, wire, p.max_tokens, p.unsupported)
 }

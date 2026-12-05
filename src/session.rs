@@ -226,6 +226,13 @@ pub(crate) struct PairTuning {
     /// Reply cap in tokens (`max_tokens`), for reasoning models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_tokens: Option<u64>,
+    /// `reasoning_effort` sent on the OpenAI wire ("low", "high", ...);
+    /// absent = the model's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning: Option<String>,
+    /// Total seconds one turn may take (default 600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timeout: Option<u64>,
 }
 
 pub(crate) fn write_pair_record(path: &Path, record: &PairRecord) -> Result<()> {
@@ -433,6 +440,8 @@ mod tests {
             tuning: PairTuning {
                 api: Some("openai".into()),
                 max_tokens: Some(16000),
+                reasoning: Some("low".into()),
+                timeout: Some(3600),
             },
         };
         write_pair_record(&path, &record).unwrap();
@@ -440,6 +449,8 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["api"], "openai");
         assert_eq!(v["max_tokens"], 16000);
+        assert_eq!(v["reasoning"], "low");
+        assert_eq!(v["timeout"], 3600);
         assert_eq!(read_pair_record(&path), Some(record));
         std::fs::write(
             &path,

@@ -285,6 +285,18 @@ pub enum CliCommand {
         /// ends "reply truncated". Recorded with the workspace.
         #[arg(long, value_name = "TOKENS")]
         max_tokens: Option<u64>,
+        /// How hard a reasoning model thinks (`reasoning_effort` on the
+        /// OpenAI wire): "low" answers faster and leaves more of the reply cap
+        /// for the answer. Without it the model's own default applies.
+        /// Recorded with the workspace.
+        #[arg(long, value_parser = ["none", "minimal", "low", "medium", "high", "xhigh", "max"])]
+        reasoning: Option<String>,
+        /// Total seconds one turn may take before croft gives up (default
+        /// 600). Raise it for a slow local model; lower it for a cloud
+        /// endpoint to cut a dead connection short. Recorded with the
+        /// workspace.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
         /// Deactivate the navigator for the workspace instead.
         #[arg(long, default_value_t = false)]
         off: bool,
