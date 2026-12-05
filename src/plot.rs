@@ -600,13 +600,21 @@ pub fn svg(
     let span = if hi > lo { hi - lo } else { 1.0 };
     let tick_vals: [f64; 5] = std::array::from_fn(|i| lo + span * i as f64 / 4.0);
     let tick_labels = format_axis(&tick_vals);
+    let right = (w - 12.0).max(1.0);
     let max_label_chars = tick_labels.iter().map(String::len).max().unwrap_or(0);
-    let left = if max_label_chars > 7 {
+    let desired_left = if max_label_chars > 7 {
         (max_label_chars as f64 * 6.5 + 8.0).max(48.0)
     } else {
         48.0
     };
-    let right = w - 12.0;
+    // Keep a positive plotting width even on narrow SVGs with wide axis labels
+    // so polylines never invert or run outside the viewBox.
+    let max_left = if right > 20.0 {
+        right - 20.0
+    } else {
+        (right - 1.0).max(0.0)
+    };
+    let left = desired_left.min(max_left);
     let pad_b = if ds.labels.is_some() && kind != ChartKind::Spark {
         22.0
     } else {
@@ -1666,6 +1674,29 @@ mod tests {
         assert!(
             svg_out.contains(">1.0001<") && svg_out.contains(">1.0009<"),
             "tight SVG axis should disambiguate ticks: {svg_out}"
+        );
+
+        // Narrow SVG with wide multi-digit ticks keeps a positive plot width
+        // and non-decreasing x coordinates inside the viewBox.
+        let wide_ticks = ds("123456.1\n123456.2\n");
+        let narrow_svg = svg(
+            &wide_ticks,
+            ChartKind::Line,
+            None,
+            80,
+            100,
+            &Palette::default(),
+        );
+        let pts_start = narrow_svg.find("points=\"").unwrap() + "points=\"".len();
+        let pts_end = pts_start + narrow_svg[pts_start..].find('"').unwrap();
+        let xs: Vec<f64> = narrow_svg[pts_start..pts_end]
+            .split_whitespace()
+            .map(|pair| pair.split(',').next().unwrap().parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(xs.len(), 2, "expected 2 plotted points: {xs:?}");
+        assert!(
+            xs[0] < xs[1] && xs[0] >= 0.0 && xs[1] <= 80.0,
+            "narrow SVG polyline must stay monotonic and inside viewBox: {xs:?}"
         );
     }
 
