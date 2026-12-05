@@ -1186,13 +1186,22 @@ impl App {
             }
         };
         let previous_root = self.workspace_root().to_path_buf();
-        self.change_workspace_root(scratch.clone());
+        let previous_active_terminal_uid =
+            self.terminals.get(self.active_terminal).map(|t| t.uid());
+        let previous_show_terminal = self.show_terminal;
+        let previous_bottom_panel_tab = self.bottom_panel_tab;
+        self.change_workspace_root_without_terminal_sync(scratch.clone());
         let first = tour.current().map(|s| s.action.clone());
         self.tour = Some(TourRun {
             tour,
             scratch,
             previous_root,
             step_opened_modal: false,
+            terminal_uid: None,
+            terminal_uids: Vec::new(),
+            previous_active_terminal_uid,
+            previous_show_terminal,
+            previous_bottom_panel_tab,
         });
         if let Some(action) = first {
             self.perform_tour_action(action);
@@ -1230,7 +1239,8 @@ impl App {
         for path in sample {
             self.close_tabs_with_path_everywhere(&path);
         }
-        self.change_workspace_root(run.previous_root);
+        self.cleanup_tour_terminals(&run);
+        self.change_workspace_root_without_terminal_sync(run.previous_root);
         self.status = match crate::tour::remove_scratch(&run.scratch) {
             Ok(()) => String::from("Tour finished"),
             Err(e) => format!("Tour finished, but its sample project was not removed: {e}"),
@@ -1263,23 +1273,18 @@ impl App {
             }
             A::SplitEditor => self.split_editor(),
             A::Terminal => {
-                if !self.show_terminal {
-                    self.toggle_terminal();
-                }
-                self.focus_pane(Pane::Terminal);
+                let _ = self.ensure_tour_terminal(&scratch);
             }
             A::Run(cmd) => {
-                if !self.show_terminal {
-                    self.toggle_terminal();
-                }
-                if let Some(term) = self.terminals.get_mut(self.active_terminal) {
-                    term.write_input(format!("{cmd}\r").as_bytes());
+                if let Some(idx) = self.ensure_tour_terminal(&scratch) {
+                    let input = format!("{}{cmd}\r", crate::widgets::terminal::CLEAR_TYPED_LINE);
+                    self.terminals[idx].write_input(input.as_bytes());
                 }
             }
             A::JumpToError => {
-                let lines = self
-                    .terminals
-                    .get(self.active_terminal)
+                let tour_term_uid = self.tour.as_ref().and_then(|r| r.terminal_uid);
+                let lines = tour_term_uid
+                    .and_then(|uid| self.terminals.iter().find(|t| t.uid() == uid))
                     .map(|t| t.visible_lines().0)
                     .unwrap_or_default();
                 match crate::tour::first_error_ref(&lines) {
@@ -1308,6 +1313,147 @@ impl App {
             A::ThemePicker => self.open_theme_picker(),
             A::Done => {}
         }
+    }
+
+    /// True when the only terminal pane is an unseen, untouched local startup
+    /// shell at its prompt (e.g. `croft demo` or a fresh welcome screen), so
+    /// the tour can replace it instead of showing a two-pane split alongside
+    /// an unused shell in the launch directory.
+    fn can_replace_startup_terminal(&self) -> bool {
+        self.terminals.len() == 1
+            && !self.show_terminal
+            && self.terminals[0].is_pristine()
+            && !self.terminals[0].is_run_pane()
+            && self.terminals[0].host_socket().is_none()
+            && !self.terminals[0].alt_screen()
+            && !self.terminals[0].has_exited()
+            && self.terminals[0].foreground_is_shell()
+    }
+
+    /// Return the index of a dedicated shell pane the tour owns in `scratch`,
+    /// reusing the existing tour pane only if it is still alive, idle (no
+    /// foreground app or alternate-screen TUI), and standing in `scratch`.
+    /// Otherwise opens a fresh pane in `scratch` and never writes into a
+    /// pre-existing user terminal.
+    fn ensure_tour_terminal(&mut self, scratch: &Path) -> Option<usize> {
+        let canonical = scratch
+            .canonicalize()
+            .unwrap_or_else(|_| scratch.to_path_buf());
+        if let Some(uid) = self.tour.as_ref().and_then(|r| r.terminal_uid)
+            && let Some(idx) = self.terminals.iter().position(|t| t.uid() == uid)
+            && tour_terminal_is_ready(&self.terminals[idx], &canonical)
+        {
+            self.reveal_terminal_pane(idx);
+            self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+            return Some(idx);
+        }
+        let mut term = match crate::widgets::terminal::PtyTerminal::new(scratch) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("The tour could not open a terminal: {e}");
+                return None;
+            }
+        };
+        term.set_manual_name(Some(String::from("tour")));
+        let uid = term.uid();
+        if self.can_replace_startup_terminal() {
+            let old = std::mem::replace(&mut self.terminals[0], term);
+            self.lane_panes.remove(&old.uid());
+            self.end_terminal(old);
+            self.active_terminal = 0;
+        } else {
+            self.insert_terminal(term);
+        }
+        self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+        if let Some(run) = self.tour.as_mut() {
+            run.terminal_uid = Some(uid);
+            run.terminal_uids.push(uid);
+        }
+        self.terminals.iter().position(|t| t.uid() == uid)
+    }
+
+    /// End every terminal pane the tour spawned (live or parked in undo-close)
+    /// and restore the user's pre-tour terminal selection and panel visibility.
+    fn cleanup_tour_terminals(&mut self, run: &TourRun) {
+        let parked_tour: Vec<ClosedTerminal> = self
+            .closed_terminals
+            .extract_if(.., |p| run.terminal_uids.contains(&p.term.uid()))
+            .collect();
+        for parked in parked_tour {
+            self.end_terminal(parked.term);
+        }
+        if run.terminal_uids.is_empty() {
+            return;
+        }
+        let remaining_non_tour = self
+            .terminals
+            .iter()
+            .filter(|t| !run.terminal_uids.contains(&t.uid()))
+            .count();
+        if remaining_non_tour > 0 {
+            let mut idx = 0;
+            while idx < self.terminals.len() {
+                if run.terminal_uids.contains(&self.terminals[idx].uid()) {
+                    let term = self.terminals.remove(idx);
+                    self.lane_panes.remove(&term.uid());
+                    self.end_terminal(term);
+                    if self.active_terminal > idx {
+                        self.active_terminal -= 1;
+                    } else if self.active_terminal >= self.terminals.len() {
+                        self.active_terminal = self.terminals.len() - 1;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        } else {
+            // Every remaining pane belonged to the tour (e.g. `croft demo`
+            // replaced the unseen startup shell, or the user closed their
+            // other panes mid-tour). Replace with a fresh shell in the user's
+            // workspace so `self.terminals` is never empty.
+            match crate::widgets::terminal::PtyTerminal::new(&run.previous_root) {
+                Ok(fresh) => {
+                    for term in std::mem::replace(&mut self.terminals, vec![fresh]) {
+                        self.lane_panes.remove(&term.uid());
+                        self.end_terminal(term);
+                    }
+                    self.active_terminal = 0;
+                }
+                Err(_) => {
+                    while self.terminals.len() > 1 {
+                        let term = self.terminals.pop().unwrap();
+                        self.lane_panes.remove(&term.uid());
+                        self.end_terminal(term);
+                    }
+                    self.active_terminal = 0;
+                    if let Some(term) = self.terminals.first_mut() {
+                        term.set_manual_name(None);
+                        if term.cwd_seed_is_safe() {
+                            term.change_cwd(&run.previous_root);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(prev_uid) = run.previous_active_terminal_uid
+            && let Some(prev_idx) = self.terminals.iter().position(|t| t.uid() == prev_uid)
+        {
+            self.active_terminal = prev_idx;
+        }
+        self.ensure_a_terminal_pane_is_expanded();
+        if self.terminals.len() <= 1 {
+            self.terminal_pane_maximized = false;
+            self.broadcast_input = false;
+        }
+        self.show_terminal = run.previous_show_terminal;
+        self.bottom_panel_tab = run.previous_bottom_panel_tab;
+        if !self.show_terminal {
+            self.terminal_maximized = false;
+            if self.focus == Pane::Terminal {
+                self.focus_pane(Pane::Editor);
+            }
+        }
+        self.sync_focus_flags();
     }
 
     /// The caption panel (#377): the step's caption, wrapped, over a row of
@@ -1517,4 +1663,23 @@ impl App {
         self.overlays.welcome.mark_dirty();
         true
     }
+}
+
+/// Whether a terminal pane the tour opened is still ready to run a command in
+/// `canonical_scratch`: alive interactive shell, not in the alternate screen,
+/// no foreground app holding the tty (keeping the startup carve-out for a
+/// freshly spawned shell), and still standing in the sample project.
+pub(super) fn tour_terminal_is_ready(
+    t: &crate::widgets::terminal::PtyTerminal,
+    canonical_scratch: &Path,
+) -> bool {
+    !t.has_exited()
+        && !t.is_run_pane()
+        && !t.alt_screen()
+        && t.cwd_seed_is_safe()
+        && super::runners::cwd_matches(
+            t.kernel_shell_cwd().as_deref(),
+            canonical_scratch,
+            cwd_is_observable(),
+        )
 }

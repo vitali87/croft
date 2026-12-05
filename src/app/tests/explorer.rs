@@ -3036,6 +3036,88 @@ fn delete_filters_workspace_roots_out_of_a_mixed_selection() {
 }
 
 #[test]
+fn f2_and_direct_rename_refuse_primary_and_secondary_workspace_roots() {
+    // #968: F2 on a workspace root row used to rename the workspace folder on
+    // disk while leaving the open session pointing at the vanished path.
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("root-a");
+    let b = tmp.path().join("root-b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    std::fs::write(a.join("app.py"), "print('hi')\n").unwrap();
+
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    app.focus_pane(Pane::Tree);
+
+    // Primary root row selected -> F2 refuses without opening a rename prompt.
+    let a_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == a)
+        .expect("primary root row");
+    app.tree.select(a_idx);
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.prompt.is_none(),
+        "F2 on primary root must not open rename prompt"
+    );
+    assert_eq!(app.status, "Workspace roots cannot be renamed");
+    assert!(a.exists());
+
+    // Secondary root row selected -> F2 also refuses cleanly.
+    // (`add_workspace_folder` canonicalizes the added root, e.g. `/var` -> `/private/var` on macOS.)
+    let b_canon = b.canonicalize().unwrap();
+    let b_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == b_canon || n.path == b)
+        .expect("secondary root row");
+    app.tree.select(b_idx);
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.prompt.is_none(),
+        "F2 on secondary root must not open rename prompt"
+    );
+    assert_eq!(app.status, "Workspace roots cannot be renamed");
+    assert!(b.exists());
+
+    // Direct FileMove::Rename on a workspace root (including a non-canonical
+    // alias path like `/var/...` for `/private/var/...`) is also refused
+    // without touching the filesystem.
+    for root_path in [a.clone(), b.clone()] {
+        assert!(!app.run_file_move(FileMove::Rename {
+            parent: tmp.path().to_path_buf(),
+            old: root_path,
+            new_name: String::from("renamed-root"),
+        }));
+        assert_eq!(app.status, "Workspace roots cannot be renamed");
+    }
+    assert!(a.exists());
+    assert!(b.exists());
+    assert!(!tmp.path().join("renamed-root").exists());
+
+    // Non-root child entry still opens the rename prompt normally.
+    let file_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == a.join("app.py"))
+        .expect("child file row");
+    app.tree.select(file_idx);
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.prompt.is_some(),
+        "F2 on a regular file must still open the rename prompt"
+    );
+}
+
+#[test]
 fn answering_no_to_the_trash_confirm_keeps_the_file() {
     // #855: the confirm was a text field prefilled with `trash`. Clearing it
     // and typing `no` read as an answer, yet Enter trashed the file anyway.

@@ -13,7 +13,7 @@
 //! - A single step (Left, Right, Backspace, Delete) moves by an extended
 //!   grapheme cluster, so `é` written as two code points, an emoji with a
 //!   skin-tone modifier or a Hangul syllable is one step. A word step walks
-//!   word and non-word runs ([`crate::widgets::editor::is_word_char`]) and
+//!   word and non-word runs ([`is_word_char`]) and
 //!   lands on a cluster boundary too.
 //! - Editing functions return the new text and the new caret. They never
 //!   touch a selection: a field with one deletes it first and edits at the
@@ -94,19 +94,25 @@ fn cluster_floor(text: &str, at: usize) -> usize {
     start
 }
 
+/// Whether `c` belongs to an identifier/word run for single-line and editor
+/// word motions.
+pub(crate) fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Whether each char of `text` is part of a word. A combining mark or
 /// variation selector takes the class of the char it follows, as in the
 /// editor's `word_char_at`, so a word walk never stops between `e` and its
 /// accent. One forward pass: asking `word_char_at` char by char rescans a run
 /// of marks back to its base each time, which a long pasted run of them makes
 /// quadratic.
-fn word_flags(text: &str) -> Vec<bool> {
+pub(crate) fn word_flags(text: &str) -> Vec<bool> {
     let joins = |c: char| !c.is_control() && unicode_width::UnicodeWidthChar::width(c) == Some(0);
     let mut flags: Vec<bool> = Vec::with_capacity(text.len());
     for c in text.chars() {
         let flag = match flags.last() {
             Some(&prev) if joins(c) => prev,
-            _ => crate::widgets::editor::is_word_char(c),
+            _ => is_word_char(c),
         };
         flags.push(flag);
     }
@@ -316,6 +322,43 @@ pub fn char_at_cell(text: &str, start: usize, cell: usize) -> usize {
     char_len(text)
 }
 
+/// Resolved caret for a field that stores `Option<usize>` (`None` means "at
+/// the end of the text", so direct writes to the `String` stay at the end).
+pub fn opt_caret(text: &str, caret: Option<usize>) -> usize {
+    clamp(text, caret.unwrap_or(usize::MAX))
+}
+
+/// Record `at` in an `Option<usize>` caret, collapsing the end to `None`.
+pub fn store_opt_caret(text: &str, caret: &mut Option<usize>, at: usize) {
+    let at = clamp(text, at);
+    *caret = (at < char_len(text)).then_some(at);
+}
+
+/// Move an `Option<usize>` caret with `step(text, caret)`.
+pub fn walk_opt(text: &str, caret: &mut Option<usize>, step: impl FnOnce(&str, usize) -> usize) {
+    let at = step(text, opt_caret(text, *caret));
+    store_opt_caret(text, caret, at);
+}
+
+/// Edit `text` at an `Option<usize>` caret, updating the caret and returning
+/// whether `text` changed.
+pub fn edit_opt(
+    text: &mut String,
+    caret: &mut Option<usize>,
+    edit: impl FnOnce(&str, usize) -> (String, usize),
+) -> bool {
+    let (next, at) = edit(text, opt_caret(text, *caret));
+    let changed = next != *text;
+    *text = next;
+    store_opt_caret(text, caret, at);
+    changed
+}
+
+/// Visible substring of `text` named by `win`.
+pub fn visible_slice(text: &str, win: Window) -> &str {
+    &text[byte_of(text, win.start)..byte_of(text, win.end)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,16 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn word_flags_classify_as_the_editor_does() {
-        let t = "e\u{301}x \u{301}y-\u{FE0F}_z";
-        let chars: Vec<char> = t.chars().collect();
-        let want: Vec<bool> = (0..chars.len())
-            .map(|i| crate::widgets::editor::word_char_at(&chars, i))
-            .collect();
-        assert_eq!(word_flags(t), want);
-    }
-
-    #[test]
     fn typing_before_a_lone_accent_puts_the_caret_after_the_cluster_it_makes() {
         // "e" typed before U+0301 becomes one cluster, "é": the caret goes
         // after it, so the next char lands after the accent, not before "e".
@@ -456,5 +489,23 @@ mod tests {
         assert_eq!(char_at_cell(t, 0, 3), 3);
         // A caret inside the cluster snaps to its start.
         assert_eq!(clamp(t, 2), 1);
+    }
+
+    #[test]
+    fn opt_caret_helpers_follow_the_end_and_edit_at_the_caret() {
+        let mut text = String::from("ac");
+        let mut caret = None;
+        assert_eq!(opt_caret(&text, caret), 2);
+        walk_opt(&text, &mut caret, |t, c| caret_left(t, c, false));
+        assert_eq!(caret, Some(1));
+        assert!(edit_opt(&mut text, &mut caret, |t, at| insert_at(
+            t, at, "b"
+        )));
+        assert_eq!(text, "abc");
+        assert_eq!(opt_caret(&text, caret), 2);
+        // Reaching the end collapses back to `None` so external writes stay at end.
+        walk_opt(&text, &mut caret, |t, c| caret_right(t, c, false));
+        assert_eq!(caret, None);
+        assert_eq!(visible_slice(&text, window(&text, 1, 10)), "abc");
     }
 }
