@@ -751,7 +751,7 @@ impl PtyTerminal {
                             Ordering::Relaxed,
                         );
                         if !pty_dirty_for_thread.swap(true, Ordering::Release) {
-                            crate::idle_wait::terminal_dirty();
+                            crate::idle_wait::notify();
                         }
                     }
                     Err(_) => break,
@@ -763,7 +763,7 @@ impl PtyTerminal {
                 processor.advance(&mut *t, footer);
                 drop(t);
                 if !pty_dirty_for_thread.swap(true, Ordering::Release) {
-                    crate::idle_wait::terminal_dirty();
+                    crate::idle_wait::notify();
                 }
             }
         });

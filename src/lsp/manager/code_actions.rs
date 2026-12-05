@@ -2,6 +2,7 @@
 //! a server command.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// A command to run after a code action's edits, via `workspace/executeCommand`
 /// (LSP's `Command`). Carries the opaque command id and its arguments verbatim.
@@ -151,7 +152,7 @@ impl WorkerState {
             .map(|c| (c.name.clone(), c.client.clone()))
             .collect();
         if servers.is_empty() {
-            let _ = tx.send(CodeActionResult {
+            let _ = tx.send_to_ui(CodeActionResult {
                 request_id,
                 items: None,
                 unsupported: true,
@@ -203,7 +204,7 @@ impl WorkerState {
                 "code_action response id={request_id} count={} any_ran={any_ran}",
                 combined.len()
             ));
-            let _ = tx.send(CodeActionResult {
+            let _ = tx.send_to_ui(CodeActionResult {
                 request_id,
                 // `None` only when every server errored; an empty Vec means a
                 // server answered with nothing.
@@ -224,7 +225,7 @@ impl WorkerState {
         // Deserialize the original action back intact (kind/data/diagnostics all
         // preserved); a malformed payload simply yields no resolution.
         let Ok(action) = serde_json::from_value::<lsp_types::CodeAction>(action) else {
-            let _ = tx.send(CodeActionResult {
+            let _ = tx.send_to_ui(CodeActionResult {
                 request_id,
                 items: None,
                 unsupported: false,
@@ -248,7 +249,7 @@ impl WorkerState {
             .or_else(|| clients.iter().find(|c| c.supports_code_action))
             .map(|c| (c.name.clone(), c.client.clone()));
         let Some((server_name, client_arc)) = picked else {
-            let _ = tx.send(CodeActionResult {
+            let _ = tx.send_to_ui(CodeActionResult {
                 request_id,
                 items: None,
                 unsupported: true,
@@ -272,7 +273,7 @@ impl WorkerState {
                     None
                 }
             };
-            let _ = tx.send(CodeActionResult {
+            let _ = tx.send_to_ui(CodeActionResult {
                 request_id,
                 items,
                 unsupported: false,

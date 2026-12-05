@@ -2,6 +2,7 @@
 //! lenses, folding ranges, and document colours and their presentations.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// One inlay hint from a language server (`textDocument/inlayHint`),
 /// normalised off the LSP wire type: the label is already flattened
@@ -253,7 +254,7 @@ impl WorkerState {
                 path.display(),
                 hints.len()
             ));
-            let _ = tx.send(InlayHintsUpdate { path, seq, hints });
+            let _ = tx.send_to_ui(InlayHintsUpdate { path, seq, hints });
         });
     }
 
@@ -298,7 +299,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(DocumentLinksUpdate { path, seq, links });
+            let _ = tx.send_to_ui(DocumentLinksUpdate { path, seq, links });
         });
     }
 
@@ -403,7 +404,7 @@ impl WorkerState {
                     arguments: cmd.arguments.unwrap_or_default(),
                 });
             }
-            let _ = tx.send(CodeLensUpdate {
+            let _ = tx.send_to_ui(CodeLensUpdate {
                 path,
                 seq,
                 lenses: out,
@@ -444,7 +445,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(FoldingRangesUpdate { path, seq, ranges });
+            let _ = tx.send_to_ui(FoldingRangesUpdate { path, seq, ranges });
         });
     }
 
@@ -476,7 +477,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(DocumentColorsUpdate { path, seq, colors });
+            let _ = tx.send_to_ui(DocumentColorsUpdate { path, seq, colors });
         });
     }
 
@@ -491,7 +492,7 @@ impl WorkerState {
         tx: &std_mpsc::Sender<ColorPresentationsResult>,
     ) {
         let empty = |tx: &std_mpsc::Sender<ColorPresentationsResult>| {
-            let _ = tx.send(ColorPresentationsResult {
+            let _ = tx.send_to_ui(ColorPresentationsResult {
                 request_id,
                 presentations: Vec::new(),
             });
@@ -546,7 +547,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(ColorPresentationsResult {
+            let _ = tx.send_to_ui(ColorPresentationsResult {
                 request_id,
                 presentations,
             });

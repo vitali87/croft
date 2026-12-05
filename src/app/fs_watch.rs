@@ -1,3 +1,4 @@
+use crate::idle_wait::SendToUi;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -508,7 +509,7 @@ impl FsWatch {
             // Until it is installed, the adaptive poll covers the tree.
             crate::startup_gate::wait();
             if let Ok(pair) = Self::spawn_watcher_sharing(&root, shares) {
-                let _ = init_tx.send(pair);
+                let _ = init_tx.send_to_ui(pair);
             }
         });
         init_rx
@@ -523,8 +524,10 @@ impl FsWatch {
         use notify::RecursiveMode;
         use notify_debouncer_full::new_debouncer;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut debouncer = new_debouncer(Duration::from_millis(100), None, tx)
-            .context("creating filesystem watcher")?;
+        let mut debouncer = new_debouncer(Duration::from_millis(100), None, move |result| {
+            let _ = tx.send_to_ui(result);
+        })
+        .context("creating filesystem watcher")?;
         // The watcher backend is fundamentally different on the two
         // first-class targets, so the install strategy MUST differ too -
         // a single uniform strategy is pathological on one of them:

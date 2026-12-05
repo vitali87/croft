@@ -5734,6 +5734,9 @@ fn consume_any_image_clear(app: &mut App) -> bool {
 }
 
 fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
+    use std::os::fd::AsFd;
+
+    crate::idle_wait::init();
     // Force the very first frame to render so the user sees the UI even
     // before the first event arrives or any timer fires.
     let mut needs_redraw = true;
@@ -6072,11 +6075,42 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             last_spinner_phase = spinner_phase;
         }
 
-        // Input and PTY output wake the UI immediately. The timeout
-        // services timers and background workers without a wake signal.
+        // This ceiling services timers and workers that still rely on a
+        // periodic tick. Input, IPC, and notifying workers wake it sooner.
+        let mut wait = Duration::from_millis(64);
+        if !do_redraw && pty_pending {
+            wait = wait.min(pty_min_interval.saturating_sub(last_pty_redraw.elapsed()));
+        }
+        if !app.screen_reader && app.software_cursor_blink {
+            wait = wait.min(app.cursor_blink.until_next_phase());
+        }
+        if matches!(
+            app.gesture,
+            Some(
+                Gesture::TerminalForwarded {
+                    autoscroll: Some(_),
+                    ..
+                } | Gesture::TerminalSelect {
+                    autoscroll: Some(_)
+                }
+            )
+        ) {
+            wait = wait.min(Duration::from_millis(8));
+        }
+        let sources = [
+            app.collab
+                .session
+                .as_ref()
+                .and_then(crate::collab::CollabSession::read_fd),
+            app.session_channel
+                .as_ref()
+                .and_then(crate::session_host::InnerChannel::read_fd),
+            app.view_listener.as_ref().map(AsFd::as_fd),
+            app.hook_listener.as_ref().map(AsFd::as_fd),
+        ];
         work_max_us = work_max_us.max(iter_start.elapsed().as_micros());
         let poll_start = std::time::Instant::now();
-        if crate::idle_wait::poll(Duration::from_millis(8))? {
+        if crate::idle_wait::poll(wait, sources)? {
             // Drain every event already queued so a click burst (Down + zero-
             // movement Drag + Up, all delivered in <50ms by the terminal)
             // coalesces into a single redraw. Otherwise each event triggers
@@ -6128,7 +6162,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         poll_max_us = poll_max_us.max(poll_start.elapsed().as_micros());
         // Drive edge auto-scroll for an in-progress terminal drag-selection
         // even when the pointer is held still (no fresh events): the poll
-        // above wakes us every 8 ms, and this advances the selection while
+        // above wakes us every 8 ms during the drag, advancing the selection while
         // the pointer stays pinned past the pane edge.
         if app.tick_terminal_autoscroll() {
             needs_redraw = true;

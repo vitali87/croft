@@ -2,6 +2,7 @@
 //! each server last saw, and the files the workspace watcher reports changed.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 impl LspManager {
     pub fn open_doc(&self, path: PathBuf, text: String) {
@@ -245,7 +246,7 @@ impl WorkerState {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&path);
             if !managed.supports_workspace_diagnostics {
-                let _ = self.diagnostics_tx.send(DiagnosticsUpdate {
+                let _ = self.diagnostics_tx.send_to_ui(DiagnosticsUpdate {
                     path: path.clone(),
                     server: managed.name.clone(),
                     diagnostics: Vec::new(),
