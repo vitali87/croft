@@ -875,9 +875,10 @@ impl App {
             label: format!("Default{}", mark(active.is_none())),
         }];
         for name in crate::profiles::list() {
+            let shown = crate::profiles::display_name(&name);
             rows.push(ListRow {
                 id: format!("profile:{name}"),
-                label: format!("{name}{}", mark(active.as_deref() == Some(name.as_str()))),
+                label: format!("{shown}{}", mark(active.as_deref() == Some(name.as_str()))),
             });
         }
         rows.push(ListRow {
@@ -916,9 +917,14 @@ impl App {
         let (map, _) = crate::keymap::Keymap::load_with_warnings(&self.keybindings_file);
         self.keymap = map;
         self.snippets = load_all_snippets(self.roots.iter());
+        let shown = name
+            .as_deref()
+            .map(crate::profiles::display_name)
+            .unwrap_or(std::borrow::Cow::Borrowed(
+                crate::profiles::DEFAULT_PROFILE_NAME,
+            ));
         self.status = format!(
-            "Profile: {}; keybindings and snippets applied, settings apply at the next launch",
-            name.as_deref().unwrap_or("Default")
+            "Profile: {shown}; keybindings and snippets applied, settings apply at the next launch",
         );
     }
 
