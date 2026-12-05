@@ -292,13 +292,20 @@ pub(crate) fn seat_local(
                 .as_deref()
                 .map(history::load_local)
                 .unwrap_or_default();
-            if let Some(limit) = context {
-                context::fit(&system, &mut messages, limit);
-            }
+            // No fit here: a window can only be fitted with the new user
+            // turn in place, or a trim could leave an assistant reply
+            // without its question at the head of the conversation.
             while let Ok(body) = turns_rx.recv() {
                 messages.push(json!({ "role": "user", "content": body }));
                 if let Some(limit) = context {
-                    match context::fit(&system, &mut messages, limit) {
+                    // Fit a copy: a turn that cannot fit even alone is refused
+                    // and must leave the saved conversation as it was.
+                    let mut fitted = messages.clone();
+                    let verdict = context::fit(&system, &mut fitted, limit);
+                    if !matches!(verdict, context::Fit::TooBig { .. }) {
+                        messages = fitted;
+                    }
+                    match verdict {
                         context::Fit::TooBig { used } => {
                             messages.pop();
                             local::refuse_turn(

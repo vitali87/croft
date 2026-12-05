@@ -229,9 +229,12 @@ fn stream_turn_with(
             .build()
             .header("content-type", "application/json");
         if api == Api::Anthropic {
-            post = post
-                .header("anthropic-version", "2023-06-01")
-                .header("x-api-key", &api_key);
+            post = post.header("anthropic-version", "2023-06-01");
+        }
+        // Some gateways authenticate by this header on either wire, so a
+        // pinned or fallen-back OpenAI request carries it too.
+        if api == Api::Anthropic || !api_key.is_empty() {
+            post = post.header("x-api-key", &api_key);
         }
         if let Some(bearer) = &bearer {
             post = post.header("authorization", bearer);
