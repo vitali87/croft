@@ -1,0 +1,1 @@
+fix: Run and Debug now keeps the `launch.json` configuration count row visible and clickable when a non-runnable file is focused, and refreshes automatically when opening or switching editor files while the view stays open (#2943).

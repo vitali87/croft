@@ -136,29 +136,24 @@ impl App {
         }
         if let Some(ui) = self.approval_ui.as_mut() {
             // The reason for refusing an edit, once `r` has opened it.
-            if let Some(reason) = ui.reason.as_mut() {
-                reason.push_str(&text);
-            }
+            ui.paste_reason(&text);
             return true;
         }
         if let Some(dialog) = self.connect_dialog.as_mut() {
             // A password, passphrase or code; ignored while none is asked.
-            text.chars().for_each(|c| dialog.push_input_char(c));
+            dialog.push_input_str(&text);
             return true;
         }
         if let Some(modal) = self.shortcuts_modal.as_mut() {
             if modal.editing {
-                let mut f = modal.filter.clone();
-                f.push_str(&text);
-                modal.set_filter(f);
+                modal.type_filter_text(&text);
             }
             return true;
         }
         if self.input_prompt.is_none()
             && let Some(ed) = self.settings_editor.as_mut()
         {
-            let query = format!("{}{text}", ed.query);
-            ed.set_query(query);
+            ed.type_query_text(&text);
             return true;
         }
         if let Some(prompt) = self.input_prompt.as_mut() {

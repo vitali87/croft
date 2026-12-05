@@ -240,15 +240,20 @@ impl App {
         };
         if view.editing_query {
             match key.code {
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let mut q = view.query_text.clone();
-                    q.push(c);
-                    view.set_query(&q);
+                KeyCode::Left => view.move_query_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                }),
+                KeyCode::Right => view.move_query_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                }),
+                KeyCode::Home => view.move_query_caret(|_, _| 0),
+                KeyCode::End => {
+                    view.move_query_caret(|t, _| crate::widgets::line_edit::char_len(t))
                 }
-                KeyCode::Backspace => {
-                    let mut q = view.query_text.clone();
-                    q.pop();
-                    view.set_query(&q);
+                KeyCode::Delete => view.delete_query(key_walks_by_word(key)),
+                KeyCode::Backspace => view.backspace_query(key_walks_by_word(key)),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    view.type_query_char(c);
                 }
                 KeyCode::Enter => view.editing_query = false,
                 KeyCode::Esc => {

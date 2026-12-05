@@ -157,6 +157,7 @@ pub static SETTINGS: &[Setting] = &[
     // Per-language overrides (#1440), which hold only the editor settings in
     // `crate::prefs::LANGUAGE_KEYS`; any other key in a block is dropped.
     workspace("languages"),
+    user("lsp"),
     workspace("files_encoding"),
     workspace("disable_log_highlight"),
     user("disable_secret_redaction"),
@@ -225,6 +226,7 @@ mod tests {
         };
         let mut keys: BTreeSet<String> = map.into_iter().map(|(k, _)| k).collect();
         keys.insert(String::from("languages"));
+        keys.insert(String::from("lsp"));
         keys
     }
 

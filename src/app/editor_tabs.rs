@@ -881,6 +881,7 @@ impl App {
         let current = std::mem::take(&mut self.editor);
         self.editor = self.editor_layout.refocus_to_dfs(current, target);
         self.focus_pane(Pane::Editor);
+        self.sync_run_debug_if_file_changed();
     }
 
     /// The seam (if any) the cell `(col, row)` lands on, using the same
@@ -925,6 +926,7 @@ impl App {
         // group's border. (No `focus_pane` so this is safe to call from
         // any close path without re-poking the cursor mid-frame.)
         self.sync_focus_flags();
+        self.sync_run_debug_if_file_changed();
     }
 
     /// VS Code "Move into New Window": open the tab at `idx` in a brand-new

@@ -50,6 +50,8 @@ pub struct ConnectDialog {
     pub phase: DialogPhase,
     pub prompt_text: String,
     pub input: String,
+    /// Caret inside `input` as a char index; `None` follows the end (#2009).
+    input_caret: Option<usize>,
     pub status_line: String,
     pub error: Option<String>,
     pub show_logs: bool,
@@ -93,6 +95,7 @@ impl ConnectDialog {
             phase: DialogPhase::Connecting,
             prompt_text: String::from("Establishing SSH connection"),
             input: String::new(),
+            input_caret: None,
             status_line: String::from("Negotiating with the remote host"),
             error: None,
             show_logs: false,
@@ -152,11 +155,11 @@ impl ConnectDialog {
         self.prompt_text = trimmed;
         self.phase = new_phase;
         if !same_prompt {
-            self.input.clear();
+            self.clear_input();
             self.status_line = default_status_for(&self.phase, &self.host);
             self.submitted = false;
         } else if self.submitted {
-            self.input.clear();
+            self.clear_input();
             self.status_line = match self.phase {
                 DialogPhase::AwaitingPassword => {
                     String::from("Authentication failed, type the password again")
@@ -172,7 +175,7 @@ impl ConnectDialog {
     pub fn set_authenticated(&mut self) {
         self.phase = DialogPhase::Authenticated;
         self.status_line = format!("Authenticated to {}", self.host);
-        self.input.clear();
+        self.clear_input();
     }
 
     /// The installer cannot use the fast cross-build path and asks whether
@@ -185,7 +188,7 @@ impl ConnectDialog {
         self.notes = notes.iter().map(|n| n.to_string()).collect();
         self.notes_shown = false;
         self.status_line = default_status_for(&self.phase, &self.host);
-        self.input.clear();
+        self.clear_input();
         self.submitted = false;
         self.show_logs = true;
     }
@@ -196,7 +199,7 @@ impl ConnectDialog {
     pub fn set_installing(&mut self) {
         self.phase = DialogPhase::Installing;
         self.status_line = format!("Preparing remote croft on {}", self.host);
-        self.input.clear();
+        self.clear_input();
         self.show_logs = true;
         self.submitted = false;
         self.install_started_at = Some(Instant::now());
@@ -206,29 +209,64 @@ impl ConnectDialog {
         self.phase = DialogPhase::Failed;
         self.status_line = format!("Connection to {} failed", self.host);
         self.error = Some(detail);
-        self.input.clear();
+        self.clear_input();
     }
 
     pub fn toggle_logs(&mut self) {
         self.show_logs = !self.show_logs;
     }
 
-    pub fn push_input_char(&mut self, c: char) {
-        if !self.phase.awaits_input() {
-            return;
-        }
-        self.input.push(c);
+    pub fn input_caret(&self) -> usize {
+        crate::widgets::line_edit::opt_caret(&self.input, self.input_caret)
     }
 
-    pub fn pop_input_char(&mut self) {
+    pub fn move_input_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
         if !self.phase.awaits_input() {
             return;
         }
-        self.input.pop();
+        crate::widgets::line_edit::walk_opt(&self.input, &mut self.input_caret, step);
+    }
+
+    pub fn push_input_str(&mut self, s: &str) {
+        if !self.phase.awaits_input() {
+            return;
+        }
+        crate::widgets::line_edit::edit_opt(&mut self.input, &mut self.input_caret, |t, at| {
+            crate::widgets::line_edit::insert_at(t, at, s)
+        });
+    }
+
+    pub fn push_input_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.push_input_str(c.encode_utf8(&mut buf));
+    }
+
+    #[cfg(test)]
+    pub fn pop_input_char(&mut self) {
+        self.backspace_input(false);
+    }
+
+    pub fn backspace_input(&mut self, word: bool) {
+        if !self.phase.awaits_input() {
+            return;
+        }
+        crate::widgets::line_edit::edit_opt(&mut self.input, &mut self.input_caret, |t, at| {
+            crate::widgets::line_edit::delete_before(t, at, word)
+        });
+    }
+
+    pub fn delete_input(&mut self, word: bool) {
+        if !self.phase.awaits_input() {
+            return;
+        }
+        crate::widgets::line_edit::edit_opt(&mut self.input, &mut self.input_caret, |t, at| {
+            crate::widgets::line_edit::delete_at(t, at, word)
+        });
     }
 
     pub fn clear_input(&mut self) {
         self.input.clear();
+        self.input_caret = None;
     }
 
     pub fn input_for_submit(&self) -> String {
@@ -515,18 +553,21 @@ impl Widget for &mut ConnectDialog {
                 self.input.clone()
             };
             let cursor_glyph = '▌';
-            let shown = truncate(&shown_text, field_w.saturating_sub(1) as usize);
+            let caret = self.input_caret();
+            let avail = usize::from(field_w).max(1);
+            let win = crate::widgets::line_edit::window(&shown_text, caret, avail);
+            let shown = crate::widgets::line_edit::visible_slice(&shown_text, win);
             buf.set_string(
                 field_rect.x,
                 field_rect.y,
-                &shown,
+                shown,
                 Style::default()
                     .fg(self.theme.ui(Color::White))
                     .bg(self.theme.ui(FIELD_BG)),
             );
             let caret_col = field_rect
                 .x
-                .saturating_add(shown.chars().count() as u16)
+                .saturating_add(win.caret_cell as u16)
                 .min(field_rect.x + field_rect.width.saturating_sub(1));
             if self.input.is_empty() {
                 let placeholder = match self.phase {
@@ -556,15 +597,24 @@ impl Widget for &mut ConnectDialog {
                     );
                 }
             }
-            buf.set_string(
-                caret_col,
-                field_rect.y,
-                cursor_glyph.to_string(),
-                Style::default()
-                    .fg(self.theme.ui(ACCENT))
-                    .bg(self.theme.ui(FIELD_BG))
-                    .add_modifier(Modifier::BOLD),
-            );
+            if caret >= crate::widgets::line_edit::char_len(&self.input) {
+                buf.set_string(
+                    caret_col,
+                    field_rect.y,
+                    cursor_glyph.to_string(),
+                    Style::default()
+                        .fg(self.theme.ui(ACCENT))
+                        .bg(self.theme.ui(FIELD_BG))
+                        .add_modifier(Modifier::BOLD),
+                );
+            } else {
+                buf[(caret_col, field_rect.y)].set_style(
+                    Style::default()
+                        .fg(self.theme.ui(FIELD_BG))
+                        .bg(self.theme.ui(ACCENT))
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
             self.field_rect = field_rect;
             self.caret_pos = Some((caret_col, field_rect.y));
             cy = cy.saturating_add(2);

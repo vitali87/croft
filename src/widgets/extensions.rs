@@ -295,6 +295,8 @@ pub struct ExtensionsPanel {
     /// name / description / id; never searches a remote marketplace (there is
     /// none).
     filter: String,
+    /// Caret inside `filter` as a char index; `None` follows the end (#2009).
+    filter_caret: Option<usize>,
     /// Selection and scroll index into the *visible* (filtered) list of items
     /// (section headers are not selectable and do not count).
     selected: usize,
@@ -326,6 +328,7 @@ impl ExtensionsPanel {
             last_area: Rect::default(),
             items: Vec::new(),
             filter: String::new(),
+            filter_caret: None,
             selected: 0,
             scroll: 0,
             row_hits: Vec::new(),
@@ -473,14 +476,35 @@ impl ExtensionsPanel {
         self.scroll = self.scroll.saturating_sub(n);
     }
 
-    pub fn push_filter_char(&mut self, c: char) {
-        self.filter.push(c);
-        self.clamp();
+    #[cfg(test)]
+    pub fn filter_text(&self) -> &str {
+        &self.filter
     }
 
-    pub fn pop_filter_char(&mut self) {
-        self.filter.pop();
-        self.clamp();
+    pub fn filter_caret(&self) -> usize {
+        crate::widgets::line_edit::opt_caret(&self.filter, self.filter_caret)
+    }
+
+    pub fn move_filter_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::widgets::line_edit::walk_opt(&self.filter, &mut self.filter_caret, step);
+    }
+
+    pub fn push_filter_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::insert_at(t, at, s)
+        }) {
+            self.clamp();
+        }
+    }
+
+    pub fn backspace_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::delete_before(t, at, word)
+        }) {
+            self.clamp();
+        }
     }
 
     /// Clear the filter, returning whether there was anything to clear (so the
@@ -490,6 +514,7 @@ impl ExtensionsPanel {
             return false;
         }
         self.filter.clear();
+        self.filter_caret = None;
         self.clamp();
         true
     }
@@ -634,19 +659,28 @@ impl ExtensionsPanel {
                 }
             } else {
                 let clear_x = text_right.saturating_sub(1);
-                let after = put_clipped(
-                    buf,
-                    x,
-                    search_y,
-                    clear_x,
-                    &self.filter,
-                    Style::default().fg(NAME_FG).bg(pal.search_bg),
-                );
-                // Caret rides just past the filter text (clamped before the
+                let avail = usize::from(clear_x.saturating_sub(x));
+                let caret_x = if avail > 0 {
+                    let win =
+                        crate::widgets::line_edit::window(&self.filter, self.filter_caret(), avail);
+                    let shown = crate::widgets::line_edit::visible_slice(&self.filter, win);
+                    put_clipped(
+                        buf,
+                        x,
+                        search_y,
+                        clear_x,
+                        shown,
+                        Style::default().fg(NAME_FG).bg(pal.search_bg),
+                    );
+                    x.saturating_add(win.caret_cell as u16).min(clear_x)
+                } else {
+                    x.min(clear_x)
+                };
+                // Caret rides at the active edit point (clamped before the
                 // clear glyph) so the app can blink the host's hardware caret
                 // there instead of leaving the field cursor-less.
                 if cx.focused {
-                    self.caret_cell = Some((after.min(clear_x), search_y));
+                    self.caret_cell = Some((caret_x, search_y));
                 }
                 buf.set_string(
                     clear_x,

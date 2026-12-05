@@ -561,6 +561,8 @@ pub struct SarifView {
     pub tab: Tab,
     pub filters: Filters,
     pub query_text: String,
+    /// Caret inside `query_text` as a char index; `None` follows the end (#2009).
+    query_caret: Option<usize>,
     pub sort: (Column, bool),
     pub collapsed: HashSet<String>,
     pub selected: usize,
@@ -611,6 +613,7 @@ impl SarifView {
             tab: Tab::Locations,
             filters: Filters::default(),
             query_text: String::new(),
+            query_caret: None,
             sort: (Column::Line, true),
             collapsed: HashSet::new(),
             selected: 0,
@@ -670,6 +673,7 @@ impl SarifView {
         self.tab = old.tab;
         self.filters = old.filters.clone();
         self.query_text = old.query_text.clone();
+        self.query_caret = None;
         self.sort = old.sort;
         self.collapsed = old.collapsed.clone();
         self.detail_tab = old.detail_tab;
@@ -1562,11 +1566,55 @@ impl SarifView {
         self.reselect(keep);
     }
 
+    /// Caret position in `query_text`, as a char index.
+    pub fn query_caret(&self) -> usize {
+        crate::line_edit::opt_caret(&self.query_text, self.query_caret)
+    }
+
+    /// Move the query caret with `step(query, caret)`.
+    pub fn move_query_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::line_edit::walk_opt(&self.query_text, &mut self.query_caret, step);
+    }
+
+    /// Insert `c` at the query caret, keeping the selection on the same result
+    /// when it is still visible.
+    pub fn type_query_char(&mut self, c: char) {
+        let keep = self.selected_index();
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        if crate::line_edit::edit_opt(&mut self.query_text, &mut self.query_caret, |t, at| {
+            crate::line_edit::insert_at(t, at, s)
+        }) {
+            self.reselect(keep);
+        }
+    }
+
+    /// Delete one cluster (or word) before the query caret.
+    pub fn backspace_query(&mut self, word: bool) {
+        let keep = self.selected_index();
+        if crate::line_edit::edit_opt(&mut self.query_text, &mut self.query_caret, |t, at| {
+            crate::line_edit::delete_before(t, at, word)
+        }) {
+            self.reselect(keep);
+        }
+    }
+
+    /// Delete one cluster (or word) at the query caret.
+    pub fn delete_query(&mut self, word: bool) {
+        let keep = self.selected_index();
+        if crate::line_edit::edit_opt(&mut self.query_text, &mut self.query_caret, |t, at| {
+            crate::line_edit::delete_at(t, at, word)
+        }) {
+            self.reselect(keep);
+        }
+    }
+
     /// Replace the keyword query, keeping the selection on the same result
     /// when it is still visible.
     pub fn set_query(&mut self, text: &str) {
         let keep = self.selected_index();
         self.query_text = text.to_string();
+        self.query_caret = None;
         self.reselect(keep);
     }
 
@@ -1579,6 +1627,7 @@ impl SarifView {
     pub fn clear_filters(&mut self) {
         let keep = self.selected_index();
         self.query_text.clear();
+        self.query_caret = None;
         self.filters = Filters {
             hidden_levels: HashSet::new(),
             hidden_baselines: HashSet::new(),

@@ -154,6 +154,47 @@ impl LspManager {
             );
         }
     }
+
+    /// Currently running language servers across all open project roots, as
+    /// `(name, pid)` pairs sorted for deterministic display (#694). Entries
+    /// whose live exit flag has flipped to `true` are excluded immediately,
+    /// even if no worker command has run since the server exited.
+    pub fn running_servers(&self) -> Vec<(String, Option<u32>)> {
+        let Ok(support) = self.capability_support.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, Option<u32>)> = support
+            .running_servers
+            .values()
+            .flatten()
+            .filter(|entry| !entry.exited.load(Ordering::Acquire))
+            .map(|entry| (entry.name.clone(), entry.pid))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Test hook: seed the running language servers snapshot without spawning
+    /// real child processes (#694).
+    #[cfg(test)]
+    pub fn set_running_servers_for_test(&self, servers: Vec<(String, Option<u32>)>) {
+        if let Ok(mut support) = self.capability_support.lock() {
+            support.running_servers.clear();
+            if !servers.is_empty() {
+                let entries = servers
+                    .into_iter()
+                    .map(|(name, pid)| RunningServerEntry {
+                        name,
+                        pid,
+                        exited: Arc::new(AtomicBool::new(false)),
+                    })
+                    .collect();
+                support
+                    .running_servers
+                    .insert((Language::RUST, PathBuf::new()), entries);
+            }
+        }
+    }
 }
 
 /// How often a (language, root)'s servers may be restarted after exiting,
@@ -186,6 +227,45 @@ impl ServerRestarts {
 }
 
 impl WorkerState {
+    /// Mirror `self.clients`' live `(name, pid, exited)` entries into the
+    /// shared capability snapshot so the UI thread can list running language
+    /// servers without blocking on the worker loop (#694).
+    pub(super) fn publish_running_servers(&self) {
+        let Ok(mut support) = self.capability_support.lock() else {
+            return;
+        };
+        support.running_servers.clear();
+        for (key, clients) in &self.clients {
+            let live: Vec<RunningServerEntry> = clients
+                .iter()
+                .filter(|m| !m.exited.load(Ordering::Acquire))
+                .map(|m| RunningServerEntry {
+                    name: m.name.clone(),
+                    pid: m.pid,
+                    exited: m.exited.clone(),
+                })
+                .collect();
+            if !live.is_empty() {
+                support.running_servers.insert(key.clone(), live);
+            }
+        }
+    }
+
+    /// Tell the user a language server was given up on: in OUTPUT, and as an
+    /// error on the status bar, where a server that quietly stays off
+    /// otherwise looks like one that has nothing to say.
+    fn report_gave_up(&self, msg: &str) {
+        log_file::log(&format!("lsp restart: {msg}"));
+        crate::output::push("Language Servers", crate::output::OutputLevel::Error, msg);
+        let _ = self.progress_tx.send(ServerUpdate {
+            server: "Language servers".into(),
+            event: ServerEvent::Message {
+                level: lsp_types::MessageType::ERROR,
+                text: msg.to_string(),
+            },
+        });
+    }
+
     /// Gracefully shut down every managed client concurrently. Each client's
     /// `shutdown` self-bounds its child-wait, so a single unresponsive server
     /// can't block the others. Clients are left in the map; their eventual Drop
@@ -207,6 +287,9 @@ impl WorkerState {
         }
         for t in tasks {
             let _ = t.await;
+        }
+        if let Ok(mut support) = self.capability_support.lock() {
+            support.running_servers.clear();
         }
     }
 
@@ -252,8 +335,7 @@ impl WorkerState {
                     "{} stopped {MAX_RESTARTS} times in 10 minutes; leaving it off until croft restarts or the workspace reopens",
                     names.join(", ")
                 );
-                log_file::log(&format!("lsp restart: {msg}"));
-                crate::output::push("Language Servers", crate::output::OutputLevel::Error, &msg);
+                self.report_gave_up(&msg);
                 // Keep the survivors; `gave_up` stops both this pass and the
                 // empty-list re-probe from spawning the dead ones again.
                 let alive: Vec<ManagedClient> = clients
@@ -276,6 +358,7 @@ impl WorkerState {
                 }
                 self.restarts.incomplete.remove(&key);
                 self.clients.insert(key, alive);
+                self.publish_running_servers();
                 continue;
             }
             let msg = format!("{} stopped; restarting", names.join(", "));
@@ -305,6 +388,7 @@ impl WorkerState {
             // Respawn as a re-probe, not a first attempt, so a set that comes
             // back short is marked incomplete and tried again.
             self.clients.insert(key.clone(), Vec::new());
+            self.publish_running_servers();
             self.restarts.respawn = Some(expected);
             self.ensure_clients(key.0, &key.1).await;
             self.restarts.restarted.store(true, Ordering::Relaxed);
@@ -410,6 +494,7 @@ impl WorkerState {
             .retain(|_, doc| (doc.language, doc.project_root.clone()) != *key);
         self.restarts.gave_up.remove(key);
         self.restarts.attempts.remove(key);
+        self.publish_running_servers();
         names
     }
 
@@ -495,8 +580,7 @@ impl WorkerState {
                 "language servers for {} did not come back after {MAX_RESTARTS} restarts in 10 minutes; leaving them off until croft restarts or the workspace reopens",
                 key.1.display()
             );
-            log_file::log(&format!("lsp restart: {msg}"));
-            crate::output::push("Language Servers", crate::output::OutputLevel::Error, &msg);
+            self.report_gave_up(&msg);
             should_try = false;
         }
         if should_try {
@@ -505,7 +589,13 @@ impl WorkerState {
             // its servers, and the `rustup` that resolves rust-analyzer,
             // while that frame is still being drawn.
             crate::startup_gate::wait_async().await;
-            let configs: Vec<ServerConfig> = self.registry.for_language(lang).to_vec();
+            let configs: Vec<ServerConfig> = self
+                .registry
+                .for_language(lang)
+                .iter()
+                .cloned()
+                .map(ServerConfig::with_user_args)
+                .collect();
             // Spawn every server for this root concurrently rather than awaiting
             // each in turn. The worker loop processes commands one at a time, so
             // a sequential spawn chain made the OpenDoc command (and the
@@ -665,6 +755,7 @@ impl WorkerState {
                 }
             }
             self.clients.insert(key.clone(), spawned);
+            self.publish_running_servers();
         }
         self.clients.get(&key).map(Vec::as_slice).unwrap_or(&[])
     }
