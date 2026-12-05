@@ -76,27 +76,73 @@ fn is_pytest_node_id(s: &str) -> bool {
     }
 }
 
+/// Whether `inner` (the trimmed content inside trailing `[...]`) is pytest's
+/// progress percentage (`50%`) or `console_output_style = count` (`1/10`).
+fn is_pytest_progress_bracket(inner: &str) -> bool {
+    let t = inner.trim();
+    if let Some(pct) = t.strip_suffix('%') {
+        let p = pct.trim();
+        return !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some((done, total)) = t.split_once('/') {
+        let (d, tot) = (done.trim(), total.trim());
+        return !d.is_empty()
+            && !tot.is_empty()
+            && d.bytes().all(|b| b.is_ascii_digit())
+            && tot.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Whether `tok` is a pytest `console_output_style = times` duration token
+/// (e.g. `598.1us`, `1.23ms`, `0.12s`, `42ns`, `1.5m`, `12µs`).
+fn is_pytest_duration(tok: &str) -> bool {
+    let num = tok
+        .strip_suffix("ms")
+        .or_else(|| tok.strip_suffix("us"))
+        .or_else(|| tok.strip_suffix("µs"))
+        .or_else(|| tok.strip_suffix("μs"))
+        .or_else(|| tok.strip_suffix("ns"))
+        .or_else(|| tok.strip_suffix('s'))
+        .or_else(|| tok.strip_suffix('m'))
+        .or_else(|| tok.strip_suffix('h'));
+    let Some(num) = num else {
+        return false;
+    };
+    !num.is_empty()
+        && num.bytes().any(|b| b.is_ascii_digit())
+        && num.bytes().filter(|&b| b == b'.').count() <= 1
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
 /// Whether the trimmed text after `<OUTCOME>` on a `pytest -v` line is valid
-/// pytest trailing chrome: empty, a `[ NN%]` progress indicator, or a
-/// parenthesised `(reason)` optionally followed by `[ NN%]`. Rejects trailing
+/// pytest trailing chrome: empty, a `[ NN%]` / `[N/M]` progress indicator, a
+/// `console_output_style = times` duration (`598.1us`), or a parenthesised
+/// `(reason)` with any of those trailing indicators. Rejects trailing
 /// fragments like `[foo] FAILED [100%]` when an outcome word appears inside a
 /// spaced parameter ID.
 fn is_pytest_outcome_tail(tail: &str) -> bool {
-    if tail.is_empty() {
+    let mut rest = tail.trim();
+    if rest.is_empty() {
         return true;
     }
-    let before_progress = if let Some(inner) = tail.strip_suffix("%]")
-        && let Some((prefix, pct)) = inner.rsplit_once('[')
-        && !pct.trim().is_empty()
-        && pct.trim().bytes().all(|b| b.is_ascii_digit())
+    if let Some(inner) = rest.strip_suffix(']')
+        && let Some((prefix, bracket)) = inner.rsplit_once('[')
         && (prefix.is_empty() || prefix.ends_with(' '))
+        && is_pytest_progress_bracket(bracket)
     {
-        prefix.trim_end()
-    } else {
-        tail
-    };
-    before_progress.is_empty()
-        || (before_progress.starts_with('(') && before_progress.ends_with(')'))
+        rest = prefix.trim_end();
+    }
+    if !rest.is_empty() {
+        let (prefix, last) = match rest.rsplit_once(' ') {
+            Some((p, l)) => (p.trim_end(), l),
+            None => ("", rest),
+        };
+        if is_pytest_duration(last) {
+            rest = prefix;
+        }
+    }
+    rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')'))
 }
 
 /// Parse a single line of `pytest -v` output into a [`TestCase`], or `None`
@@ -556,6 +602,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.name, "tests/unit/test_text.py::test_a[hello world]");
+        assert_eq!(c.status, TestStatus::Skipped);
+
+        // `console_output_style = count` (`[1/1]`) and `times` (`598.1us`).
+        let c = parse_pytest_line("tests/test_sample.py::test_ok PASSED [1/1]").unwrap();
+        assert_eq!(c.name, "tests/test_sample.py::test_ok");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c =
+            parse_pytest_line("tests/unit/test_text.py::test_words[hello world] PASSED [ 1/10]")
+                .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_words[hello world]");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c = parse_pytest_line("tests/test_sample.py::test_ok PASSED 598.1us").unwrap();
+        assert_eq!(c.name, "tests/test_sample.py::test_ok");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c = parse_pytest_line(
+            "tests/test_ids.py::test_bar[hello world] PASSED [foo] FAILED 1.23ms",
+        )
+        .unwrap();
+        assert_eq!(
+            c.name,
+            "tests/test_ids.py::test_bar[hello world] PASSED [foo]"
+        );
+        assert_eq!(c.status, TestStatus::Failed);
+
+        let c = parse_pytest_line("tests/test_sample.py::test_skip SKIPPED (not now) 12us [1/3]")
+            .unwrap();
+        assert_eq!(c.name, "tests/test_sample.py::test_skip");
         assert_eq!(c.status, TestStatus::Skipped);
 
         assert!(
