@@ -558,8 +558,17 @@ fn pair_record_moves_from_the_cache_to_the_state_directory() {
             .success();
     };
     run(&[
-        "pair", "--provider", "local", "--model", "m", "--base-url", "http://localhost:9999",
-        "--api", "openai", "--max-tokens", "16000",
+        "pair",
+        "--provider",
+        "local",
+        "--model",
+        "m",
+        "--base-url",
+        "http://localhost:9999",
+        "--api",
+        "openai",
+        "--max-tokens",
+        "16000",
     ]);
     let state = home.path().join(".local/state/croft/pair");
     let file = std::fs::read_dir(&state)
@@ -569,14 +578,20 @@ fn pair_record_moves_from_the_cache_to_the_state_directory() {
         .find(|p| p.to_string_lossy().ends_with(".pair.json"))
         .expect("the record is in the state directory");
     let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains("\"api\":\"openai\"") && text.contains("16000"), "{text}");
+    assert!(
+        text.contains("\"api\":\"openai\"") && text.contains("16000"),
+        "{text}"
+    );
     // Park it where an older croft kept it, then re-run: it comes back.
     let legacy_dir = home.path().join(".cache/croft/sessions");
     std::fs::create_dir_all(&legacy_dir).unwrap();
     let legacy = legacy_dir.join(file.file_name().unwrap());
     std::fs::rename(&file, &legacy).unwrap();
     run(&["pair", "--off"]);
-    assert!(file.exists(), "the record moved back to the state directory");
+    assert!(
+        file.exists(),
+        "the record moved back to the state directory"
+    );
     assert!(!legacy.exists(), "the cache copy is gone");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("http://localhost:9999") && text.contains("\"api\":\"openai\""));

@@ -885,9 +885,7 @@ fn parses_pair_subcommand() {
         })
     ));
     // The wire and reply cap ride along with the endpoint.
-    let cli = Cli::parse_from([
-        "croft", "pair", "--api", "openai", "--max-tokens", "16000",
-    ]);
+    let cli = Cli::parse_from(["croft", "pair", "--api", "openai", "--max-tokens", "16000"]);
     assert!(matches!(
         cli.command,
         Some(CliCommand::Pair { api: Some(ref a), max_tokens: Some(16000), .. }) if a == "openai"

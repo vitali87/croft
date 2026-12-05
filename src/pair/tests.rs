@@ -1200,7 +1200,10 @@ fn the_endpoint_url_does_not_double_an_api_version() {
     use local::endpoint_url as u;
     let chat = "/v1/chat/completions";
     assert_eq!(
-        u("https://generativelanguage.googleapis.com/v1beta/openai", chat),
+        u(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            chat
+        ),
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
     );
     assert_eq!(
@@ -3182,7 +3185,7 @@ fn pair_history_trims_roundtrips_and_picks_claude_flags() {
 
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("pair/x.json");
-    save_local(&f, &msgs);
+    history::save_local(&f, &msgs);
     assert_eq!(load_local(&f), t);
 
     let sess = dir.path().join("s/x.session");
@@ -3236,4 +3239,29 @@ fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
     assert!(matches!(fit("sys", &mut one, 24_000), Fit::TooBig { .. }));
     assert_eq!(one.len(), 1);
     assert!(too_big_message(100_000, 24_000).contains("--context"));
+}
+
+/// A window too small for the usual reserve leaves the answer a quarter of
+/// it, and that is what the request may ask for.
+#[test]
+fn a_small_context_window_caps_the_reply_it_asks_for() {
+    assert_eq!(context::reserve(4096), 1024);
+    assert_eq!(context::reserve(131_072), context::RESERVE_TOKENS);
+}
+
+/// History holds whole buffers: nobody else on the machine may read it.
+#[cfg(unix)]
+#[test]
+fn saved_history_is_private_to_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("pair/x.messages.json");
+    let msgs = vec![serde_json::json!({ "role": "user", "content": "secret" })];
+    history::save_local(&f, &msgs);
+    history::save_local(&f, &msgs); // a replacement keeps the mode
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&f), 0o600);
+    assert_eq!(mode(f.parent().unwrap()), 0o700);
+    let leftovers = std::fs::read_dir(f.parent().unwrap()).unwrap().count();
+    assert_eq!(leftovers, 1, "no temp file is left behind");
 }

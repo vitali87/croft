@@ -94,15 +94,54 @@ pub(crate) fn save_local(path: &Path, msgs: &[Value]) {
     }
     let kept = trim(msgs.to_vec());
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        private_dir(parent);
     }
     if let Ok(text) = serde_json::to_string(&kept) {
-        // Write-then-rename so a crash never leaves half a file.
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        // Write-then-rename so a crash never leaves half a file. The temp
+        // name is unique per writer, so two workers never share one.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = path.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if write_private(&tmp, text.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+/// Create `dir` readable by this account only: a transcript holds whole
+/// buffers, so it must not depend on the umask.
+fn private_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir);
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = std::fs::create_dir_all(dir);
+}
+
+/// Write a new file readable by this account only.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(bytes)
 }
 
 /// A fresh random-looking UUID (v4 layout) without a uuid dependency.
@@ -179,7 +218,7 @@ pub(crate) fn claude_args_in(path: &Path, config: &Path, mode: Mode) -> Vec<Stri
     }
     let id = new_uuid();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        private_dir(parent);
     }
     let _ = std::fs::write(path, &id);
     vec!["--session-id".into(), id]

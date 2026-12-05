@@ -88,9 +88,7 @@ pub(crate) fn pair_record_path(workspace: &Path) -> PathBuf {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if std::fs::rename(&legacy, &path).is_err()
-            && std::fs::copy(&legacy, &path).is_ok()
-        {
+        if std::fs::rename(&legacy, &path).is_err() && std::fs::copy(&legacy, &path).is_ok() {
             let _ = std::fs::remove_file(&legacy);
         }
     }
@@ -446,7 +444,10 @@ mod tests {
             r#"{"model":null,"name":"nav","enabled":true,"provider":"local"}"#,
         )
         .unwrap();
-        assert_eq!(read_pair_record(&path).unwrap().tuning, PairTuning::default());
+        assert_eq!(
+            read_pair_record(&path).unwrap().tuning,
+            PairTuning::default()
+        );
     }
 
     #[test]

@@ -686,7 +686,7 @@ fn toggling_the_navigator_preserves_its_provider() {
             task: None,
             provider: Some(String::from("ollama")),
             base_url: Some(String::from("http://localhost:11434")),
-            context: None,
+            context: Some(4096),
             tuning: Default::default(),
         },
     )
@@ -705,6 +705,11 @@ fn toggling_the_navigator_preserves_its_provider() {
     assert_eq!(r.base_url.as_deref(), Some("http://localhost:11434"));
     assert_eq!(r.model.as_deref(), Some("qwen3-coder:30b"));
     assert_eq!(r.name, "navigator", "the seat keeps its name too");
+    assert_eq!(
+        r.context,
+        Some(4096),
+        "the declared context window survives"
+    );
 }
 
 /// Only one croft self-appoints the navigator owner per workspace: a second

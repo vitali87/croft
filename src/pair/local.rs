@@ -13,8 +13,8 @@
 //! on the spot and remembered for the session, and `CROFT_PAIR_API=openai`
 //! (or `anthropic`) pins the choice.
 
-use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ use super::{FenceMachine, PairState, TurnEnd, apply_fence_event};
 
 /// Ceiling for one turn's reply; fenced edits are short, and local servers
 /// reject nothing under their context limit.
-const MAX_TOKENS: u64 = 8192;
+pub(crate) const MAX_TOKENS: u64 = 8192;
 
 /// The reply cap sent as `max_tokens`. `CROFT_PAIR_MAX_TOKENS` raises it for
 /// reasoning models, whose hidden thinking eats the same budget as the answer
@@ -60,7 +60,12 @@ fn pinned_api() -> Option<Api> {
     std::env::var("CROFT_PAIR_API")
         .ok()
         .and_then(|v| spelled(&v))
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.0.as_deref().and_then(spelled)))
+        .or_else(|| {
+            TUNING
+                .lock()
+                .ok()
+                .and_then(|t| t.0.as_deref().and_then(spelled))
+        })
 }
 
 /// The workspace record's wire and reply cap (`api`, `max_tokens`), set when
@@ -109,7 +114,9 @@ pub(crate) fn endpoint_url(base_url: &str, path: &str) -> String {
                     let digits = rest.trim_end_matches(|c: char| c.is_ascii_alphabetic());
                     !digits.is_empty()
                         && digits.chars().all(|c| c.is_ascii_digit())
-                        && rest[digits.len()..].chars().all(|c| c.is_ascii_alphabetic())
+                        && rest[digits.len()..]
+                            .chars()
+                            .all(|c| c.is_ascii_alphabetic())
                 })
             })
         })
@@ -174,6 +181,7 @@ pub(crate) fn credential_allowed(base_url: &str) -> bool {
 /// reset and a [`TurnEnd`] sent, error or not. A cancel that landed
 /// mid-stream keeps draining the HTTP body (no mid-request abort) but
 /// applies nothing — the shared `cancelled` flag gates the apply path.
+#[cfg(test)]
 pub(crate) fn stream_turn(
     base_url: &str,
     model: &str,
@@ -182,7 +190,22 @@ pub(crate) fn stream_turn(
     state: &Mutex<PairState>,
     turn_tx: &Sender<TurnEnd>,
 ) {
-    stream_turn_until(
+    stream_turn_capped(base_url, model, system, messages, state, turn_tx, u64::MAX);
+}
+
+/// [`stream_turn`] with the reply cap the caller reserved: a small declared
+/// context window leaves the answer less room than [`MAX_TOKENS`], and the
+/// request must not ask for more than the window can hold.
+pub(crate) fn stream_turn_capped(
+    base_url: &str,
+    model: &str,
+    system: &str,
+    messages: &mut Vec<Value>,
+    state: &Mutex<PairState>,
+    turn_tx: &Sender<TurnEnd>,
+    ceiling: u64,
+) {
+    stream_turn_with(
         base_url,
         model,
         system,
@@ -190,12 +213,13 @@ pub(crate) fn stream_turn(
         state,
         turn_tx,
         std::time::Instant::now() + TURN_DEADLINE,
+        ceiling,
     );
 }
 
 /// [`stream_turn`] with an explicit wall-clock deadline, so tests can prove
 /// the ceiling interrupts a trickling stream without waiting ten minutes.
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn stream_turn_until(
     base_url: &str,
     model: &str,
@@ -204,6 +228,29 @@ pub(crate) fn stream_turn_until(
     state: &Mutex<PairState>,
     turn_tx: &Sender<TurnEnd>,
     deadline: std::time::Instant,
+) {
+    stream_turn_with(
+        base_url,
+        model,
+        system,
+        messages,
+        state,
+        turn_tx,
+        deadline,
+        u64::MAX,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_turn_with(
+    base_url: &str,
+    model: &str,
+    system: &str,
+    messages: &mut Vec<Value>,
+    state: &Mutex<PairState>,
+    turn_tx: &Sender<TurnEnd>,
+    deadline: std::time::Instant,
+    ceiling: u64,
 ) {
     // ureq 3 here, not the tree-wide ureq 2: version 3's phased timeouts
     // check the remaining budget before EVERY socket operation, so the
@@ -234,7 +281,7 @@ pub(crate) fn stream_turn_until(
                 "/v1/messages",
                 json!({
                     "model": model,
-                    "max_tokens": max_tokens(),
+                    "max_tokens": max_tokens().min(ceiling),
                     "stream": true,
                     "system": system,
                     "messages": messages,
@@ -247,7 +294,7 @@ pub(crate) fn stream_turn_until(
                     "/v1/chat/completions",
                     json!({
                         "model": model,
-                        "max_tokens": max_tokens(),
+                        "max_tokens": max_tokens().min(ceiling),
                         "stream": true,
                         "messages": all,
                     }),
@@ -591,7 +638,11 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let outcome = failure.unwrap_or("ok");
-    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
         return;
     };
     if !SYSTEM_LOGGED.swap(true, Ordering::Relaxed) {
