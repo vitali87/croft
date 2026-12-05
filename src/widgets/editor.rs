@@ -3816,6 +3816,9 @@ pub struct Editor {
     /// the session. Every opener bumps the seq, so every whole-buffer swap
     /// is reconsidered by construction.
     pub provenance_synced_seq: Option<u64>,
+    /// Missing history is retried at most once a second per generation.
+    /// History completion clears this deadline without waiting for the timer.
+    pub provenance_retry_at: Option<(u64, std::time::Instant)>,
     /// Debugger breakpoints, keyed by file path, as 1-based line numbers.
     /// Rendered as red dots in the gutter and pushed to the DAP adapter on
     /// launch. Keyed by path (not just the active file) so switching the buffer
@@ -4618,6 +4621,7 @@ impl Editor {
             provenance: crate::provenance::Provenance::new(),
             route_note: None,
             provenance_synced_seq: None,
+            provenance_retry_at: None,
             breakpoints: std::collections::HashMap::new(),
             stop_line: None,
             unverified_breakpoints: std::collections::HashMap::new(),

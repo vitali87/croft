@@ -302,6 +302,8 @@ While a mouse drag is held (`drag_selecting`, ended by `end_drag` from the app's
 
 ### editor.rs
 
+Missing provenance snapshots or sidecars are retried at most once a second per buffer generation. The history worker's completion resets the retry marker on every matching tab, including inactive groups, so local saves restore attribution without waiting. External history writers remain covered by the bounded retry.
+
 A tree-sitter highlighted editor with a full write path, mouse-drag selection, native-clipboard copy and cut, plus image, PDF and spreadsheet preview tabs.
 
 **Canvas backgrounds.** The CSV and diff canvases fill with `canvas_bg`: `Reset` on iTerm2 to inherit the SetColors session bg, and the theme's `editor_bg` on every other host, where `Reset` would override the frame prefill and leave a host-black island. The image and PDF canvas uses `image_canvas_bg` instead — still `Reset` on Kitty hosts, because the preview sits at `KITTY_Z_BELOW_TEXT_AND_BG` and Kitty paints any cell with a non-default background over an image that deep, so an explicit fill would hide the picture behind its own canvas. The themed look survives via the bake's theme-bg letterbox.
@@ -1120,6 +1122,8 @@ Per-tool output parsers. All node IDs are normalised to `::` separators so one p
 Loopback-port detection behind the PORTS panel. A stateful output-stream scraper runs in the terminal reader thread, watching for URL banners and `listening on :PORT` lines and emitting each port once, alongside a low-cadence lsof/ss socket poll scoped to the shell's process subtree. The module also holds the Cmd/Ctrl+click URL resolver.
 
 **The bare-announce regex needs a colon or the word `port`.** An announce verb followed by a plain count is ordinary output — `running 289 tests`, `Started 15 workers` — and fabricating a port from it offers to forward one nothing is listening on.
+
+**Idle polling.** The app backs unchanged socket snapshots off from 3 seconds to a maximum of 30 seconds. PTY output (including shell integration marks), terminal creation/removal, changed snapshots, and the PORTS `r` refresh reset the cadence. The input loop and output scraper remain unchanged. A prompt does not prove that background descendants have exited, so polling never stops while terminals exist; silent delayed listeners remain discoverable within the capped interval.
 
 **Subtree scoping answers only one question.** It says what should be SURFACED, never what is still UP. `poll_all_listening` is the unscoped companion the reconciliation uses, and it returns `None` (no evidence) rather than an empty set when neither tool runs.
 

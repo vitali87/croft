@@ -26,6 +26,54 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use regex::Regex;
 
+/// Idle scans back off, but never stop: a background job can listen long
+/// after the prompt returns, without printing another byte.
+pub(crate) struct PollCadence {
+    last: std::time::Instant,
+    interval: std::time::Duration,
+    activity: bool,
+}
+
+impl PollCadence {
+    const BASE: std::time::Duration = std::time::Duration::from_secs(3);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub(crate) fn new(now: std::time::Instant) -> Self {
+        Self {
+            last: now,
+            interval: Self::BASE,
+            activity: false,
+        }
+    }
+
+    pub(crate) fn activity(&mut self) {
+        self.interval = Self::BASE;
+        self.activity = true;
+    }
+
+    pub(crate) fn request(&mut self, now: std::time::Instant) {
+        self.activity();
+        self.last = now - Self::BASE;
+    }
+
+    pub(crate) fn due(&self, now: std::time::Instant) -> bool {
+        now.duration_since(self.last) >= self.interval
+    }
+
+    pub(crate) fn started(&mut self, now: std::time::Instant) {
+        self.last = now;
+        self.activity = false;
+    }
+
+    pub(crate) fn completed(&mut self, unchanged: bool) {
+        self.interval = if unchanged && !self.activity {
+            (self.interval * 2).min(Self::MAX)
+        } else {
+            Self::BASE
+        };
+    }
+}
+
 /// A loopback listener we noticed, from either source. The app turns this into
 /// a registry entry and (on a remote session) an offer to forward.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,13 +470,13 @@ fn probe_fd_limit() -> Option<libc::rlimit> {
 
 /// PIDs in `root`'s process subtree (inclusive), from one `ps` snapshot. Used
 /// to scope the socket poll to the shell's own children so we don't surface
-/// every system daemon listening on loopback. Empty on `ps` failure (the poll
-/// then reports nothing, falling back to the output scrape).
-fn descendant_pids(root: i32) -> HashSet<i32> {
+/// every system daemon listening on loopback. Keep the root on `ps` failure
+/// but mark the subtree incomplete so the next scan retries promptly.
+fn descendant_pids(root: i32) -> (HashSet<i32>, bool) {
     let mut subtree: HashSet<i32> = HashSet::new();
     subtree.insert(root);
     let Ok(out) = probe("ps").args(["-axo", "pid=,ppid="]).output() else {
-        return subtree;
+        return (subtree, false);
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let pairs: Vec<(i32, i32)> = text
@@ -452,18 +500,18 @@ fn descendant_pids(root: i32) -> HashSet<i32> {
             break;
         }
     }
-    subtree
+    (subtree, out.status.success())
 }
 
 /// Listening loopback TCP ports owned by `shell_pid`'s subtree, via `lsof`
 /// (macOS + Linux) with an `ss` fallback (Linux without lsof). Best-effort:
-/// any failure yields an empty list and the output scrape carries the load.
-pub fn poll_listeners(shell_pid: i32) -> Vec<PortHit> {
-    let pids = descendant_pids(shell_pid);
-    if let Some(hits) = poll_via_lsof(&pids) {
-        return hits;
+/// retain available hits and report whether both probes succeeded.
+pub fn poll_listeners(shell_pid: i32) -> (Vec<PortHit>, bool) {
+    let (pids, subtree_complete) = descendant_pids(shell_pid);
+    match poll_via_lsof(&pids).or_else(|| poll_via_ss(&pids)) {
+        Some(hits) => (hits, subtree_complete),
+        None => (Vec::new(), false),
     }
-    poll_via_ss(&pids).unwrap_or_default()
 }
 
 /// Every loopback TCP port listening on this machine, whoever owns it. The
@@ -647,6 +695,42 @@ fn loopback_port(addr: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_port_polling_backs_off_but_keeps_finding_silent_servers() {
+        use std::time::{Duration, Instant};
+        let mut now = Instant::now();
+        let mut cadence = PollCadence::new(now);
+        for seconds in [3, 6, 12, 24, 30, 30] {
+            assert!(!cadence.due(now + Duration::from_secs(seconds - 1)));
+            now += Duration::from_secs(seconds);
+            assert!(cadence.due(now), "silent background jobs still get a scan");
+            cadence.started(now);
+            cadence.completed(true);
+        }
+        cadence.completed(false); // A delayed listener appeared, or the probe failed.
+        assert!(cadence.due(now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn terminal_activity_and_manual_refresh_reset_port_backoff() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut cadence = PollCadence::new(now);
+        for _ in 0..5 {
+            cadence.completed(true);
+        }
+        cadence.activity();
+        assert!(cadence.due(now + Duration::from_secs(3)));
+        cadence.started(now);
+        cadence.activity(); // Output arriving during a scan must not be forgotten.
+        cadence.completed(true);
+        assert!(cadence.due(now + Duration::from_secs(3)));
+        cadence.started(now);
+        cadence.completed(true);
+        cadence.request(now);
+        assert!(cadence.due(now));
+    }
 
     /// A kernel notice about a hung NFS mount is printed on the controlling
     /// tty of the process waiting on it. A socket probe runs every few

@@ -447,6 +447,58 @@ fn a_detected_port_renders_in_the_ports_panel() {
 }
 
 #[test]
+fn idle_port_polling_still_accepts_delayed_listeners_and_manual_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Feed snapshots directly, without asynchronous shell output resetting the cadence.
+    app.terminals.clear();
+    let now = std::time::Instant::now();
+    let empty = PortPoll {
+        scoped_complete: true,
+        hits: Vec::new(),
+        listening: Some(std::collections::HashSet::new()),
+    };
+    for _ in 0..6 {
+        app.port_poll_cadence.started(now);
+        app.port_poll_tx.send(empty.clone()).unwrap();
+        app.drain_ports_and_poll();
+    }
+    assert!(!app.port_poll_cadence.due(now + Duration::from_secs(20)));
+    for _ in 0..2 {
+        app.port_poll_cadence.started(now);
+        app.port_poll_tx
+            .send(PortPoll {
+                scoped_complete: false,
+                ..empty.clone()
+            })
+            .unwrap();
+        app.drain_ports_and_poll();
+        assert!(app.port_poll_cadence.due(now + Duration::from_secs(3)));
+    }
+    app.port_poll_tx
+        .send(PortPoll {
+            scoped_complete: true,
+            hits: vec![crate::port_detect::PortHit {
+                port: 34567,
+                url: None,
+                process: Some("silent-server".into()),
+            }],
+            listening: Some(std::collections::HashSet::from([34567])),
+        })
+        .unwrap();
+    app.drain_ports_and_poll();
+    assert!(
+        app.ports
+            .selected()
+            .is_some_and(|entry| entry.port == 34567),
+        "a silent listener still surfaces"
+    );
+    assert!(app.port_poll_cadence.due(now + Duration::from_secs(4)));
+    app.handle_ports_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.port_poll_cadence.due(std::time::Instant::now()));
+}
+
+#[test]
 fn opening_a_forwarded_remote_port_routes_to_the_local_browser_via_relay() {
     use crate::widgets::ports::{PortOrigin, PortsPanel};
     // On a remote session the local opener would run on the headless remote, so

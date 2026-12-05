@@ -826,3 +826,5 @@ TUI, a `ctrl+click` binding stays silent no matter what, and the row that fires
 when you hold shift is `ctrl+shift+click`. Bind that spelling if you want a
 gesture that works over a full-screen TUI.
 
+
+In the PORTS panel, press `r` to request a socket scan immediately. Quiet scans back off to at most 30 seconds; terminal activity restores the three-second cadence.

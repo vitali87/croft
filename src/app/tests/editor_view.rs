@@ -1190,6 +1190,58 @@ fn a_dirty_tab_is_reconsidered_for_provenance_once_it_is_clean() {
     );
 }
 
+#[test]
+fn missing_provenance_waits_but_a_finished_history_write_retries_immediately() {
+    use crate::provenance::Seat;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("note.txt");
+    std::fs::write(&path, "one\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.open(&path).unwrap();
+    app.sync_provenance();
+    let first = app.editor.provenance_retry_at;
+    assert!(first.is_some());
+    let mut seats = crate::provenance::Provenance::new();
+    seats.record(0..1, Seat::Navigator);
+    crate::history::record_with_seats_in(hist.path(), &path, b"one\n", 1000, &seats).unwrap();
+    app.sync_provenance();
+    assert_eq!(app.editor.provenance_retry_at, first);
+    assert_eq!(
+        app.editor.provenance.attributed(),
+        0,
+        "idle ticks do not read again"
+    );
+    app.history_done_tx.send(path).unwrap();
+    app.sync_explorer_panels();
+    app.sync_provenance();
+    assert_eq!(app.editor.provenance, seats);
+}
+
+#[test]
+fn a_late_external_sidecar_is_retried_after_the_provenance_deadline() {
+    use crate::provenance::Seat;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("note.txt");
+    std::fs::write(&path, "one\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.open(&path).unwrap();
+    crate::history::record_in(hist.path(), &path, b"one\n", 1000).unwrap();
+    app.sync_provenance();
+    let mut seats = crate::provenance::Provenance::new();
+    seats.record(0..1, Seat::Navigator);
+    crate::history::record_with_seats_in(hist.path(), &path, b"one\n", 2000, &seats).unwrap();
+    app.editor.provenance_retry_at = Some((
+        app.editor.edit_seq,
+        std::time::Instant::now() - Duration::from_secs(1),
+    ));
+    app.sync_provenance();
+    assert_eq!(app.editor.provenance, seats);
+}
+
 /// A persisted map is restored only onto the text it described: a file
 /// changed since the snapshot (by anything, croft or not) opens with every
 /// line unknown rather than credited from a stale map.

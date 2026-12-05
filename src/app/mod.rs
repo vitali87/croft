@@ -4703,9 +4703,11 @@ pub struct App {
     /// Transient click-only notification for a freshly detected browsable port,
     /// offering forward / open. `None` when nothing is pending.
     port_toast: Option<PortToast>,
-    /// Last time the socket poll was kicked off, so it fires on a low cadence
-    /// rather than every tick.
-    last_port_poll: std::time::Instant,
+    /// Adaptive socket scan cadence and the last complete observation.
+    /// Activity resets backoff; quiet background servers remain discoverable.
+    port_poll_cadence: crate::port_detect::PollCadence,
+    port_poll_previous: Option<PortPoll>,
+    port_poll_pids: Vec<i32>,
     /// Socket-poll snapshots arrive here from a one-shot background thread (one
     /// complete listener set per cycle), so the blocking `lsof`/`ps` never runs
     /// on the event loop (keeps input at 0ms). A full set, not individual hits,
@@ -6127,7 +6129,9 @@ pub struct MinimapLayout {
 /// One socket-poll result. `hits` is the pane-subtree scan that decides what to
 /// surface; `listening` is every loopback port on the box, the only set that can
 /// say a port has stopped. `None` when neither probe ran.
+#[derive(Clone, PartialEq, Eq)]
 struct PortPoll {
+    scoped_complete: bool,
     hits: Vec<crate::port_detect::PortHit>,
     listening: Option<std::collections::HashSet<u16>>,
 }
@@ -6324,9 +6328,6 @@ const REMOTE_PULL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long the port-detection toast lingers before auto-dismissing.
 const PORT_TOAST_TTL: Duration = Duration::from_secs(12);
-/// How often the socket-table poll runs (the output scrape is continuous;
-/// this is the backstop for servers that announce nothing).
-const PORT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// How often terminal pane labels are refreshed from their foreground process.
 const TERMINAL_LABEL_INTERVAL: Duration = Duration::from_millis(1500);
 
@@ -7363,7 +7364,9 @@ impl App {
             ports: crate::widgets::ports::PortsPanel::new(),
             captures: crate::widgets::captures::CapturesPanel::new(),
             port_toast: None,
-            last_port_poll: std::time::Instant::now(),
+            port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),
+            port_poll_previous: None,
+            port_poll_pids: Vec::new(),
             port_poll_rx,
             fleet_rx,
             fleet_tx,
@@ -13834,6 +13837,16 @@ impl App {
         // new version shows (resetting the marker before the write landed
         // would list the store without it).
         while let Ok(path) = self.history_done_rx.try_recv() {
+            // The worker has now written both snapshot and sidecar. Retry
+            // every matching tab immediately, including inactive splits.
+            let groups =
+                std::iter::once(&mut self.editor).chain(self.editor_layout.inactive_groups_mut());
+            for ed in groups.flat_map(|g| g.editors.iter_mut()) {
+                if ed.path.as_ref() == Some(&path) {
+                    ed.provenance_retry_at = None;
+                    ed.provenance_synced_seq = None;
+                }
+            }
             if self.editor.path.as_deref() == Some(path.as_path()) {
                 self.timeline_fetched = None;
                 changed = true;
@@ -38833,6 +38846,7 @@ impl App {
     /// `x` stops watching (and tears the tunnel down).
     fn handle_ports_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('r') => self.port_poll_cadence.request(std::time::Instant::now()),
             KeyCode::Up => self.ports.move_selection(-1),
             KeyCode::Down => self.ports.move_selection(1),
             KeyCode::Esc => self.focus_pane(Pane::Editor),
@@ -40987,6 +41001,23 @@ impl App {
     /// the PORTS tab silently. Returns whether anything changed (for redraw).
     fn drain_ports_and_poll(&mut self) -> bool {
         let mut changed = false;
+        let now = std::time::Instant::now();
+        if self.peek_terminals_pending_bytes() > 0 {
+            self.port_poll_cadence.activity();
+        }
+        if !self
+            .terminals
+            .iter()
+            .filter_map(|t| t.pid().map(|p| p as i32))
+            .eq(self.port_poll_pids.iter().copied())
+        {
+            self.port_poll_pids = self
+                .terminals
+                .iter()
+                .filter_map(|t| t.pid().map(|p| p as i32))
+                .collect();
+            self.port_poll_cadence.activity();
+        }
         if self
             .port_toast
             .as_ref()
@@ -41021,7 +41052,15 @@ impl App {
         // Latest background-poll snapshot (a complete listener set): add new
         // ports, then reconcile so ports that stopped listening go not-live and
         // eventually drop. Only the newest queued snapshot matters.
-        if let Some(poll) = self.port_poll_rx.try_iter().last() {
+        if let Some(mut poll) = self.port_poll_rx.try_iter().last() {
+            poll.hits.sort_by_key(|h| h.port);
+            // Failed scans are not evidence of stability. Keep retrying them
+            // at the base interval, and never retire ports on missing evidence.
+            let unchanged = poll.scoped_complete
+                && poll.listening.is_some()
+                && self.port_poll_previous.as_ref() == Some(&poll);
+            self.port_poll_cadence.completed(unchanged);
+            self.port_poll_previous = Some(poll.clone());
             for hit in poll.hits {
                 if self
                     .ports
@@ -41047,17 +41086,13 @@ impl App {
         }
         // On cadence, kick off a fresh poll off-thread — `lsof`/`ps` block for
         // tens of ms and must never run on the event loop. One in flight max.
-        if self.last_port_poll.elapsed() >= PORT_POLL_INTERVAL
+        if self.port_poll_cadence.due(now)
             && !self
                 .port_poll_inflight
                 .load(std::sync::atomic::Ordering::Relaxed)
         {
-            self.last_port_poll = std::time::Instant::now();
-            let pids: Vec<i32> = self
-                .terminals
-                .iter()
-                .filter_map(|t| t.pid().map(|p| p as i32))
-                .collect();
+            self.port_poll_cadence.started(now);
+            let pids = self.port_poll_pids.clone();
             if !pids.is_empty() {
                 let tx = self.port_poll_tx.clone();
                 let inflight = self.port_poll_inflight.clone();
@@ -41068,15 +41103,22 @@ impl App {
                     // the unscoped one says what is still UP, which the subtree
                     // cannot answer for a port nobody in it owns.
                     let mut hits: Vec<crate::port_detect::PortHit> = Vec::new();
+                    let mut scoped_complete = true;
                     for pid in pids {
-                        for hit in crate::port_detect::poll_listeners(pid) {
+                        let (scoped_hits, complete) = crate::port_detect::poll_listeners(pid);
+                        scoped_complete &= complete;
+                        for hit in scoped_hits {
                             if !hits.iter().any(|h| h.port == hit.port) {
                                 hits.push(hit);
                             }
                         }
                     }
                     let listening = crate::port_detect::poll_all_listening();
-                    let _ = tx.send(PortPoll { hits, listening });
+                    let _ = tx.send(PortPoll {
+                        scoped_complete,
+                        hits,
+                        listening,
+                    });
                     inflight.store(false, std::sync::atomic::Ordering::Relaxed);
                 });
             }
@@ -54176,6 +54218,12 @@ impl App {
         if ed.dirty || ed.provenance.attributed() > 0 || ed.has_non_text_view() {
             return;
         }
+        if ed.provenance_retry_at.is_some_and(|(generation, at)| {
+            generation == seq && at.elapsed() < Duration::from_secs(1)
+        }) {
+            return;
+        }
+        ed.provenance_retry_at = Some((seq, std::time::Instant::now()));
         let Some(newest) = crate::history::entries_in(root, &path).into_iter().next() else {
             return;
         };
