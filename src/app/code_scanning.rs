@@ -579,18 +579,19 @@ impl App {
     }
 
     /// Open a finished SARIF source download read-only at its location,
-    /// or say why it failed.
-    pub(super) fn poll_sarif_download(&mut self) {
+    /// or say why it failed. Returns `true` when the download settled so the
+    /// frame loop redraws even without software cursor-blink ticks.
+    pub(super) fn poll_sarif_download(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         let Some(rx) = self.sarif_download.as_ref() else {
-            return;
+            return false;
         };
         let done = match rx.try_recv() {
             Ok(done) => done,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
                 self.sarif_download = None;
-                return;
+                return true;
             }
         };
         self.sarif_download = None;
@@ -617,6 +618,7 @@ impl App {
             }
             Err(e) => self.status = format!("Could not download {}: {e}", done.uri),
         }
+        true
     }
 
     /// Where the selected SARIF result points, looked up in the workspace,

@@ -139,8 +139,26 @@ test('private modes croft sets are tracked', () => {
   assert.ok(t.modes.mouseSgr && t.modes.bracketedPaste);
   assert.ok(!t.modes.cursorVisible);
   assert.strictEqual(t.cursorShape, 'bar');
+  assert.strictEqual(t.cursorBlink, true);
   t.write('\x1b[?1003l\x1b[?1002l\x1b[?1000l');
   assert.strictEqual(t.modes.mouse, 0);
+});
+
+test('DECSCUSR sets cursor shape and blinking', () => {
+  const t = term();
+  assert.deepStrictEqual([t.cursorShape, t.cursorBlink], ['block', false]);
+  for (const [seq, shape, blink] of [
+    ['\x1b[1 q', 'block', true],
+    ['\x1b[2 q', 'block', false],
+    ['\x1b[3 q', 'underline', true],
+    ['\x1b[4 q', 'underline', false],
+    ['\x1b[5 q', 'bar', true],
+    ['\x1b[6 q', 'bar', false],
+    ['\x1b[0 q', 'block', false],
+  ]) {
+    t.write(seq);
+    assert.deepStrictEqual([t.cursorShape, t.cursorBlink], [shape, blink], seq);
+  }
 });
 
 test('queries croft sends are answered', () => {
