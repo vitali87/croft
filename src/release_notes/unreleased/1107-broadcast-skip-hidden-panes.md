@@ -1,0 +1,1 @@
+fix(terminal): Broadcast input now skips collapsed terminal panes and panes hidden behind a maximized pane (for keystrokes, pastes, multiline-paste warnings, and pane counts) so commands never run unseen (#1107).
