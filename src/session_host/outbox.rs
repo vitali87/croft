@@ -15,7 +15,7 @@ use super::*;
 pub(super) const CLIENT_QUEUE_LIMIT: usize = 4 * 1024 * 1024;
 
 impl Outbox {
-    pub(super) fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             queue: Mutex::new(OutboxState::default()),
             wake: std::sync::Condvar::new(),
@@ -25,15 +25,26 @@ impl Outbox {
     /// Queue one frame for delivery. Returns false once the peer is dead —
     /// either already marked, or newly over the queue limit. Never blocks
     /// on the socket, so this is safe to call from the PTY pump.
-    pub(super) fn push(&self, frame: &[u8]) -> bool {
+    pub(crate) fn push(&self, frame: &[u8]) -> bool {
         self.push_seq(frame).is_some()
+    }
+
+    /// Queue an already-owned frame without copying its bytes.
+    pub(crate) fn push_owned(&self, frame: Vec<u8>) -> bool {
+        self.push_owned_seq(frame).is_some()
     }
 
     /// [`push`](Self::push), reporting the frame's number in this outbox's
     /// delivery order so a caller can wait for that exact frame to reach the
     /// peer ([`delivered_through`](Self::delivered_through)). `None` means
     /// the peer is dead and nothing more will be delivered.
-    pub(super) fn push_seq(&self, frame: &[u8]) -> Option<u64> {
+    pub(crate) fn push_seq(&self, frame: &[u8]) -> Option<u64> {
+        self.push_owned_seq(frame.to_vec())
+    }
+
+    /// [`push_seq`](Self::push_seq) taking ownership of `frame` to avoid a
+    /// copy on the PTY pump path.
+    pub(crate) fn push_owned_seq(&self, frame: Vec<u8>) -> Option<u64> {
         let mut state = self.queue.lock().unwrap();
         if state.dead {
             return None;
@@ -47,7 +58,7 @@ impl Outbox {
         // draining.
         let backlog = state.bytes;
         state.bytes += frame.len();
-        state.pending.push_back(frame.to_vec());
+        state.pending.push_back(frame);
         state.queued += 1;
         let seq = state.queued;
         if backlog > CLIENT_QUEUE_LIMIT {
@@ -70,7 +81,7 @@ impl Outbox {
     /// Has the frame numbered `seq` reached the peer? A dead outbox answers
     /// true: it will never deliver anything, so a barrier waiting on it must
     /// stop waiting rather than hold everyone else up.
-    pub(super) fn delivered_through(&self, seq: u64) -> bool {
+    pub(crate) fn delivered_through(&self, seq: u64) -> bool {
         let state = self.queue.lock().unwrap();
         state.dead || state.delivered >= seq
     }
@@ -82,14 +93,14 @@ impl Outbox {
     /// clears `pending`, so the frame that says goodbye would never reach
     /// the peer. Used by the swap refusal (#321), whose whole point is that
     /// the client READS the HostSwap frame before the socket closes.
-    pub(super) fn close_when_drained(&self) {
+    pub(crate) fn close_when_drained(&self) {
         let mut state = self.queue.lock().unwrap();
         state.closing = true;
         self.wake.notify_all();
     }
 
     /// Mark the peer gone and wake its writer so the thread can exit.
-    pub(super) fn kill(&self) {
+    pub(crate) fn kill(&self) {
         let mut state = self.queue.lock().unwrap();
         state.dead = true;
         state.pending.clear();
@@ -137,13 +148,13 @@ impl Outbox {
 /// is precisely what unblocks that writer. The fd stays valid because the
 /// `Client` holds an `Arc<Mutex<UnixStream>>` that owns it; worst case the
 /// writer's in-flight `write` fails, which is the intent.
-pub(super) fn shutdown_now(fd: std::os::fd::RawFd) {
+pub(crate) fn shutdown_now(fd: std::os::fd::RawFd) {
     unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
 }
 
 /// Drain `outbox` into `stream` until the peer dies. One of these runs per
 /// client, so a slow socket stalls only its own thread.
-pub(super) fn spawn_writer(
+pub(crate) fn spawn_writer(
     stream: Arc<Mutex<UnixStream>>,
     outbox: Arc<Outbox>,
     fd: std::os::fd::RawFd,

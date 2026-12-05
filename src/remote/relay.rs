@@ -194,11 +194,20 @@ pub(super) fn run_pump(
             Some(RelayRequest::Open { id, url }) => {
                 handle_open_request(&host, &socket, &inbox_dir, &id, &url);
             }
-            Some(RelayRequest::Forward { id, port, open }) => {
-                handle_forward_request(&host, &socket, &inbox_dir, &id, &port, open);
+            Some(RelayRequest::Forward {
+                id,
+                port,
+                open,
+                remote_ipv6,
+            }) => {
+                handle_forward_request(&host, &socket, &inbox_dir, &id, &port, open, remote_ipv6);
             }
-            Some(RelayRequest::Unforward { local, remote }) => {
-                handle_unforward_request(&host, &socket, &local, &remote);
+            Some(RelayRequest::Unforward {
+                local,
+                remote,
+                remote_ipv6,
+            }) => {
+                handle_unforward_request(&host, &socket, &local, &remote, remote_ipv6);
             }
             None => {}
         }
@@ -234,6 +243,7 @@ pub(super) enum RelayRequest {
         id: String,
         port: String,
         open: bool,
+        remote_ipv6: bool,
     },
     /// Tear down a forward previously added by [`RelayRequest::Forward`]. Fire
     /// and forget — no inbox sentinels, since croft just drops the entry (the
@@ -241,6 +251,7 @@ pub(super) enum RelayRequest {
     Unforward {
         local: String,
         remote: String,
+        remote_ipv6: bool,
     },
 }
 
@@ -290,7 +301,13 @@ pub(super) fn parse_relay_request(line: &str) -> Option<RelayRequest> {
                 return None;
             }
             let open = parts.next() == Some("1");
-            Some(RelayRequest::Forward { id, port, open })
+            let remote_ipv6 = parse_forward_target_ipv6(parts.next())?;
+            Some(RelayRequest::Forward {
+                id,
+                port,
+                open,
+                remote_ipv6,
+            })
         }
         "unforward" => {
             let _ = id;
@@ -299,9 +316,25 @@ pub(super) fn parse_relay_request(line: &str) -> Option<RelayRequest> {
             if local.is_empty() || remote.is_empty() {
                 return None;
             }
-            Some(RelayRequest::Unforward { local, remote })
+            let remote_ipv6 = parse_forward_target_ipv6(parts.next())?;
+            Some(RelayRequest::Unforward {
+                local,
+                remote,
+                remote_ipv6,
+            })
         }
         _ => None,
+    }
+}
+
+/// Parse the optional 5th tab field of a `forward`/`unforward` request naming
+/// the remote loopback host. Only `127.0.0.1` (default when omitted) and
+/// `[::1]`/`::1` are accepted so arbitrary hostnames can never reach `ssh -L`.
+fn parse_forward_target_ipv6(field: Option<&str>) -> Option<bool> {
+    match field {
+        None | Some("") | Some("127.0.0.1") => Some(false),
+        Some("[::1]") | Some("::1") => Some(true),
+        Some(_) => None,
     }
 }
 

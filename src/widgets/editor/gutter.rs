@@ -63,7 +63,7 @@ impl OverviewMark {
 /// What a line's sign cell, the gutter's first column, shows: see
 /// [`Editor::sign_glyph`].
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum SignGlyph {
+pub(super) enum SignGlyph<'a> {
     /// The debugger is stopped on this line.
     Stop,
     /// A breakpoint, in the look its kind wears.
@@ -73,7 +73,7 @@ pub(super) enum SignGlyph {
     /// The reader's bookmark.
     Bookmark,
     /// A test is defined on this line; a click runs the named test.
-    TestPlay(String),
+    TestPlay(&'a str),
 }
 
 /// The kind of breakpoint a [`SignGlyph::Breakpoint`] marks.
@@ -227,7 +227,7 @@ impl Editor {
     /// left (`inner.x`, the sign margin the breakpoint dot shares).
     pub fn test_glyph_at(&self, col: u16, row: u16) -> Option<String> {
         match self.sign_glyph(self.sign_line_at(col, row)?) {
-            Some(SignGlyph::TestPlay(name)) => Some(name),
+            Some(SignGlyph::TestPlay(name)) => Some(name.to_owned()),
             _ => None,
         }
     }
@@ -258,7 +258,7 @@ impl Editor {
     /// highest rank first: the debugger's stop arrow and a breakpoint
     /// report machine state and are never hidden, then the AI stream's stop
     /// square, then the reader's bookmark, then a test's play bead.
-    pub(super) fn sign_glyph(&self, line: usize) -> Option<SignGlyph> {
+    pub(super) fn sign_glyph(&self, line: usize) -> Option<SignGlyph<'_>> {
         let here = line + 1; // the debugger's lines are 1-based
         if let Some(path) = self.path.as_deref() {
             if self

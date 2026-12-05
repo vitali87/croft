@@ -4524,6 +4524,32 @@ fn a_cancelled_csi_does_not_hide_a_wipe_from_the_sniffer() {
         wipes.is_empty(),
         "CAN-cancelled CSI hid the alt entry from the sniffer"
     );
+    // #1168: leading-zero, long split DECSET lists (>64 bytes across reads),
+    // and executable C0 controls inside CSI also enter the alt screen so an ED
+    // inside the alt screen is ignored, while leading-zero ED 2 on primary
+    // still counts.
+    let mut w = WipeSniffer::default();
+    let wipes = w.scan(b"\x1b[?01049h\x1b[2J\x1b[?01049l\x1b[02J", false);
+    assert_eq!(wipes.len(), 1);
+    assert!(wipes[0].screen && !wipes[0].hist);
+
+    // Split a >64-byte leading-zero DECSET across two reads before ED 3.
+    let mut w = WipeSniffer::default();
+    let mut part1 = b"\x1b[?".to_vec();
+    part1.extend_from_slice(&[b'0'; 65]);
+    assert!(w.scan(&part1, false).is_empty());
+    assert!(
+        w.scan(b"1049h\x1b[3J", false).is_empty(),
+        "long split DECSET must keep alt tracking across reads"
+    );
+
+    // Executable C0 control (BEL) inside a DECSET does not break mode parsing.
+    let mut w = WipeSniffer::default();
+    assert!(
+        w.scan(b"\x1b[?1049;1\x07h\x1b[2J\x1b[?1049l", false)
+            .is_empty(),
+        "BEL inside DECSET must still enter alt screen"
+    );
 }
 
 /// #876: each wipe is reported where it ends in the chunk, a sequence
@@ -5884,5 +5910,71 @@ fn a_new_pane_takes_its_scrollback_from_the_local_layer() {
     assert!(
         history > 5000,
         "the pane kept {history} lines, not the local layer's 8000"
+    );
+}
+
+#[test]
+fn rendering_terminal_rows_reuses_scratch_buffers_without_per_frame_allocations() {
+    use ratatui::widgets::Widget;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut pane = PtyTerminal::new_running(
+        "/bin/sh",
+        &[String::from("-c"), String::from("sleep 60")],
+        tmp.path(),
+    )
+    .unwrap();
+    let triggers = crate::triggers::TriggerSet::from_json(
+        r##"[{"regex":"ERROR","action":"highlight","fg":"#ff0000"}]"##,
+    )
+    .with_builtin_redactions();
+    pane.set_triggers(std::sync::Arc::new(triggers));
+    let area = Rect::new(0, 0, 80, 12);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    // Initial render sizes the grid before we feed deterministic rows.
+    (&mut pane).render(area, &mut buf);
+    pane.feed_bytes_for_test(
+        b"\x1b[2J\x1b[H\
+          ERROR first row\r\n\
+          token AKIAIOSFODNN7EXAMPLE here\r\n\
+          plain third row without secrets\r\n",
+    );
+    // Warm up scratch capacity once; subsequent redraws must allocate nothing.
+    (&mut pane).render(area, &mut buf);
+    let ((), made) = crate::alloc_count::allocations_in(|| {
+        (&mut pane).render(area, &mut buf);
+    });
+    assert_eq!(
+        made, 0,
+        "steady-state terminal redraw should make 0 heap allocations, made {made}"
+    );
+    let inner = pane.last_inner;
+    // Row 0: highlight trigger painted red on "ERROR".
+    assert_eq!(
+        buf[(inner.x, inner.y)].fg,
+        Color::Rgb(0xff, 0x00, 0x00),
+        "highlight trigger must paint ERROR"
+    );
+    // Row 1: built-in redaction masked the AWS key.
+    assert_eq!(pane.redacted_on_screen, 1);
+    let row1: String = (0..inner.width)
+        .map(|x| buf[(inner.x + x, inner.y + 1)].symbol())
+        .collect();
+    assert!(
+        row1.contains("••••••••••••••••••••") && !row1.contains("AKIAIOSFODNN7EXAMPLE"),
+        "secret row must be masked: {row1:?}"
+    );
+    // Negative: reused scratch buffers must not leak row 0's highlight or
+    // row 1's mask onto the plain row below.
+    let row2: String = (0..inner.width)
+        .map(|x| buf[(inner.x + x, inner.y + 2)].symbol())
+        .collect();
+    assert!(
+        row2.starts_with("plain third row without secrets") && !row2.contains('•'),
+        "plain row must not inherit mask glyphs from earlier rows: {row2:?}"
+    );
+    assert_ne!(
+        buf[(inner.x, inner.y + 2)].fg,
+        Color::Rgb(0xff, 0x00, 0x00),
+        "plain row must not inherit highlight colour from earlier rows"
     );
 }

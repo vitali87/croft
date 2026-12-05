@@ -11,8 +11,13 @@ pub enum RemotePullKind {
     /// inbox; on completion the relay file is moved into `dest_dir`.
     File,
     /// Local-Mac clipboard contents staged at `<inbox>/<id>/clipboard.txt`;
-    /// on completion the bytes are pasted into the focused terminal.
-    Clipboard,
+    /// on completion the bytes are pasted into the requesting terminal pane.
+    Clipboard {
+        /// Stable [`PtyTerminal::uid`] of the pane that requested the paste
+        /// (#2967), so switching panes before the relay responds cannot paste
+        /// into a different shell.
+        terminal_uid: Option<u64>,
+    },
     /// URL handed to the user's local Mac `open(1)`; on completion croft
     /// just surfaces a status confirmation. No payload is shipped back.
     Open,
@@ -23,6 +28,96 @@ pub enum RemotePullKind {
 }
 
 pub(super) const REMOTE_PULL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Options for [`App::open_web_url`].
+#[derive(Default)]
+pub(in crate::app) struct WebOpenOpts {
+    /// Human-readable label substituted for the URL in the relay
+    /// `"Opening … on your local Mac"` status line (e.g. `"ssh_config(5)"`).
+    pub(in crate::app) relay_label: Option<&'static str>,
+    /// Override for the local `"Opened …"` status line (e.g.
+    /// `"Opened ssh_config(5) docs"`).
+    pub(in crate::app) local_opened_status: Option<&'static str>,
+    /// When `true`, `cfg!(test)` records `"Open <url>"` instead of launching
+    /// the host browser so unit tests exercising UI link commands stay inert.
+    pub(in crate::app) inert_in_tests: bool,
+}
+
+/// Where this croft session is running and which host capabilities its
+/// launcher exported, read once from the process environment at startup
+/// (#2062).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct HostSession {
+    /// True when croft was invoked over an SSH login (`SSH_CONNECTION`,
+    /// `SSH_TTY` or `SSH_CLIENT`).
+    pub(super) is_remote: bool,
+    /// Deterministic relay id exported by `croft remote` (`CROFT_RELAY_KEY`),
+    /// empty filtered out. Inert under `cfg!(test)` so tests opt in directly
+    /// without being steered by another test's environment.
+    pub(super) relay_key: Option<String>,
+    /// True when running inside a persistent session wrapper (`session-host`
+    /// or `dtach`), exported as `CROFT_SESSION_PERSISTENT`.
+    pub(super) persistent: bool,
+    /// True when launched by `croft remote` with remote self-update watching
+    /// enabled (`CROFT_REMOTE_AUTOUPDATE`).
+    pub(super) remote_autoupdate: bool,
+    /// True when release-availability checks are disabled
+    /// (`CROFT_NO_UPDATE_CHECK`).
+    pub(super) no_update_check: bool,
+}
+
+impl HostSession {
+    /// Read the session origin and capabilities from the process environment
+    /// once at startup.
+    pub(super) fn from_env() -> Self {
+        let relay_key = if cfg!(test) {
+            None
+        } else {
+            std::env::var("CROFT_RELAY_KEY")
+                .ok()
+                .filter(|s| !s.is_empty())
+        };
+        Self {
+            is_remote: crate::remote::running_over_ssh(),
+            relay_key,
+            persistent: std::env::var_os("CROFT_SESSION_PERSISTENT").is_some(),
+            remote_autoupdate: std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_some(),
+            no_update_check: std::env::var_os("CROFT_NO_UPDATE_CHECK").is_some(),
+        }
+    }
+
+    /// Whether this session uses the remote relay for clipboard copies and
+    /// pastes (opted into via `relay_key`).
+    pub(super) fn is_relay_session(&self) -> bool {
+        self.relay_key.is_some()
+    }
+
+    /// Active relay id: the startup-resolved `relay_key`, or in tests the
+    /// thread-serialized `CROFT_RELAY_KEY` used by `with_relay_home`.
+    pub(super) fn effective_relay_key(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(id) = self.relay_key.as_deref() {
+            return Some(std::borrow::Cow::Borrowed(id));
+        }
+        #[cfg(test)]
+        {
+            std::env::var("CROFT_RELAY_KEY")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(std::borrow::Cow::Owned)
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    /// `$HOME/.cache/croft/relay-<CROFT_RELAY_KEY>/` on this remote box, or
+    /// `None` when no relay is attached.
+    pub(super) fn relay_dir(&self) -> Option<PathBuf> {
+        let id = self.effective_relay_key()?;
+        Some(croft_cache_dir().join(format!("relay-{id}")))
+    }
+}
 
 impl App {
     pub(super) fn render_local_open_confirm(&self, frame: &mut ratatui::Frame) {
@@ -76,8 +171,27 @@ impl App {
             KeyCode::Down => self.remote.move_down(),
             KeyCode::PageUp => self.remote.scroll_up(10),
             KeyCode::PageDown => self.remote.scroll_down(10),
+            KeyCode::Left if !self.remote.filter.is_empty() => {
+                self.remote.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                })
+            }
+            KeyCode::Right if !self.remote.filter.is_empty() => {
+                self.remote.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                })
+            }
+            KeyCode::Home if !self.remote.filter.is_empty() => {
+                self.remote.move_filter_caret(|_, _| 0)
+            }
+            KeyCode::End if !self.remote.filter.is_empty() => self
+                .remote
+                .move_filter_caret(|t, _| crate::widgets::line_edit::char_len(t)),
+            KeyCode::Delete if !self.remote.filter.is_empty() => {
+                self.remote.delete_filter(key_walks_by_word(key));
+            }
             KeyCode::Backspace if !self.remote.filter.is_empty() => {
-                self.remote.pop_filter_char();
+                self.remote.backspace_filter(key_walks_by_word(key));
             }
             KeyCode::Char(' ') if has_mod => {}
             KeyCode::Char(c) if !has_mod => {
@@ -619,7 +733,24 @@ impl App {
                     auth.respond_to_prompt(&payload);
                 }
             }
-            KeyCode::Backspace => dialog.pop_input_char(),
+            KeyCode::Left => {
+                let word = !dialog.input_is_secret() && key_walks_by_word(key);
+                dialog.move_input_caret(|t, c| crate::widgets::line_edit::caret_left(t, c, word));
+            }
+            KeyCode::Right => {
+                let word = !dialog.input_is_secret() && key_walks_by_word(key);
+                dialog.move_input_caret(|t, c| crate::widgets::line_edit::caret_right(t, c, word));
+            }
+            KeyCode::Home => dialog.move_input_caret(|_, _| 0),
+            KeyCode::End => dialog.move_input_caret(|t, _| crate::widgets::line_edit::char_len(t)),
+            KeyCode::Delete => {
+                let word = !dialog.input_is_secret() && key_walks_by_word(key);
+                dialog.delete_input(word);
+            }
+            KeyCode::Backspace => {
+                let word = !dialog.input_is_secret() && key_walks_by_word(key);
+                dialog.backspace_input(word);
+            }
             KeyCode::Char('l') | KeyCode::Char('L') if has_mod || !dialog.phase.awaits_input() => {
                 dialog.toggle_logs();
             }
@@ -728,21 +859,90 @@ impl App {
         }
     }
 
-    pub(super) fn open_ssh_learn_more(&mut self) {
-        let url = "https://man.openbsd.org/ssh_config";
-        if self.drop_relay_active() {
-            if self.trust_local_browser {
-                self.request_remote_url_open(url.to_string());
-                self.status = String::from("Opening ssh_config(5) on your local Mac");
+    /// Single web-URL opener for every link path in `src/app/` (terminal
+    /// hyperlinks, LSP document links and `window/showDocument`, Markdown /
+    /// PDF external links, and UI help links).
+    ///
+    /// Enforces one validation and transport rule everywhere:
+    /// 1. Trim surrounding whitespace, reject control characters, and admit
+    ///    only `http://` and `https://` schemes.
+    /// 2. When the remote drop relay is active, forward loopback URLs home or
+    ///    ask the local machine to open the URL (honouring
+    ///    `trust_local_browser`).
+    /// 3. On a plain-SSH remote session without a relay, refuse rather than
+    ///    launching a headless browser on the remote host.
+    /// 4. Locally, open via the platform launcher (or stay inert under
+    ///    `cfg!(test)` when `opts.inert_in_tests` is set).
+    ///
+    /// Returns `true` when the URL was accepted for opening or queued for
+    /// relay confirmation, and `false` on refusal or local launch error.
+    pub(in crate::app) fn open_web_url(&mut self, url: &str, opts: WebOpenOpts) -> bool {
+        let trimmed = url.trim();
+        if trimmed.chars().any(char::is_control) {
+            self.status = format!("Refused to open malformed link: {trimmed:?}");
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            self.status = format!("Refused to open non-web link: {trimmed}");
+            return false;
+        }
+        // Under `cfg!(test)`, `with_relay_home` sets the process-wide
+        // `CROFT_RELAY_KEY` env var (also used by non-remote tests purely to
+        // isolate `croft_cache_dir`). For `inert_in_tests` callers
+        // (`try_open_url_for_user`), route through the relay only when this
+        // `App` itself is remote or explicitly opted into a relay, so local
+        // tests are never hijacked by an ambient `CROFT_RELAY_KEY`.
+        let use_relay = if opts.inert_in_tests && cfg!(test) {
+            (self.session.is_remote || self.session.is_relay_session()) && self.drop_relay_active()
+        } else {
+            self.drop_relay_active()
+        };
+        if use_relay {
+            if let Some(target) = crate::port_detect::loopback_url_target(trimmed) {
+                self.request_remote_forward_for_url(target, trimmed);
+            } else if self.trust_local_browser {
+                self.request_remote_url_open(trimmed.to_string());
+                let label = opts.relay_label.unwrap_or(trimmed);
+                self.status = format!("Opening {label} on your local Mac");
             } else {
-                self.pending_local_open = Some(url.to_string());
+                self.pending_local_open = Some(trimmed.to_string());
             }
-            return;
+            return true;
         }
-        match open_url(url) {
-            Ok(()) => self.status = String::from("Opened ssh_config(5) docs"),
-            Err(e) => self.status = format!("Open link failed: {e}"),
+        if self.session.is_remote {
+            self.status = format!("Running remotely without a browser relay: {trimmed}");
+            return false;
         }
+        if opts.inert_in_tests && cfg!(test) {
+            // Tests never start a browser.
+            self.status = format!("Open {trimmed}");
+            return true;
+        }
+        match open_url(trimmed) {
+            Ok(()) => {
+                self.status = match opts.local_opened_status {
+                    Some(status) => status.to_string(),
+                    None => format!("Opened {trimmed}"),
+                };
+                true
+            }
+            Err(e) => {
+                self.status = format!("Could not open {trimmed}: {e}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn open_ssh_learn_more(&mut self) {
+        self.open_web_url(
+            "https://man.openbsd.org/ssh_config",
+            WebOpenOpts {
+                relay_label: Some("ssh_config(5)"),
+                local_opened_status: Some("Opened ssh_config(5) docs"),
+                inert_in_tests: false,
+            },
+        );
     }
 
     pub(super) fn refresh_remote_if_config_changed(&mut self) -> bool {
@@ -798,7 +998,7 @@ impl App {
     /// session predating this var (an old long-lived dtach session) simply has
     /// no key and reports the relay unavailable rather than timing out.
     pub(super) fn drop_relay_active(&self) -> bool {
-        self.relay_dir().is_some()
+        self.session.effective_relay_key().is_some()
     }
 
     /// `$HOME/.cache/croft/relay-<CROFT_RELAY_KEY>/` on this remote box. The key
@@ -810,10 +1010,7 @@ impl App {
     /// lands.
     /// `None` when no `CROFT_RELAY_KEY` is set (not a relay-capable session).
     pub(super) fn relay_dir(&self) -> Option<PathBuf> {
-        let id = std::env::var("CROFT_RELAY_KEY")
-            .ok()
-            .filter(|s| !s.is_empty())?;
-        Some(croft_cache_dir().join(format!("relay-{id}")))
+        self.session.relay_dir()
     }
 
     pub(super) fn relay_log_path(&self) -> Option<PathBuf> {
@@ -862,6 +1059,8 @@ impl App {
                 dest_dir: dest_dir.clone(),
                 started_at: now,
                 kind: RemotePullKind::File,
+                open_after_forward: None,
+                remote_ipv6: false,
             });
         }
         match append_to_relay_log(&log_path, &lines) {
@@ -893,11 +1092,12 @@ impl App {
         let mut still_pending: Vec<PendingRemotePull> = Vec::new();
         let mut placed: Vec<PathBuf> = Vec::new();
         let mut opened_urls: Vec<String> = Vec::new();
-        let mut forwarded: Vec<(u16, u16)> = Vec::new();
+        let mut forwarded: Vec<(u16, bool, u16)> = Vec::new();
+        let mut deferred_opens: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         let pulls = std::mem::take(&mut self.pending_remote_pulls);
-        let mut clipboard_payload: Option<Vec<u8>> = None;
+        let mut clipboard_payloads: Vec<(Option<u64>, Vec<u8>)> = Vec::new();
         for pull in pulls {
             let request_dir = inbox.join(&pull.request_id);
             let ok = request_dir.join(".ok");
@@ -912,10 +1112,10 @@ impl App {
                             Err(e) => errors.push(format!("{}: {e}", pull.src_display)),
                         }
                     }
-                    RemotePullKind::Clipboard => {
+                    RemotePullKind::Clipboard { terminal_uid } => {
                         let staged = request_dir.join("clipboard.txt");
                         match std::fs::read(&staged) {
-                            Ok(bytes) => clipboard_payload = Some(bytes),
+                            Ok(bytes) => clipboard_payloads.push((terminal_uid, bytes)),
                             Err(e) => errors.push(format!("clipboard relay: {e}")),
                         }
                     }
@@ -927,7 +1127,10 @@ impl App {
                             .ok()
                             .and_then(|s| s.trim().parse::<u16>().ok())
                             .unwrap_or(remote_port);
-                        forwarded.push((remote_port, local_port));
+                        forwarded.push((remote_port, pull.remote_ipv6, local_port));
+                        if let Some(orig_url) = pull.open_after_forward {
+                            deferred_opens.push(rewrite_loopback_url(&orig_url, local_port));
+                        }
                     }
                 }
                 let _ = std::fs::remove_dir_all(&request_dir);
@@ -943,17 +1146,18 @@ impl App {
                 still_pending.push(pull);
             }
         }
-        if let Some(bytes) = clipboard_payload
-            && !bytes.is_empty()
-        {
-            self.paste_terminal_input(&bytes);
-        }
         let resolved_any = !placed.is_empty()
             || !opened_urls.is_empty()
             || !forwarded.is_empty()
             || !errors.is_empty();
-        for (remote_port, local_port) in &forwarded {
-            self.ports.mark_forwarded(*remote_port, *local_port);
+        let port_origin = self.port_origin();
+        for (remote_port, remote_ipv6, local_port) in &forwarded {
+            self.ports.record_forwarded(
+                *remote_port,
+                *remote_ipv6,
+                *local_port,
+                port_origin.clone(),
+            );
         }
         self.pending_remote_pulls = still_pending;
         for dir in &affected {
@@ -976,7 +1180,7 @@ impl App {
         if resolved_any {
             self.status = if errors.is_empty() {
                 if !forwarded.is_empty() && placed.is_empty() && opened_urls.is_empty() {
-                    let (remote, local) = forwarded[0];
+                    let (remote, _, local) = forwarded[0];
                     if local == remote {
                         format!("Forwarded port {remote} to your machine")
                     } else {
@@ -1004,7 +1208,16 @@ impl App {
                 )
             };
         }
-        resolved_any
+        for url in deferred_opens {
+            self.request_remote_url_open(url);
+        }
+        let delivered_clipboard = !clipboard_payloads.is_empty();
+        for (terminal_uid, bytes) in clipboard_payloads {
+            if !bytes.is_empty() {
+                self.paste_terminal_input_for_uid(terminal_uid, &bytes);
+            }
+        }
+        resolved_any || delivered_clipboard
     }
 
     pub fn report_scp_results(
@@ -1075,14 +1288,27 @@ impl App {
         format!("{kind}-{}-{nonce:x}-{n}", std::process::id())
     }
 
-    /// Ask the local launcher (via the drop relay) to forward `port` home over
-    /// the live SSH master, optionally opening the local browser once it's up.
+    /// Ask the local launcher (via the drop relay) to forward IPv4 loopback
+    /// `port` home over the live SSH master, optionally opening the local
+    /// browser once it's up.
     pub(super) fn request_remote_forward(&mut self, port: u16, open: bool) {
+        self.request_remote_forward_target(port, false, open);
+    }
+
+    /// Ask the local launcher (via the drop relay) to forward loopback `port`
+    /// on `remote_ipv6` (`[::1]` when true, `127.0.0.1` when false) home over
+    /// the live SSH master, optionally opening the local browser once it's up.
+    pub(super) fn request_remote_forward_target(
+        &mut self,
+        port: u16,
+        remote_ipv6: bool,
+        open: bool,
+    ) {
         // Forwarded already: reuse the tunnel. Asking again found the remote
         // port held locally by croft's own first tunnel and fell back to a
         // random one, so every click on the same link opened one more tunnel
         // and one more browser tab at a new 127.0.0.1 address (#648).
-        if let Some(local) = self.ports.forwarded_local_port(port) {
+        if let Some(local) = self.ports.forwarded_local_port_for(port, remote_ipv6) {
             if open {
                 self.request_remote_url_open(format!("http://127.0.0.1:{local}/"));
                 self.status = format!("Opening port {port} (forwarded to {local})");
@@ -1091,11 +1317,12 @@ impl App {
             }
             return;
         }
-        // And one request per port at a time: a second click before the
-        // first forward answered sent a duplicate.
-        if self.pending_remote_pulls.iter().any(
-            |p| matches!(p.kind, RemotePullKind::Forward { remote_port } if remote_port == port),
-        ) {
+        // And one request per (port, family) at a time: a second click before
+        // the first forward answered sent a duplicate.
+        if self.pending_remote_pulls.iter().any(|p| {
+            matches!(p.kind, RemotePullKind::Forward { remote_port } if remote_port == port)
+                && p.remote_ipv6 == remote_ipv6
+        }) {
             self.status = format!("Port {port} is already being forwarded");
             return;
         }
@@ -1105,7 +1332,12 @@ impl App {
         };
         self.ensure_relay_dir();
         let request_id = Self::relay_request_id("forward");
-        let line = format!("forward\t{request_id}\t{port}\t{}\n", u8::from(open));
+        let open_flag = u8::from(open);
+        let line = if remote_ipv6 {
+            format!("forward\t{request_id}\t{port}\t{open_flag}\t[::1]\n")
+        } else {
+            format!("forward\t{request_id}\t{port}\t{open_flag}\n")
+        };
         match append_to_relay_log(&log_path, &line) {
             Ok(()) => {
                 self.pending_remote_pulls.push(PendingRemotePull {
@@ -1115,6 +1347,63 @@ impl App {
                     dest_dir: PathBuf::new(),
                     started_at: std::time::Instant::now(),
                     kind: RemotePullKind::Forward { remote_port: port },
+                    open_after_forward: None,
+                    remote_ipv6,
+                });
+                self.status = format!("Forwarding port {port}…");
+            }
+            Err(e) => self.status = format!("Forward port: relay write failed: {e}"),
+        }
+    }
+
+    /// Forward remote loopback `target` (preserving IPv4 vs IPv6 `[::1]`) home
+    /// and open `url` rewritten to the chosen local port
+    /// (`127.0.0.1:<local_port>`), preserving the original scheme
+    /// (`http`/`https`), path, query and fragment.
+    pub(super) fn request_remote_forward_for_url(
+        &mut self,
+        target: crate::port_detect::LoopbackTarget,
+        url: &str,
+    ) {
+        let port = target.port;
+        if let Some(local) = self.ports.forwarded_local_port_for(port, target.ipv6) {
+            let rewritten = rewrite_loopback_url(url, local);
+            self.request_remote_url_open(rewritten);
+            self.status = format!("Opening port {port} (forwarded to {local})");
+            return;
+        }
+        if let Some(existing) = self.pending_remote_pulls.iter_mut().find(|p| {
+            matches!(p.kind, RemotePullKind::Forward { remote_port } if remote_port == port)
+                && p.remote_ipv6 == target.ipv6
+        }) {
+            existing.open_after_forward = Some(url.to_string());
+            self.status = format!("Port {port} is already being forwarded");
+            return;
+        }
+        let Some(log_path) = self.relay_log_path() else {
+            self.status = String::from("Forward port: drop relay vanished");
+            return;
+        };
+        self.ensure_relay_dir();
+        let request_id = Self::relay_request_id("forward");
+        // Establish the SSH forward without auto-opening `http://127.0.0.1:<local>/`:
+        // `drain_remote_pulls` opens the full rewritten URL once the local port lands.
+        let line = if target.ipv6 {
+            format!("forward\t{request_id}\t{port}\t0\t[::1]\n")
+        } else {
+            format!("forward\t{request_id}\t{port}\t0\n")
+        };
+        match append_to_relay_log(&log_path, &line) {
+            Ok(()) => {
+                self.pending_remote_pulls.push(PendingRemotePull {
+                    request_id,
+                    src_display: format!("port {port}"),
+                    basename: String::new(),
+                    dest_dir: PathBuf::new(),
+                    started_at: std::time::Instant::now(),
+                    kind: RemotePullKind::Forward { remote_port: port },
+                    open_after_forward: Some(url.to_string()),
+                    remote_ipv6: target.ipv6,
                 });
                 self.status = format!("Forwarding port {port}…");
             }
@@ -1124,13 +1413,17 @@ impl App {
 
     /// Tear down a previously established forward. Fire and forget — the entry
     /// is already gone from the panel, so there's no completion to await.
-    pub(super) fn request_remote_unforward(&mut self, local: u16, remote: u16) {
+    pub(super) fn request_remote_unforward(&mut self, local: u16, remote: u16, remote_ipv6: bool) {
         let Some(log_path) = self.relay_log_path() else {
             return;
         };
         self.ensure_relay_dir();
         let request_id = Self::relay_request_id("unforward");
-        let line = format!("unforward\t{request_id}\t{local}\t{remote}\n");
+        let line = if remote_ipv6 {
+            format!("unforward\t{request_id}\t{local}\t{remote}\t[::1]\n")
+        } else {
+            format!("unforward\t{request_id}\t{local}\t{remote}\n")
+        };
         let _ = append_to_relay_log(&log_path, &line);
     }
 
@@ -1155,6 +1448,8 @@ impl App {
                     dest_dir: PathBuf::new(),
                     started_at: std::time::Instant::now(),
                     kind: RemotePullKind::Open,
+                    open_after_forward: None,
+                    remote_ipv6: false,
                 });
             }
             Err(e) => {
@@ -1235,6 +1530,18 @@ pub(super) fn append_to_relay_log(log_path: &Path, payload: &str) -> std::io::Re
     f.write_all(payload.as_bytes())?;
     f.sync_data().ok();
     Ok(())
+}
+
+/// Rewrite a loopback URL's host and port to `127.0.0.1:{local_port}`,
+/// preserving its scheme (`http`/`https`), path, query and fragment.
+pub(super) fn rewrite_loopback_url(url: &str, local_port: u16) -> String {
+    if let Ok(mut parsed) = url::Url::parse(url)
+        && parsed.set_host(Some("127.0.0.1")).is_ok()
+        && parsed.set_port(Some(local_port)).is_ok()
+    {
+        return parsed.into();
+    }
+    format!("http://127.0.0.1:{local_port}/")
 }
 
 /// Status-line advisory for a remote croft session that will not survive an

@@ -1489,13 +1489,48 @@ fn parse_relay_request_rejects_malformed_lines() {
 #[test]
 fn parse_relay_request_forward_extracts_port_and_open_flag() {
     match super::parse_relay_request("forward\tfwd-1\t3000\t1") {
-        Some(super::RelayRequest::Forward { id, port, open }) => {
+        Some(super::RelayRequest::Forward {
+            id,
+            port,
+            open,
+            remote_ipv6,
+        }) => {
             assert_eq!(id, "fwd-1");
             assert_eq!(port, "3000");
             assert!(open);
+            assert!(!remote_ipv6);
         }
         _ => panic!("expected Forward variant"),
     }
+    match super::parse_relay_request("forward\tfwd-v6\t8080\t0\t[::1]") {
+        Some(super::RelayRequest::Forward {
+            id,
+            port,
+            open,
+            remote_ipv6,
+        }) => {
+            assert_eq!(id, "fwd-v6");
+            assert_eq!(port, "8080");
+            assert!(!open);
+            assert!(remote_ipv6);
+        }
+        _ => panic!("expected IPv6 Forward variant"),
+    }
+    match super::parse_relay_request("unforward\tunfwd-v6\t51234\t8080\t[::1]") {
+        Some(super::RelayRequest::Unforward {
+            local,
+            remote,
+            remote_ipv6,
+        }) => {
+            assert_eq!(local, "51234");
+            assert_eq!(remote, "8080");
+            assert!(remote_ipv6);
+        }
+        _ => panic!("expected IPv6 Unforward variant"),
+    }
+    // Reject arbitrary target hosts in the optional 5th field.
+    assert!(super::parse_relay_request("forward\tfwd-bad\t8080\t0\texample.com").is_none());
+    assert!(super::parse_relay_request("unforward\tu-bad\t5000\t8080\texample.com").is_none());
 }
 
 #[test]

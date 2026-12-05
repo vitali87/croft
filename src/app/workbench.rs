@@ -1074,8 +1074,31 @@ impl App {
             centered_layout: self.centered_layout,
             zen_center_layout: self.zen_center_layout,
             centered_layout_width: self.centered_layout_width,
+            hide_terminal_on_start: self.hide_terminal_on_start,
         });
         self.report_unsaved_setting(saved);
+    }
+
+    /// Land on what a `croft://` link (#359) names, passed in `CROFT_FOCUS`.
+    ///
+    /// `terminal` shows the panel before focusing it (#2951): the panel can
+    /// start hidden (`layout.hide_terminal_on_start`, `--zen`), and focus on
+    /// a hidden terminal sends every key to a shell nobody can see.
+    pub(super) fn land_launch_focus(&mut self, focus: &str) {
+        match focus {
+            "terminal" => self.set_bottom_panel_tab(BottomPanelTab::Terminal),
+            "editor" => self.focus_pane(Pane::Editor),
+            // The approval popup is modal and opens by itself for a waiting
+            // edit, so landing on it needs no focus change; say so when there
+            // is nothing to land on (answered or expired on the way here).
+            "approval" => {
+                self.drain_hook_requests();
+                if self.approvals.is_empty() {
+                    self.status = String::from("No agent edit is waiting for approval");
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Show or hide the activity bar. The Customize Layout row and the
@@ -1491,7 +1514,8 @@ impl App {
                 let chip = Rect::new(x, y, w, 1).intersection(buf.area);
                 buf.set_style(chip, style);
             }
-            buf.set_string(x + w / 2, y, glyph.to_string(), style);
+            let mut utf8 = [0u8; 4];
+            buf.set_string(x + w / 2, y, glyph.encode_utf8(&mut utf8), style);
         };
         let side_glyph = if self.show_tree {
             crate::icons::LAYOUT_SIDEBAR_ON
@@ -2130,11 +2154,17 @@ impl App {
                 } else {
                     0
                 };
-                // Reconstruct the content width from the live regions rather
-                // than the frame, so the drag is correct even before a real
-                // render has stamped `last_frame_area`.
+                // Prefer the last rendered frame width so a clamped sidebar
+                // (whose preferred `self.sidebar_width` exceeds the rendered
+                // width on a narrow window, #1139) does not inflate `total`;
+                // fall back to reconstructing from the live regions before a
+                // real render has stamped `last_frame_area`.
                 let frame_x = self.last_frame_area.x;
-                let total = activity_w + secondary_w + self.sidebar_width + self.last_content_width;
+                let total = if self.last_frame_area.width > 0 {
+                    self.last_frame_area.width
+                } else {
+                    activity_w + secondary_w + self.sidebar_width + self.last_content_width
+                };
                 let new_w = match self.side_bar_position {
                     // Left: sidebar starts after the activity bar; the seam is
                     // its right edge, so width = column - activity offset.

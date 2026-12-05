@@ -2986,6 +2986,57 @@ pub fn platform_hint(hint: &str) -> std::borrow::Cow<'_, str> {
     hint_for_platform(hint, cfg!(target_os = "macos"))
 }
 
+/// Write `hint` spelled for the platform croft runs on into `out` without
+/// heap allocations (#2062).
+pub fn write_platform_hint(hint: &str, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    write_hint_for_platform(hint, cfg!(target_os = "macos"), out)
+}
+
+/// Write a keybinding hint as a Mac (`macos`) or anything else spells it into
+/// `out` without allocating intermediate strings (#2062).
+pub fn write_hint_for_platform(
+    hint: &str,
+    macos: bool,
+    out: &mut impl std::fmt::Write,
+) -> std::fmt::Result {
+    if macos || !(hint.contains("Cmd") || hint.contains("Opt")) {
+        return out.write_str(hint);
+    }
+    if let Some((_, there)) = HINTS_WITHOUT_A_CTRL_FORM
+        .iter()
+        .find(|(mac, _)| *mac == hint)
+    {
+        return out.write_str(there);
+    }
+    let mut rest = hint;
+    while !rest.is_empty() {
+        let next_cmd = rest.find("Cmd");
+        let next_opt = rest.find("Opt");
+        match (next_cmd, next_opt) {
+            (Some(c), Some(o)) if c <= o => {
+                out.write_str(&rest[..c])?;
+                out.write_str("Ctrl")?;
+                rest = &rest[c + 3..];
+            }
+            (Some(c), None) => {
+                out.write_str(&rest[..c])?;
+                out.write_str("Ctrl")?;
+                rest = &rest[c + 3..];
+            }
+            (_, Some(o)) => {
+                out.write_str(&rest[..o])?;
+                out.write_str("Alt")?;
+                rest = &rest[o + 3..];
+            }
+            (None, None) => {
+                out.write_str(rest)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A keybinding hint as a Mac (`macos`) or anything else spells it (#843).
 /// The hints are written with the macOS names; off macOS the command
 /// modifier is `Ctrl` (docs/LINUX.md), so `Cmd+/` reads `Ctrl+/` there and
@@ -3003,7 +3054,9 @@ pub fn hint_for_platform(hint: &str, macos: bool) -> std::borrow::Cow<'_, str> {
     {
         return Cow::Borrowed(there);
     }
-    Cow::Owned(hint.replace("Cmd", "Ctrl").replace("Opt", "Alt"))
+    let mut out = String::with_capacity(hint.len() + 4);
+    let _ = write_hint_for_platform(hint, macos, &mut out);
+    Cow::Owned(out)
 }
 
 /// A shortcut written in the Mac's menu glyphs (`⌥⌘R`, `⌘K ⇧P`, as the
@@ -3176,6 +3229,23 @@ mod tests {
             let hint = hint_for_platform(cmd.keybinding_hint(), false);
             for mac in ["Cmd", "Opt", "⌘", "⌥"] {
                 assert!(!hint.contains(mac), "{cmd:?} reads {hint:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn write_hint_for_platform_matches_and_allocates_nothing_in_buffer() {
+        let mut buf = String::with_capacity(64);
+        for macos in [true, false] {
+            for cmd in ALL_COMMANDS {
+                let raw = cmd.keybinding_hint();
+                let expected = hint_for_platform(raw, macos);
+                buf.clear();
+                let ((), made) = crate::alloc_count::allocations_in(|| {
+                    write_hint_for_platform(raw, macos, &mut buf).unwrap();
+                });
+                assert_eq!(made, 0, "{cmd:?} (macos={macos}) should not allocate");
+                assert_eq!(buf, expected.as_ref(), "{cmd:?} (macos={macos})");
             }
         }
     }

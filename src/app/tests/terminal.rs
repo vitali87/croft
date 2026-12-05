@@ -3092,7 +3092,7 @@ fn copy_output_off_a_relay_session_writes_this_machines_clipboard() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let (mut app, deco) = app_with_one_finished_command(tmp.path());
-    assert!(!app.is_relay_session);
+    assert!(!app.session.is_relay_session());
     let log = with_relay_home(home.path(), || {
         app.copy_command_output(0, deco);
         app.relay_log_path().expect("relay log path derivable")
@@ -7990,7 +7990,7 @@ fn switching_the_offer_off_and_on_forgets_what_each_pane_was_last_seen_on() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_restore_reattaches_a_shell_still_running_in_its_pane_host() {
     // #694: croft was killed, not quit, so the pane's host still holds its

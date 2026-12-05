@@ -423,8 +423,62 @@ pub struct RedactSpan {
 /// whole match. Empty matches are skipped, and a span several rules match
 /// is reported once.
 pub fn redact_spans(line: &str, set: &TriggerSet) -> Vec<RedactSpan> {
-    let mut out: Vec<RedactSpan> = Vec::new();
+    let mut out = Vec::new();
+    redact_spans_into(line, set, &mut out);
+    out
+}
+
+/// [`redact_spans`] writing into a caller-supplied buffer so the render
+/// pass can reuse its capacity across rows and frames.
+pub fn redact_spans_into(line: &str, set: &TriggerSet, out: &mut Vec<RedactSpan>) {
+    out.clear();
+    let mut push_match = |t: &Trigger, m: regex::Match<'_>| {
+        // The entropy test applies to an UNLABELLED match only: `sk-` plus
+        // a body that is all lowercase letters is a hyphenated word, but
+        // `sk-ant-api03-…` is a key shape whatever its body looks like.
+        // Masking a rare `sk-word-word` costs a click to reveal; missing
+        // a real key costs the transcript and history it lands in.
+        let labelled = m.as_str().matches('-').count() > 1;
+        let body = m.as_str().rsplit('-').next().unwrap_or(m.as_str());
+        if m.as_str().is_empty()
+            || (t.needs_entropy
+                && !labelled
+                && !body
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase()))
+        {
+            return;
+        }
+        let (start, len) = (
+            line[..m.start()].chars().count(),
+            m.as_str().chars().count(),
+        );
+        // Two rules naming the same secret (a `glpat-` token that is
+        // also a URL password, a JWT that is also a bearer token) give
+        // one span: the status chip counts secrets, not rules.
+        if let Some(dup) = out.iter_mut().find(|s| s.start == start && s.len == len) {
+            dup.copy_masked |= t.copy_masked;
+            return;
+        }
+        out.push(RedactSpan {
+            start,
+            len,
+            copy_masked: t.copy_masked,
+        });
+    };
     for t in set.redact_rules(line) {
+        // Skip allocating `CaptureLocations` on non-matching lines (the
+        // common case on every terminal redraw) and on rules without capture
+        // group 1.
+        if t.regex.captures_len() == 1 {
+            for m in t.regex.find_iter(line) {
+                push_match(t, m);
+            }
+            continue;
+        }
+        if !t.regex.is_match(line) {
+            continue;
+        }
         for caps in t.regex.captures_iter(line) {
             let m = match caps.get(1) {
                 Some(g) => g,
@@ -433,41 +487,9 @@ pub fn redact_spans(line: &str, set: &TriggerSet) -> Vec<RedactSpan> {
                     None => continue,
                 },
             };
-            // The entropy test applies to an UNLABELLED match only: `sk-` plus
-            // a body that is all lowercase letters is a hyphenated word, but
-            // `sk-ant-api03-…` is a key shape whatever its body looks like.
-            // Masking a rare `sk-word-word` costs a click to reveal; missing
-            // a real key costs the transcript and history it lands in.
-            let labelled = m.as_str().matches('-').count() > 1;
-            let body = m.as_str().rsplit('-').next().unwrap_or(m.as_str());
-            if m.as_str().is_empty()
-                || (t.needs_entropy
-                    && !labelled
-                    && !body
-                        .chars()
-                        .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase()))
-            {
-                continue;
-            }
-            let (start, len) = (
-                line[..m.start()].chars().count(),
-                m.as_str().chars().count(),
-            );
-            // Two rules naming the same secret (a `glpat-` token that is
-            // also a URL password, a JWT that is also a bearer token) give
-            // one span: the status chip counts secrets, not rules.
-            if let Some(dup) = out.iter_mut().find(|s| s.start == start && s.len == len) {
-                dup.copy_masked |= t.copy_masked;
-                continue;
-            }
-            out.push(RedactSpan {
-                start,
-                len,
-                copy_masked: t.copy_masked,
-            });
+            push_match(t, m);
         }
     }
-    out
 }
 
 /// The redacted char ranges `(start, len)` on each of `rows`, matched over
@@ -563,8 +585,17 @@ pub fn mask_text(text: &str, set: &TriggerSet, copy_only: bool) -> String {
 }
 
 /// Every highlight-trigger match on `line`, as char-index spans.
+#[cfg(test)]
 pub fn highlight_spans(line: &str, set: &TriggerSet) -> Vec<HighlightSpan> {
     let mut out = Vec::new();
+    highlight_spans_into(line, set, &mut out);
+    out
+}
+
+/// [`highlight_spans`] writing into a caller-supplied buffer so the render
+/// pass can reuse its capacity across rows and frames.
+pub fn highlight_spans_into(line: &str, set: &TriggerSet, out: &mut Vec<HighlightSpan>) {
+    out.clear();
     for t in &set.triggers {
         if t.action != TriggerAction::Highlight {
             continue;
@@ -578,7 +609,6 @@ pub fn highlight_spans(line: &str, set: &TriggerSet) -> Vec<HighlightSpan> {
             });
         }
     }
-    out
 }
 
 /// Fill a notify/bell message from its template: `\0` = whole match,
@@ -624,13 +654,148 @@ pub struct TriggerScanner {
     /// fell. Requires the scanner to see EVERY chunk, never a gated subset,
     /// or the tracking (and the string state machine) desyncs.
     in_alt: bool,
-    /// Parameter bytes of the CSI currently being consumed (bounded; only
-    /// needed to recognize the alt-screen DECSET/DECRST lists).
-    csi: Vec<u8>,
+    /// Streaming DECSET/DECRST parameter state for the CSI currently being
+    /// consumed, matching `vte 0.15.0`'s 32-slot parameter limit while handling
+    /// leading zeros and arbitrarily long byte lists in O(1) memory (#1168).
+    csi: CsiTracker,
 }
 
-/// Longest CSI parameter list retained; a real DECSET list is far shorter.
-const CSI_CAP: usize = 32;
+/// Exact CSI parameter/subparameter slot limit of the locked `vte 0.15.0`
+/// parser (`vte::Params::MAX_PARAMS`): a 33rd slot sets `ignoring = true` and
+/// causes `vte::ansi::Processor::csi_dispatch` to reject the entire sequence.
+const VTE_MAX_PARAMS: usize = 32;
+
+/// Outcome of a finished CSI sequence relevant to trigger scanning and
+/// destructive-wipe detection (#1168).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CsiAction {
+    /// DECSET (`true`) or DECRST (`false`) toggling the alternate screen
+    /// (`47`, `1047`, or `1049`).
+    AltScreen(bool),
+    /// `ED 2` (`ESC[2J`): erase the visible display.
+    EraseDisplay,
+    /// `ED 3` (`ESC[3J`): erase scrollback history.
+    EraseScrollback,
+}
+
+/// Streaming CSI parameter tracker matching `vte 0.15.0` in O(1) memory:
+/// handles arbitrary leading zeros and chunk splits without a byte-length cap,
+/// ignores executable C0 controls / DEL inside CSI, and rejects sequences that
+/// overflow `vte`'s 32 parameter/subparameter slots or carry invalid
+/// intermediates (#1168).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CsiTracker {
+    /// Entered past the `CsiEntry` prefix-marker slot (after `?`, a digit,
+    /// `;`, or `:`).
+    past_entry: bool,
+    /// Saw the single DEC private marker `?` in `CsiEntry`.
+    private: bool,
+    /// Disqualified (`CsiIgnore`, extra intermediate, or >32 parameter slots).
+    ignored: bool,
+    /// Number of parameter/subparameter slots already committed into `vte`'s
+    /// 32-slot `Params` array.
+    slots: usize,
+    /// Current parameter/subparameter value (saturated at `u16::MAX` like `vte`).
+    param: u16,
+    /// True after a `:` inside the current parameter (subparameters do not
+    /// become `param[0]` in `vte::ansi`, though each still occupies one of the
+    /// 32 slots).
+    in_subparam: bool,
+    /// First primary parameter (`params[0][0]`), used for `ED 2` / `ED 3`.
+    first_param: Option<u16>,
+    /// True if any primary parameter in this private CSI was `47`, `1047`, or
+    /// `1049`.
+    saw_alt: bool,
+}
+
+impl CsiTracker {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn commit_slot(&mut self, next_is_subparam: bool) {
+        if self.slots >= VTE_MAX_PARAMS {
+            self.ignored = true;
+            return;
+        }
+        if !self.in_subparam {
+            if self.first_param.is_none() {
+                self.first_param = Some(self.param);
+            }
+            if self.private && matches!(self.param, 47 | 1047 | 1049) {
+                self.saw_alt = true;
+            }
+        }
+        self.slots += 1;
+        self.param = 0;
+        self.in_subparam = next_is_subparam;
+    }
+
+    pub(crate) fn push(&mut self, b: u8) {
+        // Executable C0 controls (CAN/SUB/ESC are handled by the caller) and
+        // DEL do not disturb CSI state under VT100 / `vte`.
+        if b < 0x20 || b == 0x7f {
+            return;
+        }
+        if self.ignored {
+            return;
+        }
+        if !self.past_entry {
+            self.past_entry = true;
+            match b {
+                b'?' => {
+                    self.private = true;
+                    return;
+                }
+                b'0'..=b'9' | b';' | b':' => {}
+                // Any other prefix marker (`<`, `=`, `>`) or intermediate byte
+                // disqualifies both `('h'|'l', [b'?'])` and `('J', [])`.
+                _ => {
+                    self.ignored = true;
+                    return;
+                }
+            }
+        }
+        match b {
+            b'0'..=b'9' => {
+                if self.slots >= VTE_MAX_PARAMS {
+                    self.ignored = true;
+                } else {
+                    self.param = self
+                        .param
+                        .saturating_mul(10)
+                        .saturating_add(u16::from(b - b'0'));
+                }
+            }
+            b';' => self.commit_slot(false),
+            b':' => self.commit_slot(true),
+            // Intermediate bytes (`0x20..=0x2f`), repeated private markers
+            // (`0x3c..=0x3f`), or non-ASCII bytes invalidate plain DECSET / ED.
+            _ => self.ignored = true,
+        }
+    }
+
+    pub(crate) fn finish(&mut self, final_byte: u8) -> Option<CsiAction> {
+        if !self.ignored {
+            self.commit_slot(false);
+        }
+        let action = if self.ignored {
+            None
+        } else if self.private && self.saw_alt && matches!(final_byte, b'h' | b'l') {
+            Some(CsiAction::AltScreen(final_byte == b'h'))
+        } else if !self.private && final_byte == b'J' {
+            match self.first_param {
+                Some(2) => Some(CsiAction::EraseDisplay),
+                Some(3) => Some(CsiAction::EraseScrollback),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.reset();
+        action
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ScanState {
@@ -710,27 +875,21 @@ impl TriggerScanner {
                 }
                 ScanState::Csi => {
                     if (0x40..=0x7e).contains(&b) {
-                        if (b == b'h' || b == b'l') && self.csi.first() == Some(&b'?') {
-                            let alt = self.csi[1..]
-                                .split(|&c| c == b';')
-                                .any(|p| p == b"47" || p == b"1047" || p == b"1049");
-                            if alt {
-                                self.set_alt(b == b'h');
-                            }
+                        if let Some(CsiAction::AltScreen(alt)) = self.csi.finish(b) {
+                            self.set_alt(alt);
                         }
-                        self.csi.clear();
                         self.state = ScanState::Ground;
                     } else if b == 0x18 || b == 0x1a {
                         // CAN/SUB cancel the sequence (VT100).
-                        self.csi.clear();
+                        self.csi.reset();
                         self.state = ScanState::Ground;
                     } else if b == 0x1b {
                         // ESC inside an incomplete CSI begins a NEW escape;
                         // retaining it as a parameter would let a malformed
                         // CSI swallow the following alt-screen entry.
-                        self.csi.clear();
+                        self.csi.reset();
                         self.state = ScanState::Esc;
-                    } else if self.csi.len() < CSI_CAP {
+                    } else {
                         self.csi.push(b);
                     }
                 }
@@ -1213,6 +1372,102 @@ mod tests {
         // And RIS resets to the primary screen.
         sc.scan(b"\x1b[?1049h\x1bcBUILD FAILED\n", &s, &mut out);
         assert_eq!(out.len(), 1, "RIS must exit the alt screen: {out:?}");
+    }
+
+    /// #1168: leading zeros (`ESC[?01049h`, `ESC[?0047h`) and long DECSET
+    /// parameter lists (>32 bytes before `1049`) are valid VT100/alacritty
+    /// alt-screen transitions and must suppress triggers on the alt screen.
+    #[test]
+    fn scanner_tracks_leading_zero_and_long_decset_alt_screen_lists() {
+        let s = set(r##"[
+  { "regex": "SECRET", "action": "capture" },
+  { "regex": "PRIMARY OK", "action": "notify" }
+]"##);
+        let mut sc = TriggerScanner::new();
+        let mut out = Vec::new();
+
+        // Leading zeros on 1049, 1047, and 47.
+        for (enter, leave) in [
+            (b"\x1b[?01049h".as_slice(), b"\x1b[?01049l".as_slice()),
+            (b"\x1b[?0001047h", b"\x1b[?0001047l"),
+            (b"\x1b[?0047h", b"\x1b[?0047l"),
+        ] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(enter);
+            bytes.extend_from_slice(b"SECRET tok lz\n");
+            bytes.extend_from_slice(leave);
+            bytes.extend_from_slice(b"PRIMARY OK\n");
+            sc.scan(&bytes, &s, &mut out);
+            assert_eq!(out.len(), 1, "leading-zero alt transition leaked: {out:?}");
+            assert_eq!(out[0].line, "PRIMARY OK");
+            out.clear();
+        }
+
+        // Long DECSET list (>32 bytes before 1049), fed both whole and byte-by-byte.
+        let long_enter = b"\x1b[?1000;1001;1002;1003;1004;1005;1006;1049h";
+        let long_leave = b"\x1b[?1000;1001;1002;1003;1004;1005;1006;1049l";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(long_enter);
+        bytes.extend_from_slice(b"SECRET tok long\n");
+        bytes.extend_from_slice(long_leave);
+        bytes.extend_from_slice(b"PRIMARY OK\n");
+        sc.scan(&bytes, &s, &mut out);
+        assert_eq!(out.len(), 1, "long DECSET alt transition leaked: {out:?}");
+        assert_eq!(out[0].line, "PRIMARY OK");
+        out.clear();
+
+        for chunk in bytes.chunks(1) {
+            sc.scan(chunk, &s, &mut out);
+        }
+        assert_eq!(out.len(), 1, "chunked long DECSET leaked: {out:?}");
+        assert_eq!(out[0].line, "PRIMARY OK");
+        out.clear();
+
+        // Non-DECSET sequences (missing `?`, intermediate bytes, u16 overflow)
+        // must NOT enter the alt screen.
+        sc.scan(
+            b"\x1b[1049h\x1b[?1049 h\x1b[?4294968345hPRIMARY OK\n",
+            &s,
+            &mut out,
+        );
+        assert_eq!(
+            out.len(),
+            1,
+            "non-DECSET wrongly entered alt screen: {out:?}"
+        );
+        assert_eq!(out[0].line, "PRIMARY OK");
+        out.clear();
+
+        // vte 0.15.0 accepts up to 32 parameter/subparameter slots and ignores
+        // the entire CSI once a 33rd slot arrives: an overflowed DECRST must
+        // NOT exit the alt screen and leak alt-screen secrets.
+        let mut overflow_exit = b"\x1b[?1049h\x1b[?".to_vec();
+        for _ in 0..32 {
+            overflow_exit.extend_from_slice(b"0;");
+        }
+        overflow_exit.extend_from_slice(b"1049lSECRET tok overflow\n\x1b[?1049lPRIMARY OK\n");
+        sc.scan(&overflow_exit, &s, &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "33-slot overflowed DECRST wrongly exited alt screen: {out:?}"
+        );
+        assert_eq!(out[0].line, "PRIMARY OK");
+        out.clear();
+
+        // Exactly 32 slots (31 prefixes + 1049) is accepted by vte 0.15.0.
+        let mut exact_32 = b"\x1b[?".to_vec();
+        for _ in 0..31 {
+            exact_32.extend_from_slice(b"1000;");
+        }
+        exact_32.extend_from_slice(b"1049hSECRET tok 32\n\x1b[?1049lPRIMARY OK\n");
+        sc.scan(&exact_32, &s, &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "32-slot DECSET must still suppress alt screen: {out:?}"
+        );
+        assert_eq!(out[0].line, "PRIMARY OK");
     }
 
     /// CAN/SUB cancel an incomplete CSI and an ESC inside one starts a new

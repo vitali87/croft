@@ -131,22 +131,40 @@ pub fn url_at(text: &str, col: usize) -> Option<String> {
     None
 }
 
+/// Loopback destination extracted from an `http(s)://` URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopbackTarget {
+    pub port: u16,
+    /// True when the URL targets IPv6 loopback (`[::1]` or `[::]`), so SSH
+    /// forwarding connects to remote `[::1]` instead of `127.0.0.1`.
+    pub ipv6: bool,
+}
+
+/// The loopback port and address family of `url` when the whole string is a
+/// loopback dev-server URL (`http://localhost:3000/...`, `http://[::1]:8080/...`),
+/// else `None`.
+pub fn loopback_url_target(url: &str) -> Option<LoopbackTarget> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let ipv6 = match parsed.host()? {
+        url::Host::Domain(host) if host.eq_ignore_ascii_case("localhost") => false,
+        url::Host::Ipv4(ip) if ip == std::net::Ipv4Addr::LOCALHOST || ip.is_unspecified() => false,
+        url::Host::Ipv6(ip) if ip == std::net::Ipv6Addr::LOCALHOST || ip.is_unspecified() => true,
+        _ => return None,
+    };
+    let port = parsed.port_or_known_default().filter(|p| *p >= 1)?;
+    Some(LoopbackTarget { port, ipv6 })
+}
+
 /// The loopback port of `url` when the whole string is a loopback dev-server
 /// URL (`http://localhost:3000/...`), else `None`. Lets a click decide whether
 /// a URL is a remote port to forward or an ordinary link to open. Defaults to
 /// the scheme's port when none is spelled out.
+#[cfg(test)]
 pub fn loopback_url_port(url: &str) -> Option<u16> {
-    let cap = URL_RE.captures(url)?;
-    if cap.get(0)?.start() != 0 {
-        return None;
-    }
-    cap.get(1).and_then(|m| parse_port(m.as_str())).or(Some(
-        if url.to_ascii_lowercase().starts_with("https") {
-            443
-        } else {
-            80
-        },
-    ))
+    loopback_url_target(url).map(|t| t.port)
 }
 
 fn parse_port(s: &str) -> Option<u16> {
@@ -1088,10 +1106,34 @@ mod tests {
 
     #[test]
     fn loopback_url_port_classifies_dev_servers() {
-        assert_eq!(loopback_url_port("http://localhost:3000/app"), Some(3000));
+        assert_eq!(
+            loopback_url_target("http://localhost:3000/app"),
+            Some(LoopbackTarget {
+                port: 3000,
+                ipv6: false
+            })
+        );
         assert_eq!(loopback_url_port("https://127.0.0.1/"), Some(443));
         assert_eq!(loopback_url_port("http://localhost/"), Some(80));
+        assert_eq!(
+            loopback_url_target("https://[::1]:8443/docs"),
+            Some(LoopbackTarget {
+                port: 8443,
+                ipv6: true
+            })
+        );
+        assert_eq!(
+            loopback_url_target("http://0.0.0.0:8080/"),
+            Some(LoopbackTarget {
+                port: 8080,
+                ipv6: false
+            })
+        );
         assert!(loopback_url_port("https://example.com:8443/").is_none());
+        assert!(loopback_url_port("https://localhost.run/docs").is_none());
+        assert!(loopback_url_port("https://localhost.example.com/docs").is_none());
+        assert!(loopback_url_port("https://localhost@evil.com/").is_none());
+        assert!(loopback_url_port("http://127.0.0.1.evil.com/").is_none());
     }
 
     #[test]

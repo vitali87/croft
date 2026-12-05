@@ -136,29 +136,24 @@ impl App {
         }
         if let Some(ui) = self.approval_ui.as_mut() {
             // The reason for refusing an edit, once `r` has opened it.
-            if let Some(reason) = ui.reason.as_mut() {
-                reason.push_str(&text);
-            }
+            ui.paste_reason(&text);
             return true;
         }
         if let Some(dialog) = self.connect_dialog.as_mut() {
             // A password, passphrase or code; ignored while none is asked.
-            text.chars().for_each(|c| dialog.push_input_char(c));
+            dialog.push_input_str(&text);
             return true;
         }
         if let Some(modal) = self.shortcuts_modal.as_mut() {
             if modal.editing {
-                let mut f = modal.filter.clone();
-                f.push_str(&text);
-                modal.set_filter(f);
+                modal.type_filter_text(&text);
             }
             return true;
         }
         if self.input_prompt.is_none()
             && let Some(ed) = self.settings_editor.as_mut()
         {
-            let query = format!("{}{text}", ed.query);
-            ed.set_query(query);
+            ed.type_query_text(&text);
             return true;
         }
         if let Some(prompt) = self.input_prompt.as_mut() {
@@ -547,7 +542,7 @@ impl App {
         // any tab backed by a real path (text, diff, sheet, image), so it sits
         // above the text-only guards. Local-macOS only, matching the Explorer
         // chord and the tab-menu entry; withheld on remote/headless sessions.
-        if !self.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
+        if !self.session.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
             if let Some(path) = self.editor.path.clone() {
                 self.reveal_in_finder(path);
             }
@@ -2191,7 +2186,7 @@ impl App {
     /// over the SSH session as it did before the copy went home.
     pub(super) fn copy_where_pasted(&mut self, text: &str) -> CopyLanding {
         crate::clipboard::remember_copy(text);
-        if self.is_relay_session
+        if self.session.is_relay_session()
             && let Some(request_id) = self.push_clipboard_via_relay(text)
         {
             self.pending_relay_copies.push(PendingRelayCopy {
@@ -2280,14 +2275,13 @@ impl App {
     /// no Cmd+V in it, and a status line quoting a key the user never pressed
     /// reads as a bug report about the wrong thing.
     pub(super) fn paste_clipboard_into_terminal(&mut self) {
-        let text = crate::clipboard::read_string();
-        if text.is_none() && self.drop_relay_active() {
+        if self.session.is_relay_session() {
             self.request_remote_clipboard();
             return;
         }
-        // Without a relay, what croft last copied, as for any other paste
-        // inside croft (#933).
-        match text.or_else(crate::clipboard::last_copy) {
+        // Without a relay, read the host clipboard and fall back to what croft
+        // last copied, as for any other paste inside croft (#933).
+        match (self.clipboard_reader)().or_else(crate::clipboard::last_copy) {
             Some(text) if !text.is_empty() => {
                 self.paste_terminal_input(text.as_bytes());
             }
@@ -2429,7 +2423,7 @@ impl App {
     /// nothing copied in croft: reading it first made a Cut then Paste, or
     /// vim's `d` then `p`, put back whatever was on it before.
     pub(super) fn clipboard_text(&self) -> Option<String> {
-        if self.is_relay_session {
+        if self.session.is_relay_session() {
             return crate::clipboard::last_copy().or_else(self.clipboard_reader);
         }
         (self.clipboard_reader)().or_else(crate::clipboard::last_copy)
@@ -2626,6 +2620,7 @@ impl App {
         let mut line = String::from("clipboard\t");
         line.push_str(&request_id);
         line.push('\n');
+        let terminal_uid = self.terminals.get(self.active_terminal).map(|t| t.uid());
         match append_to_relay_log(&log_path, &line) {
             Ok(()) => {
                 self.pending_remote_pulls.push(PendingRemotePull {
@@ -2634,7 +2629,9 @@ impl App {
                     basename: String::from("clipboard.txt"),
                     dest_dir: PathBuf::new(),
                     started_at: std::time::Instant::now(),
-                    kind: RemotePullKind::Clipboard,
+                    kind: RemotePullKind::Clipboard { terminal_uid },
+                    open_after_forward: None,
+                    remote_ipv6: false,
                 });
                 self.status = String::from("Cmd+V: fetching local Mac clipboard via croft relay");
             }

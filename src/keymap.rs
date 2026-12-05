@@ -864,6 +864,9 @@ impl Keymap {
     /// command (#1482): that chord no longer reaches `cmd`, so its hint
     /// must not be shown next to it.
     pub fn shadows_builtin(&self, cmd: Command) -> bool {
+        if self.bindings.is_empty() {
+            return false;
+        }
         hint_chord(cmd.keybinding_hint())
             .and_then(|chord| self.bindings.get(&chord))
             .is_some_and(|bound| *bound != cmd)

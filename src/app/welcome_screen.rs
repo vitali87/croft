@@ -11,8 +11,15 @@ pub(super) fn welcome_note_summary_width(block_w: u16) -> u16 {
     block_w.saturating_sub(WELCOME_NOTE_GUTTER).max(1)
 }
 
+/// Version pill text baked at compile time so redrawing the welcome page
+/// allocates nothing (#2062).
+const VERSION_PILL_LABEL: &str = concat!(" v", env!("CARGO_PKG_VERSION"), " ");
+const CARD_VERSION_RELEASE: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const CARD_VERSION_UNRELEASED: &str = concat!("v", env!("CARGO_PKG_VERSION"), "+");
+
 /// A note's summary wrapped to the card, its inline Markdown markers already
 /// removed (#954) so the height measure and the paint wrap the same text.
+#[cfg(test)]
 pub(super) fn wrapped_welcome_note_summary(
     note: &crate::release_notes::ReleaseNote,
     block_w: u16,
@@ -22,17 +29,16 @@ pub(super) fn wrapped_welcome_note_summary(
     wrap_cells_variable_width(&text, w, w)
 }
 
-/// The wrapped `lines` of a note as styled lines (#954): wrapping only moves
-/// and collapses whitespace, so the non-space characters of `lines` are those
-/// of the summary's text in order, and each takes its own style back.
-pub(super) fn styled_welcome_note_lines(
+/// Wrap `note` to `block_w` and split each wrapped line into `(text, Inline)`
+/// runs in one pass, cached on [`welcome::WelcomeState`] by card width (#2062).
+pub(super) fn cached_welcome_note_lines(
     note: &crate::release_notes::ReleaseNote,
-    lines: &[String],
-    plain: Style,
-    code: Style,
-) -> Vec<ratatui::text::Line<'static>> {
+    block_w: u16,
+) -> Vec<Vec<(String, crate::release_notes::Inline)>> {
     use crate::release_notes::Inline;
+    let w = welcome_note_summary_width(block_w);
     let (text, styles) = crate::release_notes::inline_markup(note.summary);
+    let lines = wrap_cells_variable_width(&text, w, w);
     let mut marks = text
         .chars()
         .zip(styles)
@@ -41,36 +47,64 @@ pub(super) fn styled_welcome_note_lines(
     lines
         .iter()
         .map(|line| {
-            let mut spans: Vec<ratatui::text::Span<'static>> = Vec::new();
+            let mut runs: Vec<(String, Inline)> = Vec::new();
             let mut run = String::new();
-            let mut run_style = plain;
+            let mut run_kind = Inline::Plain;
             for c in line.chars() {
-                let style = if c.is_whitespace() {
-                    plain
+                let kind = if c.is_whitespace() {
+                    Inline::Plain
                 } else {
-                    match marks.next().unwrap_or(Inline::Plain) {
-                        Inline::Plain => plain,
-                        Inline::Bold => plain.add_modifier(Modifier::BOLD),
-                        Inline::Code => code,
-                    }
+                    marks.next().unwrap_or(Inline::Plain)
                 };
-                if style != run_style && !run.is_empty() {
-                    spans.push(ratatui::text::Span::styled(
-                        std::mem::take(&mut run),
-                        run_style,
-                    ));
+                if kind != run_kind && !run.is_empty() {
+                    runs.push((std::mem::take(&mut run), run_kind));
                 }
-                run_style = style;
+                run_kind = kind;
                 run.push(c);
             }
             if !run.is_empty() {
-                spans.push(ratatui::text::Span::styled(run, run_style));
+                runs.push((run, run_kind));
             }
-            ratatui::text::Line::from(spans)
+            runs
         })
         .collect()
 }
 
+/// Paint one cached wrapped note line straight into `buf` without allocating
+/// `Line`s or `Span`s (#2062).
+fn paint_cached_note_line(
+    buf: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    max_w: u16,
+    runs: &[(String, crate::release_notes::Inline)],
+    plain: Style,
+    code: Style,
+) {
+    use crate::release_notes::Inline;
+    let mut cx = x;
+    let mut rem = usize::from(max_w);
+    for (text, kind) in runs {
+        if rem == 0 {
+            break;
+        }
+        let style = match kind {
+            Inline::Plain => plain,
+            Inline::Bold => plain.add_modifier(Modifier::BOLD),
+            Inline::Code => code,
+        };
+        let (nx, _) = buf.set_stringn(cx, y, text, rem, style);
+        let written = usize::from(nx.saturating_sub(cx));
+        if unicode_width::UnicodeWidthStr::width(text.as_str()) > rem {
+            rem = 0;
+        } else {
+            rem = rem.saturating_sub(written);
+        }
+        cx = nx;
+    }
+}
+
+#[cfg(test)]
 pub(super) fn welcome_note_row_height(
     note: &crate::release_notes::ReleaseNote,
     block_w: u16,
@@ -88,6 +122,7 @@ pub(super) fn welcome_card_inner_width(block_w: u16) -> u16 {
     block_w.saturating_sub(4)
 }
 
+#[cfg(test)]
 pub(super) fn welcome_recents_height(
     notes: &[crate::release_notes::ReleaseNote],
     block_w: u16,
@@ -218,6 +253,14 @@ pub(super) fn loch_welcome_plan(
 
 pub(super) const WELCOME_TAGLINE: &str = "LIGHTWEIGHT.  BLAZINGLY FAST.  BUILT FOR DEVELOPERS.";
 
+/// One Start row on Croft Loch's welcome screen, holding its chord in a
+/// stack buffer so steady-state redraws do not allocate (#2062).
+struct WelcomeStartRow {
+    label: &'static str,
+    chord: StackFmt<64>,
+    action: Option<welcome::StartAction>,
+}
+
 impl App {
     /// Returns true exactly once after the welcome OSC-1337 image has been
     /// emitted and the editor pane has stopped being blank (i.e. a file is
@@ -280,50 +323,68 @@ impl App {
     pub(super) const WELCOME_TAGLINE_CALM: &'static str =
         "Lightweight. Blazingly fast. Built for developers.";
 
-    /// The chord shown beside `cmd` on the welcome screen's Start list,
-    /// exactly as the Command Palette shows it: a user's own binding, no
-    /// chord when a user binding took the built-in one, else the built-in
-    /// hint as this platform spells it.
-    pub(super) fn welcome_chord(&self, cmd: crate::widgets::command_palette::Command) -> String {
+    /// Write the chord shown beside `cmd` on the welcome screen's Start list
+    /// into `out`, matching the Command Palette without heap allocations on
+    /// built-in bindings (#2062).
+    fn write_welcome_chord(
+        &self,
+        cmd: crate::widgets::command_palette::Command,
+        out: &mut impl std::fmt::Write,
+    ) {
         match self.keymap.chord_for(cmd) {
-            Some(user) => crate::keymap::display_chord(&user),
-            None if self.keymap.shadows_builtin(cmd) => String::new(),
+            Some(user) => {
+                let _ = out.write_str(&crate::keymap::display_chord(&user));
+            }
+            None if self.keymap.shadows_builtin(cmd) => {}
             None => {
-                crate::widgets::command_palette::platform_hint(cmd.keybinding_hint()).into_owned()
+                let _ = crate::command_registry::write_platform_hint(cmd.keybinding_hint(), out);
             }
         }
     }
 
     /// The Start list Croft Loch's welcome screen offers, top to bottom:
-    /// each row's label, the chord beside it, and what a click runs (`None`
-    /// for the tour, whose click target is `welcome_tour_button`). The tour
-    /// is offered until it has been taken or skipped.
-    pub(super) fn welcome_start_rows(
-        &self,
-    ) -> Vec<(&'static str, String, Option<welcome::StartAction>)> {
+    /// each row's label, its chord formatted into a stack buffer, and what a
+    /// click runs (`None` for the tour, whose click target is
+    /// `welcome_tour_button`). The tour is offered until taken or skipped.
+    fn welcome_start_rows(&self) -> ([WelcomeStartRow; 4], usize) {
         use crate::widgets::command_palette::Command;
         use welcome::StartAction;
-        let mut rows = vec![
-            (
-                "New File",
-                self.welcome_chord(Command::NewUntitledFile),
-                Some(StartAction::Command(Command::NewUntitledFile)),
-            ),
-            (
-                "Go to File",
-                self.welcome_chord(Command::QuickOpen),
-                Some(StartAction::Command(Command::QuickOpen)),
-            ),
-            (
-                "Command Palette",
-                crate::widgets::command_palette::platform_hint("Cmd+Shift+P").into_owned(),
-                Some(StartAction::CommandPalette),
-            ),
-        ];
-        if !self.tour_done && self.tour.is_none() {
-            rows.push(("Take the Tour", String::new(), None));
-        }
-        rows
+        let mut new_file = StackFmt::<64>::new();
+        self.write_welcome_chord(Command::NewUntitledFile, &mut new_file);
+        let mut quick_open = StackFmt::<64>::new();
+        self.write_welcome_chord(Command::QuickOpen, &mut quick_open);
+        let mut palette = StackFmt::<64>::new();
+        let _ = crate::command_registry::write_platform_hint("Cmd+Shift+P", &mut palette);
+        let count = if !self.tour_done && self.tour.is_none() {
+            4
+        } else {
+            3
+        };
+        (
+            [
+                WelcomeStartRow {
+                    label: "New File",
+                    chord: new_file,
+                    action: Some(StartAction::Command(Command::NewUntitledFile)),
+                },
+                WelcomeStartRow {
+                    label: "Go to File",
+                    chord: quick_open,
+                    action: Some(StartAction::Command(Command::QuickOpen)),
+                },
+                WelcomeStartRow {
+                    label: "Command Palette",
+                    chord: palette,
+                    action: Some(StartAction::CommandPalette),
+                },
+                WelcomeStartRow {
+                    label: "Take the Tour",
+                    chord: StackFmt::<64>::new(),
+                    action: None,
+                },
+            ],
+            count,
+        )
     }
 
     /// Run the welcome Start row a click landed on, if the welcome screen is
@@ -400,8 +461,18 @@ impl App {
             return;
         }
         let has_recent_panel = self.welcome.has_recent_panel();
-        let recents_inner_h =
-            welcome_recents_height(self.welcome.notes(), welcome_card_inner_width(block_w));
+        let card_inner_w = welcome_card_inner_width(block_w);
+        let recents_inner_h = if has_recent_panel {
+            let notes_h: u16 = self
+                .welcome
+                .wrapped_notes(card_inner_w, cached_welcome_note_lines)
+                .iter()
+                .map(|n| n.lines.len().max(1) as u16)
+                .sum();
+            1 + 1 + notes_h
+        } else {
+            0
+        };
         let tagline_h = 1u16;
         let footer_h = 1u16;
         // Gaps: blank row after logo, after tagline, after box.
@@ -479,7 +550,7 @@ impl App {
         // the tagline below (whose last column reaches the badge's first)
         // can never paint over its corner. Where there is no room beside
         // the logo, the version goes in the blank row under it instead.
-        let version_label = format!(" v{} ", env!("CARGO_PKG_VERSION"));
+        let version_label = VERSION_PILL_LABEL;
         let version_w = version_label.chars().count() as u16;
         let badge_x = logo_x + logo_w_cells + 1;
         let badge_y = logo_y + ((logo_h_cells * 5) / 6).min(logo_h_cells.saturating_sub(3));
@@ -490,7 +561,7 @@ impl App {
             frame.buffer_mut().set_string(
                 area.x + (area.width - version_w) / 2,
                 gap_y,
-                &version_label,
+                version_label,
                 Style::default()
                     .fg(self.theme.ui(rgb_color(GRAD_TL)))
                     .add_modifier(Modifier::BOLD),
@@ -520,7 +591,7 @@ impl App {
             frame.buffer_mut().set_string(
                 badge_x + 1,
                 badge_y + 1,
-                &version_label,
+                version_label,
                 Style::default()
                     .fg(self.theme.ui(Color::White))
                     .add_modifier(Modifier::BOLD),
@@ -649,30 +720,42 @@ impl App {
             let summary_w = inner_w_actual.saturating_sub(WELCOME_NOTE_GUTTER);
             let last_row = box_rect.y + box_rect.height - 1;
             let mut row_y = header_y + 2;
-            for note in self.welcome.notes() {
+            let code_style = row_style.fg(self.theme.ui(crate::markdown::CODE));
+            let _ = self
+                .welcome
+                .wrapped_notes(inner_w_actual, cached_welcome_note_lines);
+            let theme = self.theme;
+            let note_count = self.welcome.notes().len();
+            for idx in 0..note_count {
                 if row_y >= last_row {
                     break;
                 }
-                let (mark, mark_fg) = note.kind.marker_for(self.theme);
+                let (mark, mark_fg) = self.welcome.notes()[idx].kind.marker_for(theme);
                 frame.buffer_mut().set_string(
                     inner_x,
                     row_y,
                     mark,
                     Style::default().fg(mark_fg).add_modifier(Modifier::BOLD),
                 );
-                let lines = wrapped_welcome_note_summary(note, inner_w_actual);
-                let code_style = row_style.fg(self.theme.ui(crate::markdown::CODE));
-                let styled = styled_welcome_note_lines(note, &lines, row_style, code_style);
-                for (line_idx, line) in styled.iter().enumerate() {
+                let cached = &self
+                    .welcome
+                    .wrapped_notes(inner_w_actual, cached_welcome_note_lines)[idx];
+                for (line_idx, runs) in cached.lines.iter().enumerate() {
                     let line_y = row_y + line_idx as u16;
                     if line_y >= last_row {
                         break;
                     }
-                    frame
-                        .buffer_mut()
-                        .set_line(summary_x, line_y, line, summary_w);
+                    paint_cached_note_line(
+                        frame.buffer_mut(),
+                        summary_x,
+                        line_y,
+                        summary_w,
+                        runs,
+                        row_style,
+                        code_style,
+                    );
                 }
-                row_y = row_y.saturating_add(lines.len().max(1) as u16);
+                row_y = row_y.saturating_add(cached.lines.len().max(1) as u16);
             }
         }
     }
@@ -716,7 +799,8 @@ impl App {
         block_left: u16,
         block_w: u16,
     ) {
-        use crate::widgets::surface::keycap_spans;
+        use crate::widgets::surface::{keycap_width, paint_keycaps};
+        use std::fmt::Write as _;
         let area_max_y = area.y + area.height;
         // The wordmark is the logo for good when no picture can be shown (no
         // image protocol, or no cell size to bake one for), and it needs one
@@ -724,14 +808,23 @@ impl App {
         // falls back to the wordmark inside the picture's rows.
         let text_logo = !self.inline_images_enabled() || self.cell_pixel.is_none();
         let card_inner_w = welcome_card_inner_width(block_w);
-        let note_heights: Vec<u16> = if block_w >= 4 {
-            self.welcome
-                .notes()
-                .iter()
-                .map(|n| welcome_note_row_height(n, card_inner_w))
-                .collect()
+        let mut heights_stack = [0u16; 16];
+        let heights_overflow: Vec<u16>;
+        let heights_slice: &[u16] = if block_w >= 4 {
+            let cached = self
+                .welcome
+                .wrapped_notes(card_inner_w, cached_welcome_note_lines);
+            if cached.len() <= heights_stack.len() {
+                for (dst, note) in heights_stack.iter_mut().zip(cached) {
+                    *dst = note.lines.len().max(1) as u16;
+                }
+                &heights_stack[..cached.len()]
+            } else {
+                heights_overflow = cached.iter().map(|n| n.lines.len().max(1) as u16).collect();
+                &heights_overflow
+            }
         } else {
-            Vec::new()
+            &[]
         };
 
         // The Start list hangs from the release card's text column, so
@@ -740,17 +833,16 @@ impl App {
         // past the widest label ([`welcome_start_columns`]). Where the
         // card's column cannot hold it, it centres on the axis instead. It
         // shows only where it and a cell of hover lift either side fit.
-        let start_rows = self.welcome_start_rows();
+        let (start_rows_arr, start_row_count) = self.welcome_start_rows();
+        let start_rows = &start_rows_arr[..start_row_count];
         let start_label_w = start_rows
             .iter()
-            .map(|(label, _, _)| label.chars().count() as u16)
+            .map(|r| r.label.chars().count() as u16)
             .max()
             .unwrap_or(0);
         let start_caps_w = start_rows
             .iter()
-            .map(|(_, chord, _)| {
-                ratatui::text::Line::from(keycap_spans(chord, t, t.canvas(), false)).width() as u16
-            })
+            .map(|r| keycap_width(r.chord.as_str()))
             .max()
             .unwrap_or(0);
         let (start_keys_dx, start_col_w) = welcome_start_columns(start_label_w, start_caps_w);
@@ -765,12 +857,12 @@ impl App {
                 0
             },
             tour_offered,
-            &note_heights,
+            heights_slice,
         );
 
         // The logo: the wordmark and the version pill as one group centred
         // on the axis, or the picture's cells with the badge beside them.
-        let version_label = format!(" v{} ", env!("CARGO_PKG_VERSION"));
+        let version_label = VERSION_PILL_LABEL;
         let version_w = version_label.chars().count() as u16;
         let pill_w = version_w + 2;
         let mark_w = 6; // "cr<>ft"
@@ -807,19 +899,27 @@ impl App {
             // `<>` (the stylised "o") in the brand orange, the one place that
             // orange appears.
             let letter = Style::default().fg(t.strong()).add_modifier(Modifier::BOLD);
-            let mark = ratatui::text::Line::from(vec![
-                Span::styled("cr", letter),
-                Span::styled(
+            let lx = logo.cell_x + logo.cell_w.saturating_sub(mark_w) / 2;
+            let ly = logo.cell_y + logo.cell_h / 2;
+            let buf = frame.buffer_mut();
+            let right = buf.area.right();
+            if lx < right {
+                buf.set_stringn(lx, ly, "cr", usize::from(right - lx), letter);
+            }
+            if lx + 2 < right {
+                buf.set_stringn(
+                    lx + 2,
+                    ly,
                     "<>",
+                    usize::from(right - (lx + 2)),
                     Style::default()
                         .fg(BRAND_ORANGE)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("ft", letter),
-            ]);
-            let lx = logo.cell_x + logo.cell_w.saturating_sub(mark_w) / 2;
-            let ly = logo.cell_y + logo.cell_h / 2;
-            frame.buffer_mut().set_line(lx, ly, &mark, mark_w);
+                );
+            }
+            if lx + 4 < right {
+                buf.set_stringn(lx + 4, ly, "ft", usize::from(right - (lx + 4)), letter);
+            }
         }
 
         // The version: metadata, not a headline. A one-row pill on the
@@ -833,7 +933,7 @@ impl App {
             buf.set_string(
                 x + 1,
                 y,
-                &version_label,
+                version_label,
                 Style::default().fg(t.muted()).bg(t.raised()),
             );
             buf.set_string(x + 1 + version_w, y, "\u{258c}", caps);
@@ -850,7 +950,7 @@ impl App {
                 frame.buffer_mut().set_string(
                     area.x + (area.width - version_w) / 2,
                     gap_y,
-                    &version_label,
+                    version_label,
                     Style::default().fg(t.muted()),
                 );
             }
@@ -896,7 +996,7 @@ impl App {
                 "Start",
                 Style::default().fg(t.strong()).add_modifier(Modifier::BOLD),
             );
-            for (i, (label, chord, action)) in start_rows.iter().enumerate() {
+            for (i, item) in start_rows.iter().enumerate() {
                 let y = start_y + 1 + i as u16;
                 let row = Rect {
                     x: col_x - 1,
@@ -916,16 +1016,15 @@ impl App {
                 buf.set_string(
                     col_x,
                     y,
-                    label,
+                    item.label,
                     Style::default().fg(if hovered { t.strong() } else { t.text() }),
                 );
-                if !chord.is_empty() {
-                    let caps = ratatui::text::Line::from(keycap_spans(chord, t, row_bg, false));
-                    let caps_w = caps.width() as u16;
-                    buf.set_line(col_x + start_keys_dx, y, &caps, caps_w);
+                let chord_str = item.chord.as_str();
+                if !chord_str.is_empty() {
+                    paint_keycaps(buf, col_x + start_keys_dx, y, chord_str, t, row_bg, false);
                 }
-                match action {
-                    Some(action) => self.welcome.push_start_row(row, *action),
+                match item.action {
+                    Some(action) => self.welcome.push_start_row(row, action),
                     None => self.welcome_tour_button = row,
                 }
             }
@@ -992,11 +1091,11 @@ impl App {
         } else {
             "What's new"
         };
-        let version = format!(
-            "v{}{}",
-            env!("CARGO_PKG_VERSION"),
-            if unreleased { "+" } else { "" }
-        );
+        let version = if unreleased {
+            CARD_VERSION_UNRELEASED
+        } else {
+            CARD_VERSION_RELEASE
+        };
         buf.set_stringn(
             inner_x,
             header_y,
@@ -1012,7 +1111,7 @@ impl App {
             buf.set_string(
                 inner_x + card_inner_w - card_version_w,
                 header_y,
-                &version,
+                version,
                 Style::default().fg(t.muted()),
             );
         }
@@ -1024,23 +1123,35 @@ impl App {
         let code_style = row_style.fg(self.theme.ui(crate::markdown::CODE));
         let summary_x = inner_x + WELCOME_NOTE_GUTTER;
         let summary_w = card_inner_w.saturating_sub(WELCOME_NOTE_GUTTER);
-        let notes = self.welcome.notes();
+        let theme = self.theme;
+        let total_notes = self.welcome.notes().len();
         let mut row_y = header_y + 2;
-        for note in &notes[..plan.notes] {
-            let (mark, mark_fg) = note.kind.marker_for(self.theme);
+        for idx in 0..plan.notes {
+            let (mark, mark_fg) = self.welcome.notes()[idx].kind.marker_for(theme);
             buf.set_string(inner_x, row_y, mark, Style::default().fg(mark_fg));
-            let lines = wrapped_welcome_note_summary(note, card_inner_w);
-            let styled = styled_welcome_note_lines(note, &lines, row_style, code_style);
-            for (i, line) in styled.iter().enumerate() {
-                buf.set_line(summary_x, row_y + i as u16, line, summary_w);
+            let cached = &self
+                .welcome
+                .wrapped_notes(card_inner_w, cached_welcome_note_lines)[idx];
+            for (i, runs) in cached.lines.iter().enumerate() {
+                paint_cached_note_line(
+                    buf,
+                    summary_x,
+                    row_y + i as u16,
+                    summary_w,
+                    runs,
+                    row_style,
+                    code_style,
+                );
             }
-            row_y += lines.len().max(1) as u16;
+            row_y += cached.lines.len().max(1) as u16;
         }
-        if plan.notes < notes.len() {
+        if plan.notes < total_notes {
+            let mut more = StackFmt::<32>::new();
+            let _ = write!(more, "+{} more", total_notes - plan.notes);
             buf.set_stringn(
                 summary_x,
                 row_y,
-                format!("+{} more", notes.len() - plan.notes),
+                more.as_str(),
                 usize::from(summary_w),
                 Style::default().fg(t.muted()),
             );
@@ -1075,13 +1186,22 @@ impl App {
             }
         };
         let previous_root = self.workspace_root().to_path_buf();
-        self.change_workspace_root(scratch.clone());
+        let previous_active_terminal_uid =
+            self.terminals.get(self.active_terminal).map(|t| t.uid());
+        let previous_show_terminal = self.show_terminal;
+        let previous_bottom_panel_tab = self.bottom_panel_tab;
+        self.change_workspace_root_without_terminal_sync(scratch.clone());
         let first = tour.current().map(|s| s.action.clone());
         self.tour = Some(TourRun {
             tour,
             scratch,
             previous_root,
             step_opened_modal: false,
+            terminal_uid: None,
+            terminal_uids: Vec::new(),
+            previous_active_terminal_uid,
+            previous_show_terminal,
+            previous_bottom_panel_tab,
         });
         if let Some(action) = first {
             self.perform_tour_action(action);
@@ -1119,7 +1239,8 @@ impl App {
         for path in sample {
             self.close_tabs_with_path_everywhere(&path);
         }
-        self.change_workspace_root(run.previous_root);
+        self.cleanup_tour_terminals(&run);
+        self.change_workspace_root_without_terminal_sync(run.previous_root);
         self.status = match crate::tour::remove_scratch(&run.scratch) {
             Ok(()) => String::from("Tour finished"),
             Err(e) => format!("Tour finished, but its sample project was not removed: {e}"),
@@ -1152,23 +1273,18 @@ impl App {
             }
             A::SplitEditor => self.split_editor(),
             A::Terminal => {
-                if !self.show_terminal {
-                    self.toggle_terminal();
-                }
-                self.focus_pane(Pane::Terminal);
+                let _ = self.ensure_tour_terminal(&scratch);
             }
             A::Run(cmd) => {
-                if !self.show_terminal {
-                    self.toggle_terminal();
-                }
-                if let Some(term) = self.terminals.get_mut(self.active_terminal) {
-                    term.write_input(format!("{cmd}\r").as_bytes());
+                if let Some(idx) = self.ensure_tour_terminal(&scratch) {
+                    let input = format!("{}{cmd}\r", crate::widgets::terminal::CLEAR_TYPED_LINE);
+                    self.terminals[idx].write_input(input.as_bytes());
                 }
             }
             A::JumpToError => {
-                let lines = self
-                    .terminals
-                    .get(self.active_terminal)
+                let tour_term_uid = self.tour.as_ref().and_then(|r| r.terminal_uid);
+                let lines = tour_term_uid
+                    .and_then(|uid| self.terminals.iter().find(|t| t.uid() == uid))
                     .map(|t| t.visible_lines().0)
                     .unwrap_or_default();
                 match crate::tour::first_error_ref(&lines) {
@@ -1197,6 +1313,147 @@ impl App {
             A::ThemePicker => self.open_theme_picker(),
             A::Done => {}
         }
+    }
+
+    /// True when the only terminal pane is an unseen, untouched local startup
+    /// shell at its prompt (e.g. `croft demo` or a fresh welcome screen), so
+    /// the tour can replace it instead of showing a two-pane split alongside
+    /// an unused shell in the launch directory.
+    fn can_replace_startup_terminal(&self) -> bool {
+        self.terminals.len() == 1
+            && !self.show_terminal
+            && self.terminals[0].is_pristine()
+            && !self.terminals[0].is_run_pane()
+            && self.terminals[0].host_socket().is_none()
+            && !self.terminals[0].alt_screen()
+            && !self.terminals[0].has_exited()
+            && self.terminals[0].foreground_is_shell()
+    }
+
+    /// Return the index of a dedicated shell pane the tour owns in `scratch`,
+    /// reusing the existing tour pane only if it is still alive, idle (no
+    /// foreground app or alternate-screen TUI), and standing in `scratch`.
+    /// Otherwise opens a fresh pane in `scratch` and never writes into a
+    /// pre-existing user terminal.
+    fn ensure_tour_terminal(&mut self, scratch: &Path) -> Option<usize> {
+        let canonical = scratch
+            .canonicalize()
+            .unwrap_or_else(|_| scratch.to_path_buf());
+        if let Some(uid) = self.tour.as_ref().and_then(|r| r.terminal_uid)
+            && let Some(idx) = self.terminals.iter().position(|t| t.uid() == uid)
+            && tour_terminal_is_ready(&self.terminals[idx], &canonical)
+        {
+            self.reveal_terminal_pane(idx);
+            self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+            return Some(idx);
+        }
+        let mut term = match crate::widgets::terminal::PtyTerminal::new(scratch) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("The tour could not open a terminal: {e}");
+                return None;
+            }
+        };
+        term.set_manual_name(Some(String::from("tour")));
+        let uid = term.uid();
+        if self.can_replace_startup_terminal() {
+            let old = std::mem::replace(&mut self.terminals[0], term);
+            self.lane_panes.remove(&old.uid());
+            self.end_terminal(old);
+            self.active_terminal = 0;
+        } else {
+            self.insert_terminal(term);
+        }
+        self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+        if let Some(run) = self.tour.as_mut() {
+            run.terminal_uid = Some(uid);
+            run.terminal_uids.push(uid);
+        }
+        self.terminals.iter().position(|t| t.uid() == uid)
+    }
+
+    /// End every terminal pane the tour spawned (live or parked in undo-close)
+    /// and restore the user's pre-tour terminal selection and panel visibility.
+    fn cleanup_tour_terminals(&mut self, run: &TourRun) {
+        let parked_tour: Vec<ClosedTerminal> = self
+            .closed_terminals
+            .extract_if(.., |p| run.terminal_uids.contains(&p.term.uid()))
+            .collect();
+        for parked in parked_tour {
+            self.end_terminal(parked.term);
+        }
+        if run.terminal_uids.is_empty() {
+            return;
+        }
+        let remaining_non_tour = self
+            .terminals
+            .iter()
+            .filter(|t| !run.terminal_uids.contains(&t.uid()))
+            .count();
+        if remaining_non_tour > 0 {
+            let mut idx = 0;
+            while idx < self.terminals.len() {
+                if run.terminal_uids.contains(&self.terminals[idx].uid()) {
+                    let term = self.terminals.remove(idx);
+                    self.lane_panes.remove(&term.uid());
+                    self.end_terminal(term);
+                    if self.active_terminal > idx {
+                        self.active_terminal -= 1;
+                    } else if self.active_terminal >= self.terminals.len() {
+                        self.active_terminal = self.terminals.len() - 1;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        } else {
+            // Every remaining pane belonged to the tour (e.g. `croft demo`
+            // replaced the unseen startup shell, or the user closed their
+            // other panes mid-tour). Replace with a fresh shell in the user's
+            // workspace so `self.terminals` is never empty.
+            match crate::widgets::terminal::PtyTerminal::new(&run.previous_root) {
+                Ok(fresh) => {
+                    for term in std::mem::replace(&mut self.terminals, vec![fresh]) {
+                        self.lane_panes.remove(&term.uid());
+                        self.end_terminal(term);
+                    }
+                    self.active_terminal = 0;
+                }
+                Err(_) => {
+                    while self.terminals.len() > 1 {
+                        let term = self.terminals.pop().unwrap();
+                        self.lane_panes.remove(&term.uid());
+                        self.end_terminal(term);
+                    }
+                    self.active_terminal = 0;
+                    if let Some(term) = self.terminals.first_mut() {
+                        term.set_manual_name(None);
+                        if term.cwd_seed_is_safe() {
+                            term.change_cwd(&run.previous_root);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(prev_uid) = run.previous_active_terminal_uid
+            && let Some(prev_idx) = self.terminals.iter().position(|t| t.uid() == prev_uid)
+        {
+            self.active_terminal = prev_idx;
+        }
+        self.ensure_a_terminal_pane_is_expanded();
+        if self.terminals.len() <= 1 {
+            self.terminal_pane_maximized = false;
+            self.broadcast_input = false;
+        }
+        self.show_terminal = run.previous_show_terminal;
+        self.bottom_panel_tab = run.previous_bottom_panel_tab;
+        if !self.show_terminal {
+            self.terminal_maximized = false;
+            if self.focus == Pane::Terminal {
+                self.focus_pane(Pane::Editor);
+            }
+        }
+        self.sync_focus_flags();
     }
 
     /// The caption panel (#377): the step's caption, wrapped, over a row of
@@ -1406,4 +1663,23 @@ impl App {
         self.overlays.welcome.mark_dirty();
         true
     }
+}
+
+/// Whether a terminal pane the tour opened is still ready to run a command in
+/// `canonical_scratch`: alive interactive shell, not in the alternate screen,
+/// no foreground app holding the tty (keeping the startup carve-out for a
+/// freshly spawned shell), and still standing in the sample project.
+pub(super) fn tour_terminal_is_ready(
+    t: &crate::widgets::terminal::PtyTerminal,
+    canonical_scratch: &Path,
+) -> bool {
+    !t.has_exited()
+        && !t.is_run_pane()
+        && !t.alt_screen()
+        && t.cwd_seed_is_safe()
+        && super::runners::cwd_matches(
+            t.kernel_shell_cwd().as_deref(),
+            canonical_scratch,
+            cwd_is_observable(),
+        )
 }

@@ -241,9 +241,9 @@ pub fn logical_row_text(term: &Term<VoidListener>, line_idx: i32) -> (String, us
     (joined, offset)
 }
 
-/// [`logical_row_text`] plus the absolute grid line the logical line starts
-/// on, which names a find match (see [`FindLine::start`]).
-pub fn logical_row_span(term: &Term<VoidListener>, line_idx: i32) -> (String, usize, i32) {
+/// Bounds `(start, end)` of the soft-wrapped logical line containing
+/// `line_idx`, reaching at most 64 rows either way.
+fn logical_row_bounds(term: &Term<VoidListener>, line_idx: i32) -> (i32, i32) {
     const REACH: i32 = 64;
     let top = term.grid().topmost_line().0;
     let bottom = term.screen_lines() as i32 - 1;
@@ -255,14 +255,44 @@ pub fn logical_row_span(term: &Term<VoidListener>, line_idx: i32) -> (String, us
     while end < bottom && end - line_idx < REACH && row_wraps(term, end) {
         end += 1;
     }
+    (start, end)
+}
+
+/// [`logical_row_text`] reusing `row_text` directly when the row is not
+/// soft-wrapped, and writing into `buf` otherwise so the render loop avoids
+/// per-row allocations.
+pub(super) fn logical_row_text_into<'a>(
+    term: &Term<VoidListener>,
+    line_idx: i32,
+    row_text: &'a str,
+    buf: &'a mut String,
+) -> (&'a str, usize) {
+    let (start, end) = logical_row_bounds(term, line_idx);
+    if start == line_idx && end == line_idx {
+        return (row_text, 0);
+    }
+    buf.clear();
+    let mut offset = 0;
+    for l in start..=end {
+        if l == line_idx {
+            offset = buf.chars().count();
+        }
+        push_row_text_into(term, l, buf);
+    }
+    (buf.as_str(), offset)
+}
+
+/// [`logical_row_text`] plus the absolute grid line the logical line starts
+/// on, which names a find match (see [`FindLine::start`]).
+pub fn logical_row_span(term: &Term<VoidListener>, line_idx: i32) -> (String, usize, i32) {
+    let (start, end) = logical_row_bounds(term, line_idx);
     let mut joined = String::new();
     let mut offset = 0;
     for l in start..=end {
-        let (s, _) = row_text_and_cols(term, l);
         if l == line_idx {
             offset = joined.chars().count();
         }
-        joined.push_str(&s);
+        push_row_text_into(term, l, &mut joined);
     }
     (joined, offset, start)
 }
@@ -502,14 +532,32 @@ pub(super) fn cell_glyph(c: char) -> char {
 
 /// One grid row as text plus a char-index → grid-column map. A wide char
 /// (CJK, emoji) occupies two grid columns — the `WIDE_CHAR` cell and a
-/// spacer cell — so the spacers are skipped, making the text read
-/// contiguously (`"日本語"`, never `"日 本 語"`). `cols[i]` is the grid
-/// column the i-th char starts at, so highlight painters can map a match's
-/// char range back onto grid cells.
-pub fn row_text_and_cols(term: &Term<VoidListener>, line_idx: i32) -> (String, Vec<usize>) {
+/// Append spacer-skipped plain text of grid row `line_idx` into `out`.
+fn push_row_text_into(term: &Term<VoidListener>, line_idx: i32, out: &mut String) {
     let ncols = term.columns();
-    let mut s = String::with_capacity(ncols);
-    let mut cols = Vec::with_capacity(ncols);
+    for c in 0..ncols {
+        let cell = &term.grid()[Point::new(Line(line_idx), Column(c))];
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        out.push(cell_glyph(cell.c));
+    }
+}
+
+/// [`row_text_and_cols`] writing into caller-supplied buffers so the render
+/// loop reuses capacity across rows and frames.
+pub(super) fn row_text_and_cols_into(
+    term: &Term<VoidListener>,
+    line_idx: i32,
+    s: &mut String,
+    cols: &mut Vec<usize>,
+) {
+    s.clear();
+    cols.clear();
+    let ncols = term.columns();
     for c in 0..ncols {
         let cell = &term.grid()[Point::new(Line(line_idx), Column(c))];
         if cell
@@ -521,6 +569,17 @@ pub fn row_text_and_cols(term: &Term<VoidListener>, line_idx: i32) -> (String, V
         s.push(cell_glyph(cell.c));
         cols.push(c);
     }
+}
+
+/// spacer cell — so the spacers are skipped, making the text read
+/// contiguously (`"日本語"`, never `"日 本 語"`). `cols[i]` is the grid
+/// column the i-th char starts at, so highlight painters can map a match's
+/// char range back onto grid cells.
+pub fn row_text_and_cols(term: &Term<VoidListener>, line_idx: i32) -> (String, Vec<usize>) {
+    let ncols = term.columns();
+    let mut s = String::with_capacity(ncols);
+    let mut cols = Vec::with_capacity(ncols);
+    row_text_and_cols_into(term, line_idx, &mut s, &mut cols);
     (s, cols)
 }
 

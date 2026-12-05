@@ -31,8 +31,8 @@ const COLOR_LIVE: Color = Color::Rgb(0x4f, 0xb1, 0xa6);
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ReconcileOutcome {
     pub changed: bool,
-    /// `(local_port, remote_port)` for each dropped forward.
-    pub torn_down: Vec<(u16, u16)>,
+    /// `(local_port, remote_port, remote_ipv6)` for each dropped forward.
+    pub torn_down: Vec<(u16, u16, bool)>,
 }
 
 /// Where a detected port lives, and therefore what we can do with it.
@@ -60,6 +60,10 @@ pub struct PortEntry {
     pub origin: PortOrigin,
     pub forwarded: bool,
     pub local_port: Option<u16>,
+    /// True when the remote tunnel target is IPv6 loopback (`[::1]`) rather
+    /// than IPv4 (`127.0.0.1`), so tunnels to the same port number on IPv4 and
+    /// IPv6 never collide and cancel with the matching `-L` spec.
+    pub remote_ipv6: bool,
     /// Whether the most recent socket poll still saw this port listening. Drives
     /// the live/idle dot; a port the poll stops seeing goes not-live.
     pub live: bool,
@@ -91,10 +95,12 @@ impl PortEntry {
 pub struct PortsPanel {
     entries: Vec<PortEntry>,
     selected: usize,
-    /// Ports the user dismissed with `x`; the socket poll re-reports a still
-    /// listening port every few seconds, so without this a dismissed port would
-    /// pop straight back into the list. Cleared for a port only by restarting.
-    dismissed: HashSet<u16>,
+    /// `(port, remote_ipv6)` targets the user dismissed with `x`; the socket
+    /// poll re-reports a still listening port every few seconds, so without
+    /// this a dismissed port would pop straight back into the list. Keyed by
+    /// address family so dismissing one row leaves the other family's tunnel
+    /// intact.
+    dismissed: HashSet<(u16, bool)>,
 
     pub last_area: Rect,
     /// Body-row hit rects (index into `entries`), recomputed each render.
@@ -142,10 +148,14 @@ impl PortsPanel {
         process: Option<String>,
         origin: PortOrigin,
     ) -> bool {
-        if self.dismissed.contains(&port) {
+        if self.dismissed.contains(&(port, false)) {
             return false;
         }
-        if let Some(e) = self.entries.iter_mut().find(|e| e.port == port) {
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.port == port && !e.remote_ipv6)
+        {
             if e.url.is_none() {
                 e.url = url;
             }
@@ -167,6 +177,7 @@ impl PortsPanel {
             origin,
             forwarded: false,
             local_port,
+            remote_ipv6: false,
             live: true,
             misses: 0,
             toasted: false,
@@ -179,7 +190,11 @@ impl PortsPanel {
     /// per entry). Lets the toast fire even when the silent socket poll added
     /// the port first, and re-fire after a restart re-creates the entry.
     pub fn note_scrape_toast(&mut self, port: u16) -> bool {
-        match self.entries.iter_mut().find(|e| e.port == port) {
+        match self
+            .entries
+            .iter_mut()
+            .find(|e| e.port == port && !e.remote_ipv6)
+        {
             Some(e) if !e.toasted => {
                 e.toasted = true;
                 true
@@ -219,11 +234,11 @@ impl PortsPanel {
             }
         }
         // Forwards about to be dropped: hand back their tunnels for teardown.
-        let torn_down: Vec<(u16, u16)> = self
+        let torn_down: Vec<(u16, u16, bool)> = self
             .entries
             .iter()
             .filter(|e| e.misses >= GRACE_CYCLES && e.forwarded)
-            .filter_map(|e| e.local_port.map(|lp| (lp, e.port)))
+            .filter_map(|e| e.local_port.map(|lp| (lp, e.port, e.remote_ipv6)))
             .collect();
         self.entries.retain(|e| e.misses < GRACE_CYCLES);
         if self.selected >= self.entries.len() {
@@ -235,41 +250,110 @@ impl PortsPanel {
         }
     }
 
-    /// Drop a port from the registry and suppress re-detection, so a still
-    /// listening port the poll keeps seeing doesn't pop back into the list.
-    pub fn remove(&mut self, port: u16) {
-        self.entries.retain(|e| e.port != port);
-        self.dismissed.insert(port);
+    /// Drop `(port, remote_ipv6)` from the registry and suppress re-detection
+    /// for that address family without touching any sibling entry on the other
+    /// family.
+    pub fn remove_target(&mut self, port: u16, remote_ipv6: bool) {
+        self.entries
+            .retain(|e| !(e.port == port && e.remote_ipv6 == remote_ipv6));
+        self.dismissed.insert((port, remote_ipv6));
         if self.selected >= self.entries.len() {
             self.selected = self.entries.len().saturating_sub(1);
         }
     }
 
-    /// Stop forwarding `port`, reporting its `(local, remote)` tunnel for
-    /// teardown. The server is still listening, so unlike [`Self::remove`] the
-    /// row stays and the port is not suppressed — `x` is labelled "stop
-    /// forwarding" there, and the user must be able to forward it again.
-    pub fn stop_forwarding(&mut self, port: u16) -> Option<(u16, u16)> {
-        let e = self.entries.iter_mut().find(|e| e.port == port)?;
+    /// Drop IPv4 `port` from the registry and suppress re-detection, so a still
+    /// listening port the poll keeps seeing doesn't pop back into the list.
+    #[cfg(test)]
+    pub fn remove(&mut self, port: u16) {
+        self.remove_target(port, false);
+    }
+
+    /// Stop forwarding `port` on its target address family (`remote_ipv6`),
+    /// reporting its `(local, remote)` tunnel for teardown. The server is
+    /// still listening, so unlike [`Self::remove`] the row stays and the port
+    /// is not suppressed — `x` is labelled "stop forwarding" there, and the
+    /// user must be able to forward it again.
+    pub fn stop_forwarding_target(&mut self, port: u16, remote_ipv6: bool) -> Option<(u16, u16)> {
+        let e = self
+            .entries
+            .iter_mut()
+            .find(|e| e.port == port && e.remote_ipv6 == remote_ipv6)?;
         let local = e.local_port.take()?;
         e.forwarded = false;
         Some((local, port))
     }
 
-    /// The local port `port` is already forwarded to, if it is.
-    pub fn forwarded_local_port(&self, port: u16) -> Option<u16> {
+    /// Stop forwarding IPv4 `port`, reporting its `(local, remote)` tunnel for
+    /// teardown.
+    #[cfg(test)]
+    pub fn stop_forwarding(&mut self, port: u16) -> Option<(u16, u16)> {
+        self.stop_forwarding_target(port, false)
+    }
+
+    /// The local port `port` (on `remote_ipv6`) is already forwarded to, if it is.
+    pub fn forwarded_local_port_for(&self, port: u16, remote_ipv6: bool) -> Option<u16> {
         self.entries
             .iter()
-            .find(|e| e.port == port && e.forwarded)
+            .find(|e| e.port == port && e.remote_ipv6 == remote_ipv6 && e.forwarded)
             .and_then(|e| e.local_port)
     }
 
+    /// The local port `port` is already forwarded to, if it is.
+    #[cfg(test)]
+    pub fn forwarded_local_port(&self, port: u16) -> Option<u16> {
+        self.forwarded_local_port_for(port, false)
+    }
+
     /// Record that a remote port is now forwarded to `local_port`.
+    #[cfg(test)]
     pub fn mark_forwarded(&mut self, port: u16, local_port: u16) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.port == port) {
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.port == port && !e.remote_ipv6)
+        {
             e.forwarded = true;
             e.local_port = Some(local_port);
         }
+    }
+
+    /// Record that a remote port on `remote_ipv6` is now forwarded to
+    /// `local_port`, inserting an entry (and clearing any prior dismissal)
+    /// when the port was not already listed — for instance when a clicked link
+    /// forwards a server started outside Croft's terminal panes.
+    pub fn record_forwarded(
+        &mut self,
+        port: u16,
+        remote_ipv6: bool,
+        local_port: u16,
+        origin: PortOrigin,
+    ) {
+        self.dismissed.remove(&(port, remote_ipv6));
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.port == port && e.remote_ipv6 == remote_ipv6)
+        {
+            e.forwarded = true;
+            e.local_port = Some(local_port);
+            if origin.is_remote() {
+                e.origin = origin;
+            }
+            return;
+        }
+        self.entries.push(PortEntry {
+            port,
+            url: None,
+            process: None,
+            origin,
+            forwarded: true,
+            local_port: Some(local_port),
+            remote_ipv6,
+            live: true,
+            misses: 0,
+            toasted: true,
+        });
     }
 
     pub fn move_selection(&mut self, delta: i32) {
@@ -646,7 +730,7 @@ mod tests {
         // app can `ssh -O cancel` it.
         let r2 = p.reconcile_live(&HashSet::new());
         assert_eq!(p.len(), 0, "the row follows the server, forward or not");
-        assert_eq!(r2.torn_down, vec![(3001, 3000)]);
+        assert_eq!(r2.torn_down, vec![(3001, 3000, false)]);
     }
 
     #[test]

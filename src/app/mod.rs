@@ -1344,6 +1344,19 @@ pub struct TourRun {
     /// The current step opened a palette, Quick Open or a picker, whose Esc
     /// then leaves the tour rather than only closing it (#863).
     pub step_opened_modal: bool,
+    /// The active terminal pane the tour itself spawned in `scratch` for
+    /// `Terminal`, `Run` and `JumpToError`, so the tour never touches a user
+    /// pane (idle or running an interactive app).
+    terminal_uid: Option<u64>,
+    /// Every terminal pane the tour spawned (including an earlier one that
+    /// became busy before a later `Run` step), ended on exit so nothing is
+    /// left standing in the deleted scratch folder.
+    terminal_uids: Vec<u64>,
+    /// Terminal panel state captured before the tour started and restored
+    /// when the tour finishes or is left.
+    previous_active_terminal_uid: Option<u64>,
+    previous_show_terminal: bool,
+    previous_bottom_panel_tab: BottomPanelTab,
 }
 
 /// The live ssh-pane workspace offer (#364): which pane's foreground became
@@ -1876,6 +1889,9 @@ pub struct App {
     zen_centered: bool,
     /// The centred editor's width in columns (#1585).
     centered_layout_width: u16,
+    /// `layout.hide_terminal_on_start` (#2951), read once at launch. Kept
+    /// only so saving the Customize Layout prefs writes it back unchanged.
+    hide_terminal_on_start: bool,
     /// When the last Esc in Zen Mode that did nothing else landed: a
     /// second such Esc inside [`ZEN_ESC_WINDOW`] leaves Zen (#1585).
     zen_esc_at: Option<std::time::Instant>,
@@ -1916,7 +1932,9 @@ pub struct App {
     persistence_warning: Option<&'static str>,
     quit: bool,
     drop_to_local: bool,
-    is_remote: bool,
+    /// Session origin and launcher-exported capabilities (remote SSH, relay
+    /// key, persistent wrapper, update-check flags), resolved once at startup.
+    session: HostSession,
     context_menu: Option<ContextMenu>,
     /// The type-to-filter state of an open breadcrumb picker: the typed text
     /// and the picker's full, unfiltered rows. Reset whenever a picker opens
@@ -2082,18 +2100,6 @@ pub struct App {
     /// Clipboard read entrypoint. Production uses the host clipboard; tests
     /// can swap in a deterministic reader for Cmd+V routing assertions.
     clipboard_reader: fn() -> Option<String>,
-    /// Whether this croft is a relay session: a `croft remote` child whose
-    /// LOCAL launcher runs the drop pump, so the clipboard the user pastes
-    /// from lives on the other machine (#538).
-    ///
-    /// Resolved ONCE here rather than read per copy. `CROFT_RELAY_KEY` is
-    /// process-global, and `deliver_copied_text` asks this question on every
-    /// copy: a relay test that sets the variable would otherwise reroute the
-    /// copy of every test running beside it, which is exactly what it did
-    /// (three suites broke). Inert under `cfg(test)` for the same reason the
-    /// collab channel's read is — a test opts in by setting the field — so no
-    /// test can be steered by another's environment.
-    is_relay_session: bool,
     remote_launch: Option<RemoteLaunch>,
     pending_remote_launch_host: Option<String>,
     pending_remote_launch_path: Option<String>,
@@ -3000,6 +3006,10 @@ pub struct App {
     /// A multi-line paste waiting on its confirm popup (#1274): written to
     /// the pane only once the user picks Paste or Paste as one line.
     pub pending_terminal_paste: Option<Vec<u8>>,
+    /// Stable [`PtyTerminal::uid`] that requested `pending_terminal_paste`
+    /// when it arrived asynchronously over the remote relay (#2967), so
+    /// confirming after switching panes still writes to the requesting pane.
+    pending_terminal_paste_target: Option<u64>,
     /// The `terminal_multiline_paste_warning` setting (#1274).
     pub multiline_paste_warning: crate::prefs::MultilinePasteWarning,
     /// A runnable fence waiting on the confirm popup (#353): destructive-
@@ -3361,6 +3371,14 @@ pub struct PendingRemotePull {
     pub dest_dir: PathBuf,
     pub started_at: std::time::Instant,
     pub kind: RemotePullKind,
+    /// When a `Forward` pull was triggered by a loopback URL (e.g.
+    /// `https://localhost:8443/docs?x=1#sec`), open this original URL
+    /// rewritten to `127.0.0.1:<local_port>` once the tunnel comes up so the
+    /// scheme, path, query and fragment are preserved.
+    pub open_after_forward: Option<String>,
+    /// True when a `Forward` pull targets remote IPv6 loopback (`[::1]`)
+    /// rather than IPv4 (`127.0.0.1`).
+    pub remote_ipv6: bool,
 }
 
 struct RemoteLaunch {
@@ -3700,6 +3718,9 @@ impl App {
         } else {
             loaded_prefs.layout
         };
+        let session = HostSession::from_env();
+        let persistence_warning = remote_persistence_status(session.is_remote, session.persistent);
+        let terminal_restore_respawns = session.is_remote;
         let mut app = Self {
             tree,
             search,
@@ -3865,7 +3886,7 @@ impl App {
             },
             focus: Pane::Tree,
             show_tree: true,
-            show_terminal: true,
+            show_terminal: !layout_prefs.hide_terminal_on_start,
             terminal_maximized: false,
             activity_bar_visible: layout_prefs.activity_bar,
             status_bar_visible: layout_prefs.status_bar,
@@ -3877,6 +3898,7 @@ impl App {
             zen_center_layout: layout_prefs.zen_center_layout,
             zen_centered: false,
             centered_layout_width: layout_prefs.centered_layout_width,
+            hide_terminal_on_start: layout_prefs.hide_terminal_on_start,
             zen_esc_at: None,
             zen_hint_until: None,
             sidebar_auto_hide: built.sidebar_auto_hide,
@@ -3893,13 +3915,10 @@ impl App {
                 (None, Some(hook)) if view_bind_error.is_none() => hook,
                 _ => view_status(view_bind_error.as_deref()),
             },
-            persistence_warning: remote_persistence_status(
-                is_remote_session(),
-                std::env::var_os("CROFT_SESSION_PERSISTENT").is_some(),
-            ),
+            persistence_warning,
             quit: false,
             drop_to_local: false,
-            is_remote: is_remote_session(),
+            session,
             context_menu: None,
             crumb_filter: (String::new(), Vec::new()),
             prompt: None,
@@ -3948,7 +3967,6 @@ impl App {
             chrome_sent: std::collections::HashMap::new(),
             chrome_seen: std::collections::HashSet::new(),
             clipboard_reader: read_system_clipboard,
-            is_relay_session: !cfg!(test) && std::env::var_os("CROFT_RELAY_KEY").is_some(),
             remote_launch: None,
             pending_remote_launch_host: None,
             pending_remote_launch_path: None,
@@ -4186,7 +4204,7 @@ impl App {
             command_history_popup: None,
             terminal_session_dirty: false,
             terminal_store_error: None,
-            terminal_restore_respawns: crate::remote::running_over_ssh(),
+            terminal_restore_respawns,
             terminal_session_path: if cfg!(test) {
                 std::env::temp_dir().join(format!(
                     "croft-test-terminal-sessions-{}.json",
@@ -4220,6 +4238,7 @@ impl App {
             broadcast_input: false,
             pending_broadcast_enable: false,
             pending_terminal_paste: None,
+            pending_terminal_paste_target: None,
             multiline_paste_warning: built.terminal_multiline_paste_warning,
             pending_run_block: None,
             pending_captures: Vec::new(),
@@ -4524,6 +4543,7 @@ impl App {
     fn sync_open_file_poll_mtime(&mut self) {
         let paths = self.polled_open_file_paths();
         self.fs_watch.sync_open_file_mtime(&paths);
+        self.sync_run_debug_if_file_changed();
     }
 
     /// The repository toplevel owning the workspace, from the git worker's
@@ -4846,22 +4866,13 @@ impl App {
     /// `open_url_for_user`, returning false when the browser could not be
     /// started.
     fn try_open_url_for_user(&mut self, url: &str) -> bool {
-        if cfg!(test) {
-            // Tests never start a browser.
-            self.status = format!("Open {url}");
-            return true;
-        }
-        if self.drop_relay_active() || is_remote_session() {
-            self.open_detected_url(url);
-            return true;
-        }
-        let opened = open_url(url);
-        let ok = opened.is_ok();
-        self.status = match opened {
-            Ok(()) => format!("Opened {url}"),
-            Err(e) => format!("Could not open a browser ({e}): {url}"),
-        };
-        ok
+        self.open_web_url(
+            url,
+            WebOpenOpts {
+                inert_in_tests: true,
+                ..WebOpenOpts::default()
+            },
+        )
     }
 
     /// A path as typed: `~` expanded, relative to the workspace root.
@@ -4944,15 +4955,17 @@ fn elide_middle(s: &str, max: usize) -> String {
 /// the spaces around it, becomes one space. Drawn as is, the control
 /// characters were dropped and the words either side ran together
 /// ("…switch branches.Aborting"). The Messages channel keeps the lines.
-fn one_line(text: String) -> String {
+fn one_line<'a>(text: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
     if !text.contains(char::is_control) {
         return text;
     }
     let pieces = text.split(char::is_control).map(str::trim);
-    pieces
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    std::borrow::Cow::Owned(
+        pieces
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 /// `text` with each absolute path under `root` written relative to it, for
@@ -4960,13 +4973,17 @@ fn one_line(text: String) -> String {
 /// src/main.rs`. A path only counts where it starts a word (after the start,
 /// a space, a quote or a bracket), so `root` found inside some other
 /// absolute path is left alone; the root on its own is kept as is.
-fn workspace_relative(text: &str, root: &Path) -> String {
+fn workspace_relative<'a>(text: &'a str, root: &Path) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
     let root = root.to_string_lossy();
     let root = root.trim_end_matches('/');
-    if root.is_empty() {
-        return text.to_string();
+    if root.is_empty() || !text.contains(root) {
+        return Cow::Borrowed(text);
     }
     let needle = format!("{root}/");
+    if !text.contains(&needle) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find(&needle) {
@@ -4982,7 +4999,7 @@ fn workspace_relative(text: &str, root: &Path) -> String {
         rest = &rest[i + needle.len()..];
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// Milliseconds since the Unix epoch, for stamping local-history snapshots
@@ -5114,13 +5131,6 @@ pub struct RunSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
-}
-
-/// True when croft was invoked over an SSH login (or otherwise inside a
-/// remote shell). Used to throttle PTY-driven redraws further so the SSH
-/// pipe never saturates and starves input handling on the same thread.
-fn is_remote_session() -> bool {
-    crate::remote::running_over_ssh()
 }
 
 /// What the `.http` worker hands back (#370): the file it ran from, the
@@ -5398,19 +5408,8 @@ pub fn run(
         }
     }
     // A `croft://` link (#359) names what to land on.
-    match std::env::var("CROFT_FOCUS").as_deref() {
-        Ok("terminal") => app.focus_pane(Pane::Terminal),
-        Ok("editor") => app.focus_pane(Pane::Editor),
-        // The approval popup is modal and opens by itself for a waiting
-        // edit, so landing on it needs no focus change; say so when there
-        // is nothing to land on (answered or expired on the way here).
-        Ok("approval") => {
-            app.drain_hook_requests();
-            if app.approvals.is_empty() {
-                app.status = String::from("No agent edit is waiting for approval");
-            }
-        }
-        _ => {}
+    if let Ok(focus) = std::env::var("CROFT_FOCUS") {
+        app.land_launch_focus(&focus);
     }
     app.start_update_watch_if_remote();
     app.start_drift_probe_if_local();
@@ -5735,7 +5734,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
     // signals always bypass the cap, so clicks and keystrokes stay at 0ms.
     // Over SSH the user's link is the bottleneck, so we drop further to
     // ~20 Hz; locally ~30 Hz is plenty for shell text.
-    let pty_min_interval = if is_remote_session() {
+    let pty_min_interval = if app.session.is_remote {
         Duration::from_millis(50)
     } else {
         Duration::from_millis(33)
@@ -5752,6 +5751,15 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
     let mut last_pty_redraw = std::time::Instant::now()
         .checked_sub(pty_min_interval)
         .unwrap_or_else(std::time::Instant::now);
+
+    // The poll below wakes the loop this often while something is going on
+    // (a key, a terminal, a background result); once the editor has been
+    // quiet for `IDLE_AFTER` it backs off to `IDLE_POLL`, because every wake
+    // runs the whole drain pass and an idle editor was burning ~6% of a core.
+    const ACTIVE_POLL: Duration = Duration::from_millis(8);
+    const IDLE_POLL: Duration = Duration::from_millis(40);
+    const IDLE_AFTER: Duration = Duration::from_millis(1500);
+    let mut last_activity = std::time::Instant::now();
 
     while !app.quit {
         iters_in_window += 1;
@@ -5789,6 +5797,11 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         let spinner_changed = spinner_phase != last_spinner_phase;
 
         let non_pty_dirty = needs_redraw || pass.changed || blink_changed || spinner_changed;
+        // The cursor blink and a spinner tick alone are not activity: they
+        // fire while the editor idles and must not hold the fast poll.
+        if pty_pending || needs_redraw || pass.changed {
+            last_activity = std::time::Instant::now();
+        }
         let pty_eligible = pty_pending
             && (app.peek_terminals_pending_bytes() <= PTY_SMALL_UPDATE_BYTES
                 || last_pty_redraw.elapsed() >= pty_min_interval);
@@ -6056,7 +6069,12 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         // this poll just decides how often we wake up to *check*.
         work_max_us = work_max_us.max(iter_start.elapsed().as_micros());
         let poll_start = std::time::Instant::now();
-        if event::poll(Duration::from_millis(8))? {
+        let poll_for = if last_activity.elapsed() < IDLE_AFTER {
+            ACTIVE_POLL
+        } else {
+            IDLE_POLL
+        };
+        if event::poll(poll_for)? {
             // Drain every event already queued so a click burst (Down + zero-
             // movement Drag + Up, all delivered in <50ms by the terminal)
             // coalesces into a single redraw. Otherwise each event triggers
@@ -6087,7 +6105,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                         // this re-assert the mouse (and bracketed paste, kitty
                         // keyboard flags, alt screen) stays dead until the next
                         // updater relaunch happens to re-exec croft.
-                        if std::env::var_os("CROFT_SESSION_PERSISTENT").is_some() {
+                        if app.session.persistent {
                             use std::io::Write;
                             let out = terminal.backend_mut();
                             let _ = out.write_all(&reattach_reassert_seq(app.theme));

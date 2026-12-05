@@ -66,13 +66,31 @@ pub(super) fn write_frame_bounded(
         if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
             return false;
         }
+        // Bound the blocking kernel write itself (`SO_SNDTIMEO`): `poll` can
+        // report writable when only part of a large frame fits in the socket
+        // buffer, and without a send timeout a single `write()` can park in
+        // the kernel past `deadline`. Clamping to >= 1 ms prevents passing
+        // `{0, 0}` (infinite timeout). Unlike `O_NONBLOCK`, `SO_SNDTIMEO`
+        // leaves the sibling reader thread's blocking reads untouched.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        if stream
+            .set_write_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .is_err()
+        {
+            return false;
+        }
         match stream.write(&frame[written..]) {
             Ok(0) => return false,
             Ok(n) => written += n,
             Err(e)
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
                 ) => {}
             Err(_) => return false,
         }

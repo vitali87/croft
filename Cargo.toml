@@ -1,6 +1,6 @@
 [package]
 name = "croft-software"
-version = "0.2.226"
+version = "0.2.238"
 edition = "2024"
 description = "VSCode-style TUI written in Rust"
 license = "MIT"
@@ -114,7 +114,7 @@ fancy-regex = "0.18"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "io-util", "time", "process"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "io-util", "time", "process"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 futures = "0.3"
 

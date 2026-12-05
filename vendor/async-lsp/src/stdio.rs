@@ -309,7 +309,10 @@ mod tokio_impl {
         ///
         /// Fails if cannot create [`AsyncFd`].
         pub fn try_into_tokio(self) -> Result<TokioPipeStdin> {
-            let inner = AsyncFd::with_interest(self, Interest::READABLE)?;
+            // SAFETY: `PipeStdin` owns `NonBlocking<StdinLock<'static>>`, whose
+            // fd was validated by `NonBlocking::new` and stays open and
+            // unchanged for the lifetime of `self`.
+            let inner = unsafe { AsyncFd::register_with_interest(self, Interest::READABLE) }?;
             Ok(TokioPipeStdin { inner })
         }
     }
@@ -390,7 +393,10 @@ mod tokio_impl {
         ///
         /// Fails if cannot create [`AsyncFd`].
         pub fn try_into_tokio(self) -> Result<TokioPipeStdout> {
-            let inner = AsyncFd::with_interest(self, Interest::WRITABLE)?;
+            // SAFETY: `PipeStdout` owns `NonBlocking<StdoutLock<'static>>`,
+            // whose fd was validated by `NonBlocking::new` and stays open and
+            // unchanged for the lifetime of `self`.
+            let inner = unsafe { AsyncFd::register_with_interest(self, Interest::WRITABLE) }?;
             Ok(TokioPipeStdout { inner })
         }
     }

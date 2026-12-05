@@ -1273,7 +1273,8 @@ impl App {
 
         // Requested rows per visible section, in stacking order. Folders is a
         // placeholder (0) here; it claims the leftover after the others.
-        let mut heights: Vec<(ExplorerView, u16)> = Vec::new();
+        let mut heights = [(ExplorerView::Folders, 0u16); ExplorerView::ALL.len()];
+        let mut n_heights = 0usize;
         for &v in &ExplorerView::ALL {
             if !self.explorer_views.is_visible(v) || !self.explorer_view_available(v) {
                 continue;
@@ -1291,8 +1292,10 @@ impl App {
                 ExplorerView::Dependencies => self.dependencies.desired_height(area.height),
                 ExplorerView::AgentLane => self.agent_lane_panel.desired_height(area.height),
             };
-            heights.push((v, h));
+            heights[n_heights] = (v, h);
+            n_heights += 1;
         }
+        let heights = &mut heights[..n_heights];
         if heights.is_empty() {
             return;
         }
@@ -1330,7 +1333,7 @@ impl App {
         }
 
         let mut y = area.y;
-        for (v, h) in heights {
+        for &(v, h) in heights.iter() {
             if h == 0 {
                 continue;
             }
@@ -2165,6 +2168,18 @@ impl App {
     /// Compare anchor / clipboard / marks are reset because they point
     /// into the old workspace.
     pub fn change_workspace_root(&mut self, new_root: PathBuf) {
+        self.change_workspace_root_inner(new_root, true);
+    }
+
+    /// Re-root the workspace without seeding `cd` into the user's terminals,
+    /// saving or restoring terminal layouts. Used by the guided tour so it
+    /// never touches existing user shells or writes scratch paths into the
+    /// terminal session store.
+    pub(super) fn change_workspace_root_without_terminal_sync(&mut self, new_root: PathBuf) {
+        self.change_workspace_root_inner(new_root, false);
+    }
+
+    fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
         // The review queue being left is saved under its own root first.
         self.persist_agent_ledger(true);
         let display = new_root.display().to_string();
@@ -2177,20 +2192,25 @@ impl App {
         // names it — every save after the swap keys on the new root, which
         // both discarded this layout on re-root and filed the old panes
         // under the new workspace's entry (#137).
-        let panel_pristine = self.terminals.len() == 1 && self.terminals[0].is_pristine();
-        self.save_terminal_session();
         let mut shell_synced = true;
-        if let Some(active) = self.terminals.get_mut(self.active_terminal) {
-            // cwd_seed_is_safe, not foreground_is_shell: a pane whose shell
-            // is still starting up (rc files own the tty, no input ever
-            // written, no prompt yet) must still get the seed — it queues as
-            // type-ahead for the first prompt (#94).
-            if active.cwd_seed_is_safe() {
-                active.change_cwd(&new_root);
-            } else {
-                shell_synced = false;
+        let panel_pristine = if sync_terminals {
+            let pristine = self.terminals.len() == 1 && self.terminals[0].is_pristine();
+            self.save_terminal_session();
+            if let Some(active) = self.terminals.get_mut(self.active_terminal) {
+                // cwd_seed_is_safe, not foreground_is_shell: a pane whose shell
+                // is still starting up (rc files own the tty, no input ever
+                // written, no prompt yet) must still get the seed — it queues as
+                // type-ahead for the first prompt (#94).
+                if active.cwd_seed_is_safe() {
+                    active.change_cwd(&new_root);
+                } else {
+                    shell_synced = false;
+                }
             }
-        }
+            pristine
+        } else {
+            false
+        };
         // The hot-exit backup is keyed by the workspace: this croft's goes
         // with it to the new root at the next tick, rather than staying
         // where the old workspace's next launch would restore it (#862).
@@ -2374,7 +2394,7 @@ impl App {
         // Reveal in Finder is a local-macOS-only host bridge: on a remote SSH
         // session croft runs on a headless host with no Finder, so the chord
         // falls through there exactly as the menu entry is withheld.
-        if !self.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
+        if !self.session.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
             if let Some(path) = self.explorer_selected_path() {
                 self.reveal_in_finder(path);
             }
@@ -2486,6 +2506,29 @@ impl App {
             return;
         }
         self.delete_paths(paths);
+    }
+
+    /// Whether `path` names any open workspace root (primary or secondary),
+    /// matching both verbatim and canonicalized paths (e.g. macOS `/var` vs
+    /// `/private/var`) while still allowing a symlink inside the tree whose
+    /// target happens to be a root to be renamed as a symlink (#968).
+    pub(super) fn is_workspace_root(&self, path: &Path) -> bool {
+        if self.tree.root_paths().any(|r| r == path) {
+            return true;
+        }
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return false;
+        }
+        let Ok(canon) = path.canonicalize() else {
+            return false;
+        };
+        self.tree
+            .root_paths()
+            .filter_map(|r| r.canonicalize().ok())
+            .any(|r| r == canon)
     }
 
     pub(super) fn delete_paths(&mut self, paths: Vec<PathBuf>) {
@@ -2870,28 +2913,34 @@ impl App {
                 parent,
                 old,
                 new_name,
-            } => match crate::widgets::file_tree::rename_in(&parent, &old, &new_name) {
-                Ok(new_path) => {
-                    self.status = format!("Renamed to {}", self.status_path(&new_path));
-                    if let Some(idx) = self.tree.index_of_dir(&parent) {
-                        self.tree.refresh_children(idx);
-                        if let Some(new_idx) =
-                            self.tree.nodes.iter().position(|n| n.path == new_path)
-                        {
-                            self.tree.select(new_idx);
+            } => {
+                if self.is_workspace_root(&old) {
+                    self.status = String::from("Workspace roots cannot be renamed");
+                    return false;
+                }
+                match crate::widgets::file_tree::rename_in(&parent, &old, &new_name) {
+                    Ok(new_path) => {
+                        self.status = format!("Renamed to {}", self.status_path(&new_path));
+                        if let Some(idx) = self.tree.index_of_dir(&parent) {
+                            self.tree.refresh_children(idx);
+                            if let Some(new_idx) =
+                                self.tree.nodes.iter().position(|n| n.path == new_path)
+                            {
+                                self.tree.select(new_idx);
+                            }
                         }
+                        self.rename_open_path_everywhere(&old, &new_path);
+                        self.rename_review_boxes_path(&old, &new_path);
+                        crate::history::move_path(&self.history_root, &old, &new_path);
+                        self.sync_open_file_poll_mtime();
+                        true
                     }
-                    self.rename_open_path_everywhere(&old, &new_path);
-                    self.rename_review_boxes_path(&old, &new_path);
-                    crate::history::move_path(&self.history_root, &old, &new_path);
-                    self.sync_open_file_poll_mtime();
-                    true
+                    Err(e) => {
+                        self.status = format!("Rename failed: {e}");
+                        false
+                    }
                 }
-                Err(e) => {
-                    self.status = format!("Rename failed: {e}");
-                    false
-                }
-            },
+            }
         }
     }
 

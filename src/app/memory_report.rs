@@ -30,6 +30,14 @@ pub struct ChannelMem {
     pub bytes: usize,
 }
 
+/// One running language server process (#694).
+pub struct RunningServerMem {
+    pub name: String,
+    pub pid: Option<u32>,
+    /// Live resident set size in KiB, where the platform exposes it.
+    pub rss_kb: Option<u64>,
+}
+
 /// One language server's stored diagnostics.
 pub struct ServerMem {
     pub name: String,
@@ -38,7 +46,7 @@ pub struct ServerMem {
 }
 
 pub struct MemoryReport {
-    /// `VmRSS` in KiB; `None` where there is no `/proc`.
+    /// Live resident set size in KiB; `None` where the platform does not expose it.
     pub rss_kb: Option<u64>,
     pub rewind_budget: usize,
     /// Bytes of one terminal grid cell, for the scrollback estimate.
@@ -46,11 +54,12 @@ pub struct MemoryReport {
     pub terminals: Vec<TerminalMem>,
     pub buffers: Vec<BufferMem>,
     pub channels: Vec<ChannelMem>,
+    pub running_servers: Vec<RunningServerMem>,
     pub servers: Vec<ServerMem>,
 }
 
 /// `n` bytes as the largest unit that keeps it at or above 1.
-fn human(n: usize) -> String {
+fn human(n: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     let mut v = n as f64;
     let mut unit = 0;
@@ -93,9 +102,9 @@ impl MemoryReport {
         let mut out = String::from("# croft memory usage\n\n");
         match self.rss_kb {
             Some(kb) => {
-                let _ = writeln!(out, "Process RSS: {}", human(kb as usize * 1024));
+                let _ = writeln!(out, "Process RSS: {}", human(kb.saturating_mul(1024)));
             }
-            None => out.push_str("Process RSS: unavailable (no /proc on this platform)\n"),
+            None => out.push_str("Process RSS: unavailable on this platform\n"),
         }
 
         let _ = writeln!(out, "\n## Terminal panes ({})\n", self.terminals.len());
@@ -114,9 +123,9 @@ impl MemoryReport {
                 out,
                 "- {}{closed}: rewind {}, scrollback {} lines (about {})",
                 code(&t.name),
-                human(t.rewind_bytes),
+                human(t.rewind_bytes as u64),
                 t.scrollback_lines,
-                human(grid)
+                human(grid as u64)
             );
         }
         if self.rewind_budget == 0 && rewind_total == 0 {
@@ -125,14 +134,14 @@ impl MemoryReport {
             let _ = writeln!(
                 out,
                 "\nRewind total: {} of {} shared budget",
-                human(rewind_total),
-                human(self.rewind_budget)
+                human(rewind_total as u64),
+                human(self.rewind_budget as u64)
             );
         }
         let _ = writeln!(
             out,
             "\nGrid total: about {} (rows × columns × {} B per cell)",
-            human(grid_total),
+            human(grid_total as u64),
             self.cell_bytes
         );
 
@@ -144,12 +153,12 @@ impl MemoryReport {
                 out,
                 "- {}: {} in {} steps",
                 code(&b.name),
-                human(b.bytes),
+                human(b.bytes as u64),
                 b.steps
             );
         }
         let undo_total: usize = buffers.iter().map(|b| b.bytes).sum();
-        let _ = writeln!(out, "\nTotal: {} (text only)", human(undo_total));
+        let _ = writeln!(out, "\nTotal: {} (text only)", human(undo_total as u64));
 
         let _ = writeln!(out, "\n## OUTPUT channels ({})\n", self.channels.len());
         for c in &self.channels {
@@ -158,11 +167,41 @@ impl MemoryReport {
                 "- {}: {} lines, {}",
                 code(&c.name),
                 c.lines,
-                human(c.bytes)
+                human(c.bytes as u64)
             );
         }
         let output_total: usize = self.channels.iter().map(|c| c.bytes).sum();
-        let _ = writeln!(out, "\nTotal: {} (text only)", human(output_total));
+        let _ = writeln!(out, "\nTotal: {} (text only)", human(output_total as u64));
+
+        let _ = writeln!(
+            out,
+            "\n## Running language servers ({})\n",
+            self.running_servers.len()
+        );
+        if self.running_servers.is_empty() {
+            out.push_str("None running.\n");
+        }
+        for s in &self.running_servers {
+            let name = code(&s.name);
+            match (s.pid, s.rss_kb) {
+                (Some(pid), Some(kb)) => {
+                    let _ = writeln!(
+                        out,
+                        "- {name} (pid {pid}): {} RSS",
+                        human(kb.saturating_mul(1024))
+                    );
+                }
+                (Some(pid), None) => {
+                    let _ = writeln!(out, "- {name} (pid {pid})");
+                }
+                (None, Some(kb)) => {
+                    let _ = writeln!(out, "- {name}: {} RSS", human(kb.saturating_mul(1024)));
+                }
+                (None, None) => {
+                    let _ = writeln!(out, "- {name}");
+                }
+            }
+        }
 
         // Only diagnostics are stored per server, so a running server that
         // has published none has nothing here: say so rather than print a
@@ -238,6 +277,11 @@ mod tests {
                 lines: 12,
                 bytes: 2048,
             }],
+            running_servers: vec![RunningServerMem {
+                name: String::from("rust-analyzer"),
+                pid: Some(4242),
+                rss_kb: Some(256 * 1024),
+            }],
             servers: vec![ServerMem {
                 name: String::from("rust-analyzer"),
                 files: 3,
@@ -251,8 +295,8 @@ mod tests {
         assert_eq!(human(0), "0 B");
         assert_eq!(human(1023), "1023 B");
         assert_eq!(human(1536), "1.5 KiB");
-        assert_eq!(human(256 * MIB), "256.0 MiB");
-        assert_eq!(human(3 * 1024 * MIB), "3.0 GiB");
+        assert_eq!(human(256 * MIB as u64), "256.0 MiB");
+        assert_eq!(human(3 * 1024 * MIB as u64), "3.0 GiB");
     }
 
     /// #694: each subsystem gets its own section, with totals against the
@@ -338,6 +382,7 @@ mod tests {
             "## Terminal panes (2)",
             "## Undo history (2 buffers)",
             "## OUTPUT channels (1)",
+            "## Running language servers (1)",
             "## Language server diagnostics (1 server)",
         ] {
             assert!(
@@ -365,5 +410,36 @@ mod tests {
         }
         .format();
         assert!(text.contains("Process RSS: unavailable"), "{text}");
+    }
+
+    /// #694: a running language server appears with its PID and live RSS even
+    /// when it holds zero diagnostics.
+    #[test]
+    fn running_language_servers_show_even_with_zero_diagnostics() {
+        let text = MemoryReport {
+            servers: Vec::new(),
+            ..report()
+        }
+        .format();
+        assert!(
+            text.contains(
+                "## Running language servers (1)\n\n- `rust-analyzer` (pid 4242): 256.0 MiB RSS\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("## Language server diagnostics (0 servers)\n\nNone held.\n"),
+            "{text}"
+        );
+        let empty = MemoryReport {
+            running_servers: Vec::new(),
+            servers: Vec::new(),
+            ..report()
+        }
+        .format();
+        assert!(
+            empty.contains("## Running language servers (0)\n\nNone running.\n"),
+            "{empty}"
+        );
     }
 }

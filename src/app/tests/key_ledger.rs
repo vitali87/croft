@@ -1486,7 +1486,7 @@ fn build(ctx: &Context) -> Built {
     let mut app = App::new(root.clone()).unwrap();
     super::golden::without_user_files(&mut app, &tmp.path().join("config"));
     app.lsp.manager = None;
-    app.is_remote = false;
+    app.session.is_remote = false;
     app.selected_debug_config = Some(String::from("Ledger"));
     let quiet = PtyTerminal::new_running(
         "/bin/sh",

@@ -153,8 +153,18 @@ impl App {
             // Backspace, which edits the filter). Reaches the app on both iTerm2
             // and Ghostty as a plain key, so no chord forwarder is needed.
             KeyCode::Delete => self.uninstall_selected_extension(),
+            KeyCode::Left => self.extensions.move_filter_caret(|t, c| {
+                crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+            }),
+            KeyCode::Right => self.extensions.move_filter_caret(|t, c| {
+                crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+            }),
+            KeyCode::Home => self.extensions.move_filter_caret(|_, _| 0),
+            KeyCode::End => self
+                .extensions
+                .move_filter_caret(|t, _| crate::widgets::line_edit::char_len(t)),
             KeyCode::Backspace if !self.extensions.filter_is_empty() => {
-                self.extensions.pop_filter_char()
+                self.extensions.backspace_filter(key_walks_by_word(key))
             }
             KeyCode::Char(c) if !has_mod => self.extensions.push_filter_char(c),
             // Esc clears an active filter first; a second Esc leaves the view.
@@ -331,7 +341,9 @@ impl App {
     /// Developer: Show Memory Usage (#694): what each subsystem holds, as a
     /// tab. Running it again refreshes the same tab.
     pub(super) fn show_memory_usage(&mut self) {
-        use memory_report::{BufferMem, ChannelMem, MemoryReport, ServerMem, TerminalMem};
+        use memory_report::{
+            BufferMem, ChannelMem, MemoryReport, RunningServerMem, ServerMem, TerminalMem,
+        };
         let live = self.terminals.iter().map(|t| (t, false));
         let closed = self.closed_terminals.iter().map(|c| (&c.term, true));
         let terminals = live
@@ -384,6 +396,19 @@ impl App {
                 entry.diagnostics += diags.len();
             }
         }
+        let running_servers = self
+            .lsp
+            .manager
+            .as_ref()
+            .map(|m| m.running_servers())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, pid)| RunningServerMem {
+                name,
+                pid,
+                rss_kb: pid.and_then(crate::proc::info::process_rss_kb),
+            })
+            .collect();
         let report = MemoryReport {
             rss_kb: perf_hud::read_rss_kb(),
             rewind_budget: crate::rewind::budget().total(),
@@ -391,6 +416,7 @@ impl App {
             terminals,
             buffers,
             channels,
+            running_servers,
             servers: servers.into_values().collect(),
         }
         .format();
@@ -1755,7 +1781,7 @@ impl App {
                     // A remote session has no display to hand the file
                     // to (#202 review): the opener would run on the
                     // headless host and claim success.
-                    if is_remote_session() {
+                    if self.session.is_remote {
                         self.status = format!(
                             "Running remotely: copy {} to your machine to play it",
                             p.display()

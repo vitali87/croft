@@ -221,6 +221,28 @@ fn ctrl_j_clears_maximize_when_hiding_terminal() {
     );
 }
 
+/// #2951: a `croft://` link that lands on the terminal shows a panel that
+/// started hidden (`layout.hide_terminal_on_start`, `--zen`), or every key
+/// would go to a shell nobody can see.
+#[test]
+fn a_link_landing_on_the_terminal_shows_a_hidden_panel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_terminal = false;
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    app.land_launch_focus("terminal");
+    assert!(app.show_terminal, "the panel is shown");
+    assert!(app.focus == Pane::Terminal, "the terminal has focus");
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+
+    // Landing on the editor leaves a hidden panel hidden.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_terminal = false;
+    app.land_launch_focus("editor");
+    assert!(!app.show_terminal);
+    assert!(app.focus == Pane::Editor, "the editor has focus");
+}
+
 #[test]
 fn status_bar_shows_document_facts_not_a_keyboard_cheat_sheet() {
     // The redesigned bar drops the `^q Quit / ^j Term / …` cheat-sheet for a
@@ -873,6 +895,51 @@ fn sidebar_drag_clamps_to_minimum() {
     assert_eq!(app.sidebar_width, SIDEBAR_WIDTH_MIN);
 }
 
+/// #1139: a transient narrow terminal clamps the sidebar for that frame only
+/// and restores the user's preferred width when the window widens again.
+#[test]
+fn transient_narrow_window_preserves_preferred_sidebar_width() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.sidebar_width = 32;
+
+    let mut wide = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    wide.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_sidebar_area.unwrap().width, 32);
+
+    // Narrow to 36 columns for one frame: sidebar clamps to SIDEBAR_WIDTH_MIN
+    // so the editor keeps its minimum width, but preferred width is preserved.
+    let mut narrow = ratatui::Terminal::new(ratatui::backend::TestBackend::new(36, 40)).unwrap();
+    narrow.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_sidebar_area.unwrap().width, SIDEBAR_WIDTH_MIN);
+    assert_eq!(app.sidebar_width, 32);
+
+    // Back to 120 columns: sidebar automatically returns to 32 columns.
+    wide.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_sidebar_area.unwrap().width, 32);
+    assert_eq!(app.sidebar_width, 32);
+
+    // Dragging the splitter on a right-docked sidebar while temporarily clamped
+    // still computes width from the real rendered frame width, not the inflated
+    // preferred width.
+    app.side_bar_position = SideBarPosition::Right;
+    narrow.draw(|f| app.render(f)).unwrap();
+    let splitter = app.sidebar_splitter_x.expect("right-docked splitter");
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: splitter,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+        column: splitter.saturating_sub(2),
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.sidebar_width, SIDEBAR_WIDTH_MIN);
+}
+
 /// The same invariant through the PUBLIC gesture rather than the flag, so a
 /// regression that stops `toggle_terminal_pane_maximize` reaching this state
 /// is caught too. Setting `terminal_pane_maximized` directly pins the render
@@ -1064,7 +1131,7 @@ fn new_window_is_refused_over_ssh_and_leaves_the_tab_in_place() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "a.txt", "hello");
     // Over SSH croft runs on the headless host: there is no local window server.
-    app.is_remote = true;
+    app.session.is_remote = true;
     let before = app.editor.tab_count();
 
     app.move_into_new_window(app.editor.active_index());

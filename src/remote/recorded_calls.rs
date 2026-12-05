@@ -889,10 +889,11 @@ fn child_records_every_ssh_call() {
         "forward-1-1",
         &port.to_string(),
         true,
+        false,
     );
     assert!(inbox.join("forward-1-1/.ok").is_file());
     s.step("handle_forward_request");
-    handle_unforward_request(HOST, &sock, &port.to_string(), &port.to_string());
+    handle_unforward_request(HOST, &sock, &port.to_string(), &port.to_string(), false);
     s.step("handle_unforward_request");
 
     // The connect dialog's connection, on a terminal of its own.

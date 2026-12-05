@@ -832,6 +832,7 @@ impl PtyTerminal {
             images,
             capture_rows,
             rewind,
+            render_scratch: RenderScratch::default(),
             #[cfg(test)]
             written_for_test: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]

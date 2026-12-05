@@ -1414,3 +1414,163 @@ fn message_card_owns_keys_over_armed_shortcut_capture() {
     ));
     assert!(!app2.keybindings_file.exists());
 }
+
+/// #2419: on Kitty-graphics terminals (e.g. Ghostty), inline images live on a
+/// layer above text cells, so holding back the next emit is not enough — the
+/// already-emitted Welcome logo must be evicted via `consume_popup_image_clear`
+/// when the Settings editor opens, stay suppressed while it is open, and re-arm
+/// when it closes.
+#[test]
+fn opening_and_closing_settings_editor_evicts_welcome_logo_on_kitty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((8, 16));
+    app.overlays.welcome.set_layout(WelcomeLayout {
+        cell_x: 40,
+        cell_y: 4,
+        cell_w: 20,
+        cell_h: 6,
+    });
+    app.overlays
+        .welcome
+        .set_image(String::from("kitty welcome logo"));
+    app.mark_welcome_image_emitted();
+    assert!(
+        !app.consume_popup_image_clear(),
+        "steady state fires nothing"
+    );
+
+    // Open Settings editor through its real opener while the Welcome screen is up.
+    app.open_settings_editor();
+    assert!(app.settings_editor.is_some());
+    assert!(
+        app.consume_popup_image_clear(),
+        "opening Settings must arm Kitty eviction so the Welcome logo does not stay on top"
+    );
+    assert!(
+        !app.consume_popup_image_clear(),
+        "clear is one-shot so subsequent frames while Settings is open do not flicker"
+    );
+    // Main loop marks overlays dirty after evicting; Welcome must stay held back.
+    app.overlays.welcome.mark_dirty();
+    assert!(
+        app.welcome_image_emit_payload().is_none(),
+        "Welcome logo must stay suppressed while Settings editor is open"
+    );
+
+    // Closing Settings via Esc arms one clear and allows the Welcome logo to return.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.settings_editor.is_none());
+    assert!(
+        app.consume_popup_image_clear(),
+        "closing Settings must arm clear/re-emit so the Welcome logo comes back"
+    );
+    assert!(!app.consume_popup_image_clear());
+    app.overlays.welcome.mark_dirty();
+    assert!(
+        app.welcome_image_emit_payload().is_some(),
+        "Welcome logo re-emits once Settings closes"
+    );
+}
+
+/// #2419: every modal in `Popup::ALL` (not only those that manually touch
+/// `popup_clear`) must evict an emitted Welcome logo on Kitty when opened,
+/// suppress re-emit while open, and re-arm on close.
+#[test]
+fn every_popup_evicts_and_restores_welcome_logo_on_kitty() {
+    for p in Popup::ALL {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+        app.cell_pixel = Some((8, 16));
+        app.overlays.welcome.set_layout(WelcomeLayout {
+            cell_x: 40,
+            cell_y: 4,
+            cell_w: 20,
+            cell_h: 6,
+        });
+        app.overlays
+            .welcome
+            .set_image(String::from("kitty welcome logo"));
+        app.mark_welcome_image_emitted();
+        assert!(!app.consume_popup_image_clear(), "{p:?}: idle before open");
+
+        let _hook = open(&mut app, p);
+        assert!(
+            app.consume_popup_image_clear(),
+            "{p:?} must trigger Kitty eviction on open"
+        );
+        assert!(
+            !app.consume_popup_image_clear(),
+            "{p:?} must not re-fire clear on the next check"
+        );
+        app.overlays.welcome.mark_dirty();
+        assert!(
+            app.welcome_image_emit_payload().is_none(),
+            "{p:?} must keep the Welcome logo suppressed while open"
+        );
+
+        close(&mut app, p);
+        assert!(
+            app.consume_popup_image_clear(),
+            "{p:?} must trigger clear on close so Welcome can re-emit"
+        );
+        assert!(!app.consume_popup_image_clear(), "{p:?}: one-shot on close");
+        app.overlays.welcome.mark_dirty();
+        assert!(
+            app.welcome_image_emit_payload().is_some(),
+            "{p:?} closing must allow the Welcome logo to re-emit"
+        );
+    }
+}
+
+/// #2419: a non-modal overlay (context menu, tour caption, toast) that paints
+/// over the Welcome logo on Kitty also triggers a one-shot clear when it covers
+/// and again when it uncovers, without firing on steady-state frames.
+#[test]
+fn non_modal_overlay_covering_welcome_logo_arms_clear_on_kitty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((8, 16));
+    app.overlays.welcome.set_layout(WelcomeLayout {
+        cell_x: 10,
+        cell_y: 4,
+        cell_w: 10,
+        cell_h: 4,
+    });
+    app.overlays
+        .welcome
+        .set_image(String::from("kitty welcome logo"));
+    app.mark_welcome_image_emitted();
+
+    let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
+    app.picture_cover.start_frame();
+    app.note_pictures_before_popups(&buf);
+    buf[(12, 5)].set_char('X');
+    app.note_pictures_after_popups(&buf);
+    assert!(
+        app.consume_popup_image_clear(),
+        "covering Welcome with a non-modal overlay must arm Kitty eviction"
+    );
+    assert!(
+        !app.consume_popup_image_clear(),
+        "staying covered must not re-fire eviction"
+    );
+    app.overlays.welcome.mark_dirty();
+    assert!(app.welcome_image_emit_payload().is_none());
+
+    // Overlay disappears on the next frame.
+    let clean = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
+    app.picture_cover.start_frame();
+    app.note_pictures_before_popups(&clean);
+    app.note_pictures_after_popups(&clean);
+    assert!(
+        app.consume_popup_image_clear(),
+        "uncovering Welcome must arm one clear so the logo re-emits"
+    );
+    assert!(!app.consume_popup_image_clear());
+    assert!(app.welcome_image_emit_payload().is_some());
+}

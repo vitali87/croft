@@ -32,8 +32,10 @@
 //! not run forever.
 
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,7 +47,10 @@ use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use anyhow::{Context, Result};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::session_host::{Control, Frame, FrameReader, encode_bytes_frame, encode_control_frame};
+use crate::session_host::{
+    Control, Frame, FrameReader, Outbox, encode_bytes_frame, encode_control_frame, shutdown_now,
+    spawn_writer,
+};
 use crate::widgets::terminal::VoidListener;
 
 /// How long a host with no client keeps its shell before ending it.
@@ -53,11 +58,6 @@ pub const IDLE_LIMIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Scrollback the host keeps for a reattaching client.
 pub const SCROLLBACK_LINES: usize = 2000;
-
-/// How long a write to the client may block before the client is dropped:
-/// a hung croft must not stall the shell's output (it keeps flowing into
-/// the model, and the next client gets it redrawn).
-const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What starts a pane host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,10 +202,24 @@ impl Model {
     }
 }
 
+/// The currently attached client's outbound half: frames are queued into
+/// `outbox` and written by its own writer thread so the PTY pump and
+/// replacement attaches never block on a wedged socket (#2968).
+struct AttachedClient {
+    id: u64,
+    /// Owning handle kept alive while attached so `fd` stays valid for
+    /// [`shutdown_now`].
+    #[allow(dead_code)]
+    tx: Arc<Mutex<UnixStream>>,
+    fd: std::os::fd::RawFd,
+    outbox: Arc<Outbox>,
+}
+
 struct Pane {
     model: Mutex<Model>,
-    /// The attached client's connection, and the one it replaced.
-    client: Mutex<Option<UnixStream>>,
+    /// The attached client's outbound queue; replaced immediately on reattach.
+    client: Mutex<Option<AttachedClient>>,
+    next_client_id: AtomicU64,
     /// When the last client left (or the host started with none).
     alone_since: Mutex<Option<Instant>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -214,13 +228,13 @@ struct Pane {
 }
 
 impl Pane {
-    /// Send `frame` to the client, dropping it when the write fails or
-    /// blocks past [`CLIENT_WRITE_TIMEOUT`].
-    fn send(&self, client: &mut Option<UnixStream>, frame: &[u8]) {
-        if let Some(s) = client.as_mut()
-            && s.write_all(frame).is_err()
+    /// Queue `frame` for the attached client without blocking on its socket.
+    /// Drops the client immediately if its outbox is dead or overflowed.
+    fn send(&self, client: &mut Option<AttachedClient>, frame: Vec<u8>) {
+        if let Some(c) = client.as_ref()
+            && !c.outbox.push_owned(frame)
         {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            shutdown_now(c.fd);
             *client = None;
             *self.alone_since.lock().unwrap() = Some(Instant::now());
         }
@@ -305,14 +319,16 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
     let pane = Arc::new(Pane {
         model: Mutex::new(Model::new(spec.cols, spec.rows)),
         client: Mutex::new(None),
+        next_client_id: AtomicU64::new(1),
         alone_since: Mutex::new(Some(Instant::now())),
         master: Mutex::new(pair.master),
         input: Mutex::new(input),
         pid,
     });
 
-    // Shell output: into the model, then to the client, under the client
-    // lock so a client that attaches in between gets its redraw first.
+    // Shell output: into the model, then queued onto the client's non-blocking
+    // outbox under the client lock so a client that attaches in between gets
+    // its redraw first without any socket write ever stalling the pump.
     let (output_done, output_finished) = std::sync::mpsc::channel::<()>();
     {
         let pane = Arc::clone(&pane);
@@ -329,7 +345,9 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
                             let Model { term, parser } = &mut *m;
                             parser.advance(term, &buf[..n]);
                         }
-                        pane.send(&mut client, &encode_bytes_frame(&buf[..n]));
+                        if client.is_some() {
+                            pane.send(&mut client, encode_bytes_frame(&buf[..n]));
+                        }
                     }
                 }
             }
@@ -366,9 +384,22 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
     // the shell left running can hold the terminal open, so the wait is
     // bounded: the output thread ends when it drops its sender.
     let _ = output_finished.recv_timeout(Duration::from_secs(1));
-    {
-        let mut client = pane.client.lock().unwrap();
-        pane.send(&mut client, &encode_control_frame(&Control::Exit { code }));
+    let exit_wait = {
+        let client = pane.client.lock().unwrap();
+        client.as_ref().and_then(|c| {
+            let seq = c
+                .outbox
+                .push_owned_seq(encode_control_frame(&Control::Exit { code }))?;
+            c.outbox.close_when_drained();
+            Some((Arc::clone(&c.outbox), seq))
+        })
+    };
+    if let Some((outbox, seq)) = exit_wait {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !outbox.delivered_through(seq) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        outbox.kill();
     }
     let _ = std::fs::remove_file(&spec.socket);
     Ok(code)
@@ -380,10 +411,9 @@ fn client_thread(pane: &Pane, stream: UnixStream) {
     let Ok(mut rd) = stream.try_clone() else {
         return;
     };
-    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
     let mut frames = FrameReader::new();
     let mut buf = [0u8; 16384];
-    let mut attached = false;
+    let mut client_id: Option<u64> = None;
     loop {
         let n = match rd.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -391,34 +421,40 @@ fn client_thread(pane: &Pane, stream: UnixStream) {
         };
         for frame in frames.push(&buf[..n]) {
             match frame {
-                Frame::Control(Control::Hello { cols, rows, .. }) if !attached => {
-                    attached = true;
+                Frame::Control(Control::Hello { cols, rows, .. }) if client_id.is_none() => {
                     pane.resize(cols, rows);
-                    let mut client = pane.client.lock().unwrap();
-                    if let Some(old) = client.take() {
-                        let _ = old.shutdown(std::net::Shutdown::Both);
-                    }
                     let Ok(conn) = stream.try_clone() else {
                         return;
                     };
-                    *client = Some(conn);
+                    let fd = conn.as_raw_fd();
+                    let tx = Arc::new(Mutex::new(conn));
+                    let outbox = Outbox::new();
+                    let id = pane.next_client_id.fetch_add(1, Ordering::Relaxed);
+                    client_id = Some(id);
+                    let mut client = pane.client.lock().unwrap();
+                    if let Some(old) = client.take() {
+                        old.outbox.kill();
+                        shutdown_now(old.fd);
+                    }
+                    spawn_writer(Arc::clone(&tx), Arc::clone(&outbox), fd);
+                    *client = Some(AttachedClient { id, tx, fd, outbox });
                     *pane.alone_since.lock().unwrap() = None;
                     let redraw = redraw(&pane.model.lock().unwrap().term);
                     let version = env!("CARGO_PKG_VERSION").to_string();
                     pane.send(
                         &mut client,
-                        &encode_control_frame(&Control::ServerHello { version }),
+                        encode_control_frame(&Control::ServerHello { version }),
                     );
                     pane.send(
                         &mut client,
-                        &encode_control_frame(&Control::PaneInfo { pid: pane.pid }),
+                        encode_control_frame(&Control::PaneInfo { pid: pane.pid }),
                     );
-                    pane.send(&mut client, &encode_bytes_frame(&redraw));
+                    pane.send(&mut client, encode_bytes_frame(&redraw));
                 }
-                Frame::Bytes(data) if attached => {
+                Frame::Bytes(data) if client_id.is_some() => {
                     let _ = pane.input.lock().unwrap().write_all(&data);
                 }
-                Frame::Control(Control::Resize { cols, rows }) if attached => {
+                Frame::Control(Control::Resize { cols, rows }) if client_id.is_some() => {
                     pane.resize(cols, rows);
                 }
                 Frame::Control(Control::Kill) => pane.kill(),
@@ -431,21 +467,16 @@ fn client_thread(pane: &Pane, stream: UnixStream) {
     }
     // This connection is gone; if it was the attached client, the pane is
     // alone from now (a replacement already cleared that).
-    let mut client = pane.client.lock().unwrap();
-    let ours = client.as_ref().is_some_and(|c| same_socket(c, &stream));
-    if ours {
-        *client = None;
-        *pane.alone_since.lock().unwrap() = Some(Instant::now());
+    if let Some(id) = client_id {
+        let mut client = pane.client.lock().unwrap();
+        if client.as_ref().is_some_and(|c| c.id == id) {
+            if let Some(old) = client.take() {
+                old.outbox.kill();
+                shutdown_now(old.fd);
+            }
+            *pane.alone_since.lock().unwrap() = Some(Instant::now());
+        }
     }
-}
-
-fn same_socket(a: &UnixStream, b: &UnixStream) -> bool {
-    use std::os::fd::AsRawFd;
-    let stat = |s: &UnixStream| {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        (unsafe { libc::fstat(s.as_raw_fd(), &mut st) } == 0).then_some((st.st_dev, st.st_ino))
-    };
-    stat(a).is_some() && stat(a) == stat(b)
 }
 
 /// Where a pane's host listens: under croft's sessions folder, named for
@@ -610,7 +641,7 @@ mod tests {
             socket: tmp.path().join("p.sock"),
             cwd: Some(tmp.path().to_path_buf()),
             env: vec![(String::from("PANE_MARK"), String::from("marked"))],
-            cols: 60,
+            cols: 120,
             rows: 10,
             argv: vec![
                 String::from("sh"),
@@ -631,7 +662,7 @@ mod tests {
         }
         // Output printed before anyone attached is in the first redraw.
         std::thread::sleep(Duration::from_millis(300));
-        let first = PaneClient::connect(&spec.socket, 60, 10).unwrap();
+        let first = PaneClient::connect(&spec.socket, 120, 10).unwrap();
         let mut rd = first.try_clone_stream().unwrap();
         let frames = read_until(&mut rd, |f| text(f).contains("start marked"));
         assert!(
@@ -662,7 +693,7 @@ mod tests {
             "the host outlived its client"
         );
 
-        let mut second = PaneClient::connect(&spec.socket, 60, 10).unwrap();
+        let mut second = PaneClient::connect(&spec.socket, 120, 10).unwrap();
         let mut rd = second.try_clone_stream().unwrap();
         let frames = read_until(&mut rd, |f| text(f).contains("later-output"));
         let shown = text(&frames);
@@ -680,5 +711,73 @@ mod tests {
         assert!(!frames.is_empty());
         host.join().unwrap().unwrap();
         assert!(!spec.socket.exists(), "the socket is removed");
+    }
+
+    #[test]
+    fn a_wedged_client_does_not_stall_shell_output_or_a_reattaching_client() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = PaneSpec {
+            socket: tmp.path().join("wedged.sock"),
+            cwd: Some(tmp.path().to_path_buf()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            argv: vec![
+                String::from("sh"),
+                String::from("-c"),
+                String::from(
+                    "read go; awk 'BEGIN{s=sprintf(\"%078d\",0); for(i=0;i<7000;i++) print s; print \"AFTER_FLOOD\"}'; sleep 60",
+                ),
+            ],
+        };
+        let host = {
+            let spec = spec.clone();
+            std::thread::spawn(move || serve(&spec))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::session::is_alive(&spec.socket) {
+            assert!(Instant::now() < deadline, "the host never listened");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Client 1 attaches, triggers a burst larger than the socket buffer,
+        // and then stops draining its socket completely.
+        let mut wedged = PaneClient::connect(&spec.socket, 80, 24).unwrap();
+        let mut wedged_rd = wedged.try_clone_stream().unwrap();
+        read_until(&mut wedged_rd, |f| {
+            f.iter()
+                .any(|x| matches!(x, Frame::Control(Control::ServerHello { .. })))
+        });
+        wedged.write_input(b"go\r").unwrap();
+        // Give the burst time to fill the wedged client's kernel socket buffer.
+        std::thread::sleep(Duration::from_millis(350));
+
+        // Client 2 attaches and must evict the wedged client promptly without
+        // waiting on CLIENT_WRITE_TIMEOUT (2 s), receiving AFTER_FLOOD.
+        let t0 = Instant::now();
+        let mut fresh = PaneClient::connect(&spec.socket, 80, 24).unwrap();
+        let mut fresh_rd = fresh.try_clone_stream().unwrap();
+        let frames = read_until(&mut fresh_rd, |f| text(f).contains("AFTER_FLOOD"));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "reattaching behind a wedged client stalled for {elapsed:?} (limit 1.2s)"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| matches!(f, Frame::Control(Control::ServerHello { .. }))),
+            "fresh client received ServerHello"
+        );
+
+        drop(wedged_rd);
+        drop(wedged);
+        fresh.kill().unwrap();
+        let exit_frames = read_until(&mut fresh_rd, |f| {
+            f.iter()
+                .any(|x| matches!(x, Frame::Control(Control::Exit { .. })))
+        });
+        assert!(!exit_frames.is_empty(), "healthy client receives Exit");
+        host.join().unwrap().unwrap();
     }
 }
