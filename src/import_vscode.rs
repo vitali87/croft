@@ -1295,19 +1295,57 @@ fn free_snippet_key(report: &Report, base: String) -> String {
         .expect("an unused key exists")
 }
 
+/// Match a VS Code `workbench.colorTheme` label against croft's bundled themes
+/// (case-insensitively by display label, plus VS Code's built-in display names
+/// for croft's Light and High Contrast themes).
+fn bundled_theme_id(label: &str) -> Option<&'static str> {
+    let trimmed = label.trim();
+    let themes = crate::theme::Theme::all();
+    if let Some(t) = themes
+        .iter()
+        .find(|t| t.label().eq_ignore_ascii_case(trimmed))
+    {
+        return Some(t.id());
+    }
+    let alias = if trimmed.eq_ignore_ascii_case("Default Light Modern")
+        || trimmed.eq_ignore_ascii_case("Light Modern")
+    {
+        Some("light")
+    } else if trimmed.eq_ignore_ascii_case("Default High Contrast") {
+        Some("hc-black")
+    } else if trimmed.eq_ignore_ascii_case("Default High Contrast Light") {
+        Some("hc-light")
+    } else {
+        None
+    };
+    alias.and_then(|id| themes.iter().find(|t| t.id() == id).map(|t| t.id()))
+}
+
 /// Turn `workbench.colorTheme` into a croft theme, when it can be.
 ///
 /// The setting is the one the user sees all day, and listing it as "croft
 /// has no equivalent" when the theme is sitting in their extensions
-/// directory is the wrong answer. When the label names an installed
-/// extension theme, it goes through the same conversion as `croft
-/// theme-import` and croft's `theme` setting follows the converted id. VS
-/// Code's built-in themes (Dark+, Light Modern, ...) live inside the app
-/// bundle rather than the extensions directory, so they are not found; the
-/// key stays unmapped and a warning says how to import the file by hand.
+/// directory or already bundled in croft is the wrong answer. When the label
+/// names an installed extension theme, it goes through the same conversion as
+/// `croft theme-import` and croft's `theme` setting follows the converted id.
+/// When no installed extension matches, croft checks its bundled themes (such
+/// as Monokai, Solarized Dark, One Dark Pro, Dracula, Nord, GitHub Dark,
+/// Light Modern, and High Contrast) and selects that built-in id directly.
+/// Other VS Code built-in themes (Dark+, Abyss, ...) live inside the app
+/// bundle and are not shipped by croft, so the key stays unmapped and a
+/// warning says how to import the file by hand.
 fn resolve_color_theme(label: &str, extension_dirs: &[PathBuf], report: &mut Report) {
     let mut matches = find_installed_themes(label, extension_dirs).into_iter();
     let Some(path) = matches.next() else {
+        if let Some(id) = bundled_theme_id(label) {
+            report
+                .settings
+                .insert(String::from("theme"), Value::from(id));
+            report
+                .unmapped_settings
+                .retain(|k| k != "workbench.colorTheme");
+            return;
+        }
         report.warnings.push(format!(
             "workbench.colorTheme {label:?} is not an installed extension theme (a built-in VS \
              Code theme lives in the app, not the extensions directory); to bring it over, run \
@@ -3344,6 +3382,63 @@ mod tests {
             "the warning names the theme and the way to import it by hand: {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn bundled_vscode_themes_map_directly_without_an_installed_extension() {
+        for (label, expected_id) in [
+            ("Monokai", "monokai"),
+            ("Solarized Dark", "solarized-dark"),
+            ("solarized dark", "solarized-dark"),
+            ("One Dark Pro", "one-dark-pro"),
+            ("Dracula", "dracula"),
+            ("Nord", "nord"),
+            ("GitHub Dark", "github-dark"),
+            ("Default Light Modern", "light"),
+            ("Light Modern", "light"),
+            ("Default High Contrast", "hc-black"),
+            ("Default High Contrast Light", "hc-light"),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let profile = dir.path().join("User");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("settings.json"),
+                format!(r#"{{ "workbench.colorTheme": "{label}" }}"#),
+            )
+            .unwrap();
+            let mut report = scan_profile_with_extensions(&profile, &[]).expect("profile scans");
+            assert_eq!(
+                report.settings.get("theme"),
+                Some(&json!(expected_id)),
+                "label {label:?} should map to bundled theme {expected_id:?}"
+            );
+            assert!(
+                report.theme.is_none(),
+                "bundled theme {label:?} needs no converted extension manifest"
+            );
+            assert!(
+                !report
+                    .unmapped_settings
+                    .iter()
+                    .any(|k| k == "workbench.colorTheme"),
+                "label {label:?} should not stay unmapped: {:?}",
+                report.unmapped_settings
+            );
+            assert!(
+                report.warnings.is_empty(),
+                "label {label:?} should produce no warnings: {:?}",
+                report.warnings
+            );
+            let croft = tempfile::TempDir::new().unwrap();
+            let croft_ext = croft.path().join("extensions");
+            apply_into_dirs(croft.path(), &croft_ext, &mut report).expect("apply runs");
+            let config: Value = serde_json::from_str(
+                &std::fs::read_to_string(croft.path().join("config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(config["theme"], json!(expected_id));
+        }
     }
 
     /// A theme that resolves but whose JSON does not convert degrades to a
