@@ -91,7 +91,11 @@ pub(crate) fn aligned_labels(models: &[&ModelInfo]) -> Vec<String> {
     }
     let pad = |c: &str, w: usize, right: bool| {
         let fill = " ".repeat(w.saturating_sub(c.chars().count()));
-        if right { format!("{fill}{c}") } else { format!("{c}{fill}") }
+        if right {
+            format!("{fill}{c}")
+        } else {
+            format!("{c}{fill}")
+        }
     };
     rows.iter()
         .map(|r| {
@@ -176,7 +180,10 @@ pub(crate) fn fetch(base_url: &str) -> Result<Vec<ModelInfo>, String> {
     }
     let mut resp = get.call().map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
     if status != 200 {
         let brief: String = body.chars().take(200).collect();
         return Err(format!("status {status}: {brief}"));
@@ -209,7 +216,10 @@ pub(crate) fn lookup(base_url: &str, model: &str) -> Option<ModelInfo> {
         Some(list) => list,
         None => {
             let list = fetch(base_url).ok();
-            LISTS.lock().ok()?.push((base_url.to_string(), list.clone()));
+            LISTS
+                .lock()
+                .ok()?
+                .push((base_url.to_string(), list.clone()));
             list
         }
     };

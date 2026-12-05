@@ -1200,7 +1200,10 @@ fn the_endpoint_url_does_not_double_an_api_version() {
     use local::endpoint_url as u;
     let chat = "/v1/chat/completions";
     assert_eq!(
-        u("https://generativelanguage.googleapis.com/v1beta/openai", chat),
+        u(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            chat
+        ),
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
     );
     assert_eq!(
@@ -3182,7 +3185,7 @@ fn pair_history_trims_roundtrips_and_picks_claude_flags() {
 
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("pair/x.json");
-    save_local(&f, &msgs);
+    history::save_local(&f, &msgs);
     assert_eq!(load_local(&f), t);
 
     let sess = dir.path().join("s/x.session");
@@ -3237,6 +3240,32 @@ fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
     assert_eq!(one.len(), 1);
     assert!(too_big_message(100_000, 24_000).contains("--context"));
 }
+
+/// A window too small for the usual reserve leaves the answer a quarter of
+/// it, and that is what the request may ask for.
+#[test]
+fn a_small_context_window_caps_the_reply_it_asks_for() {
+    assert_eq!(context::reserve(4096), 1024);
+    assert_eq!(context::reserve(131_072), context::RESERVE_TOKENS);
+}
+
+/// History holds whole buffers: nobody else on the machine may read it.
+#[cfg(unix)]
+#[test]
+fn saved_history_is_private_to_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("pair/x.messages.json");
+    let msgs = vec![serde_json::json!({ "role": "user", "content": "secret" })];
+    history::save_local(&f, &msgs);
+    history::save_local(&f, &msgs); // a replacement keeps the mode
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&f), 0o600);
+    assert_eq!(mode(f.parent().unwrap()), 0o700);
+    let leftovers = std::fs::read_dir(f.parent().unwrap()).unwrap().count();
+    assert_eq!(leftovers, 1, "no temp file is left behind");
+}
+
 const MODEL_LIST: &str = r#"{"object":"list","data":[
  {"id":"deepseek-v4.1-flash","type":"chat","recommended_api":"chat-completions",
   "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
@@ -3271,7 +3300,10 @@ fn the_model_list_is_parsed_for_wire_limits_and_flags() {
     assert!(!models[2].usable(), "the responses wire is not spoken");
     assert!(models[3].free && models[3].training);
     assert!(models[3].label().contains("trains on your data"));
-    assert!(!models[4].usable(), "an embedding model is not a chat model");
+    assert!(
+        !models[4].usable(),
+        "an embedding model is not a chat model"
+    );
     assert!(models[5].usable() && models[5].wire.is_none());
     // Not a model list at all.
     assert!(parse("<html>").is_empty() && parse("{\"error\":1}").is_empty());
@@ -3287,7 +3319,10 @@ fn the_model_entry_configures_the_turn_unless_pinned() {
     assert_eq!(p.0, "https://x.ai/go/openai/v1");
     assert!(p.1 == Some("openai") && p.2 == 65_536 && p.3.is_none());
     let p = local::plan_for_test(Some(&models[1]), given, None, None);
-    assert_eq!((p.0.as_str(), p.1), ("https://x.ai/go/anthropic/v1", Some("anthropic")));
+    assert_eq!(
+        (p.0.as_str(), p.1),
+        ("https://x.ai/go/anthropic/v1", Some("anthropic"))
+    );
     assert_eq!(p.2, 65_536);
     let p = local::plan_for_test(Some(&models[2]), given, None, None);
     assert_eq!(p.3.as_deref(), Some("responses"));
@@ -3298,4 +3333,3 @@ fn the_model_entry_configures_the_turn_unless_pinned() {
     let p = local::plan_for_test(None, given, None, None);
     assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 8192));
 }
-

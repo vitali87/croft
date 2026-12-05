@@ -375,7 +375,11 @@ impl Cli {
                             anyhow::bail!(
                                 "--endpoint {name}: not in {} (known: {})",
                                 crate::pair::providers::path().display(),
-                                if known.is_empty() { String::from("none") } else { known.join(", ") }
+                                if known.is_empty() {
+                                    String::from("none")
+                                } else {
+                                    known.join(", ")
+                                }
                             );
                         };
                         (
@@ -396,10 +400,11 @@ impl Cli {
                         .unwrap_or_else(|| String::from("claude"))
                 };
                 let same_server = listed.as_ref().is_none_or(|p| {
-                    current.as_ref().and_then(|r| r.base_url.as_deref()) == Some(p.base_url.as_str())
+                    current.as_ref().and_then(|r| r.base_url.as_deref())
+                        == Some(p.base_url.as_str())
                 });
-                let inherit = (provider.is_none() || normal(&provider) == normal(&recorded))
-                    && same_server;
+                let inherit =
+                    (provider.is_none() || normal(&provider) == normal(&recorded)) && same_server;
                 let model = model.or_else(|| {
                     inherit
                         .then(|| current.as_ref().and_then(|r| r.model.clone()))
@@ -410,32 +415,42 @@ impl Cli {
                         .then(|| current.as_ref().and_then(|r| r.base_url.clone()))
                         .flatten()
                 });
-                let context = context.or(listed.as_ref().and_then(|p| p.context)).or_else(|| {
-                    inherit
-                        .then(|| current.as_ref().and_then(|r| r.context))
-                        .flatten()
-                });
+                let context = context
+                    .or(listed.as_ref().and_then(|p| p.context))
+                    .or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.context))
+                            .flatten()
+                    });
                 let tuning = crate::session::PairTuning {
-                    api: api.or(listed.as_ref().and_then(|p| p.tuning.api.clone())).or_else(|| {
-                        inherit
-                            .then(|| current.as_ref().and_then(|r| r.tuning.api.clone()))
-                            .flatten()
-                    }),
-                    max_tokens: max_tokens.or(listed.as_ref().and_then(|p| p.tuning.max_tokens)).or_else(|| {
-                        inherit
-                            .then(|| current.as_ref().and_then(|r| r.tuning.max_tokens))
-                            .flatten()
-                    }),
-                    reasoning: reasoning.or(listed.as_ref().and_then(|p| p.tuning.reasoning.clone())).or_else(|| {
-                        inherit
-                            .then(|| current.as_ref().and_then(|r| r.tuning.reasoning.clone()))
-                            .flatten()
-                    }),
-                    timeout: timeout.or(listed.as_ref().and_then(|p| p.tuning.timeout)).or_else(|| {
-                        inherit
-                            .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
-                            .flatten()
-                    }),
+                    api: api
+                        .or(listed.as_ref().and_then(|p| p.tuning.api.clone()))
+                        .or_else(|| {
+                            inherit
+                                .then(|| current.as_ref().and_then(|r| r.tuning.api.clone()))
+                                .flatten()
+                        }),
+                    max_tokens: max_tokens
+                        .or(listed.as_ref().and_then(|p| p.tuning.max_tokens))
+                        .or_else(|| {
+                            inherit
+                                .then(|| current.as_ref().and_then(|r| r.tuning.max_tokens))
+                                .flatten()
+                        }),
+                    reasoning: reasoning
+                        .or(listed.as_ref().and_then(|p| p.tuning.reasoning.clone()))
+                        .or_else(|| {
+                            inherit
+                                .then(|| current.as_ref().and_then(|r| r.tuning.reasoning.clone()))
+                                .flatten()
+                        }),
+                    timeout: timeout
+                        .or(listed.as_ref().and_then(|p| p.tuning.timeout))
+                        .or_else(|| {
+                            inherit
+                                .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
+                                .flatten()
+                        }),
                 };
                 let provider = provider.or(recorded);
                 let (provider, base_url) = resolve_pair_provider(provider, base_url)?;

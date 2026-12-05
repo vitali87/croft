@@ -891,9 +891,7 @@ fn parses_pair_subcommand() {
         })
     ));
     // The wire and reply cap ride along with the endpoint.
-    let cli = Cli::parse_from([
-        "croft", "pair", "--api", "openai", "--max-tokens", "16000",
-    ]);
+    let cli = Cli::parse_from(["croft", "pair", "--api", "openai", "--max-tokens", "16000"]);
     assert!(matches!(
         cli.command,
         Some(CliCommand::Pair { api: Some(ref a), max_tokens: Some(16000), .. }) if a == "openai"
@@ -1092,9 +1090,21 @@ fn parses_remote_command() {
 
 #[test]
 fn endpoint_names_a_server_from_the_list() {
-    let cli = Cli::parse_from(["croft", "pair", "--endpoint", "opencode", "--model", "glm-5.3-flash"]);
+    let cli = Cli::parse_from([
+        "croft",
+        "pair",
+        "--endpoint",
+        "opencode",
+        "--model",
+        "glm-5.3-flash",
+    ]);
     match cli.command {
-        Some(CliCommand::Pair { endpoint, provider, base_url, .. }) => {
+        Some(CliCommand::Pair {
+            endpoint,
+            provider,
+            base_url,
+            ..
+        }) => {
             assert_eq!(endpoint.as_deref(), Some("opencode"));
             assert!(provider.is_none() && base_url.is_none());
         }

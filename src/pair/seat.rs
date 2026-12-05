@@ -280,6 +280,7 @@ pub(crate) fn seat_local(
     // Detached worker: owns the conversation, exits when the queue closes.
     {
         let state = Arc::clone(&state);
+        let stop = Arc::clone(&stop);
         let (base_url, model) = (base_url.to_string(), model.to_string());
         let system = system_prompt(&Provider::Local {
             base_url: base_url.clone(),
@@ -326,8 +327,26 @@ pub(crate) fn seat_local(
                         context::Fit::Ok { .. } => {}
                     }
                 }
-                local::stream_turn(&base_url, &model, &system, &mut messages, &state, &end_tx);
-                if let Some(h) = &history {
+                // The reply may not outgrow what the window kept for it (an
+                // explicit larger cap is lowered to this, never raised).
+                let ceiling = match context {
+                    Some(limit) => (context::reserve(limit) as u64).max(1),
+                    None => u64::MAX,
+                };
+                local::stream_turn_capped(
+                    &base_url,
+                    &model,
+                    &system,
+                    &mut messages,
+                    &state,
+                    &end_tx,
+                    ceiling,
+                );
+                // A seat retired mid-request (toggled off, maybe on again)
+                // must not overwrite what its replacement has saved since.
+                if !stop.load(Ordering::Relaxed)
+                    && let Some(h) = &history
+                {
                     history::save_local(h, &messages);
                 }
             }

@@ -77,12 +77,16 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Provider>, String> {
         let parsed = url::Url::parse(&base_url)
             .map_err(|e| format!("providers.toml [{name}]: base_url: {e}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(format!("providers.toml [{name}]: base_url must be http or https"));
+            return Err(format!(
+                "providers.toml [{name}]: base_url must be http or https"
+            ));
         }
         if let Some(api) = &entry.api
             && !matches!(api.as_str(), "openai" | "anthropic")
         {
-            return Err(format!("providers.toml [{name}]: api must be openai or anthropic"));
+            return Err(format!(
+                "providers.toml [{name}]: api must be openai or anthropic"
+            ));
         }
         out.push(Provider {
             name,
@@ -121,9 +125,13 @@ pub(crate) fn find(name: &str) -> Option<Provider> {
 /// the path is not compared.
 pub(crate) fn for_base(providers: &[Provider], base_url: &str) -> Option<Provider> {
     let origin = |u: &str| {
-        url::Url::parse(u)
-            .ok()
-            .map(|u| (u.scheme().to_string(), u.host_str().map(str::to_owned), u.port_or_known_default()))
+        url::Url::parse(u).ok().map(|u| {
+            (
+                u.scheme().to_string(),
+                u.host_str().map(str::to_owned),
+                u.port_or_known_default(),
+            )
+        })
     };
     let want = origin(base_url)?;
     providers
