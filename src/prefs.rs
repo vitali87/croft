@@ -216,6 +216,15 @@ pub const LANGUAGE_KEYS: &[&str] = &[
     "disable_auto_close_pairs",
 ];
 
+/// What the user sets for one language server (`lsp.<server>` in
+/// `config.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LspServerPrefs {
+    /// Extra command-line arguments, after croft's own.
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 /// The on-disk preferences document. New fields must default so an older
 /// config still parses; `#[serde(default)]` covers that.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -441,6 +450,13 @@ pub struct Prefs {
     /// a folder's match hides everything inside it.
     #[serde(default)]
     pub files_exclude: Vec<String>,
+    /// Per language server settings, by server name (`"clangd"`, `"gopls"`):
+    /// `"lsp": { "clangd": { "args": ["--background-index"] } }`. `args` are
+    /// added after the arguments croft starts the server with, the next time
+    /// the server starts. User layers only: a repository cannot choose what a
+    /// server is run with.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lsp: std::collections::BTreeMap<String, LspServerPrefs>,
     /// Globs kept out of Search, Replace All and Go to File, on top of
     /// `files_exclude` (VS Code's `search.exclude`, #1345).
     #[serde(default)]
