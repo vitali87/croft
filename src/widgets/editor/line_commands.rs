@@ -606,7 +606,16 @@ impl Editor {
     }
 
     pub(super) fn convert_indentation(&mut self, to_spaces: bool) {
-        let tab_w = (self.indent_style().width as usize).max(1);
+        let style = self.indent_style();
+        let tab_w = (style.width as usize).max(1);
+        // Match VS Code's `indentationToSpaces` / `indentationToTabs`: update
+        // the buffer's indent style even if no existing line had leading
+        // whitespace to rewrite, so the status pill and subsequent Enter / Tab
+        // stay consistent with the converted file (#1087).
+        self.set_indent_style(super::IndentStyle {
+            use_spaces: to_spaces,
+            width: style.width,
+        });
         let spaces = " ".repeat(tab_w);
         let mut new_lines = self.lines.clone();
         let mut changed = false;
@@ -675,7 +684,21 @@ impl Editor {
             let byte = this.byte_index(row, this.cursor_col);
             let (ins, advance): (String, usize) = if style.use_spaces {
                 let unit_w = (style.width as usize).max(1);
-                let pad = unit_w - (this.cursor_col % unit_w);
+                // Measure the caret's display column before padding so a
+                // preceding `\t` counts up to its tab stop rather than 1 char
+                // (#1087).
+                let visual_col =
+                    this.lines[row]
+                        .chars()
+                        .take(this.cursor_col)
+                        .fold(0usize, |col, c| {
+                            col + if c == '\t' {
+                                unit_w - (col % unit_w)
+                            } else {
+                                unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+                            }
+                        });
+                let pad = unit_w - (visual_col % unit_w);
                 (" ".repeat(pad), pad)
             } else {
                 // A tab-indented buffer inserts one literal tab (useTabStops).
