@@ -55,12 +55,24 @@ fn set_active(name: Option<String>) {
     }
 }
 
+/// The built-in "no profile" label shown in Switch Profile; user-created
+/// profiles cannot reuse this name (case-insensitively) so the picker and
+/// status bar never show two indistinguishable "Default" entries (#1096).
+pub const DEFAULT_PROFILE_NAME: &str = "Default";
+
+/// Whether `name` collides with the reserved built-in `Default` profile.
+pub fn is_reserved_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(DEFAULT_PROFILE_NAME)
+}
+
 /// A profile name croft will use as a directory: non-empty, no path
-/// separators or dots at the front, nothing a shell would trip on.
+/// separators or dots at the front, nothing a shell would trip on, and not
+/// the reserved built-in `Default` name.
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
+    !name.trim().is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
+        && !is_reserved_name(name)
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || " -_".contains(c))
@@ -132,6 +144,12 @@ fn create_in(
     name: &str,
     current: impl Fn(&str) -> PathBuf,
 ) -> std::io::Result<()> {
+    if is_reserved_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Default is the built-in profile; choose another name",
+        ));
+    }
     if !valid_name(name) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -191,9 +209,35 @@ mod tests {
         assert!(valid_name("Python"));
         assert!(valid_name("writing mode_2"));
         assert!(!valid_name(""));
+        assert!(!valid_name("   "));
         assert!(!valid_name("../etc"));
         assert!(!valid_name(".hidden"));
         assert!(!valid_name("a/b"));
+        assert!(!valid_name("Default"));
+        assert!(!valid_name("default"));
+        assert!(!valid_name("DEFAULT"));
+        assert!(!valid_name(" default "));
+    }
+
+    #[test]
+    fn creating_a_profile_named_default_is_refused_with_a_clear_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        std::fs::create_dir(&current).unwrap();
+        let profiles = tmp.path().join("profiles");
+        for bad in ["Default", "default", "DEFAULT", " default "] {
+            let err = create_in(&profiles, bad, |f| current.join(f)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("Default is the built-in profile"),
+                "unexpected error for {bad:?}: {err}"
+            );
+            assert!(!profiles.join(bad.trim()).exists());
+        }
+        // An existing directory named Default on disk is also not listed so
+        // the picker cannot show two identical "Default" rows.
+        std::fs::create_dir_all(profiles.join("Default")).unwrap();
+        assert!(list_in(&profiles).is_empty());
     }
 
     #[test]
