@@ -5792,7 +5792,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         let non_pty_dirty = needs_redraw || pass.changed || blink_changed || spinner_changed;
         // The cursor blink and a spinner tick alone are not activity: they
         // fire while the editor idles and must not hold the fast poll.
-        if pty_pending || (non_pty_dirty && !blink_changed && !spinner_changed) {
+        if pty_pending || needs_redraw || pass.changed {
             last_activity = std::time::Instant::now();
         }
         let pty_eligible = pty_pending
