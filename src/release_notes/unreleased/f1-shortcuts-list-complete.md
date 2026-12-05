@@ -1,0 +1,1 @@
+fix(shortcuts): The F1 shortcuts panel now notes that `F7` / `Shift+F7` also navigates merge conflicts in conflicted files, and a test verifies every command-palette shortcut stays listed on F1 without duplicate rows.
