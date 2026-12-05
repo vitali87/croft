@@ -1876,6 +1876,9 @@ pub struct App {
     zen_centered: bool,
     /// The centred editor's width in columns (#1585).
     centered_layout_width: u16,
+    /// `layout.hide_terminal_on_start` (#2951), read once at launch. Kept
+    /// only so saving the Customize Layout prefs writes it back unchanged.
+    hide_terminal_on_start: bool,
     /// When the last Esc in Zen Mode that did nothing else landed: a
     /// second such Esc inside [`ZEN_ESC_WINDOW`] leaves Zen (#1585).
     zen_esc_at: Option<std::time::Instant>,
@@ -3870,7 +3873,7 @@ impl App {
             },
             focus: Pane::Tree,
             show_tree: true,
-            show_terminal: true,
+            show_terminal: !layout_prefs.hide_terminal_on_start,
             terminal_maximized: false,
             activity_bar_visible: layout_prefs.activity_bar,
             status_bar_visible: layout_prefs.status_bar,
@@ -3882,6 +3885,7 @@ impl App {
             zen_center_layout: layout_prefs.zen_center_layout,
             zen_centered: false,
             centered_layout_width: layout_prefs.centered_layout_width,
+            hide_terminal_on_start: layout_prefs.hide_terminal_on_start,
             zen_esc_at: None,
             zen_hint_until: None,
             sidebar_auto_hide: built.sidebar_auto_hide,
@@ -5391,19 +5395,8 @@ pub fn run(
         }
     }
     // A `croft://` link (#359) names what to land on.
-    match std::env::var("CROFT_FOCUS").as_deref() {
-        Ok("terminal") => app.focus_pane(Pane::Terminal),
-        Ok("editor") => app.focus_pane(Pane::Editor),
-        // The approval popup is modal and opens by itself for a waiting
-        // edit, so landing on it needs no focus change; say so when there
-        // is nothing to land on (answered or expired on the way here).
-        Ok("approval") => {
-            app.drain_hook_requests();
-            if app.approvals.is_empty() {
-                app.status = String::from("No agent edit is waiting for approval");
-            }
-        }
-        _ => {}
+    if let Ok(focus) = std::env::var("CROFT_FOCUS") {
+        app.land_launch_focus(&focus);
     }
     app.start_update_watch_if_remote();
     app.start_drift_probe_if_local();

@@ -199,6 +199,14 @@ The popup groups:
 
 Every choice except the frequently-toggled side-bar / panel visibility persists in `~/.config/croft/config.json`.
 
+To start with the terminal panel hidden, set `"hide_terminal_on_start": true` under `layout`:
+
+```json
+{ "layout": { "hide_terminal_on_start": true } }
+```
+
+`Ctrl`+`J` brings the panel back for the session. Like the rest of `layout`, it is read when croft starts.
+
 ## Auto-hide side bar
 
 Off by default. When on, moving focus into the editor or a terminal collapses the primary side bar. Focusing back into the sidebar brings it back, as does any reveal (`Cmd`/`Ctrl`+`B`, the activity bar, the Customize Layout row).

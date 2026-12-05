@@ -1074,8 +1074,31 @@ impl App {
             centered_layout: self.centered_layout,
             zen_center_layout: self.zen_center_layout,
             centered_layout_width: self.centered_layout_width,
+            hide_terminal_on_start: self.hide_terminal_on_start,
         });
         self.report_unsaved_setting(saved);
+    }
+
+    /// Land on what a `croft://` link (#359) names, passed in `CROFT_FOCUS`.
+    ///
+    /// `terminal` shows the panel before focusing it (#2951): the panel can
+    /// start hidden (`layout.hide_terminal_on_start`, `--zen`), and focus on
+    /// a hidden terminal sends every key to a shell nobody can see.
+    pub(super) fn land_launch_focus(&mut self, focus: &str) {
+        match focus {
+            "terminal" => self.set_bottom_panel_tab(BottomPanelTab::Terminal),
+            "editor" => self.focus_pane(Pane::Editor),
+            // The approval popup is modal and opens by itself for a waiting
+            // edit, so landing on it needs no focus change; say so when there
+            // is nothing to land on (answered or expired on the way here).
+            "approval" => {
+                self.drain_hook_requests();
+                if self.approvals.is_empty() {
+                    self.status = String::from("No agent edit is waiting for approval");
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Show or hide the activity bar. The Customize Layout row and the
