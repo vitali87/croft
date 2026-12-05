@@ -50,30 +50,56 @@ const PYTEST_OUTCOMES: [(&str, TestStatus); 6] = [
     (" XPASS", TestStatus::Passed),
 ];
 
+/// Whether `s` is a pytest node ID (`file.py::test` or
+/// `file.py::test[param with spaces]`). Whitespace is allowed only inside the
+/// trailing `[...]` parametrize suffix, so session chrome and prose are still
+/// rejected.
+fn is_pytest_node_id(s: &str) -> bool {
+    if s.is_empty() || !s.contains("::") {
+        return false;
+    }
+    match s.find('[') {
+        Some(open) => {
+            let head = &s[..open];
+            head.contains("::") && !head.contains(char::is_whitespace) && s.ends_with(']')
+        }
+        None => !s.contains(char::is_whitespace),
+    }
+}
+
 /// Parse a single line of `pytest -v` output into a [`TestCase`], or `None`
 /// when the line is not a per-test result (session chrome, tracebacks, the
 /// short-summary lines). A result line is `<node-id> <OUTCOME>` optionally
-/// followed by a reason and the `[ NN%]` progress: the node ID must contain
-/// `::` and no whitespace, which excludes prose that happens to name a test.
-/// Under pytest-xdist the line is `[gwN] [ NN%] <OUTCOME> <node-id>` instead
-/// (#1503); see [`parse_xdist_line`].
+/// followed by a `(reason)` and the `[ NN%]` progress: the node ID must
+/// contain `::` and have no whitespace outside its trailing `[...]`
+/// parametrize suffix, which keeps spaced IDs (`test_words[hello world]`)
+/// while excluding prose that happens to name a test. Under pytest-xdist the
+/// line is `[gwN] [ NN%] <OUTCOME> <node-id>` instead (#1503); see
+/// [`parse_xdist_line`].
 pub fn parse_pytest_line(line: &str) -> Option<TestCase> {
     if let Some(case) = parse_xdist_line(line) {
         return Some(case);
     }
+    let mut best: Option<(usize, &str, TestStatus)> = None;
     for (word, status) in PYTEST_OUTCOMES {
-        if let Some((name, rest)) = line.split_once(word)
-            && name.contains("::")
-            && !name.contains(char::is_whitespace)
-            && (rest.is_empty() || rest.starts_with(' '))
-        {
-            return Some(TestCase {
-                name: name.to_string(),
-                status,
-            });
+        for (idx, _) in line.match_indices(word) {
+            let name = &line[..idx];
+            let rest = &line[idx + word.len()..];
+            let tail = rest.trim_start();
+            if is_pytest_node_id(name)
+                && (rest.is_empty() || rest.starts_with(' '))
+                && (tail.is_empty() || tail.starts_with('[') || tail.starts_with('('))
+                && best.is_none_or(|(best_idx, _, _)| idx < best_idx)
+            {
+                best = Some((idx, name, status));
+                break;
+            }
         }
     }
-    None
+    best.map(|(_, name, status)| TestCase {
+        name: name.to_string(),
+        status,
+    })
 }
 
 /// A pytest-xdist `-v` result (#1503): pytest's terminal reporter writes a
@@ -123,9 +149,10 @@ fn xdist_node_id(rest: &str) -> Option<&str> {
 
 /// Parse a single line of `pytest --collect-only -q` output into a discovered
 /// node ID, or `None` for the blank line and the `N tests collected in Xs`
-/// tally (both contain whitespace or lack the `::` a node ID always has).
+/// tally (which lack `::` or have whitespace outside a `[...]` parametrize
+/// suffix).
 pub fn parse_pytest_collect_line(line: &str) -> Option<String> {
-    (line.contains("::") && !line.contains(char::is_whitespace)).then(|| line.to_string())
+    is_pytest_node_id(line).then(|| line.to_string())
 }
 
 /// The extensions a JS/TS test file can carry. A vitest ID's first ` > `
@@ -418,6 +445,56 @@ mod tests {
         assert!(parse_pytest_line("tests/test_sample.py:7: AssertionError").is_none());
         assert!(parse_pytest_line("collecting ... collected 7 items").is_none());
         assert!(parse_pytest_line("").is_none());
+    }
+
+    #[test]
+    fn pytest_parametrize_ids_with_spaces_are_discovered_and_reported() {
+        // Discovery (`pytest --collect-only -q`).
+        for id in [
+            "tests/unit/test_text.py::test_words[hello world]",
+            "tests/unit/test_text.py::test_words[a b c]",
+            "tests/unit/test_text.py::test_sizes[big input]",
+            "tests/unit/test_text.py::test_nested[a [b] c]",
+            "tests/unit/test_text.py::test_brackets[]]",
+        ] {
+            assert_eq!(parse_pytest_collect_line(id).as_deref(), Some(id));
+        }
+        assert!(parse_pytest_collect_line("WARNING: foo::bar [not an id]").is_none());
+        assert!(parse_pytest_collect_line("tests/unit/test_text.py::test_a[unclosed").is_none());
+
+        // Verbose results (`pytest -v`).
+        let c = parse_pytest_line(
+            "tests/unit/test_text.py::test_words[hello world] PASSED                [ 25%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_words[hello world]");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c = parse_pytest_line(
+            "tests/unit/test_text.py::test_sizes[big input] FAILED                  [ 50%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_sizes[big input]");
+        assert_eq!(c.status, TestStatus::Failed);
+
+        let c = parse_pytest_line(
+            "tests/unit/test_text.py::test_msg[status PASSED] FAILED                [ 75%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_msg[status PASSED]");
+        assert_eq!(c.status, TestStatus::Failed);
+
+        let c = parse_pytest_line(
+            "tests/unit/test_text.py::test_a[hello world] SKIPPED (see [foo] PASSED) [100%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_a[hello world]");
+        assert_eq!(c.status, TestStatus::Skipped);
+
+        assert!(
+            parse_pytest_line("See tests/unit/test_text.py::test_words[hello world] PASSED here")
+                .is_none()
+        );
     }
 
     /// #1503: under pytest-xdist (`-n auto` in addopts) `pytest -v` prints
