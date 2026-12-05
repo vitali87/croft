@@ -4524,6 +4524,13 @@ fn a_cancelled_csi_does_not_hide_a_wipe_from_the_sniffer() {
         wipes.is_empty(),
         "CAN-cancelled CSI hid the alt entry from the sniffer"
     );
+    // #1168: leading-zero and long DECSET lists also enter the alt screen so
+    // an ED 2 inside the alt screen is ignored, while leading-zero ED 2 on
+    // primary still counts.
+    let mut w = WipeSniffer::default();
+    let wipes = w.scan(b"\x1b[?01049h\x1b[2J\x1b[?01049l\x1b[02J", false);
+    assert_eq!(wipes.len(), 1);
+    assert!(wipes[0].screen && !wipes[0].hist);
 }
 
 /// #876: each wipe is reported where it ends in the chunk, a sequence

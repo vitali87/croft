@@ -1,0 +1,1 @@
+fix: Terminal triggers and screen-wipe tracking now recognize alt-screen DECSET sequences with leading zeros (`ESC[?01049h`) or long parameter lists, preventing alt-screen text from leaking to CAPTURES or notifications.

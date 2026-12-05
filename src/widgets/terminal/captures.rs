@@ -86,11 +86,21 @@ impl WipeSniffer {
                     }
                     let params = &data[i + 2..j];
                     match data[j] {
-                        b'J' if params == b"2" && !alt => wipe(j + 1, true, false),
-                        b'J' if params == b"3" && !alt => wipe(j + 1, false, true),
-                        fin @ (b'h' | b'l') if params.first() == Some(&b'?') => {
+                        b'J' if !alt && parse_csi_u32(params) == Some(2) => {
+                            wipe(j + 1, true, false)
+                        }
+                        b'J' if !alt && parse_csi_u32(params) == Some(3) => {
+                            wipe(j + 1, false, true)
+                        }
+                        fin @ (b'h' | b'l')
+                            if params.first() == Some(&b'?')
+                                && params[1..]
+                                    .iter()
+                                    .all(|&c| c.is_ascii_digit() || c == b';' || c == b':') =>
+                        {
                             for p in params[1..].split(|&c| c == b';') {
-                                if p == b"47" || p == b"1047" || p == b"1049" {
+                                let primary = p.split(|&c| c == b':').next().unwrap_or(b"");
+                                if matches!(parse_csi_u32(primary), Some(47 | 1047 | 1049)) {
                                     alt = fin == b'h';
                                 }
                             }
@@ -104,6 +114,22 @@ impl WipeSniffer {
         }
         wipes
     }
+}
+
+/// Parse an ASCII decimal CSI parameter (accepting leading zeros like `01049`
+/// and saturating on overflow so huge values never wrap into small modes, #1168).
+fn parse_csi_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+    }
+    Some(value)
 }
 
 /// How many rows either side of its recorded row a captured line is still

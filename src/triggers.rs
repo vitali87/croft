@@ -654,13 +654,90 @@ pub struct TriggerScanner {
     /// fell. Requires the scanner to see EVERY chunk, never a gated subset,
     /// or the tracking (and the string state machine) desyncs.
     in_alt: bool,
-    /// Parameter bytes of the CSI currently being consumed (bounded; only
-    /// needed to recognize the alt-screen DECSET/DECRST lists).
-    csi: Vec<u8>,
+    /// Streaming DECSET/DECRST parameter state for the CSI currently being
+    /// consumed, so alt-screen detection handles leading zeros and
+    /// arbitrarily long parameter lists in O(1) memory (#1168).
+    csi: CsiAltTracker,
 }
 
-/// Longest CSI parameter list retained; a real DECSET list is far shorter.
-const CSI_CAP: usize = 32;
+/// Streaming parser for CSI private-mode parameters (`ESC [ ? Ps ; ... h/l`)
+/// that recognizes alternate-screen transitions (`47`, `1047`, `1049`) with
+/// leading zeros and arbitrary parameter list lengths without a fixed byte cap
+/// (#1168).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CsiAltTracker {
+    started: bool,
+    private: bool,
+    param: u32,
+    has_digits: bool,
+    in_subparam: bool,
+    saw_alt: bool,
+}
+
+impl CsiAltTracker {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn flush_param(&mut self) {
+        if self.private && self.has_digits && matches!(self.param, 47 | 1047 | 1049) {
+            self.saw_alt = true;
+        }
+        self.param = 0;
+        self.has_digits = false;
+        self.in_subparam = false;
+    }
+
+    fn push(&mut self, b: u8) {
+        // C0 controls (other than CAN/SUB/ESC handled by the caller) execute
+        // in place without disturbing CSI parameters under VT100 semantics.
+        if b < 0x20 || b == 0x7f {
+            return;
+        }
+        if !self.started {
+            self.started = true;
+            if b == b'?' {
+                self.private = true;
+                return;
+            }
+            self.private = false;
+            return;
+        }
+        if !self.private {
+            return;
+        }
+        match b {
+            b'0'..=b'9' => {
+                if !self.in_subparam {
+                    self.param = self
+                        .param
+                        .saturating_mul(10)
+                        .saturating_add(u32::from(b - b'0'));
+                    self.has_digits = true;
+                }
+            }
+            b';' => self.flush_param(),
+            b':' => self.in_subparam = true,
+            // Intermediate bytes (0x20..=0x2f) or extra private markers
+            // disqualify the sequence from being plain DECSET/DECRST.
+            _ => {
+                self.private = false;
+                self.saw_alt = false;
+            }
+        }
+    }
+
+    fn finish(&mut self, final_byte: u8) -> Option<bool> {
+        self.flush_param();
+        let transition = if self.private && self.saw_alt && matches!(final_byte, b'h' | b'l') {
+            Some(final_byte == b'h')
+        } else {
+            None
+        };
+        self.reset();
+        transition
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ScanState {
@@ -740,27 +817,21 @@ impl TriggerScanner {
                 }
                 ScanState::Csi => {
                     if (0x40..=0x7e).contains(&b) {
-                        if (b == b'h' || b == b'l') && self.csi.first() == Some(&b'?') {
-                            let alt = self.csi[1..]
-                                .split(|&c| c == b';')
-                                .any(|p| p == b"47" || p == b"1047" || p == b"1049");
-                            if alt {
-                                self.set_alt(b == b'h');
-                            }
+                        if let Some(alt) = self.csi.finish(b) {
+                            self.set_alt(alt);
                         }
-                        self.csi.clear();
                         self.state = ScanState::Ground;
                     } else if b == 0x18 || b == 0x1a {
                         // CAN/SUB cancel the sequence (VT100).
-                        self.csi.clear();
+                        self.csi.reset();
                         self.state = ScanState::Ground;
                     } else if b == 0x1b {
                         // ESC inside an incomplete CSI begins a NEW escape;
                         // retaining it as a parameter would let a malformed
                         // CSI swallow the following alt-screen entry.
-                        self.csi.clear();
+                        self.csi.reset();
                         self.state = ScanState::Esc;
-                    } else if self.csi.len() < CSI_CAP {
+                    } else {
                         self.csi.push(b);
                     }
                 }
@@ -1243,6 +1314,70 @@ mod tests {
         // And RIS resets to the primary screen.
         sc.scan(b"\x1b[?1049h\x1bcBUILD FAILED\n", &s, &mut out);
         assert_eq!(out.len(), 1, "RIS must exit the alt screen: {out:?}");
+    }
+
+    /// #1168: leading zeros (`ESC[?01049h`, `ESC[?0047h`) and long DECSET
+    /// parameter lists (>32 bytes before `1049`) are valid VT100/alacritty
+    /// alt-screen transitions and must suppress triggers on the alt screen.
+    #[test]
+    fn scanner_tracks_leading_zero_and_long_decset_alt_screen_lists() {
+        let s = set(r##"[
+  { "regex": "SECRET", "action": "capture" },
+  { "regex": "PRIMARY OK", "action": "notify" }
+]"##);
+        let mut sc = TriggerScanner::new();
+        let mut out = Vec::new();
+
+        // Leading zeros on 1049, 1047, and 47.
+        for (enter, leave) in [
+            (b"\x1b[?01049h".as_slice(), b"\x1b[?01049l".as_slice()),
+            (b"\x1b[?0001047h", b"\x1b[?0001047l"),
+            (b"\x1b[?0047h", b"\x1b[?0047l"),
+        ] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(enter);
+            bytes.extend_from_slice(b"SECRET tok lz\n");
+            bytes.extend_from_slice(leave);
+            bytes.extend_from_slice(b"PRIMARY OK\n");
+            sc.scan(&bytes, &s, &mut out);
+            assert_eq!(out.len(), 1, "leading-zero alt transition leaked: {out:?}");
+            assert_eq!(out[0].line, "PRIMARY OK");
+            out.clear();
+        }
+
+        // Long DECSET list (>32 bytes before 1049), fed both whole and byte-by-byte.
+        let long_enter = b"\x1b[?1000;1001;1002;1003;1004;1005;1006;1049h";
+        let long_leave = b"\x1b[?1000;1001;1002;1003;1004;1005;1006;1049l";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(long_enter);
+        bytes.extend_from_slice(b"SECRET tok long\n");
+        bytes.extend_from_slice(long_leave);
+        bytes.extend_from_slice(b"PRIMARY OK\n");
+        sc.scan(&bytes, &s, &mut out);
+        assert_eq!(out.len(), 1, "long DECSET alt transition leaked: {out:?}");
+        assert_eq!(out[0].line, "PRIMARY OK");
+        out.clear();
+
+        for chunk in bytes.chunks(1) {
+            sc.scan(chunk, &s, &mut out);
+        }
+        assert_eq!(out.len(), 1, "chunked long DECSET leaked: {out:?}");
+        assert_eq!(out[0].line, "PRIMARY OK");
+        out.clear();
+
+        // Non-DECSET sequences (missing `?`, intermediate bytes, u32 overflow)
+        // must NOT enter the alt screen.
+        sc.scan(
+            b"\x1b[1049h\x1b[?1049 h\x1b[?4294968345hPRIMARY OK\n",
+            &s,
+            &mut out,
+        );
+        assert_eq!(
+            out.len(),
+            1,
+            "non-DECSET wrongly entered alt screen: {out:?}"
+        );
+        assert_eq!(out[0].line, "PRIMARY OK");
     }
 
     /// CAN/SUB cancel an incomplete CSI and an ESC inside one starts a new
