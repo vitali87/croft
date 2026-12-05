@@ -1,1 +1,0 @@
-fix(profiles): Reject creating a profile named `Default` (case-insensitively) with a clear error message, so Switch Profile and the status bar never show two indistinguishable `Default` profiles (#1096).

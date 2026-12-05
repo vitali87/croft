@@ -1,1 +1,0 @@
-fix(editor): Convert Indentation to Tabs/Spaces now updates the buffer's indent style so the status bar and subsequent Enter/Tab match the converted file, and Tab in Spaces mode pads to the next tab stop using visual columns rather than raw character indices (#1087).
