@@ -104,9 +104,16 @@ pub struct ServerConfig {
 }
 
 /// Extra arguments the user set per server (`lsp.<server>.args`), by server
-/// name; read as each server starts.
+/// name; read as each server starts. Thread-local under `cfg(test)` so parallel
+/// tests calling `apply_merged_settings` cannot wipe another test's entries.
+#[cfg(not(test))]
 static USER_ARGS: std::sync::RwLock<std::collections::BTreeMap<String, Vec<String>>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
+#[cfg(test)]
+thread_local! {
+    static USER_ARGS: std::cell::RefCell<std::collections::BTreeMap<String, Vec<String>>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
 
 /// Replace the user's per-server arguments with what the settings now say.
 /// Running servers keep the arguments they started with.
@@ -116,19 +123,29 @@ pub fn set_user_args(lsp: &std::collections::BTreeMap<String, crate::prefs::LspS
         .filter(|(_, p)| !p.args.is_empty())
         .map(|(name, p)| (name.clone(), p.args.clone()))
         .collect();
+    #[cfg(not(test))]
     if let Ok(mut user) = USER_ARGS.write() {
         *user = args;
     }
+    #[cfg(test)]
+    USER_ARGS.with(|user| *user.borrow_mut() = args);
 }
 
 impl ServerConfig {
     /// This server's config with the user's `lsp.<name>.args` after its own.
     pub fn with_user_args(mut self) -> Self {
+        #[cfg(not(test))]
         if let Ok(user) = USER_ARGS.read()
             && let Some(extra) = user.get(self.name)
         {
             self.args.extend(extra.iter().cloned());
         }
+        #[cfg(test)]
+        USER_ARGS.with(|user| {
+            if let Some(extra) = user.borrow().get(self.name) {
+                self.args.extend(extra.iter().cloned());
+            }
+        });
         self
     }
 }

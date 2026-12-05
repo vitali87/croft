@@ -209,8 +209,6 @@ pub const LANGUAGE_KEYS: &[&str] = &[
     "disable_auto_close_pairs",
 ];
 
-/// The on-disk preferences document. New fields must default so an older
-/// config still parses; `#[serde(default)]` covers that.
 /// What the user sets for one language server (`lsp.<server>` in
 /// `config.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -220,6 +218,8 @@ pub struct LspServerPrefs {
     pub args: Vec<String>,
 }
 
+/// The on-disk preferences document. New fields must default so an older
+/// config still parses; `#[serde(default)]` covers that.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Prefs {
     /// Active color theme, stored by its stable [`Theme::id`].
