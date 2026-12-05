@@ -224,6 +224,8 @@ pub struct ProblemsPanel {
     /// path, composing with the severity filter. Typed directly while the
     /// panel is focused; Backspace pops, Esc clears.
     pub text_filter: String,
+    /// Caret inside `text_filter` as a char index; `None` follows the end (#2009).
+    text_filter_caret: Option<usize>,
     /// Group diagnostics under a file header (VS Code default) or show a flat,
     /// file-annotated list. Toggled from the toolbar.
     group_by_file: bool,
@@ -269,6 +271,7 @@ impl ProblemsPanel {
             scroll: 0,
             filter: ProblemFilter::All,
             text_filter: String::new(),
+            text_filter_caret: None,
             group_by_file: true,
             scope: ProblemScope::default(),
             last_area: Rect::default(),
@@ -391,14 +394,49 @@ impl ProblemsPanel {
             })
     }
 
-    pub fn push_filter_char(&mut self, c: char) {
-        self.text_filter.push(c);
-        self.scroll = 0;
+    pub fn text_filter_caret(&self) -> usize {
+        crate::widgets::line_edit::opt_caret(&self.text_filter, self.text_filter_caret)
     }
 
+    pub fn move_filter_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::widgets::line_edit::walk_opt(&self.text_filter, &mut self.text_filter_caret, step);
+    }
+
+    pub fn push_filter_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        if crate::widgets::line_edit::edit_opt(
+            &mut self.text_filter,
+            &mut self.text_filter_caret,
+            |t, at| crate::widgets::line_edit::insert_at(t, at, s),
+        ) {
+            self.scroll = 0;
+        }
+    }
+
+    #[cfg(test)]
     pub fn pop_filter_char(&mut self) {
-        self.text_filter.pop();
-        self.scroll = 0;
+        self.backspace_filter(false);
+    }
+
+    pub fn backspace_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(
+            &mut self.text_filter,
+            &mut self.text_filter_caret,
+            |t, at| crate::widgets::line_edit::delete_before(t, at, word),
+        ) {
+            self.scroll = 0;
+        }
+    }
+
+    pub fn delete_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(
+            &mut self.text_filter,
+            &mut self.text_filter_caret,
+            |t, at| crate::widgets::line_edit::delete_at(t, at, word),
+        ) {
+            self.scroll = 0;
+        }
     }
 
     /// Clear the text filter, reporting whether there was one (so Esc can
@@ -408,6 +446,7 @@ impl ProblemsPanel {
             return false;
         }
         self.text_filter.clear();
+        self.text_filter_caret = None;
         self.scroll = 0;
         true
     }
@@ -787,26 +826,23 @@ impl ProblemsPanel {
         let accent = cx.theme.accent();
         let chip = cx.theme.accent_chip_bg();
 
-        // The chip carries user-typed text, so bound what it shows: the
-        // last FILTER_CHIP_CHARS characters (the tail is what the user is
-        // typing). Unbounded, a long filter would push the toolbar's other
-        // control off the row, and a wide-glyph filter would measure short
-        // against the codebase's chars()-count convention (see
-        // `sheet::display_width`) and be clipped mid-render.
-        let shown_filter: String = {
-            let n = self.text_filter.chars().count();
-            self.text_filter
-                .chars()
-                .skip(n.saturating_sub(FILTER_CHIP_CHARS))
-                .collect()
-        };
-        let filter_label = if self.text_filter.is_empty() {
-            format!(" {} \u{25be} ", self.filter.label())
+        // The chip carries user-typed text, so window it around the caret
+        // within FILTER_CHIP_CHARS display cells (#2009). Unbounded, a long
+        // filter would push the toolbar's other control off the row, and a
+        // wide-glyph filter would overflow its chip.
+        let filter_prefix = format!(" {} \u{25be} \u{eb85} ", self.filter.label());
+        let (filter_label, caret_offset) = if self.text_filter.is_empty() {
+            (format!(" {} \u{25be} ", self.filter.label()), None)
         } else {
-            format!(
-                " {} \u{25be} \u{eb85} {} ",
-                self.filter.label(),
-                shown_filter
+            let win = crate::widgets::line_edit::window(
+                &self.text_filter,
+                self.text_filter_caret(),
+                FILTER_CHIP_CHARS,
+            );
+            let shown_filter = crate::widgets::line_edit::visible_slice(&self.text_filter, win);
+            (
+                format!("{filter_prefix}{shown_filter} "),
+                Some(filter_prefix.chars().count() + win.caret_cell),
             )
         };
         let group_label = format!(
@@ -846,6 +882,19 @@ impl ProblemsPanel {
             self.filter != ProblemFilter::All || !self.text_filter.is_empty(),
             buf,
         );
+        if cx.focused
+            && let Some(offset) = caret_offset
+        {
+            let caret_x = self.filter_rect.x.saturating_add(offset as u16);
+            if caret_x < self.filter_rect.right() {
+                buf[(caret_x, self.filter_rect.y)].set_style(
+                    Style::default()
+                        .fg(accent)
+                        .bg(chip)
+                        .add_modifier(Modifier::REVERSED),
+                );
+            }
+        }
         self.group_rect = control(group_label, !self.group_by_file, buf);
     }
 

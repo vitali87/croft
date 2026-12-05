@@ -1500,6 +1500,8 @@ pub struct ShortcutsModal {
     /// Words typed after `/` (or Ctrl+F): an entry stays when every word
     /// occurs in its keys, description or group title, case-insensitively.
     pub filter: String,
+    /// Caret inside `filter` as a char index; `None` follows the end (#2009).
+    filter_caret: Option<usize>,
     /// True while the filter takes typed characters; false once Enter
     /// committed it (or before it was opened), when the scroll keys work.
     pub editing: bool,
@@ -1537,8 +1539,47 @@ impl ShortcutsModal {
             .sum()
     }
 
+    pub fn filter_caret(&self) -> usize {
+        crate::widgets::line_edit::opt_caret(&self.filter, self.filter_caret)
+    }
+
+    pub fn move_filter_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::widgets::line_edit::walk_opt(&self.filter, &mut self.filter_caret, step);
+    }
+
+    /// Insert `s` at the filter caret in a single edit; resets scroll when changed.
+    pub fn type_filter_text(&mut self, s: &str) {
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::insert_at(t, at, s)
+        }) {
+            self.scroll = 0;
+        }
+    }
+
+    pub fn type_filter_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.type_filter_text(c.encode_utf8(&mut buf));
+    }
+
+    pub fn backspace_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::delete_before(t, at, word)
+        }) {
+            self.scroll = 0;
+        }
+    }
+
+    pub fn delete_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::delete_at(t, at, word)
+        }) {
+            self.scroll = 0;
+        }
+    }
+
     pub fn set_filter(&mut self, filter: String) {
         self.filter = filter;
+        self.filter_caret = None;
         self.scroll = 0;
     }
 
@@ -1791,9 +1832,11 @@ pub fn render_shortcuts_modal(
 
     Widget::render(Clear, rect, buf);
     let title_text = if modal.editing {
+        let at = crate::widgets::line_edit::byte_of(&modal.filter, modal.filter_caret());
         format!(
-            " Shortcuts — filter: {}\u{258f}  (Enter keeps, Esc clears) ",
-            modal.filter
+            " Shortcuts — filter: {}\u{258f}{}  (Enter keeps, Esc clears) ",
+            &modal.filter[..at],
+            &modal.filter[at..],
         )
     } else if !modal.filter.is_empty() {
         format!(

@@ -169,11 +169,14 @@ pub fn render(
         ),
     };
     let hint = match &ui.reason {
-        Some(reason) => Line::from(vec![
-            Span::styled("Reason: ", key),
-            Span::raw(format!("{reason}\u{258f}")),
-            Span::styled("   Enter send · Esc back", dim),
-        ]),
+        Some(reason) => {
+            let at = crate::widgets::line_edit::byte_of(reason, ui.reason_caret());
+            Line::from(vec![
+                Span::styled("Reason: ", key),
+                Span::raw(format!("{}\u{258f}{}", &reason[..at], &reason[at..])),
+                Span::styled("   Enter send · Esc back", dim),
+            ])
+        }
         None if ui.target_dirty => Line::from(vec![
             Span::styled("Unsaved edits here: ", key),
             Span::styled("Enter", key),

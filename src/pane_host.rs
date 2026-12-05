@@ -641,7 +641,7 @@ mod tests {
             socket: tmp.path().join("p.sock"),
             cwd: Some(tmp.path().to_path_buf()),
             env: vec![(String::from("PANE_MARK"), String::from("marked"))],
-            cols: 60,
+            cols: 120,
             rows: 10,
             argv: vec![
                 String::from("sh"),
@@ -662,7 +662,7 @@ mod tests {
         }
         // Output printed before anyone attached is in the first redraw.
         std::thread::sleep(Duration::from_millis(300));
-        let first = PaneClient::connect(&spec.socket, 60, 10).unwrap();
+        let first = PaneClient::connect(&spec.socket, 120, 10).unwrap();
         let mut rd = first.try_clone_stream().unwrap();
         let frames = read_until(&mut rd, |f| text(f).contains("start marked"));
         assert!(
@@ -693,7 +693,7 @@ mod tests {
             "the host outlived its client"
         );
 
-        let mut second = PaneClient::connect(&spec.socket, 60, 10).unwrap();
+        let mut second = PaneClient::connect(&spec.socket, 120, 10).unwrap();
         let mut rd = second.try_clone_stream().unwrap();
         let frames = read_until(&mut rd, |f| text(f).contains("later-output"));
         let shown = text(&frames);

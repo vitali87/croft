@@ -519,6 +519,18 @@ impl LspClient {
         self.exited.load(Ordering::Acquire)
     }
 
+    /// Shared exit flag flipped to `true` as soon as the main loop finishes,
+    /// so snapshots can check live server status without locking the client
+    /// or waiting for the worker loop (#694).
+    pub fn exited_flag(&self) -> Arc<AtomicBool> {
+        self.exited.clone()
+    }
+
+    /// OS process id of the language server child, while it is still live.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     // Spawn wiring: each channel/flag is an independent router input;
     // bundling them into a struct would add indirection without clarity.
     #[allow(clippy::too_many_arguments)]
@@ -1624,6 +1636,9 @@ impl std::ops::DerefMut for LspClient {
 
 impl Drop for LspClient {
     fn drop(&mut self) {
+        // Mark exited in case this client is dropped (e.g. force-killed after a
+        // shutdown timeout) before `mainloop_task` observes EOF.
+        self.exited.store(true, Ordering::Release);
         // Abort the MainLoop before `server` (its ServerSocket) drops below.
         // Otherwise the loop polls a closed event channel and panics with
         // "Sender is alive" (async-lsp lib.rs:553). Graceful shutdown() leaves

@@ -70,6 +70,7 @@ mod jsonc;
 mod jsonc_edit;
 mod keymap;
 mod launcher;
+mod line_edit;
 mod live_run;
 mod log_view;
 mod lsp;

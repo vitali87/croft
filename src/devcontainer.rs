@@ -8,7 +8,7 @@
 //! pulls the image, starts a container with the workspace mounted, runs
 //! `postCreateCommand` once, installs a croft binary into it the way
 //! `croft <host>` provisions a remote (a static musl cross-build when the
-//! toolchain is there), then runs croft inside it on this terminal.
+//! toolchain is there), then runs `postAttachCommand` before opening croft on this terminal.
 //!
 //! The container is labelled with the workspace path, the config name and a
 //! hash of the config, so the next run reattaches to that config's container
@@ -18,7 +18,7 @@
 //! there with its unsaved edits.
 //!
 //! Supported keys: `image`, `build` (`dockerfile`, `context`, `args`),
-//! `initializeCommand`, `mounts`, `forwardPorts`, `postCreateCommand`, plus `workspaceFolder`,
+//! `initializeCommand`, `mounts`, `forwardPorts`, `postCreateCommand`, `postAttachCommand`, plus `workspaceFolder`,
 //! `workspaceMount`, `containerEnv`, `containerUser`, `remoteUser` and
 //! `runArgs`. Features and
 //! Compose are not.
@@ -185,6 +185,8 @@ pub struct DevContainer {
     pub initialize: Vec<Vec<String>>,
     /// Commands run once after the container is created, each an argv.
     pub post_create: Vec<Vec<String>>,
+    /// Expanded at attach time using the running container's workspace folder.
+    pub post_attach: Vec<Vec<String>>,
     pub workspace_folder: String,
     pub workspace_mount: String,
     pub env: Vec<(String, String)>,
@@ -368,6 +370,7 @@ pub fn parse(
             .map(|argv| argv.into_iter().map(|arg| sub(&arg)).collect())
             .collect(),
         post_create: v.get("postCreateCommand").map(commands).unwrap_or_default(),
+        post_attach: v.get("postAttachCommand").map(commands).unwrap_or_default(),
         env: v
             .get("containerEnv")
             .and_then(Value::as_object)
@@ -636,6 +639,34 @@ fn initialize_workspace(root: &Path, commands: &[Vec<String>]) -> Result<()> {
     })
 }
 
+fn run_post_attach(dc: &DevContainer, root: &Path, container: &str) -> Result<()> {
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for command in &dc.post_attach {
+            let argv: Vec<_> = command
+                .iter()
+                .map(|arg| {
+                    substitute(arg, root, &dc.workspace_folder, &|key| {
+                        std::env::var(key).ok()
+                    })
+                })
+                .collect();
+            let args = exec_args(dc, container, &argv, false);
+            jobs.push(scope.spawn(move || -> Result<()> {
+                let status = docker(&args).context("running postAttachCommand")?;
+                if !status.success() {
+                    bail!("postAttachCommand exited with {status}");
+                }
+                Ok(())
+            }));
+        }
+        for job in jobs {
+            job.join().expect("postAttachCommand worker panicked")?;
+        }
+        Ok(())
+    })
+}
+
 /// Bring up `root`'s dev container and run croft in it on this terminal.
 /// `name` selects a config (`list_configs`). Leaving it off uses the only
 /// config, or lists them.
@@ -781,6 +812,8 @@ pub fn up_and_attach(root: &Path, name: Option<&str>, rebuild: bool) -> Result<(
              run `croft setup-cross` for a static build, or point CROFT_DEVCONTAINER_BINARY at one"
         );
     }
+
+    run_post_attach(&dc, &root, &container)?;
 
     let status = docker(&exec_args(
         &dc,
