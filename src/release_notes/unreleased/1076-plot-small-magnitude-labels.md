@@ -1,0 +1,1 @@
+fix: `croft plot` now formats small-magnitude axis ticks and histogram bin edges with enough precision (and scientific notation below 1e-3) instead of collapsing values under 0.005 to `"0.00"`, and shows untruncated range ends on narrow text histograms.
