@@ -3345,7 +3345,7 @@ fn color_capability_shapes_and_channel_scaling() {
     assert!(!color_provider_supported(&None));
     assert!(!color_provider_supported(&Some(C::Simple(false))));
     assert!(color_provider_supported(&Some(C::Simple(true))));
-    let ci = lsp_types::ColorInformation {
+    let ci = crate::lsp::client::WireColorInformation {
         range: lsp_types::Range {
             start: lsp_types::Position {
                 line: 3,
@@ -3356,17 +3356,17 @@ fn color_capability_shapes_and_channel_scaling() {
                 character: 14,
             },
         },
-        color: lsp_types::Color {
+        color: crate::lsp::client::WireColor {
             red: 1.0,
             green: 0.5,
             blue: 0.0,
-            alpha: 1.0,
+            alpha: 0.6,
         },
     };
     let item = color_item(&ci);
     assert_eq!((item.line, item.character), (3, 7));
     assert_eq!((item.red, item.green, item.blue), (255, 128, 0));
-    assert_eq!(item.raw.3, 1.0);
+    assert_eq!(item.raw.3, 0.6);
 }
 
 /// The presentation picker defers on the reply, so an unroutable
@@ -4366,6 +4366,8 @@ fn a_killed_language_server_is_restarted() {
     // every request re-probes. Those re-probes spend the restart budget,
     // so the servers stop being launched once it is gone.
     state.restarts.incomplete.remove(&key);
+    let (tx, status_rx) = std_mpsc::channel();
+    state.progress_tx = tx;
     let before = started(0).len();
     for _ in 0..MAX_RESTARTS + 2 {
         state.clients.insert(key.clone(), Vec::new());
@@ -4377,6 +4379,16 @@ fn a_killed_language_server_is_restarted() {
         "re-probes past the budget must not launch servers ({launched})"
     );
     assert!(state.restarts.gave_up.contains(&key));
+    // Giving up reaches the status bar as an error, not only OUTPUT.
+    let told: Vec<ServerUpdate> = status_rx.try_iter().collect();
+    assert_eq!(told.len(), 1, "told once, then left alone: {told:?}");
+    match &told[0].event {
+        ServerEvent::Message { level, text } => {
+            assert_eq!(*level, lsp_types::MessageType::ERROR);
+            assert!(text.contains("leaving them off"), "{text}");
+        }
+        other => panic!("expected a message, got {other:?}"),
+    }
     handle.block_on(state.shutdown_all());
 }
 
@@ -6116,4 +6128,48 @@ fn a_provider_sent_as_false_is_unsupported() {
     for (name, on) in support_flags(&support) {
         assert!(!on, "{name} must be off");
     }
+}
+
+/// #694: a server whose process exits while the editor is idle drops out of
+/// `running_servers()` immediately, without waiting for another LSP command.
+#[test]
+fn running_servers_omits_server_once_its_exit_flag_flips() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = LspManager::new(dir.path().to_path_buf()).unwrap();
+    let alive_flag = Arc::new(AtomicBool::new(false));
+    let crashing_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut support = manager.capability_support.lock().unwrap();
+        support.running_servers.insert(
+            (Language::RUST, dir.path().to_path_buf()),
+            vec![
+                RunningServerEntry {
+                    name: "rust-analyzer".to_string(),
+                    pid: Some(1001),
+                    exited: alive_flag.clone(),
+                },
+                RunningServerEntry {
+                    name: "ty".to_string(),
+                    pid: Some(1002),
+                    exited: crashing_flag.clone(),
+                },
+            ],
+        );
+    }
+
+    assert_eq!(
+        manager.running_servers(),
+        vec![
+            ("rust-analyzer".to_string(), Some(1001)),
+            ("ty".to_string(), Some(1002)),
+        ]
+    );
+
+    // Simulate the main-loop task observing EOF on `ty` while idle.
+    crashing_flag.store(true, Ordering::Release);
+
+    assert_eq!(
+        manager.running_servers(),
+        vec![("rust-analyzer".to_string(), Some(1001))]
+    );
 }

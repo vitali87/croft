@@ -173,7 +173,7 @@ case "$1" in
   esac ;;
   top) [ "$DOCKER_TOP" = fail ] && exit 1
     echo 'UID PID PPID C STIME TTY TIME CMD'; echo "$DOCKER_TOP" ;;
-  exec) case "$*" in *uname*) echo x86_64 ;; esac ;;
+  exec) case "$*" in *uname*) echo x86_64 ;; *fail-hook*) exit 23 ;; esac ;;
 esac
 "#,
     )
@@ -196,6 +196,54 @@ fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> assert_c
         .env("CROFT_DEVCONTAINER_BINARY", "/bin/true")
         .timeout(std::time::Duration::from_secs(30))
         .assert()
+}
+
+#[cfg(unix)]
+#[test]
+fn devcontainer_runs_post_attach_in_the_mounted_workspace_on_every_attach() {
+    let tmp = devcontainer_with_a_stale_container();
+    std::fs::write(
+        tmp.path().join("ws/.devcontainer/devcontainer.json"),
+        r#"{
+            "image": "ubuntu",
+            "remoteUser": "dev",
+            "postAttachCommand": "${containerWorkspaceFolder}/.devcontainer/container-post-attach.sh"
+        }"#,
+    ).unwrap();
+    for _ in 0..2 {
+        run_devcontainer(tmp.path(), &[], "").success();
+    }
+    let calls = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    let hook = "exec -u dev -w /workspaces/before-the-edit c0ffee000001 sh -c /workspaces/before-the-edit/.devcontainer/container-post-attach.sh";
+    let relevant: Vec<_> = calls
+        .lines()
+        .filter(|l| *l == hook || l.starts_with("exec -it"))
+        .collect();
+    assert_eq!(relevant.len(), 4, "{calls}");
+    for pair in relevant.chunks_exact(2) {
+        assert_eq!(pair[0], hook);
+        assert!(pair[1].starts_with("exec -it"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn devcontainer_post_attach_failure_preserves_the_container_for_retry() {
+    let tmp = devcontainer_with_a_stale_container();
+    std::fs::write(
+        tmp.path().join("ws/.devcontainer/devcontainer.json"),
+        r#"{"image":"ubuntu","postAttachCommand":{"first":["fail-hook"],"second":"echo ok"}}"#,
+    )
+    .unwrap();
+    let out = run_devcontainer(tmp.path(), &[], "").failure();
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("postAttachCommand exited"));
+    let calls = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    assert!(calls.contains("c0ffee000001 fail-hook"), "{calls}");
+    assert!(calls.contains("c0ffee000001 sh -c echo ok"), "{calls}");
+    assert!(
+        !calls.contains("rm -f") && !calls.contains("exec -it"),
+        "{calls}"
+    );
 }
 
 /// #1110: an edited devcontainer.json used to `docker rm -f` the container

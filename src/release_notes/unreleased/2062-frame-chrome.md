@@ -1,1 +1,0 @@
-refactor: status bar, panel tab strip, explorer sections, layout icons and single-pane terminal split paint directly using stack buffers without per-frame heap allocations (#2062). Nothing changes in use.

@@ -4524,6 +4524,32 @@ fn a_cancelled_csi_does_not_hide_a_wipe_from_the_sniffer() {
         wipes.is_empty(),
         "CAN-cancelled CSI hid the alt entry from the sniffer"
     );
+    // #1168: leading-zero, long split DECSET lists (>64 bytes across reads),
+    // and executable C0 controls inside CSI also enter the alt screen so an ED
+    // inside the alt screen is ignored, while leading-zero ED 2 on primary
+    // still counts.
+    let mut w = WipeSniffer::default();
+    let wipes = w.scan(b"\x1b[?01049h\x1b[2J\x1b[?01049l\x1b[02J", false);
+    assert_eq!(wipes.len(), 1);
+    assert!(wipes[0].screen && !wipes[0].hist);
+
+    // Split a >64-byte leading-zero DECSET across two reads before ED 3.
+    let mut w = WipeSniffer::default();
+    let mut part1 = b"\x1b[?".to_vec();
+    part1.extend_from_slice(&[b'0'; 65]);
+    assert!(w.scan(&part1, false).is_empty());
+    assert!(
+        w.scan(b"1049h\x1b[3J", false).is_empty(),
+        "long split DECSET must keep alt tracking across reads"
+    );
+
+    // Executable C0 control (BEL) inside a DECSET does not break mode parsing.
+    let mut w = WipeSniffer::default();
+    assert!(
+        w.scan(b"\x1b[?1049;1\x07h\x1b[2J\x1b[?1049l", false)
+            .is_empty(),
+        "BEL inside DECSET must still enter alt screen"
+    );
 }
 
 /// #876: each wipe is reported where it ends in the chunk, a sequence
