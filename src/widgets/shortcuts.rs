@@ -387,11 +387,6 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_editor_find_key",
             },
             ShortcutEntry {
-                keys: "Alt+L",
-                description: "Find in selection: limit the search to the selected lines",
-                handler: "",
-            },
-            ShortcutEntry {
                 keys: "Cmd+Opt+F / Ctrl+Alt+F",
                 description: "Replace in current file (Tab switches field, Enter replaces, Cmd+Opt+Enter all)",
                 handler: "is_editor_replace_key",
@@ -909,191 +904,6 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         ],
     },
     ShortcutGroup {
-        title: "Editor: more chords",
-        entries: &[
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+L",
-                description: "Toggle the fold at the caret",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+0 / J",
-                description: "Fold all / unfold all",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+1 / 2 / 3 / 4 / 5 / 6 / 7",
-                description: "Fold every region at level 1 to 7",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+/",
-                description: "Fold all block comments",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+8 / 9",
-                description: "Fold / unfold all regions (#region markers)",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+F",
-                description: "Format Selection",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K F",
-                description: "Toggle format on save",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+M",
-                description: "View Bookmarks: pick one to jump to",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+Q",
-                description: "Go to the last edit location",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+S",
-                description: "Open Keyboard Shortcuts: every command with its chord",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Cmd/Ctrl+T",
-                description: "Pick a color theme",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Shift+W",
-                description: "Reopen the last closed editor tab",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Enter",
-                description: "Run the test under the caret",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K B",
-                description: "Show the Testing sidebar",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Shift+D / U",
-                description: "Show subtypes / supertypes of the symbol at the caret",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Shift+F",
-                description: "Open the search results in an editor",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Shift+R",
-                description: "Rerun the search in the search editor",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Shift+G",
-                description: "Toggle inline suggestions",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Shift+L",
-                description: "New worktree lane for an agent",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K K",
-                description: "Clear the terminal",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K R",
-                description: "Rename the terminal",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K [",
-                description: "Collapse the terminal pane",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K ]",
-                description: "Restore all collapsed terminal panes",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K A",
-                description: "Session participants",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Shift+Q",
-                description: "Detach from the shared session",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Q",
-                description: "Ask the Navigator about the line or selection",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Y",
-                description: "Yield the turn to the Navigator",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K X",
-                description: "Cancel the AI stream in a collaborative session",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+P then #",
-                description: "Go to Symbol in Workspace (type # after the Quick Open prompt)",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+Shift+Enter",
-                description: "Insert a line above the current one",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Ctrl+Shift+PageUp / PageDown",
-                description: "Move the editor tab left / right in its group",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Shift+Opt+Cmd/Ctrl+Left / Right / Up / Down / PageUp / PageDown",
-                description: "Column Select with the keyboard (also PageUp / PageDown)",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Shift+Alt+Right / Left",
-                description: "Expand / Shrink Selection to the next syntactic range",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "Cmd/Ctrl+K Shift+E",
-                description: "Run the CodeLens on the caret's line",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "F3",
-                description: "Find next in the hex view",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: "F4 / Shift+F4",
-                description: "Next / ignore the Navigator comment",
-                handler: "",
-            },
-        ],
-    },
-    ShortcutGroup {
         title: "Editor: line motion",
         entries: &[
             ShortcutEntry {
@@ -1557,8 +1367,8 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "Alt+C / Alt+W / Alt+R / Alt+P",
-                description: "Toggle match case / whole word / regex / preserve case from any Search input",
+                keys: "Alt+C / Alt+W / Alt+R",
+                description: "Toggle match case / whole word / regex from any Search input",
                 handler: "",
             },
             ShortcutEntry {
@@ -2076,8 +1886,32 @@ mod tests {
             .join(" ")
     }
 
-    /// Every chord an F1 row's `keys` spell: `A / B` lists, where `B` borrows
-    /// whatever of `A`'s modifiers and leading steps it leaves out.
+    /// Expand a compact digit range such as `1..7` in a chord spelling into
+    /// each individual chord so `Cmd/Ctrl+K Cmd/Ctrl+1..7` matches every fold
+    /// level without duplicating rows.
+    fn expand_digit_range(chord: &str) -> Vec<String> {
+        let bytes = chord.as_bytes();
+        for i in 0..bytes.len().saturating_sub(3) {
+            if bytes[i].is_ascii_digit()
+                && bytes[i + 1] == b'.'
+                && bytes[i + 2] == b'.'
+                && bytes[i + 3].is_ascii_digit()
+            {
+                let start = bytes[i] - b'0';
+                let end = bytes[i + 3] - b'0';
+                if start <= end {
+                    return (start..=end)
+                        .map(|d| format!("{}{d}{}", &chord[..i], &chord[i + 4..]))
+                        .collect();
+                }
+            }
+        }
+        vec![chord.to_string()]
+    }
+
+    /// Every chord an F1 row's `keys` spell: `A / B` lists (where `B` borrows
+    /// whatever of `A`'s modifiers and leading steps it leaves out) and digit
+    /// ranges such as `1..7`.
     fn chords_of(keys: &str) -> Vec<String> {
         let mut alts = keys.split(" / ");
         let Some(base) = alts.next() else {
@@ -2086,7 +1920,10 @@ mod tests {
         let base_steps: Vec<&str> = base.split(' ').collect();
         let base_last = base_steps.last().copied().unwrap_or("");
         let base_mods = base_last.rfind('+').map_or("", |i| &base_last[..=i]);
-        let mut out = vec![canonical_chord(base)];
+        let mut out: Vec<String> = expand_digit_range(base)
+            .into_iter()
+            .map(|c| canonical_chord(&c))
+            .collect();
         for alt in alts {
             let mut steps: Vec<String> = alt.split(' ').map(str::to_string).collect();
             if let Some(last) = steps.last_mut()
@@ -2097,7 +1934,9 @@ mod tests {
             let lead = base_steps.len().saturating_sub(steps.len());
             let mut all: Vec<String> = base_steps[..lead].iter().map(|s| s.to_string()).collect();
             all.extend(steps);
-            out.push(canonical_chord(&all.join(" ")));
+            for expanded in expand_digit_range(&all.join(" ")) {
+                out.push(canonical_chord(&expanded));
+            }
         }
         out
     }

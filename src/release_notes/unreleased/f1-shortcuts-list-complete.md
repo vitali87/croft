@@ -1,1 +1,1 @@
-fix: The F1 shortcuts panel lists every key the command palette shows, including the Cmd+K fold, format, bookmark and terminal chords, Insert Line Above, Column Select and Expand / Shrink Selection.
+fix(shortcuts): The F1 shortcuts panel now notes that `F7` / `Shift+F7` also navigates merge conflicts in conflicted files, and a test verifies every command-palette shortcut stays listed on F1 without duplicate rows.
