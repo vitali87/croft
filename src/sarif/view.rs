@@ -780,7 +780,10 @@ impl SarifView {
             if let Ok(cwd) = std::env::current_dir() {
                 roots.push(cwd);
             }
-            let d = super::details::details(run, result, &roots);
+            let mut d = super::details::details(run, result, &roots);
+            // Entries carry the baseline state computed by `apply_baseline`
+            // when the producer omitted `result.baselineState` (#1095).
+            d.baseline = e.baseline;
             self.details_cache = Some((idx, d));
             self.nav_cursor = None;
             self.link_cursor = None;
@@ -1637,8 +1640,10 @@ impl SarifView {
         self.reselect(keep);
     }
 
-    /// Per-level counts over results passing everything but the level chips,
-    /// for the chip badges.
+    /// Per-level counts over current (non-absent) results passing everything
+    /// but the level chips, for the chip badges (#1095). Absent findings are
+    /// fixed results from the baseline and are counted separately by
+    /// [`SarifView::absent_count`].
     pub fn level_counts(&self) -> [(Level, usize); 4] {
         let q = parse_query(&self.query_text);
         let mut out = [
@@ -1648,7 +1653,8 @@ impl SarifView {
             (Level::None, 0),
         ];
         for e in &self.entries {
-            if self.passes_chips(e, false)
+            if e.baseline != BaselineState::Absent
+                && self.passes_chips(e, false)
                 && matches(&q, e)
                 && let Some(slot) = out.iter_mut().find(|(l, _)| *l == e.level)
             {
@@ -1656,6 +1662,19 @@ impl SarifView {
             }
         }
         out
+    }
+
+    /// Number of absent (fixed vs. baseline) results currently shown by the
+    /// filter chips and query (#1095). Returns `0` while absent results are
+    /// hidden.
+    pub fn absent_count(&self) -> usize {
+        let q = parse_query(&self.query_text);
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.baseline == BaselineState::Absent && self.passes_chips(e, true) && matches(&q, e)
+            })
+            .count()
     }
 }
 
@@ -2424,5 +2443,68 @@ mod tests {
         v.move_selection(3);
         v.set_tab(Tab::Rules);
         assert_eq!(v.selected, 0);
+    }
+
+    /// #1095: Comparing against a baseline log (`b`) must propagate the
+    /// computed baseline state (`new` / `unchanged` / `updated` / `absent`)
+    /// into `details().baseline`, and showing absent results (`a`) must not
+    /// inflate current `level_counts()`.
+    #[test]
+    fn baseline_comparison_propagates_to_details_and_excludes_absent_from_level_counts() {
+        let old_json = r#"{"version":"2.1.0","runs":[{
+            "tool":{"driver":{"name":"ruff"}},
+            "results":[
+                {"ruleId":"F401","level":"error","message":{"text":"unused os"},
+                 "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.py"},"region":{"startLine":1}}}]},
+                {"ruleId":"E501","level":"warning","message":{"text":"line too long"},
+                 "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.py"},"region":{"startLine":5}}}]}
+            ]}]}"#;
+        let new_json = r#"{"version":"2.1.0","runs":[{
+            "tool":{"driver":{"name":"ruff"}},
+            "results":[
+                {"ruleId":"E501","level":"warning","message":{"text":"line too long"},
+                 "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.py"},"region":{"startLine":5}}}]},
+                {"ruleId":"F821","level":"error","message":{"text":"undefined name"},
+                 "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.py"},"region":{"startLine":10}}}]}
+            ]}]}"#;
+        let old_log = crate::sarif::load::parse_log(old_json).unwrap();
+        let new_log = crate::sarif::load::parse_log(new_json).unwrap();
+        let mut v = SarifView::open(std::path::Path::new("/ws/new.sarif"), new_log);
+        assert!(v.set_baseline(std::path::Path::new("/ws/old.sarif"), old_log));
+        // Show absent entries (`a`).
+        v.filters.hidden_baselines.remove(&BaselineState::Absent);
+
+        // Current level counts exclude the fixed `F401` absent error, while
+        // `absent_count()` reports it separately.
+        assert_eq!(
+            v.level_counts(),
+            [
+                (Level::Error, 1),
+                (Level::Warning, 1),
+                (Level::Note, 0),
+                (Level::None, 0),
+            ]
+        );
+        assert_eq!(v.absent_count(), 1);
+
+        // Every selectable row's details pane must match its entry's computed
+        // baseline state rather than falling back to Unspecified ("no baseline").
+        let row_count = v.rows().len();
+        let mut seen = Vec::new();
+        for row in 0..row_count {
+            v.selected = row;
+            if let Some(entry) = v.selected_entry().cloned() {
+                let details = v.details().expect("item row has details");
+                assert_eq!(
+                    details.baseline, entry.baseline,
+                    "details baseline disagreed with entry for {}",
+                    entry.rule_id
+                );
+                seen.push((entry.rule_id, details.baseline));
+            }
+        }
+        assert!(seen.contains(&(String::from("F821"), BaselineState::New)));
+        assert!(seen.contains(&(String::from("E501"), BaselineState::Unchanged)));
+        assert!(seen.contains(&(String::from("F401"), BaselineState::Absent)));
     }
 }
