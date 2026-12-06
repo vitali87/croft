@@ -1,0 +1,1 @@
+feature: Add "File: Compare Active File with Saved" (`Cmd+K Cmd+D` / `Ctrl+K Ctrl+D`), "File: Compare Active File with Clipboard" (`Cmd+K Cmd+C` / `Ctrl+K Ctrl+C`), a `compare` choice in the changed-on-disk conflict prompt, and platform-aware save refusal guidance pointing to Compare instead of closing the tab (#993).

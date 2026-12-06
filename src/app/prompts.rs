@@ -752,6 +752,19 @@ impl App {
             }
             InputPurpose::ReloadConflict { paths } => {
                 self.close_input_prompt();
+                if value.trim().eq_ignore_ascii_case("compare") {
+                    if let Some(target) = self
+                        .editor
+                        .path
+                        .as_ref()
+                        .filter(|p| paths.contains(p))
+                        .cloned()
+                        .or_else(|| paths.first().cloned())
+                    {
+                        self.compare_file_with_saved(&target);
+                    }
+                    return;
+                }
                 if !value.eq_ignore_ascii_case("reload") {
                     self.status = String::from(
                         "Kept your unsaved edits; saving asks before overwriting the disk version",

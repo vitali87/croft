@@ -742,6 +742,157 @@ impl App {
             .open_diff_resolved(left, right, left_unsaved, right_unsaved)
     }
 
+    /// Encoding of an open non-diff text tab for `path` across all groups,
+    /// defaulting to UTF-8 when no tab holds it.
+    fn encoding_of_open_tab(&self, path: &Path) -> &'static encoding_rs::Encoding {
+        let canon = std::fs::canonicalize(path).ok();
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.iter_tabs())
+            .find(|tab| {
+                tab.diff.is_none()
+                    && tab.path.as_deref().is_some_and(|p| {
+                        p == path
+                            || canon.as_deref().is_some_and(|c| {
+                                std::fs::canonicalize(p).ok().as_deref() == Some(c)
+                            })
+                    })
+            })
+            .map_or(encoding_rs::UTF_8, |tab| tab.encoding)
+    }
+
+    /// Live buffer text of `path` from any open text tab (preferring dirty
+    /// buffers across all split groups), plus whether that text is unsaved.
+    fn live_text_in_any_group(&self, path: &Path) -> Option<(String, bool)> {
+        if let Some(unsaved) = self.unsaved_text_in_any_group(path) {
+            return Some((unsaved, true));
+        }
+        let canon = std::fs::canonicalize(path).ok();
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.iter_tabs())
+            .find(|tab| {
+                tab.diff.is_none()
+                    && !tab.has_non_text_view()
+                    && tab.path.as_deref().is_some_and(|p| {
+                        p == path
+                            || canon.as_deref().is_some_and(|c| {
+                                std::fs::canonicalize(p).ok().as_deref() == Some(c)
+                            })
+                    })
+            })
+            .map(|tab| (tab.document_text(), false))
+    }
+
+    /// Diff the file on disk (read fresh, decoded with the buffer's encoding)
+    /// against the live buffer for `path` (#993).
+    pub(super) fn compare_file_with_saved(&mut self, path: &Path) {
+        let enc = self.encoding_of_open_tab(path);
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.status = format!("Compare with Saved failed: {e}");
+                return;
+            }
+        };
+        let disk_text = crate::widgets::editor::decode_blob(&bytes, enc)
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+        let (live_text, right_is_unsaved) = self
+            .live_text_in_any_group(path)
+            .unwrap_or_else(|| (disk_text.clone(), false));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let left_label = PathBuf::from(format!("{name} (on disk)"));
+        self.editor.open_compare_diff_tab(
+            left_label,
+            &disk_text,
+            &live_text,
+            path,
+            right_is_unsaved,
+            enc,
+        );
+        self.focus_pane(Pane::Editor);
+        self.status = format!("Diff: {name} (on disk) \u{2194} {name}");
+    }
+
+    /// **File: Compare Active File with Saved** (`Cmd+K Cmd+D`, #993): diff
+    /// the saved bytes on disk against the active buffer.
+    pub(super) fn compare_active_file_with_saved(&mut self) {
+        if self.editor.has_non_text_view() && self.editor.diff.is_none() {
+            self.status = String::from("Compare with Saved: only text buffers can be compared");
+            return;
+        }
+        let Some(path) = self.editor.path.clone().filter(|_| !self.editor.scratch) else {
+            self.status = String::from("Compare with Saved: active buffer has no file on disk");
+            return;
+        };
+        self.compare_file_with_saved(&path);
+    }
+
+    /// **File: Compare Active File with Clipboard** (`Cmd+K Cmd+C`, #993): diff
+    /// the current clipboard text against the active text buffer.
+    pub(super) fn compare_active_file_with_clipboard(&mut self) {
+        if self.editor.has_non_text_view() && self.editor.diff.is_none() {
+            self.status = String::from("Compare with Clipboard: only text buffers can be compared");
+            return;
+        }
+        let Some(clip) = self.clipboard_text().filter(|s| !s.is_empty()) else {
+            self.status = String::from("Compare with Clipboard: clipboard is empty");
+            return;
+        };
+        let (right_path, live_text, right_is_unsaved, enc) = if self.editor.diff.is_some() {
+            let Some(path) = self.editor.path.clone() else {
+                self.status = String::from("Compare with Clipboard: no active text buffer");
+                return;
+            };
+            let enc = self.encoding_of_open_tab(&path);
+            let (text, unsaved) = match self.live_text_in_any_group(&path) {
+                Some(pair) => pair,
+                None => match std::fs::read(&path) {
+                    Ok(bytes) => (
+                        crate::widgets::editor::decode_blob(&bytes, enc)
+                            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
+                        false,
+                    ),
+                    Err(e) => {
+                        self.status = format!("Compare with Clipboard failed: {e}");
+                        return;
+                    }
+                },
+            };
+            (path, text, unsaved, enc)
+        } else {
+            let path = self.editor.path.clone().unwrap_or_else(|| {
+                PathBuf::from(match self.editor.untitled {
+                    Some(n) => format!("Untitled-{n}"),
+                    None => String::from("untitled"),
+                })
+            });
+            (
+                path,
+                self.editor.document_text(),
+                self.editor.dirty,
+                self.editor.encoding,
+            )
+        };
+        let right_name = right_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| right_path.display().to_string());
+        self.editor.open_compare_diff_tab(
+            PathBuf::from("Clipboard"),
+            &clip,
+            &live_text,
+            &right_path,
+            right_is_unsaved,
+            enc,
+        );
+        self.focus_pane(Pane::Editor);
+        self.status = format!("Diff: Clipboard \u{2194} {right_name}");
+    }
+
     /// Rebuild every open diff view, in every split group, whose sides may
     /// have moved (#471), keeping each reader's viewport. Returns true when
     /// any view's content actually changed, so the caller owes a redraw.

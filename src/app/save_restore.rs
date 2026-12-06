@@ -1183,8 +1183,9 @@ impl App {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
+                    let save = Self::save_chord_label();
                     self.status = format!(
-                        "{name} changed on disk since you opened it - press Cmd+S again to overwrite the changed bytes"
+                        "{name} changed on disk since you opened it - press {save} again to overwrite the changed bytes"
                     );
                 }
                 Ok(_) => unreachable!("hex_save reports Saved or DiskConflict"),
@@ -1233,8 +1234,9 @@ impl App {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
+                    let save = Self::save_chord_label();
                     self.status = format!(
-                        "{name} changed on disk since you opened it - press Cmd+S again to overwrite"
+                        "{name} changed on disk since you opened it - press {save} again to overwrite"
                     );
                 }
                 Ok(_) => unreachable!("sheet_save reports Saved or DiskConflict"),
@@ -1413,8 +1415,10 @@ impl App {
                 self.invalidate_blame_for(path);
             }
             Ok(SaveOutcome::DiskConflict) => {
+                let save = Self::save_chord_label();
+                let compare = Self::compare_saved_chord_label();
                 self.status = format!(
-                    "{} changed on disk since you opened it - open the tab and press Cmd+S twice to overwrite, or close it to keep the disk version",
+                    "{} changed on disk since you opened it - open the tab and press {save} twice to overwrite, or {compare} to compare with saved",
                     path.display()
                 );
             }
@@ -1437,6 +1441,25 @@ impl App {
                 );
             }
             Err(e) => self.status = format!("Save failed: {e}"),
+        }
+    }
+
+    /// Platform-native spelling of the Save shortcut for status messages (#993).
+    pub(super) const fn save_chord_label() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Cmd+S"
+        } else {
+            "Ctrl+S"
+        }
+    }
+
+    /// Platform-native spelling of Compare Active File with Saved for status
+    /// messages (#993).
+    pub(super) const fn compare_saved_chord_label() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Cmd+K Cmd+D"
+        } else {
+            "Ctrl+K Ctrl+D"
         }
     }
 
@@ -1463,8 +1486,10 @@ impl App {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
+                let save = Self::save_chord_label();
+                let compare = Self::compare_saved_chord_label();
                 self.status = format!(
-                    "{name} changed on disk since you opened it - press Cmd+S again to overwrite, or close the tab to keep the disk version"
+                    "{name} changed on disk since you opened it - press {save} again to overwrite, or {compare} to compare with saved"
                 );
             }
             Ok(SaveOutcome::EncodingLoss) => self.prompt_encoding_loss(),
@@ -1564,8 +1589,10 @@ impl App {
             self.editor.disk_conflict = true;
             self.force_save_armed = true;
             self.sudo_save_armed = Some(path.clone());
+            let save = Self::save_chord_label();
+            let compare = Self::compare_saved_chord_label();
             self.status = format!(
-                "{} changed on disk since you opened it - press Cmd+S again to overwrite it with sudo, or close the tab to keep the disk version",
+                "{} changed on disk since you opened it - press {save} again to overwrite it with sudo, or {compare} to compare with saved",
                 self.status_path(&path)
             );
             return;

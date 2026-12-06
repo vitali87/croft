@@ -2243,8 +2243,13 @@ fn a_sudo_save_over_an_external_change_asks_first() {
     assert_eq!(app.terminals.len(), panes, "nothing staged yet");
     assert!(app.pending_sudo_saves.is_empty());
     assert!(app.editor.disk_conflict);
+    let expected_save = if cfg!(target_os = "macos") {
+        "Cmd+S again"
+    } else {
+        "Ctrl+S again"
+    };
     assert!(
-        app.status.contains("changed on disk") && app.status.contains("Cmd+S again"),
+        app.status.contains("changed on disk") && app.status.contains(expected_save),
         "{}",
         app.status
     );

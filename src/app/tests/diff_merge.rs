@@ -1649,3 +1649,104 @@ fn a_merge_editor_in_another_group_is_not_backed_up_either() {
             .any(|b| b.tab.path.as_deref() == Some(file.as_path()))
     );
 }
+
+/// #993: typing `compare` in the changed-on-disk conflict prompt keeps the
+/// unsaved buffer intact and opens a diff of the fresh disk contents against
+/// the live dirty buffer; `File: Compare Active File with Saved` and
+/// `File: Compare Active File with Clipboard` also open non-destructive diff
+/// tabs, and the save refusal points to Compare with the platform save chord.
+#[test]
+fn compare_active_file_with_saved_clipboard_and_disk_conflict_prompt() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, file) = app_with_a_disk_conflict(tmp.path());
+
+    // 1. Typing `compare` in the disk-conflict prompt keeps the dirty buffer
+    //    intact and opens a diff tab showing fresh disk text on the left and
+    //    the unsaved buffer on the right.
+    type_keys(&mut app, "compare");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none(), "conflict prompt dismissed");
+    assert_eq!(app.editor.tab_count(), 2, "original dirty tab stays open");
+    let diff = app
+        .editor
+        .diff
+        .as_ref()
+        .expect("compare opens a side-by-side diff view");
+    assert!(
+        diff.left_lines
+            .iter()
+            .any(|l| l.contains("RATE = 0.2  # from the other branch")),
+        "left side must read fresh disk contents: {:?}",
+        diff.left_lines
+    );
+    assert!(
+        diff.right_lines
+            .iter()
+            .any(|l| l.contains("def tax(amount):")),
+        "right side must show the unsaved buffer: {:?}",
+        diff.right_lines
+    );
+    assert!(diff.right_is_unsaved);
+
+    // Switch back to the dirty tab — unsaved edits are untouched, and Cmd+S
+    // refuses with the platform save chord + Compare hint (not a blind close).
+    app.editor.select(0);
+    assert!(app.editor.dirty);
+    assert!(app.editor.lines.join("\n").contains("def tax(amount):"));
+    app.save();
+    let expected_save = if cfg!(target_os = "macos") {
+        "Cmd+S again"
+    } else {
+        "Ctrl+S again"
+    };
+    let expected_compare = if cfg!(target_os = "macos") {
+        "Cmd+K Cmd+D"
+    } else {
+        "Ctrl+K Ctrl+D"
+    };
+    assert!(
+        app.status.contains("changed on disk")
+            && app.status.contains(expected_save)
+            && app.status.contains(expected_compare),
+        "unexpected save refusal status: {}",
+        app.status
+    );
+
+    // 2. Running File: Compare Active File with Saved reuses the existing
+    //    diff tab instead of piling up duplicates and reflects newer disk edits.
+    std::fs::write(&file, "qty: int = 0\n").unwrap();
+    app.run_command(Command::CompareActiveFileWithSaved);
+    assert_eq!(
+        app.editor.tab_count(),
+        2,
+        "re-running Compare with Saved reuses its diff tab"
+    );
+    let diff = app.editor.diff.as_ref().expect("diff tab active");
+    assert_eq!(diff.left_lines, vec!["qty: int = 0".to_string()]);
+    assert!(
+        diff.right_lines
+            .iter()
+            .any(|l| l.contains("def tax(amount):")),
+        "{:?}",
+        diff.right_lines
+    );
+
+    // 3. File: Compare Active File with Clipboard opens a Clipboard <-> file diff.
+    app.editor.select(0);
+    app.clipboard_reader = || Some(String::from("clipboard snippet\n"));
+    app.run_command(Command::CompareActiveFileWithClipboard);
+    assert_eq!(app.editor.tab_count(), 3);
+    let clip_diff = app.editor.diff.as_ref().expect("clipboard diff open");
+    assert_eq!(clip_diff.left_path, std::path::PathBuf::from("Clipboard"));
+    assert_eq!(clip_diff.left_lines, vec!["clipboard snippet".to_string()]);
+    assert!(
+        clip_diff
+            .right_lines
+            .iter()
+            .any(|l| l.contains("def tax(amount):")),
+        "{:?}",
+        clip_diff.right_lines
+    );
+}
