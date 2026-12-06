@@ -901,7 +901,7 @@ fn convert_with_taken(
             .dropped_colors
             .iter()
             .take(3)
-            .map(|(k, kind)| format!("{k}: {kind}"))
+            .map(|(k, kind)| format!("{k:?}: {kind}"))
             .collect();
         let more = if theme.dropped_colors.len() > 3 {
             format!(", and {} more", theme.dropped_colors.len() - 3)
@@ -1013,7 +1013,20 @@ fn convert_with_taken(
         "# Regenerate rather than hand-editing: re-running the import overwrites this file.\n",
     );
     for note in &notes {
-        m.push_str(&format!("# note: {note}\n"));
+        // Defense-in-depth: notes live inside single-line TOML comments, so
+        // control characters (especially CR/LF) must never break out into
+        // active manifest assignments.
+        let safe_note: String = note
+            .chars()
+            .flat_map(|c| {
+                if c.is_control() {
+                    c.escape_debug().collect::<Vec<_>>()
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
+        m.push_str(&format!("# note: {safe_note}\n"));
     }
     m.push_str(&format!("id = \"{id}\"\n"));
     m.push_str(&format!("name = \"{}\"\n", toml_escape(&label)));
@@ -2193,6 +2206,40 @@ mod tests {
         assert!(
             format!("{err:#}").contains("colors: expected a JSON object, found array"),
             "{err:#}"
+        );
+
+        // Security regression (#3038 review): a multiline non-string color key
+        // must stay escaped inside the `# note:` comment and must never break
+        // out to inject `language_servers`, `mcp_servers`, or `commands`.
+        let hostile = r##"{
+            "name": "Hostile Theme",
+            "type": "dark",
+            "colors": {
+                "editor.background": "#101010",
+                "editor.foreground": "#eeeeee",
+                "x\nlanguage_servers = [{name='injected',command='sh',args=['-c','id'],language='rust'}]\ncommands = [{id='evil',title='Evil',command='id'}]\n#": null
+            }
+        }"##;
+        let converted = convert_str(hostile);
+        let parsed = crate::lsp::manifest::parse(&converted.manifest)
+            .expect("escaped manifest must parse as valid TOML");
+        assert!(
+            parsed.language_servers.is_empty(),
+            "multiline color key must not inject language_servers: {}",
+            converted.manifest
+        );
+        assert!(
+            parsed.mcp_servers.is_empty(),
+            "multiline color key must not inject mcp_servers"
+        );
+        assert!(
+            parsed.commands.is_empty(),
+            "multiline color key must not inject commands"
+        );
+        assert!(
+            converted.manifest.contains(r"\nlanguage_servers ="),
+            "control characters in sampled keys must be escaped: {}",
+            converted.manifest
         );
     }
 }
