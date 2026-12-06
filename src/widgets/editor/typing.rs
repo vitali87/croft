@@ -66,6 +66,14 @@ impl Editor {
             self.last_typed = Some((c, self.edit_seq));
             return;
         }
+        let prev_seq = self.edit_seq;
+        let edit_span = match self.selection.filter(|s| s.has_area()) {
+            Some(sel) => {
+                let ((sr, sc), (er, ec)) = sel.normalised();
+                (sr == er).then_some((sr, sc, ec - sc))
+            }
+            None => Some((self.cursor_row, self.cursor_col, 0)),
+        };
         self.pin_on_edit();
         // Selection-replace counts as one logical edit (Replace), not two.
         // Coalesce subsequent typed chars onto the same step only when the
@@ -80,6 +88,12 @@ impl Editor {
         self.delete_selection_inner();
         self.insert_char_raw(c);
         self.recompute_highlights();
+        match edit_span {
+            Some((row, start_col, removed)) => {
+                self.adjust_auto_closers_for_edit(prev_seq, row, start_col, removed, 1, false);
+            }
+            None => self.auto_closers.clear(),
+        }
         // On-type formatting (#254) reads this to know the last edit was
         // this keystroke (seq must still match at the tick). Set here, not
         // in insert_char_raw: paste and snippet expansion go through the
@@ -206,26 +220,146 @@ impl Editor {
         match self.pair_action(c) {
             PairAction::Plain => false,
             PairAction::TypeOver => {
+                self.consume_auto_closer_at(self.cursor_row, self.cursor_col, c);
                 self.cursor_col += 1;
                 self.ensure_cursor_col_visible();
                 true
             }
             PairAction::Surround(close) => {
+                let prev_seq = self.edit_seq;
+                let span = self.selection.and_then(|sel| {
+                    let ((sr, sc), (er, ec)) = sel.normalised();
+                    (sr == er).then_some((sr, sc, ec - sc))
+                });
                 self.pin_on_edit();
                 self.push_undo(EditKind::Paste);
                 self.surround_selection_raw(c, close);
                 self.recompute_highlights();
+                match span {
+                    Some((row, sc, len)) => {
+                        self.adjust_auto_closers_for_edit(prev_seq, row, sc, len, len + 2, false);
+                    }
+                    None => self.auto_closers.clear(),
+                }
                 true
             }
             PairAction::InsertPair(close) => {
+                let prev_seq = self.edit_seq;
+                let row = self.cursor_row;
+                let col = self.cursor_col;
                 self.pin_on_edit();
                 self.push_undo(EditKind::InsertChar);
                 self.insert_pair_raw(c, close);
                 self.recompute_highlights();
+                self.adjust_auto_closers_for_edit(prev_seq, row, col, 0, 2, false);
+                self.auto_closers.push(AutoCloser {
+                    row,
+                    open_col: col,
+                    close_col: col + 1,
+                    ch: close,
+                });
+                self.auto_closers_seq = self.edit_seq;
                 self.auto_pair_at = Some((self.cursor_row, self.cursor_col, self.edit_seq));
                 true
             }
         }
+    }
+
+    /// Whether an auto-inserted closer `c` is tracked at `(row, col)` for
+    /// type-over (#986).
+    pub(super) fn has_auto_closer_at(&self, row: usize, col: usize, c: char) -> bool {
+        self.auto_closers_seq == self.edit_seq
+            && self
+                .auto_closers
+                .iter()
+                .any(|a| a.row == row && a.close_col == col && a.open_col < col && a.ch == c)
+    }
+
+    /// Consume the innermost tracked auto-closer `c` at `(row, col)` when the
+    /// user types over it (#986).
+    pub(super) fn consume_auto_closer_at(&mut self, row: usize, col: usize, c: char) -> bool {
+        if self.auto_closers_seq != self.edit_seq {
+            self.auto_closers.clear();
+            return false;
+        }
+        if let Some(idx) = self
+            .auto_closers
+            .iter()
+            .rposition(|a| a.row == row && a.close_col == col && a.open_col < col && a.ch == c)
+        {
+            self.auto_closers.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop any tracked auto-closer whose `(open_col, close_col]` range no
+    /// caret remains inside (#986).
+    pub(super) fn prune_auto_closers_for_caret(&mut self) {
+        if self.auto_closers.is_empty() {
+            return;
+        }
+        if self.auto_closers_seq != self.edit_seq {
+            self.auto_closers.clear();
+            return;
+        }
+        let primary = (self.cursor_row, self.cursor_col);
+        let extra: Vec<(usize, usize)> = self.carets.iter().map(|c| c.head).collect();
+        self.auto_closers.retain(|a| {
+            let inside = |(r, c): (usize, usize)| r == a.row && c > a.open_col && c <= a.close_col;
+            inside(primary) || extra.iter().copied().any(inside)
+        });
+    }
+
+    /// Shift tracked auto-closers after a single-line replacement of
+    /// `[start_col, start_col + removed)` with `inserted` chars on `row`,
+    /// first discarding stale anchors if `prev_seq != auto_closers_seq` (#986).
+    pub(super) fn adjust_auto_closers_for_edit(
+        &mut self,
+        prev_seq: u64,
+        row: usize,
+        start_col: usize,
+        removed: usize,
+        inserted: usize,
+        keep_other_rows: bool,
+    ) {
+        if self.auto_closers_seq != prev_seq {
+            self.auto_closers.clear();
+        }
+        self.shift_auto_closers_in_place(row, start_col, removed, inserted, keep_other_rows);
+        self.auto_closers_seq = self.edit_seq;
+    }
+
+    /// Shift currently valid auto-closers in place after a single-line edit on
+    /// `row`. In single-caret mode (`!keep_other_rows`), edits outside a pair's
+    /// `(open_col, close_col]` range drop that pair; in multi-caret mode,
+    /// disjoint anchors on other rows or non-overlapping columns on the same
+    /// row are preserved and shifted.
+    pub(super) fn shift_auto_closers_in_place(
+        &mut self,
+        row: usize,
+        start_col: usize,
+        removed: usize,
+        inserted: usize,
+        keep_other_rows: bool,
+    ) {
+        let end_col = start_col + removed;
+        self.auto_closers.retain_mut(|a| {
+            if a.row != row {
+                return keep_other_rows;
+            }
+            if start_col > a.open_col && end_col <= a.close_col {
+                a.close_col = a.close_col - removed + inserted;
+                a.close_col > a.open_col
+            } else if keep_other_rows && end_col <= a.open_col {
+                a.open_col = a.open_col - removed + inserted;
+                a.close_col = a.close_col - removed + inserted;
+                true
+            } else {
+                keep_other_rows && start_col > a.close_col
+            }
+        });
     }
 
     /// The pair rules' decision for `c` typed at the caret and its
@@ -245,8 +379,17 @@ impl Editor {
             };
         }
         let next = line.chars().nth(self.cursor_col);
-        // Type-over: the exact closer/quote already sits at the caret.
-        if (is_pair_closer(c) || is_pair_quote(c)) && next == Some(c) {
+        let before = &line[..self.byte_index(self.cursor_row, self.cursor_col)];
+        let escaped_quote =
+            is_pair_quote(c) && before.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 1;
+        // Type-over (#986): only step over a closer/quote that croft itself
+        // auto-inserted (VS Code `editor.autoClosingOvertype: "auto"`), and
+        // never swallow an escaped quote (`\"` / `\'`).
+        if (is_pair_closer(c) || is_pair_quote(c))
+            && !escaped_quote
+            && next == Some(c)
+            && self.has_auto_closer_at(self.cursor_row, self.cursor_col, c)
+        {
             return PairAction::TypeOver;
         }
         let Some(close) = close else {
@@ -266,7 +409,6 @@ impl Editor {
             true => next.is_none_or(|n| !n.is_alphanumeric() && n != '_' && n != c),
             false => next.is_none_or(|n| AUTO_CLOSE_BEFORE.contains(n)),
         };
-        let before = &line[..self.byte_index(self.cursor_row, self.cursor_col)];
         let prev_ok = !is_pair_quote(c)
             || before
                 .chars()
@@ -495,6 +637,11 @@ impl Editor {
         if self.at_symbol_edge(false) {
             return;
         }
+        let prev_seq = self.edit_seq;
+        let row = self.cursor_row;
+        let col = self.cursor_col;
+        let sel = self.selection.filter(|s| s.has_area());
+        let lines_before = self.lines.len();
         self.pin_on_edit();
         self.push_undo_step(EditKind::Backspace, group);
         // Between an empty auto-close pair, backspace eats both sides —
@@ -502,8 +649,9 @@ impl Editor {
         // ONLY for the pair the last auto-close inserted, still untouched
         // (position and edit_seq both match): a pre-existing `()` in the
         // file keeps its closer (#122 review).
+        let mut pair_deleted = false;
         if self.auto_close_pairs
-            && !self.selection.map(|s| s.has_area()).unwrap_or(false)
+            && sel.is_none()
             && self.cursor_col > 0
             && self.auto_pair_at == Some((self.cursor_row, self.cursor_col, self.edit_seq))
         {
@@ -516,10 +664,32 @@ impl Editor {
             {
                 let byte = self.byte_index(self.cursor_row, self.cursor_col);
                 self.lines[self.cursor_row].remove(byte);
+                pair_deleted = true;
             }
         }
         self.backspace_raw();
         self.recompute_highlights();
+        if self.lines.len() != lines_before {
+            self.auto_closers.clear();
+        } else if pair_deleted {
+            self.adjust_auto_closers_for_edit(prev_seq, row, col - 1, 2, 0, false);
+        } else if let Some(sel) = sel {
+            let ((sr, sc), (er, ec)) = sel.normalised();
+            if sr == er {
+                self.adjust_auto_closers_for_edit(prev_seq, sr, sc, ec - sc, 0, false);
+            } else {
+                self.auto_closers.clear();
+            }
+        } else if self.cursor_row == row && self.cursor_col < col {
+            self.adjust_auto_closers_for_edit(
+                prev_seq,
+                row,
+                self.cursor_col,
+                col - self.cursor_col,
+                0,
+                false,
+            );
+        }
     }
 
     /// Backspace body without snapshotting or re-highlighting. Callers that
@@ -549,10 +719,38 @@ impl Editor {
         if self.at_symbol_edge(true) {
             return;
         }
+        let prev_seq = self.edit_seq;
+        let row = self.cursor_row;
+        let col = self.cursor_col;
+        let sel = self.selection.filter(|s| s.has_area());
+        let lines_before = self.lines.len();
+        let len_before = self.line_char_len(row);
         self.pin_on_edit();
         self.push_undo(EditKind::DeleteForward);
         self.delete_forward_raw();
         self.recompute_highlights();
+        if self.lines.len() != lines_before {
+            self.auto_closers.clear();
+        } else if let Some(sel) = sel {
+            let ((sr, sc), (er, ec)) = sel.normalised();
+            if sr == er {
+                self.adjust_auto_closers_for_edit(prev_seq, sr, sc, ec - sc, 0, false);
+            } else {
+                self.auto_closers.clear();
+            }
+        } else {
+            let len_after = self.line_char_len(row);
+            if len_after < len_before {
+                self.adjust_auto_closers_for_edit(
+                    prev_seq,
+                    row,
+                    col,
+                    len_before - len_after,
+                    0,
+                    false,
+                );
+            }
+        }
     }
 
     /// Forward-delete body without snapshotting or re-highlighting.

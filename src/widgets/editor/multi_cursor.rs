@@ -501,6 +501,9 @@ impl Editor {
             && self.auto_close_pairs
             && self.types_over_at_every_caret(c)
         {
+            for (row, col) in self.caret_places() {
+                self.consume_auto_closer_at(row, col, c);
+            }
             self.selection = None;
             self.cursor_col += 1;
             for s in &mut self.carets {
@@ -535,6 +538,13 @@ impl Editor {
         items.sort_by_key(|item| std::cmp::Reverse(item.1.normalised().0));
         // Clear so the per-caret raw ops can't see stale carets.
         self.carets.clear();
+
+        // Synchronize tracked auto-closers before per-caret edits so each
+        // caret sees up-to-date anchors as `edit_seq` advances across carets (#986).
+        if self.auto_closers_seq != self.edit_seq {
+            self.auto_closers.clear();
+        }
+        self.auto_closers_seq = self.edit_seq;
 
         // Each caret's place, kept as (rows from the bottom, chars from its
         // line's end): the later edits happen above or to the left of it, and
@@ -624,8 +634,9 @@ impl Editor {
         }
     }
 
-    /// True when `c` typed at every caret only steps over the same closer
-    /// or quote: no caret has a selection and each sits right before `c`.
+    /// True when `c` typed at every caret only steps over an auto-inserted
+    /// closer or quote: no caret has a selection and each sits right before a
+    /// tracked auto-closer `c` (#986).
     pub(super) fn types_over_at_every_caret(&self, c: char) -> bool {
         if !(is_pair_closer(c) || is_pair_quote(c)) {
             return false;
@@ -633,10 +644,10 @@ impl Editor {
         let primary_sel = self.selection.is_some_and(|s| s.has_area());
         !primary_sel
             && self.carets.iter().all(|s| !s.has_area())
-            && self
-                .caret_places()
-                .into_iter()
-                .all(|(row, col)| self.lines.get(row).and_then(|l| l.chars().nth(col)) == Some(c))
+            && self.caret_places().into_iter().all(|(row, col)| {
+                self.lines.get(row).and_then(|l| l.chars().nth(col)) == Some(c)
+                    && self.has_auto_closer_at(row, col, c)
+            })
     }
 
     /// Every caret's place, the primary first, the extra carets in order.
@@ -676,23 +687,65 @@ impl Editor {
                     false => PairAction::Plain,
                 };
                 match action {
-                    PairAction::Surround(close) => self.surround_selection_raw(c, close),
-                    PairAction::TypeOver => self.cursor_col += 1,
+                    PairAction::Surround(close) => {
+                        let span = self.selection.and_then(|sel| {
+                            let ((sr, sc), (er, ec)) = sel.normalised();
+                            (sr == er).then_some((sr, sc, ec - sc))
+                        });
+                        self.surround_selection_raw(c, close);
+                        match span {
+                            Some((row, sc, len)) => {
+                                self.shift_auto_closers_in_place(row, sc, len, len + 2, true);
+                            }
+                            None => self.auto_closers.clear(),
+                        }
+                        self.auto_closers_seq = self.edit_seq;
+                    }
+                    PairAction::TypeOver => {
+                        self.consume_auto_closer_at(self.cursor_row, self.cursor_col, c);
+                        self.cursor_col += 1;
+                    }
                     PairAction::InsertPair(close) => {
+                        let row = self.cursor_row;
+                        let col = self.cursor_col;
                         self.insert_pair_raw(c, close);
+                        self.shift_auto_closers_in_place(row, col, 0, 2, true);
+                        self.auto_closers.push(AutoCloser {
+                            row,
+                            open_col: col,
+                            close_col: col + 1,
+                            ch: close,
+                        });
+                        self.auto_closers_seq = self.edit_seq;
                         return true;
                     }
                     PairAction::Plain => {
+                        let span = match self.selection.filter(|s| s.has_area()) {
+                            Some(sel) => {
+                                let ((sr, sc), (er, ec)) = sel.normalised();
+                                (sr == er).then_some((sr, sc, ec - sc))
+                            }
+                            None => Some((self.cursor_row, self.cursor_col, 0)),
+                        };
                         self.delete_selection_inner();
                         self.insert_char_raw(c);
+                        match span {
+                            Some((row, sc, removed)) => {
+                                self.shift_auto_closers_in_place(row, sc, removed, 1, true);
+                            }
+                            None => self.auto_closers.clear(),
+                        }
+                        self.auto_closers_seq = self.edit_seq;
                     }
                 }
             }
             CaretEdit::Backspace => {
-                if pairs_armed
-                    && !self.selection.is_some_and(|s| s.has_area())
-                    && self.cursor_col > 0
-                {
+                let row = self.cursor_row;
+                let col = self.cursor_col;
+                let sel = self.selection.filter(|s| s.has_area());
+                let lines_before = self.lines.len();
+                let mut pair_deleted = false;
+                if pairs_armed && sel.is_none() && self.cursor_col > 0 {
                     let line = self.lines.get(self.cursor_row).cloned().unwrap_or_default();
                     let prev = line.chars().nth(self.cursor_col - 1);
                     let next = line.chars().nth(self.cursor_col);
@@ -702,11 +755,56 @@ impl Editor {
                     {
                         let byte = self.byte_index(self.cursor_row, self.cursor_col);
                         self.lines[self.cursor_row].remove(byte);
+                        pair_deleted = true;
                     }
                 }
                 self.backspace_raw();
+                if self.lines.len() != lines_before {
+                    self.auto_closers.clear();
+                } else if pair_deleted {
+                    self.shift_auto_closers_in_place(row, col - 1, 2, 0, true);
+                } else if let Some(sel) = sel {
+                    let ((sr, sc), (er, ec)) = sel.normalised();
+                    if sr == er {
+                        self.shift_auto_closers_in_place(sr, sc, ec - sc, 0, true);
+                    } else {
+                        self.auto_closers.clear();
+                    }
+                } else if self.cursor_row == row && self.cursor_col < col {
+                    self.shift_auto_closers_in_place(
+                        row,
+                        self.cursor_col,
+                        col - self.cursor_col,
+                        0,
+                        true,
+                    );
+                }
+                self.auto_closers_seq = self.edit_seq;
             }
-            CaretEdit::DeleteForward => self.delete_forward_raw(),
+            CaretEdit::DeleteForward => {
+                let row = self.cursor_row;
+                let col = self.cursor_col;
+                let sel = self.selection.filter(|s| s.has_area());
+                let lines_before = self.lines.len();
+                let len_before = self.line_char_len(row);
+                self.delete_forward_raw();
+                if self.lines.len() != lines_before {
+                    self.auto_closers.clear();
+                } else if let Some(sel) = sel {
+                    let ((sr, sc), (er, ec)) = sel.normalised();
+                    if sr == er {
+                        self.shift_auto_closers_in_place(sr, sc, ec - sc, 0, true);
+                    } else {
+                        self.auto_closers.clear();
+                    }
+                } else {
+                    let len_after = self.line_char_len(row);
+                    if len_after < len_before {
+                        self.shift_auto_closers_in_place(row, col, len_before - len_after, 0, true);
+                    }
+                }
+                self.auto_closers_seq = self.edit_seq;
+            }
         }
         false
     }
