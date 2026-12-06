@@ -14,6 +14,7 @@
 # interpreters, a trace function scoped to the target file's frames.
 
 import ast
+import codecs
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import reprlib
 import signal
 import sys
 import time
+import types
 
 TARGET, REPORT, BUDGET = sys.argv[1], sys.argv[2], float(sys.argv[3])
 MAX_RECORDS = 200_000
@@ -285,8 +287,61 @@ class Instrument(ast.NodeTransformer):
         return node
 
 
+class _CaptureBuffer(io.RawIOBase):
+    """Binary stream behind Capture.buffer that decodes bytes into the capture."""
+
+    def __init__(self, capture):
+        self._capture = capture
+
+    def writable(self):
+        return True
+
+    def write(self, b):
+        mv = memoryview(b).cast("B")
+        if not mv:
+            return 0
+        text = self._capture._decoder.decode(bytes(mv), final=False)
+        if text:
+            self._capture.write(text)
+        return len(mv)
+
+
 class Capture(io.TextIOBase):
     """stdout/stderr that remembers which target line wrote each chunk."""
+
+    def __init__(self, encoding="utf-8", errors="strict"):
+        self._encoding = encoding
+        self._errors = errors
+        self._decoder = codecs.getincrementaldecoder(encoding)(errors)
+        self._buffer = _CaptureBuffer(self)
+
+    @property
+    def encoding(self):
+        return self._encoding
+
+    @property
+    def errors(self):
+        return self._errors
+
+    @property
+    def buffer(self):
+        return self._buffer
+
+    def reconfigure(
+        self,
+        *,
+        encoding=None,
+        errors=None,
+        newline=None,
+        line_buffering=None,
+        write_through=None,
+    ):
+        new_enc = self._encoding if encoding is None else encoding
+        new_err = self._errors if errors is None else errors
+        decoder = codecs.getincrementaldecoder(new_enc)(new_err)
+        self._encoding = new_enc
+        self._errors = new_err
+        self._decoder = decoder
 
     def writable(self):
         return True
@@ -376,6 +431,8 @@ def main():
               "stdout": "", "ms": 0, "timed_out": False}
     started = time.perf_counter()
     real_out, real_err = sys.stdout, sys.stderr
+    saved_main = None
+    installed_main = False
     stop_cov = None
     try:
         try:
@@ -387,18 +444,31 @@ def main():
         report["stmts"] = _statement_lines(tree)
         tree = ast.fix_missing_locations(Instrument().visit(tree))
         code = compile(tree, TARGET, "exec")
-        ns = {"__name__": "__main__", "__file__": TARGET, "__builtins__": __builtins__,
-              "__lv_rec__": __lv_rec__, "__lv_ret__": __lv_ret__, "__lv_expr__": __lv_expr__,
-              "__lv_call__": __lv_call__}
+        # Install a real `__main__` module for the script (like `runpy.run_path`)
+        # so unittest, doctest, pickle, and typing.get_type_hints resolve against
+        # the running buffer instead of this instrumenter (#1068).
+        mod = types.ModuleType("__main__")
+        mod.__dict__.update(
+            __file__=TARGET,
+            __builtins__=__builtins__,
+            __lv_rec__=__lv_rec__,
+            __lv_ret__=__lv_ret__,
+            __lv_expr__=__lv_expr__,
+            __lv_call__=__lv_call__,
+        )
+        saved_main = sys.modules.get("__main__")
+        sys.modules["__main__"] = mod
+        installed_main = True
         sys.argv = [TARGET]
         sys.path[0] = os.path.dirname(TARGET)
-        sys.stdout = sys.stderr = Capture()
+        sys.stdout = Capture()
+        sys.stderr = Capture()
         if hasattr(signal, "setitimer"):
             signal.signal(signal.SIGALRM, _alarm)
             signal.setitimer(signal.ITIMER_REAL, BUDGET)
         stop_cov = _start_coverage()
         try:
-            exec(code, ns)
+            exec(code, mod.__dict__)
         except BaseException as exc:
             if stop_cov:
                 stop_cov()
@@ -429,6 +499,11 @@ def main():
             stop_cov()
         if hasattr(signal, "setitimer"):
             signal.setitimer(signal.ITIMER_REAL, 0)
+        if installed_main:
+            if saved_main is not None:
+                sys.modules["__main__"] = saved_main
+            else:
+                sys.modules.pop("__main__", None)
         sys.stdout, sys.stderr = real_out, real_err
     report["ms"] = round((time.perf_counter() - started) * 1000, 1)
     report["covered"] = sorted(l for l in covered if l > 0)
