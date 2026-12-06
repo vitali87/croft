@@ -189,7 +189,7 @@ The popup groups:
 
 * Visibility toggles: Activity Bar, Primary Side Bar, Secondary Side Bar, Panel, Status Bar.
 * **Primary Side Bar Position** — Left/Right; the activity bar moves with it.
-* **Panel Alignment** — Left/Center/Right/Justify, where Justify spans the panel across the full content width under the side bar.
+* **Panel Alignment** — Left/Center/Right/Justify: Center spans the editor column; Left and Right extend the panel under the left or right side bar (and activity bar); Justify spans the full content width.
 * **Quick Input Position** — Top/Center, for the Command Palette / Go to File.
 * **Zen Mode** (`Cmd`/`Ctrl`+`K` `Z`) — hides all chrome and restores it on the next toggle, or on `Esc` `Esc` in the editor.
   * It centres the editor too, as VS Code's `zenMode.centerLayout` does. Set `"zen_center_layout": false` under `layout` to keep the full width.
