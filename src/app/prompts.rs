@@ -266,6 +266,12 @@ impl App {
         empty_msg: &str,
     ) {
         self.close_scm_menus();
+        if picker.purpose != crate::widgets::list_picker::ListPurpose::ColorTheme
+            && let Some(origin) = self.theme_preview_origin.take()
+            && self.theme != origin
+        {
+            self.apply_theme_visuals(origin);
+        }
         if picker.rows.is_empty() {
             self.status = empty_msg.to_string();
             return;
@@ -286,6 +292,11 @@ impl App {
     pub(super) fn close_list_picker(&mut self) {
         // A server question closed without a pick is answered "no action".
         self.lsp.question = None;
+        if let Some(origin) = self.theme_preview_origin.take()
+            && self.theme != origin
+        {
+            self.apply_theme_visuals(origin);
+        }
         if self.list_picker.take().is_some() {
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
@@ -831,6 +842,11 @@ impl App {
         let cursor = picker.cursor;
         let scroll = picker.scroll;
         let question = self.lsp.question.take();
+        if purpose == ListPurpose::ColorTheme {
+            // Committing the chosen theme: do not revert to the preview origin
+            // when closing the picker.
+            self.theme_preview_origin = None;
+        }
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
@@ -1223,6 +1239,15 @@ impl App {
                 self.focus_pane(Pane::Editor);
                 self.poke_cursor();
             }
+            ListPurpose::ColorTheme => {
+                if let Some(theme) = crate::theme::Theme::all()
+                    .iter()
+                    .copied()
+                    .find(|t| t.id() == row.id)
+                {
+                    self.apply_theme(theme);
+                }
+            }
             ListPurpose::HttpEnvironment => {
                 self.status = if row.id.is_empty() {
                     String::from("HTTP: no environment")
@@ -1388,33 +1413,64 @@ impl App {
     }
 
     pub(super) fn handle_list_picker_key(&mut self, key: KeyEvent) {
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                self.dismiss_list_picker();
+                return;
+            }
+            (KeyCode::Enter, _) => {
+                self.confirm_list_picker();
+                return;
+            }
+            _ => {}
+        }
+        let mut selection_maybe_changed = false;
         let Some(picker) = self.list_picker.as_mut() else {
             return;
         };
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, _) => self.dismiss_list_picker(),
-            (KeyCode::Enter, _) => self.confirm_list_picker(),
-            (KeyCode::Up, _) => picker.select_prev(),
-            (KeyCode::Down, _) => picker.select_next(),
+            (KeyCode::Up, _) => {
+                picker.select_prev();
+                selection_maybe_changed = true;
+            }
+            (KeyCode::Down, _) => {
+                picker.select_next();
+                selection_maybe_changed = true;
+            }
             (KeyCode::PageUp, _) => {
                 for _ in 0..10 {
                     picker.select_prev();
                 }
+                selection_maybe_changed = true;
             }
             (KeyCode::PageDown, _) => {
                 for _ in 0..10 {
                     picker.select_next();
                 }
+                selection_maybe_changed = true;
             }
-            (KeyCode::Home, _) => picker.select_first(),
-            (KeyCode::End, _) => picker.select_last(),
+            (KeyCode::Home, _) => {
+                picker.select_first();
+                selection_maybe_changed = true;
+            }
+            (KeyCode::End, _) => {
+                picker.select_last();
+                selection_maybe_changed = true;
+            }
             (KeyCode::Left, _) => picker.move_cursor_left(),
             (KeyCode::Right, _) => picker.move_cursor_right(),
-            (KeyCode::Backspace, _) => picker.pop_char(),
+            (KeyCode::Backspace, _) => {
+                picker.pop_char();
+                selection_maybe_changed = true;
+            }
             (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
                 picker.push_char(c);
+                selection_maybe_changed = true;
             }
             _ => {}
+        }
+        if selection_maybe_changed {
+            self.preview_selected_theme();
         }
     }
 
@@ -1425,7 +1481,7 @@ impl App {
         match answer_mouse(picker, m) {
             PickerMouse::Close => self.dismiss_list_picker(),
             PickerMouse::Accept => self.confirm_list_picker(),
-            PickerMouse::Stay => {}
+            PickerMouse::Stay => self.preview_selected_theme(),
         }
     }
 

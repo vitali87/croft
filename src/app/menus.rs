@@ -137,7 +137,6 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         | MenuAction::OpenCrumbFile(_)
         | MenuAction::BrowseCrumbFolder { .. }
         | MenuAction::GoToLocation { .. }
-        | MenuAction::SetTheme(_)
         | MenuAction::RunCodeLens(_)
         | MenuAction::NewTerminalWithProfile(_)
         | MenuAction::CommitAction { .. }
@@ -1502,7 +1501,6 @@ impl App {
                 self.request_call_hierarchy_at_cursor(incoming);
             }
             MenuAction::OpenThemePicker => self.open_theme_picker(),
-            MenuAction::SetTheme(theme) => self.apply_theme(theme),
             MenuAction::ToggleExplorerView(view) => self.toggle_explorer_view(view),
             MenuAction::OpenCustomizeLayout => self.open_customize_layout_menu(),
             MenuAction::ToggleActivityBar => {

@@ -843,12 +843,22 @@ impl App {
     /// when anything changed on screen.
     pub fn on_window_focus_lost(&mut self) -> bool {
         let left_chord = self.cmd_k_leader.take().is_some();
+        let reverted_theme = if self
+            .list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ColorTheme)
+        {
+            self.dismiss_list_picker();
+            true
+        } else {
+            false
+        };
         if !self.auto_save_on_focus_change {
-            return left_chord;
+            return left_chord || reverted_theme;
         }
         // An auto save: the caret lines keep their trailing whitespace,
         // since the user may be mid-word when they alt-tab away (#1455).
-        self.sweep_dirty_buffers(false, false, true) || left_chord
+        self.sweep_dirty_buffers(false, false, true) || left_chord || reverted_theme
     }
 
     /// Sample the current focus (pane, active tab, active path) and report

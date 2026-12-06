@@ -1258,14 +1258,14 @@ impl App {
     /// menu's actions rather than a separate flag that could drift out of sync
     /// with the many places the menu is dismissed.
     pub(super) fn settings_menu_active(&self) -> bool {
-        self.context_menu.as_ref().is_some_and(|menu| {
-            menu.items.iter().any(|entry| {
-                matches!(
-                    entry.action(),
-                    Some(MenuAction::OpenThemePicker | MenuAction::SetTheme(_))
-                )
+        self.list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ColorTheme)
+            || self.context_menu.as_ref().is_some_and(|menu| {
+                menu.items
+                    .iter()
+                    .any(|entry| matches!(entry.action(), Some(MenuAction::OpenThemePicker)))
             })
-        })
     }
 
     /// Only iTerm2 evicts cached images, so only there do the activity

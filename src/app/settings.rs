@@ -28,36 +28,68 @@ pub(super) fn config_watch_paths(settings_chain: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 impl App {
-    /// Replace the gear menu with the Color Theme picker: one row per theme,
-    /// a check on the active one. Selecting a row switches + persists it.
+    /// Open the searchable Color Theme picker (#1036): themes grouped into
+    /// Dark, Light, and High Contrast with a check on the active one. Moving
+    /// the highlight previews the theme live without persisting; Enter or
+    /// clicking a row commits and persists it; Esc, clicking outside, or
+    /// losing window focus restores the original theme.
     pub(super) fn open_theme_picker(&mut self) {
-        let origin = self.settings_menu_origin();
-        let active = self.theme;
-        let items: Vec<(String, MenuAction)> = crate::theme::Theme::all()
-            .iter()
-            .map(|&t| {
-                let mark = if t == active { "✔ " } else { "  " };
-                (format!("{mark}{}", t.label()), MenuAction::SetTheme(t))
-            })
-            .collect();
-        let selected = crate::theme::Theme::all()
-            .iter()
-            .position(|&t| t == active)
-            .unwrap_or(0);
-        self.context_menu = Some(ContextMenu {
-            crumb: None,
-            scroll: Default::default(),
-            submenu_scroll: Default::default(),
-            look: MenuLook::Panel,
-            keyed: true,
-            origin,
-            items: items.into_iter().map(MenuEntry::from).collect(),
-            selected,
-            open_submenu: None,
-            submenu_selected: 0,
-            target_dir: self.workspace_root().to_path_buf(),
-        });
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        self.context_menu = None;
+        let origin = self.theme_preview_origin.unwrap_or(self.theme);
+        let mut rows = Vec::new();
+        let mut groups = Vec::new();
+        type ThemeBucket = (&'static str, fn(crate::theme::Theme) -> bool);
+        let buckets: [ThemeBucket; 3] = [
+            ("Dark", |t| !t.is_light() && !t.high_contrast()),
+            ("Light", |t| t.is_light() && !t.high_contrast()),
+            ("High Contrast", |t| t.high_contrast()),
+        ];
+        for (group_name, matches_group) in buckets {
+            for &t in crate::theme::Theme::all() {
+                if matches_group(t) {
+                    let mark = if t == origin { "✔ " } else { "  " };
+                    rows.push(ListRow {
+                        id: t.id().to_string(),
+                        label: format!("{mark}{}", t.label()),
+                    });
+                    groups.push(group_name);
+                }
+            }
+        }
+        let selected = rows.iter().position(|r| r.id == origin.id()).unwrap_or(0);
+        let mut picker = ListPicker::new(ListPurpose::ColorTheme, "Select Color Theme", rows)
+            .with_groups(groups);
+        picker.selected = selected;
+        self.theme_preview_origin = Some(origin);
+        self.open_list_picker(picker, "No color themes available");
         self.overlays.activity.mark_dirty();
+    }
+
+    /// Preview whichever theme is currently highlighted in the Color Theme
+    /// picker without persisting it (#1036). When the filter matches no rows,
+    /// temporarily shows the original theme until a match returns.
+    pub(super) fn preview_selected_theme(&mut self) {
+        let Some(picker) = self.list_picker.as_ref() else {
+            return;
+        };
+        if picker.purpose != crate::widgets::list_picker::ListPurpose::ColorTheme {
+            return;
+        }
+        let target = picker
+            .selected_row()
+            .and_then(|row| {
+                crate::theme::Theme::all()
+                    .iter()
+                    .copied()
+                    .find(|t| t.id() == row.id)
+            })
+            .or(self.theme_preview_origin);
+        if let Some(theme) = target
+            && theme != self.theme
+        {
+            self.apply_theme_visuals(theme);
+        }
     }
 
     /// Switch the IDE color theme: persist it, repaint the iTerm2 session
