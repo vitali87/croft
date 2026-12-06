@@ -224,6 +224,27 @@ fn error_result(text: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": text.into() }], "isError": true })
 }
 
+/// Present a collab document's line-joined text to an MCP agent as normal
+/// whole-file text (including a trailing `\n` for non-empty files), matching
+/// what sits on disk (#1098).
+fn to_agent_text(doc: &str) -> String {
+    if doc.is_empty() {
+        String::new()
+    } else {
+        format!("{doc}\n")
+    }
+}
+
+/// Convert an MCP agent's whole-file text into the line-joined representation
+/// used by `CollabSession` (stripping at most one trailing `\n` or `\r\n`,
+/// since the editor tracks the final newline separately outside its lines,
+/// #1098).
+fn from_agent_text(text: &str) -> &str {
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
 /// Run one collab tool; `None` means the tool name is unknown.
 fn call_tool(state: &Mutex<AgentState>, tool: &str, args: &Value) -> Option<Value> {
     let file = args
@@ -247,7 +268,7 @@ fn call_tool(state: &Mutex<AgentState>, tool: &str, args: &Value) -> Option<Valu
                 {
                     let st = state.lock().unwrap();
                     if let Some(text) = st.session.doc_text(&file) {
-                        break text_result(text);
+                        break text_result(to_agent_text(text));
                     }
                     if !st.session.is_bootstrapping(&file) || Instant::now() >= deadline {
                         // Only a session croft hosts serves the seat, so a
@@ -265,7 +286,7 @@ fn call_tool(state: &Mutex<AgentState>, tool: &str, args: &Value) -> Option<Valu
             }
         }
         "collab_read" => match state.lock().unwrap().session.doc_text(&file) {
-            Some(text) => text_result(text),
+            Some(text) => text_result(to_agent_text(text)),
             None => not_live(),
         },
         "collab_replace" => {
@@ -276,8 +297,13 @@ fn call_tool(state: &Mutex<AgentState>, tool: &str, args: &Value) -> Option<Valu
             if !st.session.is_live(&file) {
                 not_live()
             } else {
-                st.session.local_change(&file, text);
-                text_result(st.session.doc_text(&file).unwrap_or_default())
+                st.session.local_change(&file, from_agent_text(text));
+                text_result(
+                    st.session
+                        .doc_text(&file)
+                        .map(to_agent_text)
+                        .unwrap_or_default(),
+                )
             }
         }
         "collab_caret" => {
@@ -332,8 +358,8 @@ fn tool_definitions() -> Value {
         {
             "name": "collab_open",
             "description": "Join a workspace file in the live croft session and \
-                return its current text. Call this once per file before reading \
-                or editing it.",
+                return its current text (including its final newline for non-empty \
+                files). Call this once per file before reading or editing it.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "file": file_prop },
@@ -342,8 +368,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "collab_read",
-            "description": "The file's current text, including edits other \
-                participants just made.",
+            "description": "The file's current text (including its final newline \
+                for non-empty files), including edits other participants just made.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "file": file_prop },
@@ -352,15 +378,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "collab_replace",
-            "description": "Replace the file's entire text; the diff is broadcast \
-                to every participant as live edits (the session owner persists them \
-                to disk). Returns the post-apply text. Read or open first so the \
+            "description": "Replace the file's entire text (the file's content, \
+                including its final newline); the diff is broadcast to every \
+                participant as live edits (the session owner persists them to \
+                disk). Returns the post-apply text. Read or open first so the \
                 replacement builds on the latest text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": file_prop,
-                    "text": { "type": "string", "description": "The complete new file text" },
+                    "text": { "type": "string", "description": "The complete new file text (including its final newline)" },
                 },
                 "required": ["file", "text"],
             },
@@ -658,20 +685,24 @@ mod tests {
         };
 
         let opened = call(&state, 1, "collab_open", json!({ "file": "src/f.rs" }));
-        assert_eq!(text_of(&opened), "hello world");
+        assert_eq!(text_of(&opened), "hello world\n");
 
         let replaced = call(
             &state,
             2,
             "collab_replace",
-            json!({ "file": "src/f.rs", "text": "hello brave world" }),
+            json!({ "file": "src/f.rs", "text": "hello brave world\n" }),
         );
-        assert_eq!(text_of(&replaced), "hello brave world");
+        assert_eq!(text_of(&replaced), "hello brave world\n");
         let deadline = Instant::now() + Duration::from_secs(5);
         while owner.lock().unwrap().doc_text("src/f.rs") != Some("hello brave world") {
             assert!(Instant::now() < deadline, "owner never converged");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Reading back preserves the single final newline without accumulating
+        // an empty line at EOF on repeated round trips (#1098).
+        let read = call(&state, 20, "collab_read", json!({ "file": "src/f.rs" }));
+        assert_eq!(text_of(&read), "hello brave world\n");
 
         call(
             &state,
@@ -698,5 +729,19 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = (owner_pump.join(), agent_pump.join());
+    }
+
+    #[test]
+    fn agent_text_round_trips_final_newline_without_adding_blank_eof_lines() {
+        assert_eq!(to_agent_text(""), "");
+        assert_eq!(from_agent_text(""), "");
+        assert_eq!(to_agent_text("a\nb"), "a\nb\n");
+        assert_eq!(from_agent_text("a\nb\n"), "a\nb");
+        assert_eq!(from_agent_text("a\nb\r\n"), "a\nb");
+        // Text without a trailing newline still maps cleanly.
+        assert_eq!(from_agent_text("a\nb"), "a\nb");
+        // An explicit trailing blank line (`\n\n`) loses only the single EOF newline.
+        assert_eq!(from_agent_text("a\nb\n\n"), "a\nb\n");
+        assert_eq!(to_agent_text("a\nb\n"), "a\nb\n\n");
     }
 }
