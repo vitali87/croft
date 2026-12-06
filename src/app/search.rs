@@ -529,7 +529,10 @@ impl App {
                     lens.stale = true;
                 }
                 self.refresh_git_status_debounced();
-                self.sync_open_file_poll_mtime();
+                // Rebaseline only the files Replace All actually reloaded so an
+                // unrelated open tab's pending external change is never hidden
+                // on polling fallback (#1052).
+                self.fs_watch.sync_reloaded_file_mtimes(&reloaded);
             }
         }
         let mut status = format!("Replace All: replaced {} occurrence(s)", report.replaced);

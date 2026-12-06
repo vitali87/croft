@@ -1890,6 +1890,41 @@ fn replace_all_reloads_open_clean_tabs_without_overwriting_summary() {
         app.status, summary,
         "watcher sweep must not overwrite the Replace All summary"
     );
+
+    // Unrelated open files must NOT be rebaselined by Replace All: an external
+    // change made to another open tab before Replace All is still detected by
+    // the polling fallback.
+    let unrelated = tmp.path().join("other.txt");
+    std::fs::write(&unrelated, "untouched\n").unwrap();
+    app.editor.open_pinned(&unrelated).unwrap();
+    app.sync_open_file_poll_mtime();
+    std::fs::write(&unrelated, "external edit from outside\n").unwrap();
+    // Run another Replace All on crlf.txt (delta -> gamma).
+    app.search.query = String::from("delta");
+    app.search.replace = String::from("gamma");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+    let polled_paths = app.polled_open_file_paths();
+    assert!(
+        app.fs_watch.poll_open_file_change(&polled_paths),
+        "polling fallback must still detect the unrelated open file's external edit"
+    );
+    assert!(
+        app.reload_open_file_after_external_change(),
+        "unrelated open file's external edit must still be picked up"
+    );
+    let other_tab = app
+        .editor
+        .editors
+        .iter()
+        .find(|e| e.path.as_deref() == Some(unrelated.as_path()))
+        .expect("other tab open");
+    assert_eq!(
+        other_tab.lines,
+        vec![String::from("external edit from outside")]
+    );
 }
 
 /// #257: Cmd+F in a rendered colour log must search what the user SEES.
