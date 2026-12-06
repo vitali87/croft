@@ -7475,6 +7475,110 @@ fn insert_newline_python_stacks_indent_on_nested_colon() {
     assert_eq!(e.cursor_col, 8);
 }
 
+/// #1067: Python newline auto-indent strips trailing `# …` comments, requires
+/// block headers for `:`, dedents `else:` / `elif …:` / `except …:` /
+/// `finally:` to their opener when `:` is typed (in the same undo step), and
+/// outdents after `return`/`pass`/`raise`/`break`/`continue`.
+#[test]
+fn python_auto_indent_dedents_clauses_and_ignores_comment_colons() {
+    let type_text = |e: &mut Editor, s: &str| {
+        for ch in s.chars() {
+            if ch == '\n' {
+                e.insert_newline();
+            } else {
+                e.insert_char(ch);
+            }
+        }
+    };
+
+    // Exact issue repro: try / return / except OSError: / return None
+    let mut e = editor_with("");
+    e.lang = Some(LangKind::Python);
+    type_text(
+        &mut e,
+        "def load(path):\ntry:\nreturn open(path).read()\nexcept OSError:\nreturn None",
+    );
+    assert_eq!(
+        e.lines,
+        vec![
+            "def load(path):",
+            "    try:",
+            "        return open(path).read()",
+            "    except OSError:",
+            "        return None",
+        ]
+    );
+
+    // On-type dedent when the preceding line did NOT outdent (no `return`):
+    // `except`, `elif`, `else`, `finally` align with their matching openers.
+    let mut e2 = editor_with("");
+    e2.lang = Some(LangKind::Python);
+    type_text(
+        &mut e2,
+        "try:\nwork()\nexcept ValueError:\nhandle()\nelse:\nok()\nfinally:\ndone()",
+    );
+    assert_eq!(
+        e2.lines,
+        vec![
+            "try:",
+            "    work()",
+            "except ValueError:",
+            "    handle()",
+            "else:",
+            "    ok()",
+            "finally:",
+            "    done()",
+        ]
+    );
+
+    // Slice colon inside `elif items[1:2]:` must NOT dedent until the final `:`.
+    let mut e3 = editor_with("if cond:\n    work()\n    ");
+    e3.lang = Some(LangKind::Python);
+    e3.cursor_row = 2;
+    e3.cursor_col = 4;
+    type_text(&mut e3, "elif items[1:");
+    assert_eq!(
+        e3.lines[2], "    elif items[1:]",
+        "slice colon inside brackets must not dedent early"
+    );
+    type_text(&mut e3, "2]:");
+    assert_eq!(
+        e3.lines[2], "elif items[1:2]:",
+        "closing clause colon dedents to matching if"
+    );
+    // One undo reverts the typing burst including the dedent.
+    assert!(e3.undo());
+    assert_eq!(e3.lines[2], "    ");
+
+    // Nested `try` -> `if` -> `else` -> `finally:` aligns `finally:` with `try:`,
+    // NOT with the inner `if`'s `else:`.
+    let mut e4 = editor_with("try:\n    if ok:\n        a()\n    else:\n        b()\n        ");
+    e4.lang = Some(LangKind::Python);
+    e4.cursor_row = 5;
+    e4.cursor_col = 8;
+    type_text(&mut e4, "finally:");
+    assert_eq!(e4.lines[5], "finally:");
+
+    // Comment ending in `:` does NOT indent; block opener with trailing `# …` DOES.
+    let mut c1 = editor_with("");
+    c1.lang = Some(LangKind::Python);
+    type_text(&mut c1, "# Defaults:\nTIMEOUT = 30");
+    assert_eq!(c1.lines, vec!["# Defaults:", "TIMEOUT = 30"]);
+
+    let mut c2 = editor_with("");
+    c2.lang = Some(LangKind::Python);
+    type_text(&mut c2, "if ok:  # check\nrun()");
+    assert_eq!(c2.lines, vec!["if ok:  # check", "    run()"]);
+
+    // Multi-line def header closing `) -> str:` still indents its body.
+    let mut m = editor_with("def load(\n    path: str,\n) -> str:");
+    m.lang = Some(LangKind::Python);
+    m.cursor_row = 2;
+    m.cursor_col = m.line_char_len(2);
+    m.insert_newline();
+    assert_eq!(m.lines[3], "    ");
+}
+
 #[test]
 fn shift_tab_dedents_current_line_when_no_selection() {
     let mut e = editor_with("        pass");

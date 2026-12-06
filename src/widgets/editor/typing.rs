@@ -79,6 +79,9 @@ impl Editor {
         self.push_undo(kind);
         self.delete_selection_inner();
         self.insert_char_raw(c);
+        if c == ':' {
+            self.maybe_dedent_python_clause();
+        }
         self.recompute_highlights();
         // On-type formatting (#254) reads this to know the last edit was
         // this keystroke (seq must still match at the tick). Set here, not
