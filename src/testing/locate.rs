@@ -194,13 +194,61 @@ fn js_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> {
 /// sits in, for run-at-cursor. Scans upward and returns the first `fn <ident>`
 /// it finds. `None` if the caret is above every function, or the buffer empty.
 pub fn enclosing_fn_name(lines: &[String], cursor_row: usize) -> Option<String> {
+    enclosing_fn_with_row(lines, cursor_row).map(|(name, _)| name)
+}
+
+/// Like [`enclosing_fn_name`], also returning the 0-based line index of the
+/// matched function definition (#1071).
+pub fn enclosing_fn_with_row(lines: &[String], cursor_row: usize) -> Option<(String, usize)> {
     let start = cursor_row.min(lines.len().checked_sub(1)?);
-    for line in lines[..=start].iter().rev() {
-        if let Some(name) = fn_name_in(line) {
-            return Some(name.to_owned());
+    for row in (0..=start).rev() {
+        if let Some(name) = fn_name_in(&lines[row]) {
+            return Some((name.to_owned(), row));
         }
     }
     None
+}
+
+/// Enclosing Python `class` names (outermost first) surrounding `def_row`, by
+/// indentation (#1071). Returns an empty vec for top-level functions.
+pub fn enclosing_py_classes(lines: &[String], def_row: usize) -> Vec<String> {
+    let indent_width = |line: &str| -> usize {
+        let mut w = 0;
+        for b in line.bytes() {
+            match b {
+                b' ' => w += 1,
+                b'\t' => w += 4 - (w % 4),
+                _ => break,
+            }
+        }
+        w
+    };
+    let Some(def_line) = lines.get(def_row) else {
+        return Vec::new();
+    };
+    let mut min_indent = indent_width(def_line);
+    if min_indent == 0 {
+        return Vec::new();
+    }
+    let mut classes = Vec::new();
+    for line in lines[..def_row].iter().rev() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let w = indent_width(line);
+        if w < min_indent {
+            min_indent = w;
+            if let Some(cls) = name_after(line, "class ") {
+                classes.push(cls.to_owned());
+            }
+            if w == 0 {
+                break;
+            }
+        }
+    }
+    classes.reverse();
+    classes
 }
 
 /// The name of the TEST function whose definition starts on `lines[idx]`, or
