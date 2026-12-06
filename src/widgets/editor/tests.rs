@@ -18358,23 +18358,30 @@ fn linked_editing_mirrors_typing_over_selected_tag_name() {
     assert!(!outside_right.has_linked_ranges());
     assert_eq!(outside_right.lines[1], "</div>");
 
-    // Snippet placeholder with linked ranges active: mirroring the sibling tag
-    // growth must rebase later snippet tab stops on the same row.
+    // Snippet placeholder with linked ranges active: mirroring a much longer
+    // replacement (`div` -> `section`, +4 chars) must rebase later snippet tab
+    // stops on the same row in the same coordinate space as `snippet_next()`.
     let mut snip = editor_with("");
     snip.expand_snippet("<${1:div}></div>${2:hello}$0", 0);
     assert_eq!(snip.lines[0], "<div></div>hello");
     assert_eq!(snip.selection_text(), "div");
     snip.set_linked_ranges(&[(0, 1, 0, 4), (0, 7, 0, 10)]);
-    for ch in "span".chars() {
+    for ch in "section".chars() {
         snip.insert_char(ch);
         assert!(snip.mirror_linked_edit());
     }
-    assert_eq!(snip.lines[0], "<span></span>hello");
+    assert_eq!(snip.lines[0], "<section></section>hello");
     assert!(snip.snippet_next());
     assert_eq!(
         snip.selection_text(),
         "hello",
-        "pending snippet stop must track sibling tag growth too"
+        "pending snippet stop must track sibling tag growth across multi-char growth"
+    );
+    assert!(snip.snippet_next());
+    assert_eq!(
+        snip.cursor_col,
+        "<section></section>hello".len(),
+        "final $0 stop must land at EOL"
     );
 }
 
