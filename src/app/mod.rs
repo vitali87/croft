@@ -907,6 +907,13 @@ enum MenuAction {
     RemoveDebugWatch(usize),
     /// CALL STACK row: copy the whole stack, a frame a line.
     CopyCallStack,
+    /// PROBLEMS row: copy `file:line:col: severity: message [source]` (#1104).
+    CopyProblem {
+        path: PathBuf,
+        item: crate::widgets::problems::ProblemItem,
+    },
+    /// PROBLEMS row: copy the diagnostic's full message text (#1104).
+    CopyProblemMessage(String),
     /// PROBLEMS row: have the navigator fix this diagnostic as a streamed,
     /// cancellable edit (#374).
     FixProblemWithNavigator {
