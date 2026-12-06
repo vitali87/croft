@@ -602,25 +602,39 @@ impl SymbolView {
                         None
                     };
                     let renamed_sym = want_head.and_then(|head_line| {
-                        let candidate = symbols
+                        let candidates: Vec<_> = symbols
                             .iter()
                             .filter(|s| {
                                 (s.kind, s.depth) == shape
                                     && s.range_start_line as usize == head_line
                                     && s.name != old_name
                             })
-                            .min_by_key(|s| s.range_end_line.saturating_sub(s.range_start_line))?;
+                            .collect();
+                        if candidates.is_empty() {
+                            return None;
+                        }
                         let old_symbols =
                             crate::outline_syntax::symbols_for(k, self.text.as_bytes());
-                        let old_count = old_symbols
-                            .iter()
-                            .filter(|o| o.name == candidate.name && (o.kind, o.depth) == shape)
-                            .count();
-                        let new_count = symbols
-                            .iter()
-                            .filter(|s| s.name == candidate.name && (s.kind, s.depth) == shape)
-                            .count();
-                        (new_count > old_count).then(|| candidate.clone())
+                        let mut new_candidates = candidates.into_iter().filter(|candidate| {
+                            let old_count = old_symbols
+                                .iter()
+                                .filter(|o| o.name == candidate.name && (o.kind, o.depth) == shape)
+                                .count();
+                            let new_count = symbols
+                                .iter()
+                                .filter(|s| s.name == candidate.name && (s.kind, s.depth) == shape)
+                                .count();
+                            new_count > old_count
+                        });
+                        let only = new_candidates.next()?;
+                        // Multiple newly introduced same-shape symbols on the
+                        // same head line (e.g. `fn foo() {} fn foobar() {}`
+                        // after Replace All `foo` -> `bar`) are ambiguous:
+                        // reject rather than silently adopting the wrong symbol.
+                        if new_candidates.next().is_some() {
+                            return None;
+                        }
+                        Some(only.clone())
                     });
                     match renamed_sym {
                         Some(sym) => {
@@ -1297,5 +1311,28 @@ impl Gadget {
         );
         let deleted_method = src_method_del.replace("    fn display(&self) {}\n", "");
         assert_eq!(v5.follow(deleted_method, 2, rust(), None), ViewUpdate::Gone);
+
+        // Negative: two same-shape symbols sharing the head line that BOTH
+        // rename under Replace All (`fn foo() {} fn foobar() {}` ->
+        // `fn bar() {} fn barbar() {}`) are ambiguous, so the tab reports
+        // `Gone` instead of silently switching identity to the other function.
+        let src_same_line = "\
+fn foo() {} fn foobar() {}
+
+fn caller() {
+    foo();
+    foobar();
+}
+";
+        let mut v6 = SymbolView::new(
+            String::from("foobar"),
+            String::from(src_same_line),
+            0,
+            0,
+            1,
+            rust(),
+        );
+        let replaced_both = src_same_line.replace("foo", "bar");
+        assert_eq!(v6.follow(replaced_both, 2, rust(), None), ViewUpdate::Gone);
     }
 }
