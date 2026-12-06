@@ -1625,11 +1625,11 @@ impl App {
                 if ed.collab_doc_gen == 0 || !session.is_live(&file) {
                     continue;
                 }
-                if is_owner {
-                    session.set_doc_final_newline(&file, ed.has_final_newline());
-                }
                 if ed.edit_seq == ed.collab_synced_seq {
                     continue;
+                }
+                if is_owner {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
                 }
                 session.local_change(&file, &ed.lines.join("\n"));
                 ed.collab_synced_seq = ed.edit_seq;
@@ -1793,9 +1793,6 @@ impl App {
                             if !ed.has_non_text_view() && ed.path.as_deref() == Some(path.as_path())
                             {
                                 ed.set_final_newline(final_newline);
-                                if ed.collab_doc_gen != 0 {
-                                    ed.collab_synced_seq = ed.edit_seq;
-                                }
                             }
                         }
                     }
@@ -1825,7 +1822,15 @@ impl App {
                 let Some(doc_gen) = session.doc_gen(&file) else {
                     continue;
                 };
-                if ed.collab_doc_gen == doc_gen
+                if ed.collab_doc_gen == 0
+                    && is_owner
+                    && session.known_doc_final_newline(&file).is_none()
+                {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
+                }
+                let doc_fnl = session.known_doc_final_newline(&file);
+                let meta_differs = doc_fnl.is_some_and(|fnl| ed.has_final_newline() != fnl);
+                if (ed.collab_doc_gen == doc_gen && !meta_differs)
                     || (ed.collab_doc_gen != 0 && ed.edit_seq != ed.collab_synced_seq)
                 {
                     continue;
@@ -1838,6 +1843,12 @@ impl App {
                 // doc text: attach without a cursor-jolting replace.
                 if ed.lines.join("\n") != text {
                     ed.replace_all_lines(text.split('\n').map(str::to_string).collect());
+                    changed = true;
+                }
+                if let Some(doc_fnl) = doc_fnl
+                    && ed.has_final_newline() != doc_fnl
+                {
+                    ed.set_final_newline(doc_fnl);
                     changed = true;
                 }
                 ed.collab_synced_seq = ed.edit_seq;

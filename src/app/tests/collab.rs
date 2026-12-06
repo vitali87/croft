@@ -1218,3 +1218,102 @@ fn collab_caret_label_fade_signals_one_redraw_per_transition() {
     assert!(app.collab_labels_dirty(), "expired tag: one redraw");
     assert!(!app.collab_labels_dirty(), "stays hidden: quiet");
 }
+
+/// #1098: when a peer clears the implicit `final_newline` flag via `DocMeta`
+/// (e.g. replacing a file with a single `"\n"`), an earlier local undo snapshot
+/// must not reinstate `final_newline == true` on Ctrl+Z and double the newline
+/// on save.
+#[test]
+fn undo_after_peer_doc_meta_preserves_final_newline_false() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, "alpha\nbeta\n");
+    assert!(owner.editor.has_final_newline());
+
+    // Owner makes a local edit (pushing a snapshot while final_newline == true).
+    owner.editor.cursor_row = 0;
+    owner.editor.cursor_col = "alpha".len();
+    owner.editor.insert_str("!");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pilot
+        .doc_text("f.txt")
+        .is_some_and(|t| t.starts_with("alpha!"))
+    {
+        assert!(Instant::now() < deadline, "pilot never saw owner's edit");
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Peer replaces the buffer with a single explicit newline and clears
+    // final_newline so disk serialization stays 1 byte (`"\n"`), not `"\n\n"`.
+    pilot.set_doc_final_newline("f.txt", false);
+    pilot_writes(&mut owner, &mut pilot, "\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.editor.has_final_newline() {
+        assert!(Instant::now() < deadline, "owner never received DocMeta");
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Undoing the earlier local edit must keep final_newline == false and
+    // stay dirty so saving writes 1 byte (`"\n"`), not `"\n\n"`.
+    assert!(owner.editor.undo());
+    assert!(
+        !owner.editor.has_final_newline(),
+        "undo must not restore stale final_newline == true after peer DocMeta"
+    );
+    assert!(owner.editor.dirty, "buffer must remain dirty after undo");
+    owner.save();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("f.txt")).unwrap(),
+        "\n"
+    );
+}
+
+/// #1098: splitting a live shared file after a peer sent `DocMeta` must sync
+/// the newly created sibling pane's `final_newline` flag from the session and
+/// must never rebroadcast the stale on-disk `final_newline == true` back to
+/// peers.
+#[test]
+fn splitting_after_peer_doc_meta_inherits_final_newline_without_rebroadcast() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, "alpha\n");
+    assert!(owner.editor.has_final_newline());
+
+    // Peer switches the live document to `final_newline = false` while disk
+    // still holds `"alpha\n"`.
+    pilot.set_doc_final_newline("f.txt", false);
+    pilot_writes(&mut owner, &mut pilot, "\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.editor.has_final_newline() {
+        assert!(Instant::now() < deadline, "owner never received DocMeta");
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Owner splits the editor: the new sibling pane loads from disk (where
+    // `final_newline == true`). Attaching must inherit `false` and never
+    // flip the peer back to `true`.
+    owner.split_editor_dir(crate::app::editor_layout::SplitDir::Horizontal, true);
+    for _ in 0..20 {
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for group in owner.editor_layout.all_groups(&owner.editor) {
+        for ed in &group.editors {
+            assert!(
+                !ed.has_final_newline(),
+                "split sibling pane must inherit session final_newline == false"
+            );
+        }
+    }
+    assert!(
+        !pilot.doc_final_newline("f.txt"),
+        "split sibling pane must not rebroadcast stale final_newline == true"
+    );
+}

@@ -1073,6 +1073,12 @@ impl CollabSession {
         self.doc_final_newline.get(file).copied().unwrap_or(true)
     }
 
+    /// Recorded implicit final-newline flag for `file`, or `None` if neither
+    /// bootstrap nor `DocMeta` has established one yet (#1098).
+    pub fn known_doc_final_newline(&self, file: &str) -> Option<bool> {
+        self.doc_final_newline.get(file).copied()
+    }
+
     /// Every live file's current replicated text. Harvested as the offline
     /// merge base when the relay link is lost: it is the last text every
     /// participant agreed on, so a reconnect can replay only this side's
