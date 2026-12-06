@@ -312,7 +312,10 @@ class Capture(io.TextIOBase):
     def __init__(self, encoding="utf-8", errors="strict"):
         self._encoding = encoding
         self._errors = errors
-        self._decoder = codecs.getincrementaldecoder(encoding)(errors)
+        # Binary writes to sys.stdout.buffer can carry arbitrary non-UTF-8
+        # bytes; decode lossily so raw binary output never aborts the script
+        # while still handling multibyte characters split across writes (#1068).
+        self._decoder = codecs.getincrementaldecoder(encoding)("replace")
         self._buffer = _CaptureBuffer(self)
 
     @property
@@ -338,7 +341,7 @@ class Capture(io.TextIOBase):
     ):
         new_enc = self._encoding if encoding is None else encoding
         new_err = self._errors if errors is None else errors
-        decoder = codecs.getincrementaldecoder(new_enc)(new_err)
+        decoder = codecs.getincrementaldecoder(new_enc)("replace")
         self._encoding = new_enc
         self._errors = new_err
         self._decoder = decoder
