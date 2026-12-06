@@ -808,6 +808,7 @@ impl App {
     }
 
     pub(super) fn open_file_finder(&mut self) {
+        self.dismiss_context_menu();
         if self.file_finder.is_some() {
             return;
         }

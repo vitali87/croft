@@ -946,6 +946,8 @@ impl App {
             return Ok(());
         }
 
+        self.dismiss_stale_context_menu();
+
         // The tour (#377): Esc leaves it at any time, as its first caption
         // and its keys row say, from a palette, Quick Open or picker its step
         // opened too (#863). Esc there closed only that, so at the theme
