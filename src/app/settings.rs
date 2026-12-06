@@ -1548,6 +1548,7 @@ impl App {
             self.refresh_inline_values();
         }
         self.save_before_debug = !p.disable_save_before_debug;
+        self.quick_open_preview = p.quick_open_preview;
         self.explorer_views = ExplorerViewVisibility::from_prefs(p.explorer_views);
         self.set_host_accents(&p.host_accents);
         let old = std::mem::replace(&mut self.applied_settings, p.clone());
