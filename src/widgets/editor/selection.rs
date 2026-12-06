@@ -264,15 +264,32 @@ impl Editor {
             } else {
                 r.start
             };
+            let sibling_delta = new_len as isize - r.len as isize;
             // Siblings before the edit on the same row move the edited range
             // (and the caret inside it) when their length changes (#1077).
             if r.row == erow && r.start < src.start {
-                cursor_shift += new_len as isize - r.len as isize;
+                cursor_shift += sibling_delta;
             }
+            let old_end = start + r.len;
             let line = &mut self.lines[r.row];
             let from = char_byte(line, start);
-            let to = char_byte(line, start + r.len);
+            let to = char_byte(line, old_end);
             line.replace_range(from..to, &text);
+            // Rebase active snippet stops/anchor after this mirrored sibling so
+            // Tab jumps stay aligned when a snippet placeholder is linked-edited
+            // (without double-counting the source edit that `snippet_next` tracks).
+            if sibling_delta != 0
+                && let Some(sess) = self.snippet.as_mut()
+            {
+                if sess.anchor.0 == r.row && sess.anchor.1 >= old_end {
+                    sess.anchor.1 = (sess.anchor.1 as isize + sibling_delta).max(0) as usize;
+                }
+                for s in sess.stops.iter_mut() {
+                    if s.0 == r.row && s.1 >= old_end {
+                        s.1 = (s.1 as isize + sibling_delta).max(0) as usize;
+                    }
+                }
+            }
         }
         if cursor_shift != 0 && self.cursor_row == erow {
             self.cursor_col = (self.cursor_col as isize + cursor_shift).max(0) as usize;
