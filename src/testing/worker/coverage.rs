@@ -60,7 +60,11 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
                 && !scope.suite
                 && let Some(filter) = cargo_doctest_filter(name)
             {
-                return vec![String::from("--doc"), filter.to_string()];
+                return vec![
+                    String::from("--doc"),
+                    String::from("--"),
+                    filter.to_string(),
+                ];
             }
             let name = if scope.suite {
                 crate::testing::suite_pattern(name)
