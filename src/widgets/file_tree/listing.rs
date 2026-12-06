@@ -189,6 +189,20 @@ impl FileTree {
         true
     }
 
+    /// Return the lazily cached canonical path for a workspace `root` (#1015).
+    /// Populated on demand (never during `FileTree::new` / `add_root`) so
+    /// startup incurs zero extra filesystem syscalls before the first frame.
+    fn cached_canon_root(&self, root: &Path) -> PathBuf {
+        if let Some(cached) = self.canon_roots.borrow().get(root) {
+            return cached.clone();
+        }
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        self.canon_roots
+            .borrow_mut()
+            .insert(root.to_path_buf(), canon.clone());
+        canon
+    }
+
     /// Map a directory path to its row using a caller-supplied lookup function
     /// (either a linear scan over `self.nodes` or an O(1) bulk-refresh map),
     /// rewriting workspace-root prefixes between raw and cached canonical forms
@@ -202,25 +216,10 @@ impl FileTree {
         if let Some(idx) = find_exact(path) {
             return Some(idx);
         }
-        let mut under_known_root = false;
         for root in self.root_paths() {
-            let canon_owned;
-            let canon = match self.canon_roots.get(root) {
-                Some(c) => Some(c.as_path()),
-                None => {
-                    canon_owned = root.canonicalize().ok();
-                    canon_owned.as_deref()
-                }
-            };
-            let matched_raw = path.starts_with(root);
-            let matched_canon = canon.is_some_and(|c| path.starts_with(c));
-            if matched_raw || matched_canon {
-                under_known_root = true;
-            }
-            if let Some(canon) = canon
-                && canon != root
-            {
-                if let Ok(rel) = path.strip_prefix(canon) {
+            let canon = self.cached_canon_root(root);
+            if canon != root {
+                if let Ok(rel) = path.strip_prefix(&canon) {
                     let rewritten = if rel.as_os_str().is_empty() {
                         root.to_path_buf()
                     } else {
@@ -232,7 +231,7 @@ impl FileTree {
                 }
                 if let Ok(rel) = path.strip_prefix(root) {
                     let rewritten = if rel.as_os_str().is_empty() {
-                        canon.to_path_buf()
+                        canon.clone()
                     } else {
                         canon.join(rel)
                     };
@@ -242,27 +241,16 @@ impl FileTree {
                 }
             }
         }
-        if under_known_root {
-            return None;
-        }
-        // Only paths spelled through an alias outside every known root/canon
-        // prefix need a single `canonicalize()` of the target path.
+        // Fallback: a single `canonicalize()` of the lookup target handles
+        // symlinked aliases or `..` segments inside or outside a known root
+        // without restoring per-node `realpath()` calls across `self.nodes`.
         let canon_target = path.canonicalize().ok()?;
         if let Some(idx) = find_exact(&canon_target) {
             return Some(idx);
         }
         for root in self.root_paths() {
-            let canon_owned;
-            let Some(canon) = (match self.canon_roots.get(root) {
-                Some(c) => Some(c.as_path()),
-                None => {
-                    canon_owned = root.canonicalize().ok();
-                    canon_owned.as_deref()
-                }
-            }) else {
-                continue;
-            };
-            if let Ok(rel) = canon_target.strip_prefix(canon) {
+            let canon = self.cached_canon_root(root);
+            if let Ok(rel) = canon_target.strip_prefix(&canon) {
                 let rewritten = if rel.as_os_str().is_empty() {
                     root.to_path_buf()
                 } else {
@@ -292,34 +280,45 @@ impl FileTree {
     }
 
     /// Refresh a batch of changed directories (from FS watch events or
-    /// polling) in O(N + M) time without per-node `realpath()` syscalls
-    /// (#1015). Collapses redundant refreshes within one compact-folder chain
-    /// (#1486) and skips collapsed unloaded folders in O(1).
+    /// polling) in O(N + M log M) time without per-node `realpath()` syscalls
+    /// or per-folder map rebuilds (#1015). Collapses redundant refreshes
+    /// within one compact-folder chain (#1486), prunes descendants covered by
+    /// an expanded ancestor in the same batch, and refreshes remaining rows in
+    /// descending index order so earlier indices never shift.
     pub fn refresh_dirs(&mut self, dirs: &[PathBuf]) {
         if dirs.is_empty() {
             return;
         }
-        let mut dir_map = self.build_dir_index();
-        let mut map_stale = false;
-        let mut reread: BTreeSet<PathBuf> = BTreeSet::new();
-        for dir in dirs.iter().rev() {
-            if reread.contains(dir) {
+        let dir_map = self.build_dir_index();
+        let mut targets: BTreeSet<usize> = BTreeSet::new();
+        for dir in dirs {
+            if let Some(idx) = self.resolve_dir_with(dir, |p| dir_map.get(p).copied()) {
+                targets.insert(idx);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        // Prune targets nested under an expanded ancestor already in `targets`,
+        // since refreshing that ancestor reloads all its expanded descendants.
+        let mut pruned: Vec<usize> = Vec::with_capacity(targets.len());
+        let mut skip_until = 0usize;
+        for idx in targets {
+            if idx < skip_until {
                 continue;
             }
-            if map_stale {
-                dir_map = self.build_dir_index();
-                map_stale = false;
-            }
-            let idx = self.resolve_dir_with(dir, |p| dir_map.get(p).copied());
-            if let Some(idx) = idx
-                && self.refresh_children_inner(idx)
-            {
-                reread.insert(dir.clone());
-                if let Some(row) = self.nodes.get(idx) {
-                    reread.extend(row.shown_paths().map(Path::to_path_buf));
+            pruned.push(idx);
+            if self.nodes[idx].expanded {
+                let depth = self.nodes[idx].depth;
+                let mut end = idx + 1;
+                while end < self.nodes.len() && self.nodes[end].depth > depth {
+                    end += 1;
                 }
-                map_stale = true;
+                skip_until = end;
             }
+        }
+        for idx in pruned.into_iter().rev() {
+            self.refresh_children_inner(idx);
         }
     }
 

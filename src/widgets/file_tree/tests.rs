@@ -2635,8 +2635,21 @@ fn bulk_refresh_and_index_of_dir_scale_across_many_folders_and_symlink_root() {
     let root = real_root.clone();
 
     let mut tree = FileTree::new(root.clone());
-    // Expand the last directory so we can verify bulk refresh updates expanded
-    // folders while skipping collapsed ones cheaply.
+    // Startup must not call `canonicalize()` eagerly before the first frame.
+    assert!(
+        tree.canon_roots.borrow().is_empty(),
+        "canon_roots cache must stay lazy at startup"
+    );
+
+    // Expand both the first and last directories to verify descending-index
+    // bulk refresh updates multiple expanded siblings in one pass without
+    // rebuilding the index or shifting indices.
+    let first_dir = root.join("d0000");
+    let first_idx = tree.index_of_dir(&first_dir).expect("d0000 listed");
+    tree.selected = first_idx;
+    tree.activate();
+    fs::write(first_dir.join("first_added.py"), "y = 2\n").unwrap();
+
     let last_dir = root.join("d0499");
     let last_canon = real_root.canonicalize().unwrap().join("d0499");
     let last_idx = tree
@@ -2647,6 +2660,24 @@ fn bulk_refresh_and_index_of_dir_scale_across_many_folders_and_symlink_root() {
     tree.activate();
     fs::write(last_dir.join("added.py"), "x = 1\n").unwrap();
 
+    // Symlinked alias and `..` path beneath the workspace root must still
+    // resolve to the real expanded row.
+    #[cfg(unix)]
+    {
+        let alias = real_root.join("alias_last");
+        std::os::unix::fs::symlink(&last_dir, &alias).unwrap();
+        assert_eq!(
+            tree.index_of_dir(&root.join("alias_last")),
+            Some(last_idx),
+            "symlinked alias inside workspace root must resolve"
+        );
+    }
+    assert_eq!(
+        tree.index_of_dir(&root.join("d0000/../d0499")),
+        Some(last_idx),
+        "`..` path beneath workspace root must resolve"
+    );
+
     // Feed all 500 directories in canonical form (matching a watcher stream).
     let canon_root = real_root.canonicalize().unwrap();
     let batch: Vec<PathBuf> = (0..500)
@@ -2656,14 +2687,24 @@ fn bulk_refresh_and_index_of_dir_scale_across_many_folders_and_symlink_root() {
     assert!(
         tree.nodes
             .iter()
-            .any(|n| n.path.ends_with("d0499/added.py")),
-        "expanded folder must refresh during bulk refresh_dirs"
+            .any(|n| n.path.ends_with("d0000/first_added.py")),
+        "first expanded sibling must refresh during bulk refresh_dirs"
     );
-    // Negative: a collapsed folder not in the batch stays unloaded, and a
-    // non-existent child directory under the workspace returns None without
-    // scanning or failing.
     assert!(
-        !tree.nodes[1].expanded && !tree.nodes[1].loaded,
+        tree.nodes
+            .iter()
+            .any(|n| n.path.ends_with("d0499/added.py")),
+        "last expanded sibling must refresh during bulk refresh_dirs"
+    );
+    // Negative: a collapsed folder stays unloaded, and a non-existent child
+    // directory under the workspace returns None without scanning or failing.
+    let collapsed = tree
+        .nodes
+        .iter()
+        .find(|n| n.path.ends_with("d0001"))
+        .expect("d0001 listed");
+    assert!(
+        !collapsed.expanded && !collapsed.loaded,
         "collapsed sibling stays collapsed and unloaded"
     );
     assert_eq!(tree.index_of_dir(&canon_root.join("d0000/missing")), None);
