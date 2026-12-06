@@ -738,6 +738,23 @@ fn opens_make_define(trimmed: &str) -> bool {
         && !name.starts_with("!=")
 }
 
+/// Whether a trimmed line inside a `define ... endef` body opens a nested
+/// `define` block (#1081). Inside a `define` body GNU Make only recognizes a
+/// bare `define` directive (not `export define` / `override define` /
+/// `private define`, which are literal variable text).
+fn opens_nested_make_define(trimmed: &str) -> bool {
+    trimmed == "define"
+        || trimmed
+            .strip_prefix("define")
+            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+}
+
+/// Whether `line` ends with an odd number of trailing backslashes (a GNU Make
+/// line continuation rather than an escaped literal backslash).
+fn has_odd_trailing_backslashes(line: &str) -> bool {
+    line.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
 /// Whether a trimmed Makefile line closes a `define ... endef` block (#1081).
 fn closes_make_define(trimmed: &str) -> bool {
     trimmed == "endef"
@@ -787,13 +804,14 @@ fn makefile_tasks(root: &Path) -> Vec<Task> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let mut define_depth: usize = 0;
-    for line in text.lines() {
+    let mut lines = text.lines();
+    while let Some(raw_line) = lines.next() {
         // In GNU Make a tab-prefixed line is literal recipe/body text, never
         // a `define` / `endef` directive (leading spaces are still allowed).
-        let trimmed = (!line.starts_with('\t')).then(|| line.trim_start());
         if define_depth > 0 {
-            if let Some(trimmed) = trimmed {
-                if opens_make_define(trimmed) {
+            if !raw_line.starts_with('\t') {
+                let trimmed = raw_line.trim_start();
+                if opens_nested_make_define(trimmed) {
                     define_depth += 1;
                 } else if closes_make_define(trimmed) {
                     define_depth -= 1;
@@ -801,6 +819,26 @@ fn makefile_tasks(root: &Path) -> Vec<Task> {
             }
             continue;
         }
+        // Join top-level backslash-continued lines into one logical line so a
+        // continued assignment or recipe whose next physical line starts with
+        // `define` is never misread as opening a `define ... endef` block.
+        let logical: std::borrow::Cow<'_, str> = if has_odd_trailing_backslashes(raw_line) {
+            let mut joined = raw_line[..raw_line.len() - 1].to_string();
+            for cont in lines.by_ref() {
+                joined.push(' ');
+                if has_odd_trailing_backslashes(cont) {
+                    joined.push_str(&cont[..cont.len() - 1]);
+                } else {
+                    joined.push_str(cont);
+                    break;
+                }
+            }
+            std::borrow::Cow::Owned(joined)
+        } else {
+            std::borrow::Cow::Borrowed(raw_line)
+        };
+        let line: &str = &logical;
+        let trimmed = (!line.starts_with('\t')).then(|| line.trim_start());
         if trimmed.is_some_and(opens_make_define) {
             define_depth = 1;
             continue;
@@ -3237,6 +3275,17 @@ define SCRIPT_TAB_ENDEF
 \tendef
 script_fake:
 endef
+define SCRIPT_EXPORT_NESTED
+export define HELPER
+override define HELPER2
+private define HELPER3
+endef
+SCRIPT_CONT = echo hello \\
+define not_a_define_block
+define \\
+CONT_HEADER
+cont_header_fake:
+endef
 recipe_define:
 \tdefine not_a_block
 $(addprefix app-, build fake):
@@ -3275,6 +3324,7 @@ real_build:
             "make nested_fake",
             "make outer_fake",
             "make script_fake",
+            "make cont_header_fake",
         ] {
             assert!(
                 !labels.contains(&bogus.to_string()),
