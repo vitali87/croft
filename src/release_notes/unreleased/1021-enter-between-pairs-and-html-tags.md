@@ -1,0 +1,1 @@
+fix: expand `{}` / `[]` / `()` and indent after opening brackets on Enter in C, C++, Bash, Java, and unrecognised languages (not just an allow-list), and split matching `<tag>|</tag>` pairs onto an indented line in HTML, XML, Vue, Svelte, JSX, and TSX (#1021)
