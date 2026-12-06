@@ -141,7 +141,52 @@ fn snippet_expansion_places_caret_and_tab_advances_with_drift() {
         "xs",
         "$2 must track the drift from the longer $1"
     );
-    // The last stop ends the session.
+    // Implicit $0 keeps the session active so Tab after the last placeholder
+    // jumps past `:` to the end of the snippet instead of indenting mid-line (#1023).
+    assert!(e.snippet_active());
+    e.insert_str("orders");
+    assert_eq!(e.lines[0], "for idx in orders:");
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 18));
+    assert_eq!(e.selection_text(), "");
+    // Reaching the implicit final stop ends the session.
+    assert!(!e.snippet_active());
+}
+
+/// #1023: single-placeholder snippets without `$0` (such as LSP call
+/// completions `foo(${1:arg})`) and snippets with text following the cursor
+/// get an implicit `$0` at the end of the inserted snippet, while an explicit
+/// `$0` or a trailing bare `$1` is respected without adding a redundant stop.
+#[test]
+fn snippet_without_dollar_zero_tabs_to_end_of_inserted_text() {
+    // Single placeholder inside call parens, with trailing comment already on the line.
+    let mut e = editor_with("  # tail");
+    (e.cursor_row, e.cursor_col) = (0, 0);
+    e.expand_snippet("foo(${1:arg})", 0);
+    assert_eq!(e.lines[0], "foo(arg)  # tail");
+    assert_eq!(e.selection_text(), "arg");
+    assert!(e.snippet_active());
+    e.insert_str("value");
+    assert!(e.snippet_next());
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (0, 10),
+        "Tab lands right after `)`, before the pre-existing trailing comment"
+    );
+    assert!(!e.snippet_active());
+
+    // Explicit $0 still wins and does not add an extra stop after it.
+    let mut e = editor_with("");
+    e.expand_snippet("try:\n    $0\nexcept ${1:Err}:", 0);
+    assert_eq!(e.selection_text(), "Err");
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (1, 4));
+    assert!(!e.snippet_active());
+
+    // Trailing zero-length stop already at the end of the snippet needs no extra Tab.
+    let mut e = editor_with("");
+    e.expand_snippet("return $1", 0);
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 7));
     assert!(!e.snippet_active());
 }
 

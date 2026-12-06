@@ -1,0 +1,1 @@
+fix: Snippets without an explicit `$0` now append an implicit final tab stop at the end of the inserted text, so pressing Tab after filling the last placeholder jumps to the end of the snippet instead of inserting indentation mid-line (#1023).
