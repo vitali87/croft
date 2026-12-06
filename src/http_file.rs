@@ -654,18 +654,36 @@ fn decode_body_lossless(resp: &HttpResponse) -> Option<String> {
     std::str::from_utf8(&resp.body).ok().map(str::to_string)
 }
 
+/// Maximum JSON nesting depth pretty-printed on the UI thread (#1085). Deeper
+/// payloads fall back to the original body so crafted nesting cannot trigger
+/// quadratic indentation growth.
+const MAX_JSON_PRETTY_DEPTH: usize = 128;
+
+/// Maximum formatted byte length produced by [`pretty_print_json`] (#1085).
+const MAX_JSON_PRETTY_BYTES: usize = RESPONSE_CAP_BYTES;
+
 /// Pretty-print validated JSON text with 2-space indentation while keeping
-/// original object key order and literal spellings intact (#1085).
-fn pretty_print_json(input: &str) -> String {
+/// original object key order and literal spellings intact (#1085). Returns
+/// `None` if nesting exceeds [`MAX_JSON_PRETTY_DEPTH`] or the formatted output
+/// would exceed [`MAX_JSON_PRETTY_BYTES`].
+fn pretty_print_json(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(len + len / 4);
+    if len > MAX_JSON_PRETTY_BYTES {
+        return None;
+    }
+    let mut out = String::with_capacity(len.saturating_add(len / 4).min(MAX_JSON_PRETTY_BYTES));
     let mut depth: usize = 0;
     let mut i = 0;
-    let push_indent = |buf: &mut String, d: usize| {
+    let push_indent = |buf: &mut String, d: usize| -> bool {
+        let extra = d.saturating_mul(2);
+        if buf.len().saturating_add(extra) > MAX_JSON_PRETTY_BYTES {
+            return false;
+        }
         for _ in 0..d {
             buf.push_str("  ");
         }
+        true
     };
     while i < len {
         match bytes[i] {
@@ -683,6 +701,9 @@ fn pretty_print_json(input: &str) -> String {
                         _ => i += 1,
                     }
                 }
+                if out.len().saturating_add(i - start) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
                 out.push_str(&input[start..i]);
             }
             b'{' | b'[' => {
@@ -694,31 +715,58 @@ fn pretty_print_json(input: &str) -> String {
                     look += 1;
                 }
                 if look < len && bytes[look] == close {
+                    if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                        return None;
+                    }
                     out.push(open);
                     out.push(close as char);
                     i = look + 1;
                 } else {
-                    out.push(open);
+                    if depth >= MAX_JSON_PRETTY_DEPTH {
+                        return None;
+                    }
                     depth += 1;
+                    if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                        return None;
+                    }
+                    out.push(open);
                     out.push('\n');
-                    push_indent(&mut out, depth);
+                    if !push_indent(&mut out, depth) {
+                        return None;
+                    }
                 }
             }
             b'}' | b']' => {
                 let close = bytes[i] as char;
                 depth = depth.saturating_sub(1);
+                if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
                 out.push('\n');
-                push_indent(&mut out, depth);
+                if !push_indent(&mut out, depth) {
+                    return None;
+                }
+                if out.len().saturating_add(1) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
                 out.push(close);
                 i += 1;
             }
             b',' => {
+                if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
                 out.push(',');
                 out.push('\n');
-                push_indent(&mut out, depth);
+                if !push_indent(&mut out, depth) {
+                    return None;
+                }
                 i += 1;
             }
             b':' => {
+                if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
                 out.push_str(": ");
                 i += 1;
             }
@@ -742,11 +790,14 @@ fn pretty_print_json(input: &str) -> String {
                 {
                     i += 1;
                 }
+                if out.len().saturating_add(i - start) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
                 out.push_str(&input[start..i]);
             }
         }
     }
-    out
+    Some(out)
 }
 
 fn format_response_prologue(
@@ -800,8 +851,10 @@ fn format_response_prologue(
 fn format_decoded_body(ext: &str, body_text: &str) -> String {
     if ext == "jsonc" {
         let trimmed = body_text.strip_prefix('\u{feff}').unwrap_or(body_text);
-        if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok() {
-            return pretty_print_json(trimmed);
+        if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+            && let Some(pretty) = pretty_print_json(trimmed)
+        {
+            return pretty;
         }
     }
     body_text.to_string()
@@ -1448,5 +1501,15 @@ DELETE {{host}}/users/1\n";
         .expect("capped deflate decodes");
         assert_eq!(capped, b"defl");
         assert!(capped_trunc);
+
+        // Deeply nested JSON falls back to the raw body instead of expanding
+        // quadratically past MAX_JSON_PRETTY_DEPTH (#1085 review).
+        let deep = format!(
+            "{}0{}",
+            "[".repeat(MAX_JSON_PRETTY_DEPTH + 10),
+            "]".repeat(MAX_JSON_PRETTY_DEPTH + 10)
+        );
+        assert!(pretty_print_json(&deep).is_none());
+        assert_eq!(format_decoded_body("jsonc", &deep), deep);
     }
 }
