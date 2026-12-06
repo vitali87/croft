@@ -51,12 +51,19 @@ impl SshControl {
         // Each connect attempt is bounded, so a reconnect against a host that
         // is still asleep/offline fails fast instead of hanging, and the
         // master tears itself down promptly once the link goes away.
-        let status = Ssh::session_master(&socket_path)
+        let status = match Ssh::session_master(&socket_path)
             .arg(host)
             .into_command()
             .status()
-            .context("starting SSH control connection")?;
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&socket_dir);
+                return Err(e).context("starting SSH control connection");
+            }
+        };
         if !status.success() {
+            let _ = std::fs::remove_dir_all(&socket_dir);
             anyhow::bail!("ssh control connection exited with {status}");
         }
         Ok(Self {

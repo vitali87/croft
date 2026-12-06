@@ -211,7 +211,19 @@ pub(super) fn run_croft_session(
             (String::from("CROFT_RELAY_KEY"), relay_id.clone()),
             (String::from("CROFT_CLIENT_NONCE"), client_nonce.clone()),
         ];
-        let status = run_remote_croft(&ssh, path, &env, solo)?;
+        let status = match run_remote_croft_interruptible(&ssh, path, &env, solo)? {
+            ChildWait::Exited(s) => s,
+            ChildWait::Signaled(sig) => {
+                // Terminal closed or croft killed by SIGHUP/SIGTERM/SIGINT
+                // (#1006): restore the local terminal and return so `pump`,
+                // `repush`, and `SshControl::drop` shut down the master and
+                // delete `/tmp/croft-ssh-*`.
+                if sig != 0 {
+                    release_lost_session_terminal();
+                }
+                return Ok(RemoteOutcome::Exited);
+            }
+        };
         // A session that failed may have died holding the terminal (#1460).
         if classify_remote_status(status.code()) == RemoteStatusClass::Failed {
             release_lost_session_terminal();
@@ -228,6 +240,9 @@ pub(super) fn run_croft_session(
                 bootstrapped = true;
             }
             RemoteStatusClass::Failed if persistent && is_transport_failure(status.code()) => {
+                if remote_signal_received().is_some() {
+                    return Ok(RemoteOutcome::Exited);
+                }
                 drop(pump);
                 match reconnect_master(host) {
                     Some(new_ssh) => {
@@ -247,7 +262,11 @@ pub(super) fn run_croft_session(
 /// has been returned to cooked mode and the alt-screen surrendered, since
 /// the spawned ssh shares stdin/stdout/stderr with the user's terminal.
 pub fn launch_only(adopted: AdoptedMaster, path: Option<&str>) -> Result<RemoteOutcome> {
+    let _signals = RemoteSignalGuard::install();
     let ssh = SshControl::adopt(adopted);
+    if remote_signal_received().is_some() {
+        return Ok(RemoteOutcome::Exited);
+    }
     let host = ssh.host.clone();
     let persistent = remote_has_session_supervisor(&ssh);
     run_croft_session(ssh, &host, path, persistent, false)
@@ -263,11 +282,15 @@ pub fn launch_croft_with(
     adopted: Option<AdoptedMaster>,
     solo: bool,
 ) -> Result<RemoteOutcome> {
+    let _signals = RemoteSignalGuard::install();
     println!("Connecting to {host}");
     let ssh = match adopted {
         Some(a) => SshControl::adopt(a),
         None => SshControl::start(host)?,
     };
+    if remote_signal_received().is_some() {
+        return Ok(RemoteOutcome::Exited);
+    }
     if remote_croft_present(&ssh).unwrap_or(false) {
         // A croft is already installed: attach to it right away. Any update
         // cross-builds and ships on a background thread, and the running
@@ -283,10 +306,161 @@ pub fn launch_croft_with(
         }
         install_remote_croft(&ssh, &local_stamp)?;
     }
+    if remote_signal_received().is_some() {
+        return Ok(RemoteOutcome::Exited);
+    }
     let persistent = remote_has_session_supervisor(&ssh);
     run_croft_session(ssh, host, path, persistent, solo)
 }
 
+/// Outcome of waiting on the foreground remote `ssh` child process (#1006).
+#[derive(Debug)]
+pub(super) enum ChildWait {
+    Exited(ExitStatus),
+    Signaled(i32),
+}
+
+#[cfg(unix)]
+static REMOTE_TERM_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn on_remote_term_signal(sig: libc::c_int) {
+    REMOTE_TERM_SIGNAL.store(sig, std::sync::atomic::Ordering::Release);
+}
+
+/// Return the termination signal (`SIGHUP`/`SIGTERM`/`SIGINT`) caught by
+/// [`RemoteSignalGuard`], if any (#1006).
+pub(super) fn remote_signal_received() -> Option<i32> {
+    #[cfg(unix)]
+    {
+        let sig = REMOTE_TERM_SIGNAL.load(std::sync::atomic::Ordering::Acquire);
+        (sig != 0).then_some(sig)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// RAII handler for `SIGHUP`, `SIGTERM`, and `SIGINT` while `croft remote`
+/// owns an [`SshControl`] (#1006). Catching these signals instead of letting
+/// the default disposition kill the process immediately lets `run_croft_session`
+/// unwind cleanly so [`SshControl::drop`] sends `ssh -O exit` and deletes
+/// `/tmp/croft-ssh-*`.
+pub(super) struct RemoteSignalGuard {
+    #[cfg(unix)]
+    prev: [(libc::c_int, libc::sigaction); 3],
+}
+
+impl RemoteSignalGuard {
+    pub(super) fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use std::sync::atomic::Ordering;
+            REMOTE_TERM_SIGNAL.store(0, Ordering::Release);
+            let signals = [libc::SIGHUP, libc::SIGTERM, libc::SIGINT];
+            let mut prev = [(0, unsafe { std::mem::zeroed::<libc::sigaction>() }); 3];
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = on_remote_term_signal as *const () as usize;
+            action.sa_flags = 0;
+            unsafe {
+                libc::sigemptyset(&mut action.sa_mask);
+            }
+            for (slot, &sig) in prev.iter_mut().zip(&signals) {
+                let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+                unsafe {
+                    libc::sigaction(sig, &action, &mut old);
+                }
+                *slot = (sig, old);
+            }
+            Self { prev }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for RemoteSignalGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            for &(sig, ref old) in &self.prev {
+                unsafe {
+                    libc::sigaction(sig, old, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+}
+
+/// Wait for `child` to exit, aborting and terminating `child` promptly if
+/// [`RemoteSignalGuard`] catches `SIGHUP`/`SIGTERM`/`SIGINT` on any thread
+/// (#1006).
+pub(super) fn wait_child_or_signal(child: &mut std::process::Child) -> Result<ChildWait> {
+    #[cfg(unix)]
+    {
+        loop {
+            if let Some(sig) = remote_signal_received() {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, sig);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return Ok(ChildWait::Signaled(sig)),
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Ok(ChildWait::Signaled(sig));
+                        }
+                    }
+                }
+            }
+            if let Some(status) = child.try_wait().context("waiting for ssh")? {
+                return Ok(ChildWait::Exited(status));
+            }
+            // Interruptible sleep: returns immediately on EINTR if the signal
+            // lands on this thread, and within 50 ms if it lands on a
+            // background worker thread.
+            let ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 50_000_000,
+            };
+            unsafe {
+                libc::nanosleep(&ts, std::ptr::null_mut());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        child
+            .wait()
+            .context("waiting for ssh")
+            .map(ChildWait::Exited)
+    }
+}
+
+fn run_remote_croft_interruptible(
+    ssh: &SshControl,
+    path: Option<&str>,
+    env: &[(String, String)],
+    solo: bool,
+) -> Result<ChildWait> {
+    let mut command = ssh.command();
+    command
+        .arg("-tt")
+        .arg(&ssh.host)
+        .arg(remote_croft_command(path, env, solo));
+    let mut child = command.spawn().context("starting ssh")?;
+    wait_child_or_signal(&mut child)
+}
+
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn run_remote_croft(
     ssh: &SshControl,
     path: Option<&str>,

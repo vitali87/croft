@@ -2914,3 +2914,71 @@ fn a_noisy_tar_failure_reaches_the_remote() {
         fed.len()
     );
 }
+
+/// #1006: when `croft remote` receives `SIGHUP` (terminal/tmux closed),
+/// `wait_child_or_signal` stops waiting promptly, terminates the foreground
+/// child, and lets `SshControl::drop` send `ssh -O exit` and remove the
+/// `/tmp/croft-ssh-*` socket directory.
+#[cfg(unix)]
+#[test]
+fn sighup_tears_down_remote_child_and_drops_ssh_control_master() {
+    let dir = tempfile::Builder::new()
+        .prefix("croft-sighup-master")
+        .tempdir()
+        .unwrap();
+    let socket_dir = dir.path().join("ctl-dir");
+    std::fs::create_dir(&socket_dir).unwrap();
+    let socket_path = socket_dir.join("ctl");
+    let bin = tempfile::Builder::new()
+        .prefix("croft-sighup-bin")
+        .tempdir()
+        .unwrap();
+    let log_file = bin.path().join("ssh-exit.log");
+    let bin_path = bin.path().to_path_buf();
+    let log_for_thread = log_file.clone();
+    let socket_dir_for_thread = socket_dir.clone();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        crate::proc::stand_in_script(
+            &bin_path,
+            "ssh",
+            &format!("echo \"$*\" >> '{}'\n", log_for_thread.display()),
+        );
+        let _guard = session::RemoteSignalGuard::install();
+        let ssh = SshControl {
+            host: String::from("devbox"),
+            socket_dir: socket_dir_for_thread.clone(),
+            socket_path,
+        };
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn sleep child");
+        let sender = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGHUP);
+            }
+        });
+        let outcome = session::wait_child_or_signal(&mut child).expect("wait succeeds");
+        sender.join().unwrap();
+        let got_sighup = matches!(outcome, session::ChildWait::Signaled(libc::SIGHUP));
+        drop(ssh);
+        let _ = tx.send(got_sighup);
+    });
+
+    let got_sighup = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("wait_child_or_signal must wake promptly on SIGHUP");
+    assert!(got_sighup, "expected ChildWait::Signaled(SIGHUP)");
+    assert!(
+        !socket_dir.exists(),
+        "SshControl::drop must remove the socket directory after SIGHUP"
+    );
+    let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        logged.contains("-O exit devbox"),
+        "SshControl::drop must send ssh -O exit on SIGHUP: {logged:?}"
+    );
+}

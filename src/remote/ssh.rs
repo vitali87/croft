@@ -158,13 +158,16 @@ impl Ssh {
 
     /// A master at `socket` that goes to the background once it is up
     /// (`-f`), with no command and no terminal of its own (`-N -T`).
+    /// `ControlPersist=60s` bounds its lifetime so an ungraceful exit
+    /// (`SIGKILL` or a hard terminal drop) never leaves an authenticated
+    /// master lingering indefinitely (#1006).
     fn master(socket: &Path) -> Self {
         let mut ssh = Self::new();
         ssh.0
             .arg("-M")
             .arg("-S")
             .arg(socket)
-            .args(["-f", "-N", "-T"]);
+            .args(["-f", "-N", "-T", "-o", "ControlPersist=60s"]);
         ssh
     }
 
@@ -270,11 +273,16 @@ mod tests {
     }
 
     /// The openers are left as they were: the session's own master may
-    /// prompt, the user being at the terminal.
+    /// prompt, the user being at the terminal, and both backgrounded masters
+    /// bound their idle lifetime with `ControlPersist=60s` (#1006).
     #[test]
     fn the_session_master_may_prompt() {
-        let master = args(Ssh::session_master(Path::new("/tmp/croft-ssh/ctl"))).join(" ");
+        let socket = Path::new("/tmp/croft-ssh/ctl");
+        let master = args(Ssh::session_master(socket)).join(" ");
         assert!(!master.contains("BatchMode"), "{master}");
         assert!(master.contains("-o ConnectTimeout=10"), "{master}");
+        assert!(master.contains("-o ControlPersist=60s"), "{master}");
+        let bulk = args(Ssh::bulk_master(socket)).join(" ");
+        assert!(bulk.contains("-o ControlPersist=60s"), "{bulk}");
     }
 }
