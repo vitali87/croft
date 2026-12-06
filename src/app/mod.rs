@@ -2573,6 +2573,9 @@ pub struct App {
     /// `inline_job`: a server that offers them answers for its files.
     inline_lsp: Option<(u64, PathBuf, u64, usize, usize)>,
     inline_asked: Option<(PathBuf, u64, usize, usize)>,
+    /// Pause model requests until this instant after a connection-refused
+    /// failure, cleared on the next toggle or successful answer (#1045).
+    inline_backoff_until: Option<std::time::Instant>,
     inline_next_id: u64,
     /// Where recorded shortcuts are written: the user's keybindings.json,
     /// or under test a scratch file, so a test run never edits the real one.
@@ -4167,6 +4170,7 @@ impl App {
             inline_job: None,
             inline_lsp: None,
             inline_asked: None,
+            inline_backoff_until: None,
             inline_next_id: 0,
             keybindings_file: if cfg!(test) {
                 std::env::temp_dir().join(format!(

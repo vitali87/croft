@@ -59,6 +59,39 @@ const MAX_TOKENS: u64 = 256;
 /// no longer wanted.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// How long to pause model requests after a connection-refused failure so
+/// typing pauses do not repeatedly hammer a down endpoint (#1045).
+pub const CONNECTION_REFUSED_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Error returned by an inline-completion model request (#1045).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestError {
+    pub message: String,
+    pub connection_refused: bool,
+}
+
+impl RequestError {
+    fn other(message: String) -> Self {
+        Self {
+            message,
+            connection_refused: false,
+        }
+    }
+}
+
+/// Strip userinfo, query, and fragment from `base_url` before naming the
+/// endpoint in a user-facing error message (#1045, #1927).
+pub(crate) fn safe_endpoint(base_url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(base_url) else {
+        return String::from("(invalid endpoint)");
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.as_str().trim_end_matches('/').to_string()
+}
+
 const SYSTEM: &str = "You are a code completion engine inside a text editor. The user message is a file with the marker <CURSOR> where the caret is. Reply with ONLY the text to insert at <CURSOR>: no explanation, no code fences, no repetition of text already before or after the marker. Prefer completing the current line; continue onto following lines only when the next lines are obvious. If nothing should be inserted, reply with nothing.";
 
 /// Which backend answers.
@@ -292,7 +325,7 @@ pub struct Job {
 #[derive(Debug)]
 pub struct Done {
     pub id: u64,
-    pub result: Result<Option<String>, String>,
+    pub result: Result<Option<String>, RequestError>,
 }
 
 /// The background requester: one thread, newest job wins. A thread that
@@ -310,7 +343,7 @@ impl Worker {
     /// A worker whose thread answers each job with `ask`: [`send`] outside
     /// tests.
     fn spawn_with(
-        ask: impl Fn(&Config, &str) -> Result<Option<String>, String> + Send + Sync + 'static,
+        ask: impl Fn(&Config, &str) -> Result<Option<String>, RequestError> + Send + Sync + 'static,
     ) -> Self {
         let worker = crate::jobs::Worker::spawn(THREAD, Start::Now, move |job_rx, done_tx| {
             serve(&job_rx, &done_tx, &ask)
@@ -364,7 +397,7 @@ impl Worker {
 }
 
 /// What asks for one suggestion: [`send`] outside tests.
-type Ask = dyn Fn(&Config, &str) -> Result<Option<String>, String>;
+type Ask = dyn Fn(&Config, &str) -> Result<Option<String>, RequestError>;
 
 /// The worker thread's loop: only the newest request is asked, as typing
 /// outpaces the network.
@@ -381,7 +414,7 @@ fn serve(job_rx: &Receiver<Job>, done_tx: &Sender<Done>, ask: &Ask) {
 }
 
 /// POST one request and parse the suggestion out of the answer.
-fn send(config: &Config, prompt: &str) -> Result<Option<String>, String> {
+fn send(config: &Config, prompt: &str) -> Result<Option<String>, RequestError> {
     let agent = ureq3::Agent::config_builder()
         .timeout_global(Some(REQUEST_TIMEOUT))
         // A redirect would replay the API key to wherever it points.
@@ -393,6 +426,7 @@ fn send(config: &Config, prompt: &str) -> Result<Option<String>, String> {
         Backend::Claude { base_url, api_key } => (base_url.as_str(), Some(api_key.as_str())),
         Backend::Local { base_url } => (base_url.as_str(), None),
     };
+    let endpoint = safe_endpoint(base_url);
     let mut req = agent
         .post(format!("{}/v1/messages", base_url.trim_end_matches('/')))
         .header("content-type", "application/json")
@@ -404,12 +438,21 @@ fn send(config: &Config, prompt: &str) -> Result<Option<String>, String> {
     }
     let mut resp = req
         .send(request_body(config, prompt).to_string())
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| {
+            let connection_refused = matches!(
+                &e,
+                ureq3::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused
+            );
+            RequestError {
+                message: format!("request to {endpoint} failed: {e}"),
+                connection_refused,
+            }
+        })?;
     let status = resp.status();
     let text = resp
         .body_mut()
         .read_to_string()
-        .map_err(|e| format!("reading the answer: {e}"))?;
+        .map_err(|e| RequestError::other(format!("reading answer from {endpoint}: {e}")))?;
     if !status.is_success() {
         let why = serde_json::from_str::<Value>(&text)
             .ok()
@@ -419,9 +462,12 @@ fn send(config: &Config, prompt: &str) -> Result<Option<String>, String> {
                     .map(str::to_string)
             })
             .unwrap_or_else(|| text.chars().take(200).collect());
-        return Err(format!("{status}: {why}"));
+        return Err(RequestError::other(format!(
+            "request to {endpoint} failed ({status}): {why}"
+        )));
     }
-    let body: Value = serde_json::from_str(&text).map_err(|e| format!("unreadable answer: {e}"))?;
+    let body: Value = serde_json::from_str(&text)
+        .map_err(|e| RequestError::other(format!("unreadable answer from {endpoint}: {e}")))?;
     Ok(parse_response(&body))
 }
 
@@ -437,6 +483,19 @@ mod tests {
         assert_eq!(&rest[..next_word_len(rest)], " =");
         assert_eq!(next_word_len("foo_bar(1)"), 7);
         assert_eq!(next_word_len("();"), 3);
+    }
+
+    #[test]
+    fn safe_endpoint_keeps_host_and_strips_credentials() {
+        assert_eq!(
+            safe_endpoint("http://localhost:11434/"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            safe_endpoint("https://user:secret@proxy.example.com:8443/v1?key=abc#frag"),
+            "https://proxy.example.com:8443/v1"
+        );
+        assert_eq!(safe_endpoint("not-a-url"), "(invalid endpoint)");
     }
 
     /// #1625 negative: whitespace alone, or nothing, is taken whole, so a

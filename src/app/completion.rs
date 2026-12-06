@@ -1020,6 +1020,25 @@ impl App {
         }
     }
 
+    /// Resolve the inline-suggestions model backend for this workspace: only an
+    /// active (`enabled`) local `croft pair` Ollama seat takes precedence over
+    /// `ANTHROPIC_API_KEY` (#1045).
+    pub(super) fn resolve_inline_model(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<crate::inline_complete::Config, String> {
+        let local = crate::session::read_pair_record(&self.pair.record_path)
+            .filter(|r| r.enabled && r.provider.as_deref() == Some("ollama"))
+            .map(|r| {
+                (
+                    r.base_url
+                        .unwrap_or_else(|| String::from("http://localhost:11434")),
+                    r.model,
+                )
+            });
+        crate::inline_complete::resolve(local, env)
+    }
+
     /// Editor: Toggle Inline Suggestions (#607, Cmd+K Shift+G). Turning it on
     /// resolves the backend first and says plainly when there is none; a
     /// file whose language server offers suggestions needs no model.
@@ -1030,23 +1049,15 @@ impl App {
             self.inline_job = None;
             self.inline_lsp = None;
             self.inline_asked = None;
+            self.inline_backoff_until = None;
             self.status = String::from("Inline suggestions: off");
             return;
         }
-        let local =
-            crate::session::read_pair_record(&crate::session::pair_record_path(&self.tree.root))
-                .filter(|r| r.provider.as_deref() == Some("ollama"))
-                .map(|r| {
-                    (
-                        r.base_url
-                            .unwrap_or_else(|| String::from("http://localhost:11434")),
-                        r.model,
-                    )
-                });
-        match crate::inline_complete::resolve(local, |k| std::env::var(k).ok()) {
+        match self.resolve_inline_model(|k| std::env::var(k).ok()) {
             Ok(config) => self.turn_inline_model_on(config),
             Err(why) if self.editor_offers_inline_completion() => {
                 self.inline_config = None;
+                self.inline_backoff_until = None;
                 self.inline_enabled = true;
                 self.status = format!(
                     "Inline suggestions: on from the language server (no model: {why}); Tab accepts, Esc dismisses"
@@ -1132,6 +1143,8 @@ impl App {
             config.model
         );
         self.inline_config = Some(config);
+        self.inline_backoff_until = None;
+        self.inline_asked = None;
         self.inline_enabled = true;
     }
 
@@ -1171,13 +1184,27 @@ impl App {
                 && self.editor.cursor_col == col;
             match done.result {
                 Ok(Some(text)) if still => {
+                    self.inline_backoff_until = None;
                     self.editor.ghost =
                         Some(crate::inline_complete::Ghost::insert(row, col, seq, text));
                     changed = true;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    self.inline_backoff_until = None;
+                }
                 Err(e) => {
-                    self.status = format!("Inline suggestion: {e}");
+                    if e.connection_refused {
+                        self.inline_backoff_until = Some(
+                            std::time::Instant::now()
+                                + crate::inline_complete::CONNECTION_REFUSED_BACKOFF,
+                        );
+                        self.status = format!(
+                            "Inline suggestion: {} (pausing requests for 60s; toggle to retry)",
+                            e.message
+                        );
+                    } else {
+                        self.status = format!("Inline suggestion: {}", e.message);
+                    }
                     changed = true;
                 }
             }
@@ -1241,6 +1268,12 @@ impl App {
                 self.inline_asked = Some((path.clone(), seq, row, col));
                 self.inline_lsp = Some((id, path, seq, row, col));
             }
+            return changed;
+        }
+        if self
+            .inline_backoff_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
             return changed;
         }
         let (Some(worker), Some(config)) = (&self.inline_worker, &self.inline_config) else {
