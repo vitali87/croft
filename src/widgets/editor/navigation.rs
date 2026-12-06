@@ -75,6 +75,52 @@ impl Editor {
         self.vertical_goal = Some((self.cursor_row, self.cursor_col, goal));
     }
 
+    /// Record a carried vertical column (`curswant`) at the current cursor
+    /// position, e.g. `usize::MAX` for Vim's `$` motion (#1041).
+    pub fn set_vertical_goal(&mut self, goal: usize) {
+        self.vertical_goal = Some((self.cursor_row, self.cursor_col, goal));
+    }
+
+    /// Clamp `cursor_col` to at most `max_col`, keeping any active
+    /// `vertical_goal` anchored at the clamped column so subsequent
+    /// `move_up`/`move_down` calls preserve the carried `curswant` (#1041).
+    pub fn clamp_cursor_col_keeping_goal(&mut self, max_col: usize) {
+        let before = self.cursor_col;
+        if self.cursor_col > max_col {
+            self.cursor_col = max_col;
+            if let Some((row, col, goal)) = self.vertical_goal
+                && row == self.cursor_row
+                && col == before
+            {
+                self.vertical_goal = Some((row, self.cursor_col, goal));
+            }
+        }
+    }
+
+    /// Char column of the start of the last extended grapheme cluster on
+    /// `row`, or `0` if `row` is empty or out of bounds (#1041).
+    pub fn last_grapheme_col(&self, row: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col(line, line.chars().count()))
+    }
+
+    /// Char column of the extended grapheme cluster boundary before `col` on
+    /// `row` (#1041).
+    pub fn prev_grapheme_col_at(&self, row: usize, col: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col(line, col))
+    }
+
+    /// Char column of the extended grapheme cluster boundary after `col` on
+    /// `row`, saturating at the line's end (#1041).
+    pub fn next_grapheme_col_at(&self, row: usize, col: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| next_grapheme_col(line, col))
+    }
+
     /// The Up arrow: [`Self::move_up`], and on the first line (or wrapped
     /// row) the caret goes to the start of the line, as in VS Code, so
     /// Shift+Up selects to the start of the file (#1563). Vim's `k` keeps

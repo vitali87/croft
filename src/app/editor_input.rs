@@ -253,6 +253,7 @@ impl App {
         // A change left open in Insert mode ends with the mode (#934).
         self.end_vim_undo_groups();
         if self.vim.enabled {
+            self.vim_clamp_normal_col();
             self.status = String::from("vim mode on");
         } else {
             self.editor
@@ -283,7 +284,9 @@ impl App {
         if on != self.vim.enabled {
             self.vim.toggle();
             self.end_vim_undo_groups();
-            if !on {
+            if on {
+                self.vim_clamp_normal_col();
+            } else {
                 self.editor
                     .set_search_highlight(None, crate::search::SearchOpts::default());
             }
@@ -1430,6 +1433,7 @@ impl App {
                 // The step an operator opened holds the selection it acted
                 // on; Normal mode shows none, and `x` must not delete it.
                 self.editor.clear_selection();
+                self.vim_clamp_normal_col();
             }
             VimAction::Redo => {
                 self.status = if self.editor.redo() {
@@ -1438,13 +1442,14 @@ impl App {
                     String::from("Nothing to redo")
                 };
                 self.editor.clear_selection();
+                self.vim_clamp_normal_col();
             }
             VimAction::EnterVisual { line } => {
                 self.editor.break_undo_coalescing();
                 self.vim_visual_line = line;
                 self.vim
                     .set_visual_anchor(self.editor.cursor_row, self.editor.cursor_col);
-                self.editor.start_selection_at_cursor();
+                self.vim_sync_visual_selection();
                 self.status = String::from(if line {
                     "-- VISUAL LINE --"
                 } else {
@@ -1459,8 +1464,11 @@ impl App {
             VimAction::VisualOperate(op) => self.vim_visual_operate(op),
             VimAction::ExitInsert => {
                 if self.editor.cursor_col > 0 {
-                    self.editor.cursor_col -= 1;
+                    self.editor.cursor_col = self
+                        .editor
+                        .prev_grapheme_col_at(self.editor.cursor_row, self.editor.cursor_col);
                 }
+                self.vim_clamp_normal_col();
                 self.status.clear();
             }
             VimAction::RunEx(cmd) => self.vim_run_ex(&cmd),
@@ -1502,6 +1510,20 @@ impl App {
             .unwrap_or(0)
     }
 
+    /// Maximum column the cursor may occupy in Normal/Visual mode on `row`:
+    /// the start of the last extended grapheme cluster, or `0` on an empty
+    /// line (#1041).
+    pub(super) fn vim_max_normal_col(&self, row: usize) -> usize {
+        self.editor.last_grapheme_col(row)
+    }
+
+    /// Clamp the cursor column to the Normal/Visual-mode end of line while
+    /// preserving any carried vertical goal (`curswant`) (#1041).
+    pub(super) fn vim_clamp_normal_col(&mut self) {
+        let max_col = self.vim_max_normal_col(self.editor.cursor_row);
+        self.editor.clamp_cursor_col_keeping_goal(max_col);
+    }
+
     pub(super) fn vim_first_non_blank(&self, row: usize) -> usize {
         self.editor
             .lines
@@ -1511,15 +1533,49 @@ impl App {
     }
 
     pub(super) fn vim_apply_motion(&mut self, motion: crate::vim::Motion, count: usize) {
+        self.vim_apply_motion_inner(motion, count, false);
+    }
+
+    fn vim_apply_motion_inner(
+        &mut self,
+        motion: crate::vim::Motion,
+        count: usize,
+        for_operator: bool,
+    ) {
         use crate::vim::Motion;
         let n = count.max(1);
         match motion {
             Motion::Left => {
-                self.editor.cursor_col = self.editor.cursor_col.saturating_sub(n);
+                let row = self.editor.cursor_row;
+                for _ in 0..n {
+                    if self.editor.cursor_col == 0 {
+                        break;
+                    }
+                    self.editor.cursor_col = self
+                        .editor
+                        .prev_grapheme_col_at(row, self.editor.cursor_col);
+                }
             }
             Motion::Right => {
-                let len = self.vim_line_len(self.editor.cursor_row);
-                self.editor.cursor_col = (self.editor.cursor_col + n).min(len);
+                // In Normal/Visual mode `l` stops on the last grapheme
+                // cluster, never past it (#1041). Under an operator (`dl`,
+                // `d50l`), the exclusive range must reach `len` so the last
+                // grapheme can be deleted.
+                let row = self.editor.cursor_row;
+                let limit = if for_operator {
+                    self.vim_line_len(row)
+                } else {
+                    self.vim_max_normal_col(row)
+                };
+                for _ in 0..n {
+                    let next = self
+                        .editor
+                        .next_grapheme_col_at(row, self.editor.cursor_col);
+                    if next > limit || next == self.editor.cursor_col {
+                        break;
+                    }
+                    self.editor.cursor_col = next;
+                }
             }
             Motion::Up => {
                 for _ in 0..n {
@@ -1551,7 +1607,16 @@ impl App {
                 self.editor.cursor_col = self.vim_first_non_blank(self.editor.cursor_row);
             }
             Motion::LineEnd => {
-                self.editor.cursor_col = self.vim_line_len(self.editor.cursor_row);
+                for _ in 1..n {
+                    self.editor.move_down();
+                }
+                self.editor.cursor_col = self.vim_max_normal_col(self.editor.cursor_row);
+                // `$` sets a sticky end-of-line column (`curswant = MAX`) so
+                // subsequent `j`/`k` motions land on each line's last
+                // character (#1041).
+                if !for_operator {
+                    self.editor.set_vertical_goal(usize::MAX);
+                }
             }
             Motion::FileStart => self.editor.goto_top(),
             Motion::FileEnd => self.editor.goto_bottom(),
@@ -1570,6 +1635,9 @@ impl App {
                     self.vim_find_char(reverse_find(kind), ch, n);
                 }
             }
+        }
+        if !for_operator {
+            self.vim_clamp_normal_col();
         }
         self.editor.ensure_cursor_col_visible();
     }
@@ -1799,7 +1867,7 @@ impl App {
         if change_word {
             self.vim_change_word_end(count);
         } else {
-            self.vim_apply_motion(motion, count);
+            self.vim_apply_motion_inner(motion, count, true);
         }
         let end = (self.editor.cursor_row, self.editor.cursor_col);
         let (lo, hi) = if start <= end {
@@ -1807,10 +1875,9 @@ impl App {
         } else {
             (end, start)
         };
-        // Forward-inclusive motions (f/t/e) cover the char they land on.
+        // Forward-inclusive motions (f/t/e/$) cover the grapheme cluster they land on.
         let head = if start <= end && (change_word || vim_motion_is_forward_inclusive(motion)) {
-            let len = self.vim_line_len(hi.0);
-            (hi.0, (hi.1 + 1).min(len))
+            (hi.0, self.editor.next_grapheme_col_at(hi.0, hi.1))
         } else {
             hi
         };
@@ -1867,9 +1934,11 @@ impl App {
                 self.editor.clear_selection();
                 self.editor.cursor_row = start.0;
                 self.editor.cursor_col = start.1;
+                self.vim_clamp_normal_col();
             }
             Op::Delete => {
                 self.editor.delete_selection();
+                self.vim_clamp_normal_col();
             }
             Op::Change => {
                 self.editor.delete_selection();
@@ -1922,15 +1991,26 @@ impl App {
             return;
         };
         let chars: Vec<char> = line.chars().collect();
+        let n = count.max(1);
         let col = self.editor.cursor_col;
-        let end = (col + count.max(1)).min(chars.len());
+        let mut end = col;
+        for _ in 0..n {
+            let next = self.editor.next_grapheme_col_at(row, end);
+            if next == end {
+                break;
+            }
+            end = next;
+        }
         if col < end {
             let deleted: String = chars[col..end].iter().collect();
             self.copy_where_pasted(&deleted);
-            for _ in col..end {
-                self.editor.delete_forward();
+            for _ in 0..n {
+                if self.editor.cursor_col < self.vim_line_len(row) {
+                    self.editor.delete_forward();
+                }
             }
         }
+        self.vim_clamp_normal_col();
     }
 
     pub(super) fn vim_enter_insert(&mut self, at: crate::vim::InsertAt) {
@@ -1939,10 +2019,9 @@ impl App {
         match at {
             InsertAt::Cursor => {}
             InsertAt::After => {
-                let len = self.vim_line_len(row);
-                if self.editor.cursor_col < len {
-                    self.editor.cursor_col += 1;
-                }
+                self.editor.cursor_col = self
+                    .editor
+                    .next_grapheme_col_at(row, self.editor.cursor_col);
             }
             InsertAt::LineStart => self.editor.cursor_col = self.vim_first_non_blank(row),
             InsertAt::LineEnd => self.editor.cursor_col = self.vim_line_len(row),
@@ -1987,6 +2066,7 @@ impl App {
             }
             self.editor.insert_str(&block);
         }
+        self.vim_clamp_normal_col();
         self.status = String::from("Pasted");
     }
 
@@ -2001,13 +2081,12 @@ impl App {
             self.vim_visual_line = false;
             return;
         }
-        // Charwise visual is inclusive of the cell under the cursor, so extend
-        // the high end one char before operating.
+        // Charwise visual selection is already maintained inclusively by
+        // `vim_sync_visual_selection`, so operate directly on its span (#1041).
         let ((sr, sc), (er, ec)) = sel.normalised();
-        let len = self.vim_line_len(er);
         self.editor.selection = Some(crate::widgets::editor::EditorSelection {
             anchor: (sr, sc),
-            head: (er, (ec + 1).min(len)),
+            head: (er, ec),
         });
         self.vim_apply_operator_to_selection(op, (sr, sc));
         self.vim_visual_line = false;
@@ -2112,10 +2191,35 @@ impl App {
             return;
         }
         if let Some(anchor) = self.vim.visual_anchor() {
-            self.editor.selection = Some(crate::widgets::editor::EditorSelection {
-                anchor,
-                head: (self.editor.cursor_row, self.editor.cursor_col),
-            });
+            let cursor = (self.editor.cursor_row, self.editor.cursor_col);
+            let sel = if self.vim_visual_line {
+                let lo = anchor.0.min(cursor.0);
+                let hi = anchor.0.max(cursor.0);
+                crate::widgets::editor::EditorSelection {
+                    anchor: (lo, 0),
+                    head: (hi, self.vim_line_len(hi)),
+                }
+            } else if cursor >= anchor {
+                // Vim charwise Visual mode is inclusive of the grapheme under
+                // the cursor, so highlight through its end while keeping the
+                // cursor on the grapheme's start (#1041).
+                crate::widgets::editor::EditorSelection {
+                    anchor,
+                    head: (
+                        cursor.0,
+                        self.editor.next_grapheme_col_at(cursor.0, cursor.1),
+                    ),
+                }
+            } else {
+                crate::widgets::editor::EditorSelection {
+                    anchor: (
+                        anchor.0,
+                        self.editor.next_grapheme_col_at(anchor.0, anchor.1),
+                    ),
+                    head: cursor,
+                }
+            };
+            self.editor.selection = Some(sel);
         }
     }
 }
@@ -3222,13 +3326,14 @@ pub(super) fn vim_motion_is_linewise(motion: crate::vim::Motion) -> bool {
     )
 }
 
-/// `f`/`t`/`e` land on a char that the operator should include, so the
-/// deletion range needs to extend one past the landing column.
+/// `f`/`t`/`e`/`$` land on a char that the operator should include, so the
+/// deletion range needs to extend one past the landing column (#1041).
 pub(super) fn vim_motion_is_forward_inclusive(motion: crate::vim::Motion) -> bool {
     use crate::vim::{FindKind, Motion};
     matches!(
         motion,
         Motion::WordEnd
+            | Motion::LineEnd
             | Motion::Find(FindKind::CharForward, _)
             | Motion::Find(FindKind::TillForward, _)
     )
