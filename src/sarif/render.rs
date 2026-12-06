@@ -171,7 +171,11 @@ pub fn render(
     }
     let body_top = inner.y + 2;
     let body_h = inner.height - 3;
-    let (list_w, list_h, detail_pane) = if inner.width >= 90 {
+    let (list_w, list_h, detail_pane) = if view.tab == Tab::Run {
+        // Run lists tool/invocation facts with no selectable results; keep the
+        // full body height and width so notifications are never clipped.
+        (inner.width, body_h, DetailPane::Hidden)
+    } else if inner.width >= 90 {
         let lw = inner.width * 58 / 100;
         let divider_x = inner.x + lw;
         let x = divider_x + 2;
@@ -708,8 +712,19 @@ fn render_preview(
     let mark = Style::default()
         .fg(theme.accent_contrast_fg())
         .bg(theme.accent());
-    for (i, line) in p.lines.iter().take((h - 1) as usize).enumerate() {
-        let n = p.first + i;
+    let rows = (h - 1) as usize;
+    // Center the visible slice on `p.target` when the pane is shorter than the
+    // cached preview window (e.g. stacked below the list on a narrow viewport).
+    let start = if p.lines.len() <= rows || p.target < p.first {
+        0
+    } else {
+        let target_idx = (p.target - p.first).min(p.lines.len() - 1);
+        target_idx
+            .saturating_sub(rows / 2)
+            .min(p.lines.len().saturating_sub(rows))
+    };
+    for (i, line) in p.lines.iter().skip(start).take(rows).enumerate() {
+        let n = p.first + start + i;
         let row = top + 1 + i as u16;
         let style = if n == p.target { mark } else { text };
         let gutter = format!("{n:>digits$} ");

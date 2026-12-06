@@ -393,7 +393,9 @@ impl App {
                 }
             }
             KeyCode::Char('d') | KeyCode::Char('D') => {
-                if !view.details_visible {
+                if view.tab == Tab::Run {
+                    // Run tab displays invocation facts, not per-result details.
+                } else if !view.details_visible {
                     self.status = String::from(
                         "SARIF details hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
                     );
@@ -403,7 +405,9 @@ impl App {
             }
             // Scroll the details pane half a page; the renderer clamps.
             KeyCode::Char(']') => {
-                if !view.details_visible {
+                if view.tab == Tab::Run {
+                    // Run tab has no result details pane.
+                } else if !view.details_visible {
                     self.status = String::from(
                         "SARIF details hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
                     );
@@ -417,7 +421,9 @@ impl App {
                 }
             }
             KeyCode::Char('[') => {
-                if !view.details_visible {
+                if view.tab == Tab::Run {
+                    // Run tab has no result details pane.
+                } else if !view.details_visible {
                     self.status = String::from(
                         "SARIF details hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
                     );
@@ -442,7 +448,9 @@ impl App {
                 None => self.status = String::from("This message has no location links"),
             },
             KeyCode::Char(' ') => {
-                if !view.details_visible && !view.previewing {
+                if view.tab == Tab::Run && !view.previewing {
+                    // Run tab has no selectable results to preview.
+                } else if !view.details_visible && !view.previewing {
                     self.status = String::from(
                         "SARIF preview hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
                     );
