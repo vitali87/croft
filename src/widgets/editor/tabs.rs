@@ -231,6 +231,35 @@ impl EditorTabs {
         report
     }
 
+    /// Reload clean open tabs whose path is in `paths` after an in-app disk
+    /// rewrite (such as Search Replace All, #1052). Updating the tab and its
+    /// disk stamp immediately keeps the next file-watcher sweep from reporting
+    /// croft's own write as an external change and overwriting the Replace All
+    /// summary.
+    pub fn reload_paths_after_internal_write(
+        &mut self,
+        paths: &std::collections::HashSet<&Path>,
+        skip: &dyn Fn(&Path) -> bool,
+    ) -> Vec<PathBuf> {
+        let mut reloaded = Vec::new();
+        for ed in &mut self.editors {
+            if ed.dirty || ed.diff.is_some() {
+                continue;
+            }
+            let Some(path) = ed.path.clone() else {
+                continue;
+            };
+            if !paths.contains(path.as_path()) || skip(&path) {
+                continue;
+            }
+            if ed.reload_from_disk().is_ok() {
+                ed.disk_report = None;
+                reloaded.push(path);
+            }
+        }
+        reloaded
+    }
+
     /// The PDF rebuilds that landed since the last ask (#2827), as the
     /// sweep would have reported them had they rendered there.
     pub fn take_landed_reloads(&mut self) -> ExternalReloadReport {
