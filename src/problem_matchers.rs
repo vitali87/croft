@@ -377,10 +377,13 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
     if remaining > 0 {
         let mut queue: VecDeque<(usize, PathBuf)> = VecDeque::new();
         let mut deferred_queue: VecDeque<(usize, PathBuf)> = VecDeque::new();
-        let mut visited_dirs = HashSet::new();
+        // Track visited directory identities per include root so overlapping
+        // includes (e.g. `["/ws", "/ws/pkg"]`) still traverse nested folders
+        // under the outer root while breaking symlink cycles within each root.
+        let mut visited_dirs: Vec<HashSet<_>> = vec![HashSet::new(); roots.len()];
         for (i, r) in roots.iter().enumerate() {
             if let Some(id) = dir_identity(r) {
-                visited_dirs.insert(id);
+                visited_dirs[i].insert(id);
             }
             queue.push_back((i, r.clone()));
         }
@@ -426,7 +429,7 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
                     }
                     let sub = entry.path();
                     if !is_excluded_path(&sub, exclude)
-                        && dir_identity(&sub).is_none_or(|id| visited_dirs.insert(id))
+                        && dir_identity(&sub).is_none_or(|id| visited_dirs[root_idx].insert(id))
                     {
                         let defer = matches!(name.to_str(), Some("node_modules" | "target"));
                         subdirs.push((defer, sub));
@@ -437,7 +440,7 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
                         continue;
                     }
                     if let Some(id) = dir_identity(&path) {
-                        if name.to_str() != Some(".git") && visited_dirs.insert(id) {
+                        if name.to_str() != Some(".git") && visited_dirs[root_idx].insert(id) {
                             let defer = matches!(name.to_str(), Some("node_modules" | "target"));
                             subdirs.push((defer, path));
                         }
@@ -537,6 +540,10 @@ impl FileLocation {
             resolve_search_batch(include, exclude, diags);
             return;
         }
+        let started = std::time::Instant::now();
+        const MAX_AUTODETECT_PROBES: usize = 256;
+        const AUTODETECT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+        let mut probes = 0usize;
         let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for d in diags.iter_mut() {
             if let Some(cached) = cache.get(&d.file) {
@@ -544,13 +551,26 @@ impl FileLocation {
                 continue;
             }
             let raw = d.file.clone();
-            let resolved = self.resolve_non_search(&raw);
+            let resolved = self.resolve_non_search(
+                &raw,
+                &mut probes,
+                MAX_AUTODETECT_PROBES,
+                started,
+                AUTODETECT_BUDGET,
+            );
             cache.insert(raw, resolved.clone());
             d.file = resolved;
         }
     }
 
-    fn resolve_non_search(&self, raw: &str) -> String {
+    fn resolve_non_search(
+        &self,
+        raw: &str,
+        probes: &mut usize,
+        max_probes: usize,
+        started: std::time::Instant,
+        budget: std::time::Duration,
+    ) -> String {
         let p = Path::new(raw);
         match self {
             FileLocation::Default | FileLocation::Absolute | FileLocation::Search { .. } => {
@@ -567,20 +587,31 @@ impl FileLocation {
                 if p.is_absolute() {
                     return raw.to_string();
                 }
-                if !base.as_os_str().is_empty() {
-                    let cand = clean_path(&base.join(p));
-                    if cand.is_file() {
-                        return cand.to_string_lossy().into_owned();
-                    }
-                    if !workspace.as_os_str().is_empty() {
-                        let ws_cand = clean_path(&workspace.join(p));
-                        if ws_cand.is_file() {
-                            return ws_cand.to_string_lossy().into_owned();
-                        }
-                    }
+                if base.as_os_str().is_empty() {
+                    return raw.to_string();
+                }
+                let cand = clean_path(&base.join(p));
+                // When `base` and `workspace` are the same directory (or no
+                // separate workspace root is configured), `cand` is always the
+                // unique answer — no filesystem probe is needed at all.
+                if workspace.as_os_str().is_empty() || clean_path(base) == clean_path(workspace) {
                     return cand.to_string_lossy().into_owned();
                 }
-                raw.to_string()
+                // Keep UI / PTY threads bounded on slow or network mounts: once
+                // the probe/time cap is reached, leave `raw` untouched instead
+                // of blocking or guessing an unchecked path under `base`.
+                if *probes >= max_probes || started.elapsed() >= budget {
+                    return raw.to_string();
+                }
+                *probes += 1;
+                if cand.is_file() {
+                    return cand.to_string_lossy().into_owned();
+                }
+                let ws_cand = clean_path(&workspace.join(p));
+                if ws_cand.is_file() {
+                    return ws_cand.to_string_lossy().into_owned();
+                }
+                cand.to_string_lossy().into_owned()
             }
         }
     }
@@ -2126,6 +2157,26 @@ mod tests {
             PathBuf::from(&diags[2].file),
             ws.join("packages/linked/src/linked_mod.ts"),
             "symlinked directory must be followed without looping on cycles"
+        );
+
+        // 5) Overlapping include roots (`["${workspaceFolder}", "${workspaceFolder}/packages"]`)
+        // must still resolve `packages/ui/src/main.c` through the outer root.
+        let overlap_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["search", {
+                "include": ["${workspaceFolder}", "${workspaceFolder}/packages"]
+            }],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let overlap_m = from_tasks_json_in(&overlap_val, &ws).expect("overlap matcher");
+        let overlap_diags = overlap_m.scan_batch("packages/ui/src/main.c:1:1: nested include\n");
+        assert_eq!(
+            PathBuf::from(&overlap_diags[0].file),
+            ws.join("packages/ui/src/main.c"),
+            "overlapping include roots must not hide nested files from the outer root"
         );
     }
 }
