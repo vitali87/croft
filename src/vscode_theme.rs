@@ -38,35 +38,60 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 /// The raw shape of a VS Code theme file. Every field is optional: themes in
 /// the wild omit any of them, and an import that refused the file would be
 /// less useful than one that derives what is missing and says so.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default)]
 struct RawTheme {
-    #[serde(default)]
     name: Option<String>,
     /// `"dark"`, `"light"`, or `"hc"` variants. Decides the fallbacks.
-    #[serde(rename = "type", default)]
     kind: Option<String>,
     /// A relative path to a base theme this one extends.
-    #[serde(default)]
     include: Option<String>,
-    #[serde(default)]
     colors: BTreeMap<String, String>,
-    #[serde(default)]
+    /// Colour keys explicitly set to `null` (VS Code's "unset"), so an
+    /// overriding theme clears a colour inherited from its `include` base
+    /// (#1034).
+    unset_colors: Vec<String>,
+    /// Non-string entries in `colors` (`null`, arrays, etc.) skipped instead
+    /// of aborting the import, with their JSON value kind for the conversion
+    /// note (#1034).
+    dropped_colors: Vec<(String, &'static str)>,
     token_colors: Vec<TokenColor>,
     /// `semanticTokenColors`: a map of semantic token type to colour (or to
     /// an object carrying one). Consulted only where `tokenColors` left a
     /// role empty, since TextMate scopes are what most themes actually
     /// design against.
-    #[serde(default)]
     semantic: BTreeMap<String, Value>,
     /// `tokenColors` entries croft could not read, counted so the import can
     /// say so rather than quietly colouring less than the theme asked for.
-    #[serde(skip)]
     dropped_rules: usize,
     /// `tokenColors` given as a path to a TextMate `.tmTheme` (or JSON)
     /// file beside the theme rather than inline rules (#1177), read by
     /// [`load_chain`] relative to the theme.
-    #[serde(skip)]
     token_colors_file: Option<String>,
+}
+
+/// Human-facing JSON type name for diagnostic notes and parse errors (#1034).
+fn json_value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Read an optional string field from a theme object, naming the field path on
+/// a type mismatch instead of returning an anonymous serde error (#1034).
+fn opt_string_field(obj: &serde_json::Map<String, Value>, field: &str) -> Result<Option<String>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(anyhow!(
+            "{field}: expected a string, found {}",
+            json_value_kind(other)
+        )),
+    }
 }
 
 /// One `tokenColors` rule. `scope` is a string or a list of them, and both
@@ -290,7 +315,9 @@ fn read_rules(tokens: Value) -> (Vec<TokenColor>, usize) {
     (read, dropped)
 }
 
-/// Parse one theme document, tolerating VS Code's JSONC extras.
+/// Parse one theme document, tolerating VS Code's JSONC extras and skipping
+/// non-string entries in `colors` (`null` for "unset" in Night Owl, arrays in
+/// GitHub Dark) the way VS Code does (#1034).
 fn parse_theme(raw: &str) -> Result<RawTheme> {
     // `crate::jsonc::strip_jsonc` walks CHARS. The copy that used to live in
     // `workspace.rs` walked bytes and turned a non-ASCII theme name
@@ -298,11 +325,46 @@ fn parse_theme(raw: &str) -> Result<RawTheme> {
     // this one, which is why there is only ever one of these.
     let stripped = crate::jsonc::strip_jsonc(raw);
     let value: serde_json::Value = serde_json::from_str(&stripped)?;
-    // `tokenColors` is camelCase in the file; take it by hand rather than
-    // renaming through serde so a theme using the TextMate `settings` array
-    // spelling (older themes) still yields its colours.
-    let mut theme: RawTheme = serde_json::from_value(value.clone())?;
-    theme.semantic = value
+    let Some(obj) = value.as_object() else {
+        return Err(anyhow!(
+            "theme root: expected a JSON object, found {}",
+            json_value_kind(&value)
+        ));
+    };
+    let mut theme = RawTheme {
+        name: opt_string_field(obj, "name")?,
+        kind: opt_string_field(obj, "type")?,
+        include: opt_string_field(obj, "include")?,
+        ..RawTheme::default()
+    };
+    match obj.get("colors") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (k, v) in map {
+                match v {
+                    Value::String(s) => {
+                        theme.colors.insert(k.clone(), s.clone());
+                    }
+                    Value::Null => {
+                        theme.unset_colors.push(k.clone());
+                        theme.dropped_colors.push((k.clone(), "null"));
+                    }
+                    other => {
+                        theme
+                            .dropped_colors
+                            .push((k.clone(), json_value_kind(other)));
+                    }
+                }
+            }
+        }
+        Some(other) => {
+            return Err(anyhow!(
+                "colors: expected a JSON object, found {}",
+                json_value_kind(other)
+            ));
+        }
+    }
+    theme.semantic = obj
         .get("semanticTokenColors")
         .and_then(|v| v.as_object())
         .map(|m| {
@@ -311,9 +373,12 @@ fn parse_theme(raw: &str) -> Result<RawTheme> {
                 .collect::<BTreeMap<String, Value>>()
         })
         .unwrap_or_default();
-    let tokens = value
+    // `tokenColors` is camelCase in the file; take it by hand so a theme using
+    // the TextMate `settings` array spelling (older themes) still yields its
+    // colours.
+    let tokens = obj
         .get("tokenColors")
-        .or_else(|| value.get("settings"))
+        .or_else(|| obj.get("settings"))
         .cloned()
         .unwrap_or(serde_json::Value::Array(Vec::new()));
     // A path names a TextMate theme file beside this one (#1177).
@@ -328,7 +393,12 @@ fn parse_theme(raw: &str) -> Result<RawTheme> {
 /// Merge a base theme under an overriding one.
 fn merge(base: RawTheme, over: RawTheme) -> RawTheme {
     let mut colors = base.colors;
+    for key in &over.unset_colors {
+        colors.remove(key);
+    }
     colors.extend(over.colors);
+    let mut dropped_colors = base.dropped_colors;
+    dropped_colors.extend(over.dropped_colors);
     let mut semantic = base.semantic;
     semantic.extend(over.semantic);
     let mut token_colors = base.token_colors;
@@ -339,6 +409,8 @@ fn merge(base: RawTheme, over: RawTheme) -> RawTheme {
         kind: over.kind.or(base.kind),
         include: None,
         colors,
+        unset_colors: Vec::new(),
+        dropped_colors,
         token_colors,
         semantic,
         dropped_rules: base.dropped_rules + over.dropped_rules,
@@ -821,6 +893,26 @@ fn convert_with_taken(
     if missing_ansi > 0 {
         notes.push(String::from(
             "the theme does not define a full terminal.ansi* palette: croft keeps VS Code's default 16 colours, so terminal output may not match the editor",
+        ));
+    }
+
+    if !theme.dropped_colors.is_empty() {
+        let sample: Vec<String> = theme
+            .dropped_colors
+            .iter()
+            .take(3)
+            .map(|(k, kind)| format!("{k}: {kind}"))
+            .collect();
+        let more = if theme.dropped_colors.len() > 3 {
+            format!(", and {} more", theme.dropped_colors.len() - 3)
+        } else {
+            String::new()
+        };
+        notes.push(format!(
+            "{} colour(s) in `colors` were not strings and were ignored ({}{})",
+            theme.dropped_colors.len(),
+            sample.join(", "),
+            more
         ));
     }
 
@@ -2022,5 +2114,85 @@ mod tests {
             .expect("a quoted name must not break the manifest");
         assert_eq!(manifest.themes[0].label, "Andromeda \"Bordered\"");
         assert_eq!(manifest.themes[0].id, "andromeda-bordered");
+    }
+
+    /// #1034: real VS Code themes (Night Owl, GitHub Dark Default) contain
+    /// `null` and array entries in `colors`. Importing must skip non-string
+    /// entries, record them in `notes` with their keys and types, clear a
+    /// base colour when an override sets it to `null`, and name the offending
+    /// field when a required structural field has the wrong type.
+    #[test]
+    fn non_string_colors_are_skipped_with_note_and_type_errors_name_field() {
+        let src = r##"{
+            "name": "Night Owl Sample",
+            "type": "dark",
+            "colors": {
+                "editor.background": "#011627",
+                "editor.foreground": "#d6deeb",
+                "editor.findRangeHighlightBackground": null,
+                "editor.lineHighlightBorder": null,
+                "symbolIcon.constantForeground": ["#aff5b4", "#7ee787"],
+                "scrollbar.shadow": false
+            }
+        }"##;
+        let converted = convert_str(src);
+        assert_eq!(converted.id, "night-owl-sample");
+        assert!(
+            converted.manifest.contains("#011627"),
+            "valid colours must survive: {}",
+            converted.manifest
+        );
+        let note = converted
+            .notes
+            .iter()
+            .find(|n| n.contains("were not strings and were ignored"))
+            .expect("should note ignored non-string colours");
+        assert!(note.contains("4 colour(s)"), "{note}");
+        assert!(note.contains("null"), "{note}");
+        assert!(note.contains("and 1 more"), "{note}");
+
+        // Overriding a base theme colour with `null` unsets it cleanly.
+        let base = parse_theme(
+            r##"{
+                "name": "Base",
+                "type": "dark",
+                "colors": {
+                    "editor.background": "#101010",
+                    "editor.foreground": "#eeeeee",
+                    "editorLineNumber.foreground": "#ff0000"
+                }
+            }"##,
+        )
+        .unwrap();
+        let over = parse_theme(
+            r##"{
+                "name": "Child",
+                "colors": {
+                    "editorLineNumber.foreground": null
+                }
+            }"##,
+        )
+        .unwrap();
+        let merged = merge(base, over);
+        assert!(
+            !merged.colors.contains_key("editorLineNumber.foreground"),
+            "null override should unset inherited colour"
+        );
+        assert_eq!(
+            merged.colors.get("editor.background").map(String::as_str),
+            Some("#101010")
+        );
+
+        // Wrong type on a structural field names the field path.
+        let err = parse_theme(r##"{ "name": 42, "colors": {} }"##).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("name: expected a string, found number"),
+            "{err:#}"
+        );
+        let err = parse_theme(r##"{ "name": "Bad", "colors": ["#000"] }"##).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("colors: expected a JSON object, found array"),
+            "{err:#}"
+        );
     }
 }
