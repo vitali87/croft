@@ -838,6 +838,7 @@ impl App {
             self.format_request_id = None;
             self.format_request_seq = None;
             self.format_request_buffer = None;
+            self.format_request_held_path = None;
             self.format_request_selection = false;
             self.prettier_job = None;
             self.prettier_job_buffer = None;

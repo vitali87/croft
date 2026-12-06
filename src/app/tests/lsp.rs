@@ -5317,6 +5317,81 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
     );
 }
 
+/// #1089: when LSP formatting targets a dirty inactive split behind a clean
+/// focused split of the same file, `sync_lsp()` must hold that path back until
+/// the format request settles so the clean focused split cannot overwrite the
+/// server's text mid-format and cause `land_format` to clobber unsaved edits.
+#[test]
+fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.lsp.manager = Some(crate::lsp::LspManager::new(tmp.path().to_path_buf()).unwrap());
+    app.auto_save_on_focus_change = true;
+    app.format_on_save = true;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    assert!(!app.tick_auto_save());
+
+    // Edit the first split, then split so the focused split holds the clean
+    // on-disk copy while the dirty copy moves to the inactive split.
+    app.editor.lines[0] = String::from("fn main() { let dirty = 2; }");
+    app.editor.mark_dirty();
+    let dirty_buf_id = app.editor.buffer_id;
+    app.split_editor();
+    assert!(!app.editor.dirty);
+
+    // Focus change triggers LSP format-on-save targeting `dirty_buf_id`.
+    app.focus_pane(Pane::Terminal);
+    assert!(app.tick_auto_save());
+    assert_eq!(app.format_request_buffer, Some(dirty_buf_id));
+    assert_eq!(
+        app.format_request_held_path.as_deref(),
+        Some(file.as_path()),
+        "in-flight non-primary split format must hold the path back from sync_lsp"
+    );
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&file)
+            .as_deref(),
+        Some("fn main() { let dirty = 2; }\n")
+    );
+
+    // Calling `sync_lsp()` while formatting is still in flight must NOT
+    // overwrite the server with the clean focused split's text.
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&file)
+            .as_deref(),
+        Some("fn main() { let dirty = 2; }\n"),
+        "sync_lsp must not clobber the server's text with the clean split mid-format"
+    );
+
+    // Once formatting lands, the hold releases and the next `sync_lsp()`
+    // resyncs the primary split cleanly.
+    app.land_format(Some(Vec::new()), false, Some(file.clone()), None);
+    assert!(app.format_request_held_path.is_none());
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&file)
+            .as_deref(),
+        Some("fn main() { let clean = 1; }\n")
+    );
+}
+
 /// #1089: timing out a slow Prettier job during queued focus-change auto-save
 /// must drop that job so it cannot prematurely complete the next queued file,
 /// and a mismatched Prettier completion never completes another file's save.

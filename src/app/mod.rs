@@ -2733,6 +2733,11 @@ pub struct App {
     /// Specific tab instance (`Editor::buffer_id`) that the in-flight LSP
     /// format request targets (#1089).
     format_request_buffer: Option<u64>,
+    /// File whose LSP text was temporarily overridden by a non-primary split's
+    /// in-flight formatting request (#1089); held back from `sync_lsp` until
+    /// that request settles so the primary split cannot overwrite the server
+    /// mid-format.
+    format_request_held_path: Option<PathBuf>,
     /// VS Code's `editor.formatOnType` (#254): typing a server trigger
     /// character runs onTypeFormatting at the spot. Off by default.
     format_on_type: bool,
@@ -4360,6 +4365,7 @@ impl App {
             format_request_id: None,
             format_request_seq: None,
             format_request_buffer: None,
+            format_request_held_path: None,
             format_request_selection: false,
             format_on_type: built.format_on_type,
             column_select_mode: built.column_select_mode,

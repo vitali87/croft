@@ -188,10 +188,12 @@ impl App {
             }
             self.lsp.last_seen.insert(path.clone(), u64::MAX);
         }
+        let held_path = needs_target_sync.then(|| path.clone());
         let id = lsp.request_formatting(path, tab_size, insert_spaces);
         self.format_request_id = Some(id);
         self.format_request_seq = Some(seq);
         self.format_request_buffer = buffer_id;
+        self.format_request_held_path = held_path;
         self.format_request_selection = false;
         self.status = String::from("Formatting document");
         true
@@ -244,6 +246,7 @@ impl App {
         self.format_request_id = Some(id);
         self.format_request_seq = seq;
         self.format_request_buffer = Some(buffer_id);
+        self.format_request_held_path = None;
         self.format_request_selection = true;
         self.status = String::from("Formatting selection");
     }
@@ -355,6 +358,7 @@ impl App {
         self.format_request_id = None;
         self.format_request_seq = None;
         self.format_request_buffer = None;
+        self.format_request_held_path = None;
         self.format_request_selection = false;
         self.prettier_job = None;
         self.prettier_job_buffer = None;
@@ -406,6 +410,7 @@ impl App {
         let selection = std::mem::take(&mut self.format_request_selection);
         let requested_at = self.format_request_seq.take();
         let req_buf = self.format_request_buffer.take();
+        self.format_request_held_path = None;
         let matches_pending = match path.as_deref() {
             Some(p) => self.pending_format_save_matches(p, req_buf),
             None => self.save_after_format.is_some(),
