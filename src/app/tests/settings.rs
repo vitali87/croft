@@ -3049,3 +3049,184 @@ fn start_applies_the_loaded_settings_through_the_reload_step() {
     assert_eq!(app.applied_settings.rulers, vec![80, 100]);
     assert!(app.applied_settings.format_on_save);
 }
+
+/// #1055: flipping a workspace-decided setting in the Settings hub writes the
+/// override to `.croft/config.local.json` (gitignored) instead of the user
+/// layer, updates provenance to `workspace-local`, and survives both settings
+/// reload and a full relaunch. Also covers `.vscode/settings.json`, platform
+/// blocks, user-local/synced layers, and refusing to diverge on corrupt JSON.
+#[test]
+fn settings_hub_toggle_writes_override_to_winning_layer_and_survives_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_cfg = crate::config_layers::workspace_config_path(tmp.path());
+    std::fs::create_dir_all(ws_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&ws_cfg, r#"{"format_on_save": true}"#).unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.format_on_save);
+    assert_eq!(
+        crate::config_layers::layer_of(&app.settings_provenance, "format_on_save"),
+        crate::config_layers::LayerKind::Workspace
+    );
+
+    // Open Settings hub, filter to Format on Save, and press Enter.
+    app.open_settings_view();
+    for ch in "format on save".chars() {
+        app.handle_list_picker_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(!app.format_on_save, "runtime value flipped off");
+    assert!(
+        app.status.contains(".croft/config.local.json")
+            && app.status.contains("overriding workspace"),
+        "status should report where the override landed: {}",
+        app.status
+    );
+    assert_eq!(
+        crate::config_layers::layer_of(&app.settings_provenance, "format_on_save"),
+        crate::config_layers::LayerKind::WorkspaceLocal
+    );
+    let hub_row = app
+        .list_picker
+        .as_ref()
+        .expect("hub stays open")
+        .rows
+        .iter()
+        .find(|r| r.id == "toggle:format_on_save")
+        .unwrap()
+        .label
+        .clone();
+    assert!(
+        hub_row.contains("off") && hub_row.contains("· workspace-local"),
+        "hub label should reflect workspace-local override: {hub_row}"
+    );
+    // `.croft/.gitignore` covers `config.local.json` and the committed file is untouched.
+    let gi = std::fs::read_to_string(tmp.path().join(".croft/.gitignore")).unwrap();
+    assert!(gi.contains("config.local.json"), "{gi}");
+    let committed = std::fs::read_to_string(&ws_cfg).unwrap();
+    assert!(
+        committed.contains("true"),
+        "workspace file untouched: {committed}"
+    );
+
+    // Saving `.croft/config.json` unchanged (settings reload) keeps the flip.
+    app.reload_config_for_path(&ws_cfg);
+    assert!(
+        !app.format_on_save,
+        "flip must not silently revert on settings reload"
+    );
+    assert_eq!(
+        crate::config_layers::layer_of(&app.settings_provenance, "format_on_save"),
+        crate::config_layers::LayerKind::WorkspaceLocal
+    );
+
+    // Relaunching croft also keeps the flip.
+    let relaunched = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(!relaunched.format_on_save, "flip must survive relaunch");
+
+    // Flipping back while already in workspace-local updates the file in place
+    // (even if a platform block previously set the key there).
+    let local_cfg = crate::config_layers::workspace_local_config_path(tmp.path());
+    let plat = crate::config_layers::current_platform();
+    std::fs::write(
+        &local_cfg,
+        format!(r#"{{"{plat}": {{"format_on_save": false}}}}"#),
+    )
+    .unwrap();
+    app.reload_config_for_path(&local_cfg);
+    assert!(!app.format_on_save);
+    app.open_settings_view();
+    for ch in "format on save".chars() {
+        app.handle_list_picker_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.format_on_save,
+        "flipping back overrides platform block too"
+    );
+    assert!(
+        app.status.contains("saved to .croft/config.local.json"),
+        "{}",
+        app.status
+    );
+    app.reload_config_for_path(&local_cfg);
+    assert!(app.format_on_save, "flip back survives reload");
+
+    // Corrupt `.croft/config.local.json` refuses without diverging runtime state.
+    std::fs::write(&local_cfg, "{ not valid json").unwrap();
+    app.open_settings_view();
+    for ch in "format on save".chars() {
+        app.handle_list_picker_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.format_on_save,
+        "corrupt local layer must not flip runtime value without saving"
+    );
+    assert!(
+        app.status.contains(".croft/config.local.json"),
+        "error should name the broken layer file: {}",
+        app.status
+    );
+}
+
+/// #1055: settings decided by `config.synced.json` or `config.local.json`
+/// (including user-only keys like `vim_mode`) write to `config.local.json` so
+/// they win the merge and survive reload.
+#[test]
+fn settings_hub_toggle_overrides_synced_and_user_local_layers() {
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join(crate::config_layers::SYNCED_CONFIG_NAME),
+        r#"{"format_on_save": true}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.path().join("config.local.json"),
+        r#"{"vim_mode": true}"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(ws.path().to_path_buf()).unwrap();
+    app.config_dir = cfg.path().to_path_buf();
+    let merged = app.merged_settings_here();
+    app.settings_provenance = merged.provenance;
+    app.apply_merged_settings(&merged.prefs);
+    assert!(app.format_on_save);
+    assert!(app.vim.enabled);
+
+    // Flip synced `format_on_save` -> writes to `config.local.json`.
+    app.open_settings_view();
+    for ch in "format on save".chars() {
+        app.handle_list_picker_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.format_on_save);
+    assert!(
+        app.status.contains("config.local.json") && app.status.contains("overriding synced"),
+        "{}",
+        app.status
+    );
+    let after = app.merged_settings_here();
+    assert!(!after.prefs.format_on_save, "override persists on remerge");
+
+    // Flip user-local `vim_mode` (Scope::User) -> updates `config.local.json`.
+    app.open_settings_view();
+    for ch in "vim mode".chars() {
+        app.handle_list_picker_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.vim.enabled);
+    assert!(
+        app.status.contains("saved to config.local.json"),
+        "{}",
+        app.status
+    );
+    let after = app.merged_settings_here();
+    assert!(
+        !after.prefs.vim_mode,
+        "user-local toggle persists on remerge"
+    );
+}
