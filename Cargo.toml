@@ -1,6 +1,6 @@
 [package]
 name = "croft-software"
-version = "0.2.250"
+version = "0.2.251"
 edition = "2024"
 description = "VSCode-style TUI written in Rust"
 license = "MIT"
