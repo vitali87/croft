@@ -167,6 +167,17 @@ fn parse_file_location(v: &serde_json::Value, workspace: &Path) -> Option<FileLo
                 base: workspace.to_path_buf(),
                 workspace: workspace.to_path_buf(),
             }),
+            "search" => {
+                let include = if workspace.as_os_str().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![workspace.to_path_buf()]
+                };
+                Some(FileLocation::Search {
+                    include,
+                    exclude: Vec::new(),
+                })
+            }
             _ => None,
         },
         serde_json::Value::Array(items) => {
@@ -208,8 +219,78 @@ fn parse_file_location(v: &serde_json::Value, workspace: &Path) -> Option<FileLo
     }
 }
 
+fn is_excluded_path(path: &Path, exclude: &[PathBuf]) -> bool {
+    exclude.iter().any(|ex| path.starts_with(ex))
+}
+
+/// Collect searchable subdirectories under `include` (excluding `exclude` and
+/// common build/VCS trees) once per batch scan, bounded by both directory count
+/// and wall-clock time so large workspaces never stall the UI or terminal
+/// reader thread (#1065).
+fn collect_search_dirs(include: &[PathBuf], exclude: &[PathBuf]) -> Vec<PathBuf> {
+    const MAX_DIRS: usize = 500;
+    const TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
+    let started = std::time::Instant::now();
+    let mut dirs = Vec::new();
+    let mut queue: std::collections::VecDeque<PathBuf> = include.iter().cloned().collect();
+    let mut visited = 0usize;
+    while let Some(dir) = queue.pop_front() {
+        if visited >= MAX_DIRS || started.elapsed() >= TIME_BUDGET {
+            break;
+        }
+        visited += 1;
+        if is_excluded_path(&dir, exclude) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|path| {
+                path.is_dir()
+                    && !matches!(
+                        path.file_name().and_then(|n| n.to_str()),
+                        Some(".git" | "node_modules" | "target")
+                    )
+            })
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            if is_excluded_path(&sub, exclude) {
+                continue;
+            }
+            dirs.push(sub.clone());
+            queue.push_back(sub);
+        }
+    }
+    dirs
+}
+
 impl FileLocation {
-    fn resolve(&self, raw: &str) -> String {
+    /// Resolve every diagnostic's file path in `diags`, memoizing repeated
+    /// filenames and performing at most one bounded directory walk per batch
+    /// when `FileLocation::Search` is active (#1065).
+    fn resolve_batch(&self, diags: &mut [BuildDiag]) {
+        if *self == FileLocation::Default || diags.is_empty() {
+            return;
+        }
+        let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut walked: Option<Vec<PathBuf>> = None;
+        for d in diags.iter_mut() {
+            if let Some(cached) = cache.get(&d.file) {
+                d.file = cached.clone();
+                continue;
+            }
+            let raw = d.file.clone();
+            let resolved = self.resolve_one(&raw, &mut walked);
+            cache.insert(raw, resolved.clone());
+            d.file = resolved;
+        }
+    }
+
+    fn resolve_one(&self, raw: &str, walked: &mut Option<Vec<PathBuf>>) -> String {
         let p = Path::new(raw);
         match self {
             FileLocation::Default | FileLocation::Absolute => raw.to_string(),
@@ -244,50 +325,19 @@ impl FileLocation {
                     return raw.to_string();
                 }
                 for dir in include {
-                    if exclude.iter().any(|ex| dir.starts_with(ex)) {
+                    if is_excluded_path(dir, exclude) {
                         continue;
                     }
                     let direct = clean_path(&dir.join(p));
-                    if direct.is_file() {
+                    if !is_excluded_path(&direct, exclude) && direct.is_file() {
                         return direct.to_string_lossy().into_owned();
                     }
                 }
-                // Bounded BFS through included folders for nested matches.
-                let mut queue: std::collections::VecDeque<PathBuf> =
-                    include.iter().cloned().collect();
-                let mut visited = 0usize;
-                while let Some(dir) = queue.pop_front() {
-                    if visited >= 2_000 {
-                        break;
-                    }
-                    visited += 1;
-                    if exclude.iter().any(|ex| dir.starts_with(ex)) {
-                        continue;
-                    }
-                    let Ok(entries) = std::fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    let mut subdirs: Vec<PathBuf> = entries
-                        .filter_map(Result::ok)
-                        .map(|e| e.path())
-                        .filter(|path| {
-                            path.is_dir()
-                                && !matches!(
-                                    path.file_name().and_then(|n| n.to_str()),
-                                    Some(".git" | "node_modules" | "target")
-                                )
-                        })
-                        .collect();
-                    subdirs.sort();
-                    for sub in subdirs {
-                        if exclude.iter().any(|ex| sub.starts_with(ex)) {
-                            continue;
-                        }
-                        let cand = clean_path(&sub.join(p));
-                        if cand.is_file() {
-                            return cand.to_string_lossy().into_owned();
-                        }
-                        queue.push_back(sub);
+                let dirs = walked.get_or_insert_with(|| collect_search_dirs(include, exclude));
+                for sub in dirs.iter() {
+                    let cand = clean_path(&sub.join(p));
+                    if !is_excluded_path(&cand, exclude) && cand.is_file() {
+                        return cand.to_string_lossy().into_owned();
                     }
                 }
                 raw.to_string()
@@ -404,11 +454,7 @@ impl CompiledMatcher {
             }
             diags
         };
-        if self.file_location != FileLocation::Default {
-            for d in &mut out {
-                d.file = self.file_location.resolve(&d.file);
-            }
-        }
+        self.file_location.resolve_batch(&mut out);
         out
     }
 
@@ -1635,6 +1681,49 @@ mod tests {
         assert_eq!(
             PathBuf::from(&diags[0].file),
             ws.join("packages/ui/components/btn.ts")
+        );
+
+        // Bare string `"search"` searches the workspace root.
+        let bare_search_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": "search",
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let bare_search_m = from_tasks_json_in(&bare_search_val, ws).expect("bare search");
+        let diags = bare_search_m.scan_batch("components/btn.ts:1:1: found via bare search");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("packages/ui/components/btn.ts")
+        );
+
+        // Excluded candidate paths (even when raw filename contains the
+        // excluded folder prefix) must be skipped so allowed matches win.
+        std::fs::create_dir_all(ws.join("vendor")).unwrap();
+        std::fs::write(ws.join("vendor/a.ts"), "export const x = 0;\n").unwrap();
+        std::fs::create_dir_all(ws.join("src/vendor")).unwrap();
+        std::fs::write(ws.join("src/vendor/a.ts"), "export const x = 1;\n").unwrap();
+        let excl_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["search", {
+                "include": ["${workspaceFolder}"],
+                "exclude": ["${workspaceFolder}/vendor"]
+            }],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let excl_m = from_tasks_json_in(&excl_val, ws).expect("search with exclude");
+        let diags = excl_m.scan_batch("vendor/a.ts:1:1: should skip excluded vendor/a.ts");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("src/vendor/a.ts"),
+            "excluded direct candidate must be skipped in favor of allowed match"
         );
 
         // Extending a built-in base with only `fileLocation` still applies it.
