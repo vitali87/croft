@@ -186,6 +186,12 @@ const INDEX_CHUNK: usize = 1024 * 1024;
 /// many bytes take to scan rather than the time the whole file does.
 pub const HEAD_INDEX_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Synchronous head budget for [`LogView::open_streaming`] (#935): large
+/// plain-text files routed into the windowed viewer at startup scan only one
+/// 64 KiB head chunk on the UI thread (enough for the first screens in
+/// sub-millisecond time) and hand the rest to the background indexer.
+pub const STREAMING_HEAD_INDEX_BYTES: u64 = 64 * 1024;
+
 /// Lines requested per find-sweep read. The read is clamped to
 /// [`WINDOW_BYTES`] regardless, so this only bounds the index arithmetic.
 const SCAN_CHUNK_LINES: usize = 4096;
@@ -365,9 +371,11 @@ enum Scan {
 }
 
 impl Indexer {
-    /// Scan one chunk, appending each line start it finds to `out`.
-    fn chunk(&mut self, out: &mut Vec<u64>) -> std::io::Result<Scan> {
-        let n = self.reader.read(&mut self.buf)?;
+    /// Scan one chunk (at most `max_bytes`), appending each line start it finds
+    /// to `out`.
+    fn chunk_up_to(&mut self, out: &mut Vec<u64>, max_bytes: usize) -> std::io::Result<Scan> {
+        let cap = self.buf.len().min(max_bytes);
+        let n = self.reader.read(&mut self.buf[..cap])?;
         if n == 0 {
             return Ok(Scan::Eof);
         }
@@ -389,6 +397,45 @@ impl Indexer {
         self.pos += n as u64;
         Ok(Scan::More)
     }
+
+    /// Scan one full chunk, appending each line start it finds to `out`.
+    fn chunk(&mut self, out: &mut Vec<u64>) -> std::io::Result<Scan> {
+        let cap = self.buf.len();
+        self.chunk_up_to(out, cap)
+    }
+}
+
+/// Drop trailing bytes of an incomplete UTF-8 character at the end of a
+/// bounded byte slice so a prefix window does not end in a spurious U+FFFD.
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let mut i = bytes.len();
+    // Walk back past at most 3 continuation bytes (`10xxxxxx`).
+    let mut cont = 0usize;
+    while i > 0 && cont < 3 && (bytes[i - 1] & 0b1100_0000) == 0b1000_0000 {
+        i -= 1;
+        cont += 1;
+    }
+    if i == 0 {
+        return bytes;
+    }
+    let lead = bytes[i - 1];
+    let expected = if lead & 0b1000_0000 == 0 {
+        1
+    } else if lead & 0b1110_0000 == 0b1100_0000 {
+        2
+    } else if lead & 0b1111_0000 == 0b1110_0000 {
+        3
+    } else if lead & 0b1111_1000 == 0b1111_0000 {
+        4
+    } else {
+        return bytes;
+    };
+    let available = bytes.len() - (i - 1);
+    if available < expected {
+        &bytes[..i - 1]
+    } else {
+        bytes
+    }
 }
 
 impl LogView {
@@ -405,6 +452,17 @@ impl LogView {
     /// on a background thread and [`Self::poll_index`] folds its batches in,
     /// so a large log opens in the time its head takes to scan (#394).
     pub fn open(path: &Path) -> std::io::Result<Self> {
+        Self::open_with_head_budget(path, HEAD_INDEX_BYTES)
+    }
+
+    /// Open `path` with a tiny synchronous head budget
+    /// ([`STREAMING_HEAD_INDEX_BYTES`]) so opening a >50 MB plain-text file
+    /// never delays startup or the UI thread (#935).
+    pub fn open_streaming(path: &Path) -> std::io::Result<Self> {
+        Self::open_with_head_budget(path, STREAMING_HEAD_INDEX_BYTES)
+    }
+
+    fn open_with_head_budget(path: &Path, head_budget: u64) -> std::io::Result<Self> {
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
         let mut indexer = Indexer {
@@ -429,10 +487,12 @@ impl LogView {
             read_only_reason: None,
             owned_copy: None,
         };
-        // The head pass: synchronous, so the first screens never paint off
-        // an empty index and a short file needs no thread at all.
-        while indexer.pos < HEAD_INDEX_BYTES {
-            match indexer.chunk(&mut view.line_starts)? {
+        // The head pass: synchronous, bounded strictly to `head_budget` bytes
+        // so the first screens never paint off an empty index and a short file
+        // needs no thread at all.
+        while indexer.pos < head_budget {
+            let remaining = (head_budget - indexer.pos).min(INDEX_CHUNK as u64) as usize;
+            match indexer.chunk_up_to(&mut view.line_starts, remaining)? {
                 Scan::More => {}
                 Scan::Eof => {
                     view.finish(indexer.pos);
@@ -636,56 +696,92 @@ impl LogView {
         if self.cache_start == first && self.cache.len() >= last - first {
             return Ok(());
         }
-        let (start, _) = self.line_range(first).unwrap_or((0, 0));
-        let (_, end) = self.line_range(last - 1).unwrap_or((0, 0));
-        let span = (end - start) as usize;
-        // Clamp the READ, but never cache a line whose bytes we did not fully
-        // read: a window that stops mid-line would otherwise cache a truncated
-        // line under a real line number, and the reader would see a cut-off
-        // log line as if it were the whole thing. Lines wider than the window
-        // are common (JSON logs, stack traces), so this is the normal case,
-        // not an exotic one.
-        let mut buf = vec![0u8; span.min(WINDOW_BYTES)];
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(start))?;
-        let n = file.read(&mut buf)?;
-        let complete = if (n as u64) < end - start {
-            // Short read: keep only through the last newline, so the final
-            // partial line is dropped rather than cached truncated.
-            match buf[..n].iter().rposition(|&b| b == b'\n') {
-                Some(nl) => &buf[..nl],
-                // Not even one full line fits; cache nothing rather than lie.
-                None => &buf[..0],
-            }
-        } else {
-            &buf[..n]
-        };
-        let text = String::from_utf8_lossy(complete);
 
+        let mut file = File::open(&self.path)?;
         self.cache.clear();
         self.cache_start = first;
         let mut style = AnsiStyle::default();
-        for (k, raw) in text.split('\n').enumerate() {
-            let idx = first + k;
-            if idx >= last {
+        let mut cur = first;
+        let mut total_read = 0usize;
+        while cur < last {
+            let (start, _) = self.line_range(cur).unwrap_or((0, 0));
+            let (_, end) = self.line_range(last - 1).unwrap_or((0, 0));
+            let span = end.saturating_sub(start) as usize;
+            let remaining_budget = WINDOW_BYTES.saturating_sub(total_read).max(4096);
+            let want = span.min(remaining_budget);
+            let mut buf = vec![0u8; want];
+            file.seek(SeekFrom::Start(start))?;
+            let n = if want == 0 { 0 } else { file.read(&mut buf)? };
+            total_read = total_read.saturating_add(n);
+            if (n as u64) < end.saturating_sub(start) {
+                if n == 0 {
+                    // File shrank beneath us before reaching `end`; stop cleanly.
+                    break;
+                }
+                if let Some(nl) = buf[..n].iter().rposition(|&b| b == b'\n') {
+                    // Complete lines up through `nl`; advance `cur` past them
+                    // and loop so any oversized line right after them still
+                    // gets a bounded preview instead of a blank row.
+                    let text = String::from_utf8_lossy(&buf[..nl]);
+                    let mut consumed = 0usize;
+                    for raw in text.split('\n') {
+                        if cur + consumed >= last {
+                            break;
+                        }
+                        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+                        let parsed = if self.highlight && style == AnsiStyle::default() {
+                            parse_line(&highlighted(raw), &mut style)
+                        } else {
+                            parse_line(raw, &mut style)
+                        };
+                        self.cache.insert(cur + consumed, parsed);
+                        consumed += 1;
+                    }
+                    cur += consumed.max(1);
+                } else {
+                    // Not even one full line fits in this read (e.g. a 50+ MB
+                    // single-line minified JSON file, #935): display the
+                    // bounded prefix with an explicit truncation notice rather
+                    // than leaving the viewport blank.
+                    let preview_cap = if cur + 1 < last {
+                        (WINDOW_BYTES / (last - cur)).max(4096).min(n)
+                    } else {
+                        n
+                    };
+                    let slice = trim_incomplete_utf8_tail(&buf[..preview_cap]);
+                    let mut raw = String::from_utf8_lossy(slice).into_owned();
+                    if raw.ends_with('\r') {
+                        raw.pop();
+                    }
+                    raw.push_str(" … [line truncated]");
+                    let parsed = parse_line(&raw, &mut AnsiStyle::default());
+                    self.cache.insert(cur, parsed);
+                    style = AnsiStyle::default();
+                    cur += 1;
+                }
+            } else {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                for (k, raw) in text.split('\n').enumerate() {
+                    let idx = cur + k;
+                    if idx >= last {
+                        break;
+                    }
+                    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+                    // Only a line that starts from the default style is
+                    // tailspin's to colour. One still inside a colour block an
+                    // earlier line opened (a red stack trace under one `\e[31m`)
+                    // has no escape byte of its own, yet it IS coloured, and
+                    // tailspin's resets after each match would cut the block
+                    // short.
+                    let parsed = if self.highlight && style == AnsiStyle::default() {
+                        parse_line(&highlighted(raw), &mut style)
+                    } else {
+                        parse_line(raw, &mut style)
+                    };
+                    self.cache.insert(idx, parsed);
+                }
                 break;
             }
-            let raw = raw.strip_suffix('\r').unwrap_or(raw);
-            // Only a line that starts from the default style is tailspin's
-            // to colour. One still inside a colour block an earlier line
-            // opened (a red stack trace under one `\e[31m`) has no escape
-            // byte of its own, yet it IS coloured, and tailspin's resets
-            // after each match would cut the block short. Exact within a
-            // window; the window's own first line always starts from the
-            // default style (see the doc on `ensure`), so a block that
-            // opened above the window is not seen there -- the same
-            // boundary that already left such a line uncoloured.
-            let parsed = if self.highlight && style == AnsiStyle::default() {
-                parse_line(&highlighted(raw), &mut style)
-            } else {
-                parse_line(raw, &mut style)
-            };
-            self.cache.insert(idx, parsed);
         }
         Ok(())
     }
@@ -2106,5 +2202,32 @@ mod tests {
         assert_eq!(v.visible_text(0), Some("good"));
         assert!(v.visible_text(1).is_some());
         assert_eq!(v.visible_text(2), Some("tail"));
+    }
+
+    #[test]
+    fn oversized_line_renders_bounded_preview_and_subsequent_lines() {
+        let mut body = vec![b'x'; WINDOW_BYTES + 8192];
+        body.extend_from_slice(b"\nafter-huge\n");
+        let (_d, p) = write_tmp(&body);
+        let mut v = LogView::open(&p).unwrap();
+        v.ensure(0, 2).unwrap();
+        let line0 = v
+            .visible_text(0)
+            .expect("oversized line must not render blank");
+        assert!(line0.starts_with("xxxx"));
+        assert!(line0.ends_with(" … [line truncated]"));
+        assert_eq!(v.visible_text(1), Some("after-huge"));
+    }
+
+    #[test]
+    fn open_streaming_defers_indexing_past_streaming_head_budget() {
+        let body = vec![b'a'; (STREAMING_HEAD_INDEX_BYTES as usize) * 3];
+        let (_d, p) = write_tmp(&body);
+        let mut v = LogView::open_streaming(&p).unwrap();
+        assert!(v.indexing(), "past 64 KiB must continue in background");
+        assert!(v.scanned_to <= STREAMING_HEAD_INDEX_BYTES);
+        v.finish_index();
+        assert!(!v.indexing());
+        assert_eq!(v.len(), 1);
     }
 }

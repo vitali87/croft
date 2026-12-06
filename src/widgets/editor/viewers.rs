@@ -1701,9 +1701,11 @@ impl Editor {
     }
 
     /// Open a plain-text file exceeding `MAX_FILE_BYTES` in the windowed
-    /// read-only log viewer with an explicit size notice (#935).
+    /// read-only log viewer with an explicit size notice (#935). Uses the
+    /// streaming 64 KiB head budget so opening a huge file never blocks
+    /// startup on an 8 MiB synchronous scan.
     pub(super) fn open_large_text_log(&mut self, path: &Path) -> Result<()> {
-        let mut view = crate::log_view::LogView::open(path)
+        let mut view = crate::log_view::LogView::open_streaming(path)
             .map_err(|e| anyhow::anyhow!("Log open failed: {e}"))?;
         view.read_only_reason = Some(String::from("read-only: larger than 50 MB"));
         self.become_viewer(path, Self::disk_stamp_of(path));

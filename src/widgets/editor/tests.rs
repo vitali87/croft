@@ -2319,7 +2319,7 @@ fn oversized_binary_opens_in_hex_and_oversized_plain_text_opens_in_windowed_log(
     e2.open(&txt).unwrap();
     let log = e2
         .log
-        .as_ref()
+        .as_mut()
         .expect("an over-limit plain-text log opens in windowed log view");
     assert_eq!(
         log.read_only_reason.as_deref(),
@@ -2329,7 +2329,39 @@ fn oversized_binary_opens_in_hex_and_oversized_plain_text_opens_in_windowed_log(
         log.header_label("huge.log")
             .contains("read-only: larger than 50 MB")
     );
+    assert!(
+        log.indexing(),
+        "large plain-text open must defer indexing beyond the 64 KiB head chunk"
+    );
+    log.ensure(0, 1).unwrap();
+    let first_line = log
+        .visible_text(0)
+        .expect("single-line >50 MB plain-text file must still render a bounded preview");
+    assert!(
+        first_line.starts_with("aaaaaaaa") && first_line.contains("[line truncated]"),
+        "expected bounded preview with truncation marker, got len={}",
+        first_line.len()
+    );
     assert!(e2.status.contains("larger than 50 MB"), "{}", e2.status);
+
+    // Negative: over-limit UTF-16 BOM files are refused explicitly rather than
+    // rendered with NULs/broken lines in the UTF-8 log viewer.
+    let utf16 = tmp.path().join("huge_utf16.txt");
+    {
+        let mut f = std::fs::File::create(&utf16).unwrap();
+        let mut head = vec![0xFFu8, 0xFE];
+        for ch in "hello world\n".encode_utf16() {
+            head.extend_from_slice(&ch.to_le_bytes());
+        }
+        f.write_all(&head).unwrap();
+        f.set_len(MAX_FILE_BYTES + 6).unwrap();
+    }
+    let mut e3 = Editor::new();
+    let utf16_err = e3.open(&utf16).unwrap_err().to_string();
+    assert!(
+        utf16_err.contains("UTF-16"),
+        "over-limit UTF-16 file must be rejected cleanly: {utf16_err}"
+    );
 
     // Negative: explicit Reopen as Text (`force_text`) still refuses to load
     // >50 MB into the editable in-memory text buffer.
