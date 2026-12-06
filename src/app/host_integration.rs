@@ -107,18 +107,7 @@ impl App {
         // buffer is far larger than any legal reply, which is why it is set
         // rather than tested.
         let reply = match crate::view_ipc::read_request(&stream, deadline) {
-            Ok(req) if req.probe => {
-                let path = req.to_path();
-                let reply = self.probe_view_path(&path);
-                if matches!(
-                    &reply,
-                    crate::view_ipc::ViewReply::Err { message }
-                        if message == crate::view_ipc::PROBE_OPEN
-                ) {
-                    self.record_edit_wait_return_pane(&path, req.pane_uid);
-                }
-                reply
-            }
+            Ok(req) if req.probe => self.handle_probe_view_request(&req.to_path(), req.pane_uid),
             Ok(req) => {
                 let path = req.to_path();
                 let reply = self.apply_view_request(&path);
@@ -1326,27 +1315,56 @@ impl App {
         if closed_keys.is_empty() {
             return;
         }
-        let mut target_uid: Option<Option<u64>> = None;
+        let mut live_pane_idx: Option<usize> = None;
+        let mut fallback_active = false;
         for key in closed_keys {
-            if let Some(uid) = self.edit_wait_return_pane.remove(&key)
-                && (target_uid.is_none() || (uid.is_some() && target_uid == Some(None)))
-            {
-                target_uid = Some(uid);
+            match self.edit_wait_return_pane.remove(&key) {
+                Some(Some(uid)) => {
+                    if live_pane_idx.is_none() {
+                        live_pane_idx = self.terminals.iter().position(|t| t.uid() == uid);
+                    }
+                }
+                Some(None) => {
+                    fallback_active = true;
+                }
+                None => {}
             }
         }
-        let Some(target_uid) = target_uid else {
-            return;
-        };
-        let pane_idx = match target_uid {
-            Some(uid) => self.terminals.iter().position(|t| t.uid() == uid),
-            None => (!self.terminals.is_empty()).then_some(self.active_terminal),
-        };
+        let pane_idx = live_pane_idx.or_else(|| {
+            (fallback_active && !self.terminals.is_empty()).then_some(self.active_terminal)
+        });
         if let Some(pane_idx) = pane_idx {
             self.show_terminal = true;
             self.reveal_terminal_pane(pane_idx);
             self.set_bottom_panel_tab(BottomPanelTab::Terminal);
             self.focus_pane(Pane::Terminal);
         }
+    }
+
+    /// Handle a `croft edit --wait` poll request: refresh return-pane tracking
+    /// while the path is still open, and consume any now-closed tracking
+    /// entries when the probe reports closure (e.g. after Save As moves the
+    /// tab to another path without closing it) (#1039).
+    pub(super) fn handle_probe_view_request(
+        &mut self,
+        path: &Path,
+        pane_uid: Option<u64>,
+    ) -> crate::view_ipc::ViewReply {
+        let reply = self.probe_view_path(path);
+        match &reply {
+            crate::view_ipc::ViewReply::Err { message }
+                if message == crate::view_ipc::PROBE_OPEN =>
+            {
+                self.record_edit_wait_return_pane(path, pane_uid);
+            }
+            crate::view_ipc::ViewReply::Err { message }
+                if message == crate::view_ipc::PROBE_CLOSED =>
+            {
+                self.return_focus_for_closed_edit_waits();
+            }
+            _ => {}
+        }
+        reply
     }
 
     /// Whether `path` is currently open in any tab of any editor group.

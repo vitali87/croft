@@ -767,6 +767,61 @@ fn closing_edit_wait_tab_returns_focus_to_waiting_terminal_pane() {
         app.focus == Pane::Editor,
         "ordinary reopen+close after bulk close must not focus the terminal"
     );
+
+    // Bulk-closing two edit --wait files where one waiting pane was already
+    // closed must still focus the surviving waiting pane instead of letting
+    // the closed pane shadow it.
+    let second = tmp.path().join("second-wait.txt");
+    std::fs::write(&second, "two\n").unwrap();
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(u64::MAX)); // closed pane uid
+    assert_eq!(
+        app.apply_view_request(&second),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&second, Some(pane_uid)); // live pane uid
+    app.focus_pane(Pane::Editor);
+    app.close_all_tabs();
+    assert!(
+        app.focus == Pane::Terminal && app.terminals[app.active_terminal].uid() == pane_uid,
+        "surviving waiting pane must still receive focus when another waiting pane is gone"
+    );
+    assert!(app.edit_wait_return_pane.is_empty());
+
+    // Moving an edit --wait tab via Save As stops matching the original path;
+    // when the waiter's probe receives PROBE_CLOSED, the tracking entry is
+    // consumed immediately so closing an unrelated tab later cannot jump focus.
+    let renamed = tmp.path().join("renamed.txt");
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    app.save_as(&renamed).unwrap();
+    let probe = app.handle_probe_view_request(&plan, Some(pane_uid));
+    assert_eq!(
+        probe,
+        crate::view_ipc::ViewReply::Err {
+            message: String::from(crate::view_ipc::PROBE_CLOSED),
+        }
+    );
+    assert!(
+        app.edit_wait_return_pane.is_empty(),
+        "PROBE_CLOSED must consume the completed tracking entry"
+    );
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+    app.editor.open_pinned(&other).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(
+        app.focus == Pane::Editor,
+        "closing an unrelated tab after Save As + PROBE_CLOSED must not jump to terminal"
+    );
 }
 
 /// The stopped member's position once members that ended in the same poll
