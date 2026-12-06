@@ -556,6 +556,27 @@ pub struct LspClient {
     watched: Arc<Mutex<WatchedFiles>>,
 }
 
+/// Resolve a server command before mutating child `PATH` (#1372):
+/// - A path with directory components (absolute or relative) is kept verbatim.
+/// - A bare command name is looked up ONLY in `extra_path` and the inherited
+///   `PATH`, NEVER in the project's `.venv/bin`, so opening an untrusted
+///   workspace with `.venv/bin/ty` cannot hijack a bare `ty` server binary.
+fn resolve_server_program(
+    command: &str,
+    extra_path: &[std::path::PathBuf],
+    inherited_path: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let path = Path::new(command);
+    if path.is_absolute() || path.components().count() > 1 {
+        return Some(path.to_path_buf());
+    }
+    let inherited = inherited_path
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten();
+    crate::proc::find::first_in(command, extra_path.iter().cloned().chain(inherited))
+}
+
 /// Configure environment variables for a spawned language server process:
 /// - For Python servers, look up the project's virtual environment via the
 ///   shared [`crate::python_env::venv_dir_in`] helper (`.venv`, `venv`, `.env`)
@@ -636,7 +657,18 @@ impl LspClient {
         let watched = Arc::new(Mutex::new(WatchedFiles::default()));
         let router_watched = watched.clone();
 
-        let mut command = Command::new(&config.command);
+        let program = resolve_server_program(
+            &config.command,
+            extra_path,
+            std::env::var_os("PATH").as_deref(),
+        )
+        .ok_or_else(|| {
+            anyhow!(
+                "spawn lsp server `{}`: command not found on PATH",
+                config.command
+            )
+        })?;
+        let mut command = Command::new(&program);
         command.args(&config.args).current_dir(workspace_root);
         configure_server_env(&mut command, config, workspace_root, extra_path);
         let mut child = command
@@ -2777,5 +2809,39 @@ mod tests {
         let mut cmd5 = Command::new(&rs_cfg.command);
         configure_server_env(&mut cmd5, &rs_cfg, tmp.path(), &[]);
         assert!(!env_map(&cmd5).contains_key("VIRTUAL_ENV"));
+
+        // Security (#1372): a bare server name must resolve from trusted
+        // `extra_path` / inherited `PATH` BEFORE `.venv/bin` is prepended,
+        // so a project-supplied `.venv/bin/ty` can never hijack `ty`.
+        let empty_path = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_sys = tempfile::tempdir().unwrap();
+            let trusted_ty = fake_sys.path().join("ty");
+            std::fs::write(&trusted_ty, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&trusted_ty, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let untrusted_ty = dot_venv.join("bin/ty");
+            std::fs::write(&untrusted_ty, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&untrusted_ty, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(
+                resolve_server_program("ty", &[], Some(fake_sys.path().as_os_str())),
+                Some(trusted_ty),
+                "bare command resolves to trusted inherited PATH, not workspace .venv/bin"
+            );
+            // When absent from trusted PATH, refuse rather than letting child PATH
+            // pick up `.venv/bin/ty`.
+            assert_eq!(
+                resolve_server_program("ty", &[], Some(empty_path.path().as_os_str())),
+                None
+            );
+        }
+        // Explicit absolute paths are preserved untouched.
+        let abs = "/opt/lsp/bin/ty";
+        assert_eq!(
+            resolve_server_program(abs, &[], Some(empty_path.path().as_os_str())),
+            Some(std::path::PathBuf::from(abs))
+        );
     }
 }
