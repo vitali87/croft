@@ -7577,6 +7577,71 @@ fn python_auto_indent_dedents_clauses_and_ignores_comment_colons() {
     m.cursor_col = m.line_char_len(2);
     m.insert_newline();
     assert_eq!(m.lines[3], "    ");
+
+    // Multi-line headers closing `]:` or `}:` also indent their suite (#1067 review).
+    let mut m_list = editor_with("for item in [\n    1,\n]:");
+    m_list.lang = Some(LangKind::Python);
+    m_list.cursor_row = 2;
+    m_list.cursor_col = m_list.line_char_len(2);
+    m_list.insert_newline();
+    assert_eq!(m_list.lines[3], "    ");
+
+    let mut m_set = editor_with("if x in {\n    1,\n}:");
+    m_set.lang = Some(LangKind::Python);
+    m_set.cursor_row = 2;
+    m_set.cursor_col = m_set.line_char_len(2);
+    m_set.insert_newline();
+    assert_eq!(m_set.lines[3], "    ");
+
+    // Nested `if outer:` / `if inner:` / `return 1` -> Enter already outdents
+    // to `if inner:`'s column; typing `else:` stays aligned with `if inner:`
+    // instead of jumping out to `if outer:` (#1067 review).
+    let mut nested = editor_with("");
+    nested.lang = Some(LangKind::Python);
+    type_text(
+        &mut nested,
+        "def f():\nif outer:\nif inner:\nreturn 1\nelse:\nreturn 2",
+    );
+    assert_eq!(
+        nested.lines,
+        vec![
+            "def f():",
+            "    if outer:",
+            "        if inner:",
+            "            return 1",
+            "        else:",
+            "            return 2",
+        ]
+    );
+
+    // Inside an unclosed triple-quoted string (even without background
+    // highlights computed), typing `else:` never strips indentation (#1067 review).
+    let mut s = editor_with("msg = \"\"\"if ready:\n    else");
+    s.lang = Some(LangKind::Python);
+    s.cursor_row = 1;
+    s.cursor_col = s.line_char_len(1);
+    s.insert_char(':');
+    assert_eq!(s.lines[1], "    else:");
+
+    // Earlier fake `if` lines inside a closed triple-quoted string are ignored
+    // when searching for the enclosing opener (#1067 review).
+    let mut fake = editor_with(
+        "if active:\n    if ready:\n        text = \"\"\"start\nif demo:\n        end\"\"\"\n        else",
+    );
+    fake.lang = Some(LangKind::Python);
+    fake.cursor_row = 5;
+    fake.cursor_col = fake.line_char_len(5);
+    fake.insert_char(':');
+    assert_eq!(fake.lines[5], "    else:");
+
+    // A multi-line `if (\n    ready\n):` header does not hide its `if` opener
+    // behind the closing `):` line when dedenting `else:` (#1067 review).
+    let mut ml = editor_with("if (\n    ready\n):\n    work()\n    else");
+    ml.lang = Some(LangKind::Python);
+    ml.cursor_row = 4;
+    ml.cursor_col = ml.line_char_len(4);
+    ml.insert_char(':');
+    assert_eq!(ml.lines[4], "else:");
 }
 
 #[test]

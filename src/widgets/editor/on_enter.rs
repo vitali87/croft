@@ -260,6 +260,7 @@ impl Editor {
         if self
             .earlier_construct_end(row, self.byte_index(row, col))
             .is_none()
+            || python_in_multiline_string(&self.lines, row)
         {
             return;
         }
@@ -651,26 +652,173 @@ fn python_dedent_clause(before_colon: &str) -> Option<PythonClause> {
     }
 }
 
-/// Find the leading whitespace of the nearest preceding Python opener that
-/// `clause` on `row` belongs to, at a strictly shallower indent (#1067).
+/// Per-line mask for `0..=upto_row` where `mask[r]` is `true` iff physical line
+/// `r` begins inside an unclosed Python triple-quoted string (`"""` or `'''`)
+/// opened on an earlier line (#1067). Independent of background syntax
+/// highlighting, so auto-dedent / Enter never rewrite string contents or pick
+/// fake openers inside multiline strings.
+fn python_multiline_string_starts(lines: &[String], upto_row: usize) -> Vec<bool> {
+    let count = lines.len().min(upto_row.saturating_add(1));
+    let mut starts = Vec::with_capacity(count);
+    let mut triple: Option<u8> = None;
+    for line in lines.iter().take(count) {
+        starts.push(triple.is_some());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut single: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = triple {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    triple = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(q) = single {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    single = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'#' => break,
+                b'\'' | b'"' => {
+                    if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                        triple = Some(b);
+                        i += 3;
+                    } else {
+                        single = Some(b);
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    starts
+}
+
+/// Whether `row` begins inside an unclosed Python triple-quoted string (#1067).
+fn python_in_multiline_string(lines: &[String], row: usize) -> bool {
+    python_multiline_string_starts(lines, row)
+        .get(row)
+        .copied()
+        .unwrap_or(false)
+}
+
+/// If physical line `row` closes more brackets (`)`, `]`, `}`) than it opens,
+/// walk backward over earlier code lines to find the opening line where the
+/// bracket balance returns to `<= 0` (#1067).
+fn python_bracket_header_start(lines: &[String], in_str: &[bool], row: usize) -> Option<usize> {
+    let (code, _) = python_code_before_comment(&lines[row]);
+    let mut balance = python_bracket_close_minus_open(code);
+    if balance <= 0 {
+        return None;
+    }
+    let start = row.saturating_sub(50);
+    for r in (start..row).rev() {
+        if in_str.get(r).copied().unwrap_or(false) {
+            continue;
+        }
+        let (prev_code, _) = python_code_before_comment(&lines[r]);
+        balance += python_bracket_close_minus_open(prev_code);
+        if balance <= 0 {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Whether `kw` is a direct opener for `clause` (#1067).
+fn python_clause_matches_opener(clause: PythonClause, kw: Option<&str>) -> bool {
+    match clause {
+        PythonClause::Elif => matches!(kw, Some("if" | "elif")),
+        PythonClause::Except | PythonClause::Finally => matches!(kw, Some("try" | "except")),
+        PythonClause::Else => {
+            matches!(kw, Some("if" | "elif" | "for" | "while" | "try" | "except"))
+        }
+    }
+}
+
+/// Leading whitespace of the nearest enclosing Python block header that
+/// `clause` on `row` belongs to (#1067). Preserves a clause already aligned
+/// with its nearest matching opener (e.g. after Enter outdented past `return`)
+/// before searching strictly shallower lines, skips lines inside triple-quoted
+/// strings, and walks back across bracketed multiline headers (`if (\n...\n):`).
 fn python_matching_opener_indent(
     lines: &[String],
     row: usize,
     clause: PythonClause,
     tab_width: usize,
 ) -> Option<String> {
-    let cur_w = visual_indent_width(leading_ws(lines.get(row)?), tab_width);
+    let cur_ws = leading_ws(lines.get(row)?);
+    let cur_w = visual_indent_width(cur_ws, tab_width);
     if cur_w == 0 {
         return None;
     }
-    let mut min_w = cur_w;
-    let mut try_sibling_w: Option<usize> = None;
-    for r in (0..row).rev() {
-        let line = &lines[r];
-        let trimmed = line.trim_start();
+    let in_str = python_multiline_string_starts(lines, row);
+    // First check whether a matching opener already sits at `cur_w` with no
+    // shallower non-comment line between it and `row` (e.g. Enter after
+    // `return` already outdented to the inner `if`'s column).
+    let mut r = row;
+    while r > 0 {
+        r -= 1;
+        if in_str[r] {
+            continue;
+        }
+        let trimmed = lines[r].trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if let Some(header_r) = python_bracket_header_start(lines, &in_str, r) {
+            r = header_r;
+        }
+        let line = &lines[r];
+        let ws = leading_ws(line);
+        let w = visual_indent_width(ws, tab_width);
+        if w > cur_w {
+            continue;
+        }
+        if w < cur_w {
+            break;
+        }
+        let kw = python_leading_keyword(line);
+        if python_clause_matches_opener(clause, kw) {
+            return Some(ws.to_string());
+        }
+        if clause == PythonClause::Finally && kw == Some("else") {
+            continue;
+        }
+        break;
+    }
+    let mut min_w = cur_w;
+    let mut try_sibling_w: Option<usize> = None;
+    let mut r = row;
+    while r > 0 {
+        r -= 1;
+        if in_str[r] {
+            continue;
+        }
+        let trimmed = lines[r].trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(header_r) = python_bracket_header_start(lines, &in_str, r) {
+            r = header_r;
+        }
+        let line = &lines[r];
         let ws = leading_ws(line);
         let w = visual_indent_width(ws, tab_width);
         if let Some(tw) = try_sibling_w {
@@ -697,14 +845,7 @@ fn python_matching_opener_indent(
             continue;
         }
         let kw = python_leading_keyword(line);
-        let matches_opener = match clause {
-            PythonClause::Elif => matches!(kw, Some("if" | "elif")),
-            PythonClause::Except | PythonClause::Finally => matches!(kw, Some("try" | "except")),
-            PythonClause::Else => {
-                matches!(kw, Some("if" | "elif" | "for" | "while" | "try" | "except"))
-            }
-        };
-        if matches_opener {
+        if python_clause_matches_opener(clause, kw) {
             return Some(ws.to_string());
         }
         if clause == PythonClause::Finally && kw == Some("else") {
@@ -720,8 +861,9 @@ fn python_matching_opener_indent(
     None
 }
 
-/// Net `)` minus `(` count outside string literals in `code`.
-fn python_paren_close_minus_open(code: &str) -> isize {
+/// Net closing (`)`, `]`, `}`) minus opening (`(`, `[`, `{`) bracket count
+/// outside string literals in `code` (#1067).
+fn python_bracket_close_minus_open(code: &str) -> isize {
     let bytes = code.as_bytes();
     let mut i = 0;
     let mut quote: Option<(u8, bool)> = None;
@@ -755,11 +897,11 @@ fn python_paren_close_minus_open(code: &str) -> isize {
                     i += 1;
                 }
             }
-            b')' => {
+            b')' | b']' | b'}' => {
                 delta += 1;
                 i += 1;
             }
-            b'(' => {
+            b'(' | b'[' | b'{' => {
                 delta -= 1;
                 i += 1;
             }
@@ -770,25 +912,21 @@ fn python_paren_close_minus_open(code: &str) -> isize {
 }
 
 /// Whether `code_trimmed` (ending in `:`) opens a Python suite, including
-/// multi-line `def`/`class`/`if` headers whose closing `):` sits on its own
+/// multi-line headers whose closing `):`, `]:`, or `}:` sits on a continuation
 /// line (#1067).
 fn python_colon_opens_block(lines: &[String], row: usize, code_trimmed: &str) -> bool {
     if python_leading_keyword(code_trimmed).is_some_and(is_python_block_keyword) {
         return true;
     }
-    if !code_trimmed.trim_start().starts_with(')') {
+    if python_bracket_close_minus_open(code_trimmed) <= 0 {
         return false;
     }
-    let mut balance = 0isize;
-    let start = row.saturating_sub(50);
-    for r in (start..=row).rev() {
-        let (code, _) = python_code_before_comment(&lines[r]);
-        balance += python_paren_close_minus_open(code);
-        if balance <= 0 {
-            return python_leading_keyword(code).is_some_and(is_python_block_keyword);
-        }
-    }
-    false
+    let in_str = python_multiline_string_starts(lines, row);
+    let Some(header_r) = python_bracket_header_start(lines, &in_str, row) else {
+        return false;
+    };
+    let (code, _) = python_code_before_comment(&lines[header_r]);
+    python_leading_keyword(code).is_some_and(is_python_block_keyword)
 }
 
 /// Compute the indentation for the line Enter opens in Python (#1067):
@@ -807,7 +945,7 @@ pub(super) fn python_newline_indent(
     unit: &str,
     in_multiline: bool,
 ) -> String {
-    if in_multiline {
+    if in_multiline || python_in_multiline_string(lines, row) {
         return leading.to_string();
     }
     let (code, in_quote) = python_code_before_comment(prefix);
