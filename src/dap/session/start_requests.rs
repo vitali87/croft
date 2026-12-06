@@ -115,6 +115,107 @@ pub fn lldb_launch_request(program: &Path, stop_on_entry: bool) -> Value {
     })
 }
 
+/// Quote a filesystem path for an LLDB CLI command (`command script import`,
+/// `command source`) so spaces or quotes in a toolchain path never split args (#998).
+fn quote_lldb_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Build the LLDB `initCommands` that load rustc's bundled `lldb_lookup.py`
+/// and `lldb_commands` pretty-printers from `sysroot` (`String`, `Vec`,
+/// `HashMap`, slices, etc., #998). Returns empty when either file is absent.
+pub fn rust_lldb_init_commands_for_sysroot(sysroot: &Path) -> Vec<String> {
+    let etc = sysroot.join("lib").join("rustlib").join("etc");
+    let lookup = etc.join("lldb_lookup.py");
+    let commands = etc.join("lldb_commands");
+    if !lookup.is_file() || !commands.is_file() {
+        return Vec::new();
+    }
+    vec![
+        format!("command script import {}", quote_lldb_path(&lookup)),
+        format!("command source -s 0 {}", quote_lldb_path(&commands)),
+    ]
+}
+
+/// Resolve the active `rustc` sysroot (honoring `rust-toolchain.toml` in `cwd`
+/// when `cwd` exists on disk) and return its LLDB formatter `initCommands` (#998).
+pub fn rust_lldb_init_commands(cwd: Option<&Path>) -> Vec<String> {
+    let mut cmd = std::process::Command::new("rustc");
+    cmd.args(["--print", "sysroot"])
+        .stdin(std::process::Stdio::null());
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sysroot.is_empty() {
+        return Vec::new();
+    }
+    rust_lldb_init_commands_for_sysroot(Path::new(&sysroot))
+}
+
+/// Whether an lldb-dap target is a Rust debuggee: a `.rs` source file, a
+/// binary living under a directory containing `Cargo.toml`, or a launch `cwd`
+/// containing `Cargo.toml` (#998).
+pub fn is_rust_lldb_target(path: Option<&Path>, cwd: Option<&Path>) -> bool {
+    if let Some(p) = path {
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rs")) {
+            return true;
+        }
+        let mut dir = p.parent();
+        while let Some(d) = dir {
+            if d.join("Cargo.toml").is_file() {
+                return true;
+            }
+            dir = d.parent();
+        }
+    }
+    cwd.is_some_and(|d| d.join("Cargo.toml").is_file())
+}
+
+/// Prepend `prepend` LLDB `initCommands` onto an lldb-dap `launch`/`attach`
+/// request without clobbering user-supplied `initCommands` (#998). Any entry
+/// whose formatter script/file is already named in the user's commands is
+/// skipped so explicit user overrides win.
+pub fn with_lldb_init_commands(mut request: Value, prepend: &[String]) -> Value {
+    if prepend.is_empty() {
+        return request;
+    }
+    let Some(args) = request.get_mut("arguments").and_then(Value::as_object_mut) else {
+        return request;
+    };
+    let existing: Vec<String> = args
+        .get("initCommands")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut merged: Vec<String> = Vec::with_capacity(prepend.len() + existing.len());
+    for cmd in prepend {
+        let already_covered = existing.iter().any(|e| {
+            e == cmd
+                || (cmd.contains("lldb_lookup.py") && e.contains("lldb_lookup.py"))
+                || (cmd.contains("lldb_commands") && e.contains("lldb_commands"))
+        });
+        if !already_covered {
+            merged.push(cmd.clone());
+        }
+    }
+    merged.extend(existing);
+    args.insert("initCommands".into(), json!(merged));
+    request
+}
+
 /// Build the lldb-dap `launch` request for a cargo TEST binary: like
 /// [`lldb_launch_request`] plus the debuggee argv — libtest's substring
 /// filter, so only the picked test runs under the debugger.
@@ -213,4 +314,72 @@ pub(super) fn disconnect_request(attached: bool) -> Value {
         "command": "disconnect",
         "arguments": { "terminateDebuggee": !attached }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_lldb_init_commands_loads_formatters_and_merges_with_user_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("rust sysroot");
+        let etc = sysroot.join("lib/rustlib/etc");
+        std::fs::create_dir_all(&etc).unwrap();
+        // Missing files -> empty.
+        assert!(rust_lldb_init_commands_for_sysroot(&sysroot).is_empty());
+
+        std::fs::write(etc.join("lldb_lookup.py"), "# lookup\n").unwrap();
+        std::fs::write(etc.join("lldb_commands"), "# cmds\n").unwrap();
+        let cmds = rust_lldb_init_commands_for_sysroot(&sysroot);
+        assert_eq!(cmds.len(), 2);
+        assert!(cmds[0].starts_with("command script import \""));
+        assert!(cmds[0].contains("rust sysroot"));
+        assert!(cmds[0].contains("lldb_lookup.py\""));
+        assert!(cmds[1].starts_with("command source -s 0 \""));
+        assert!(cmds[1].contains("lldb_commands\""));
+
+        // Preserves user initCommands after Rust formatters.
+        let mut req = lldb_launch_request(Path::new("/tmp/app"), false);
+        req["arguments"]["initCommands"] =
+            json!(["settings set target.x86-disassembly-flavor intel"]);
+        let merged = with_lldb_init_commands(req, &cmds);
+        let init = merged["arguments"]["initCommands"].as_array().unwrap();
+        assert_eq!(init.len(), 3);
+        assert_eq!(init[0], cmds[0]);
+        assert_eq!(init[1], cmds[1]);
+        assert_eq!(init[2], "settings set target.x86-disassembly-flavor intel");
+
+        // Does not duplicate when user already loads custom lldb_lookup.py.
+        let mut custom = lldb_launch_request(Path::new("/tmp/app"), false);
+        custom["arguments"]["initCommands"] =
+            json!(["command script import /custom/lldb_lookup.py"]);
+        let merged_custom = with_lldb_init_commands(custom, &cmds);
+        let init_custom = merged_custom["arguments"]["initCommands"]
+            .as_array()
+            .unwrap();
+        assert_eq!(init_custom.len(), 2);
+        assert_eq!(init_custom[0], cmds[1]);
+        assert_eq!(
+            init_custom[1],
+            "command script import /custom/lldb_lookup.py"
+        );
+    }
+
+    #[test]
+    fn is_rust_lldb_target_recognizes_rs_files_and_cargo_projects_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let crate_dir = tmp.path().join("crate");
+        let bin = crate_dir.join("target/debug/app");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+
+        assert!(is_rust_lldb_target(Some(Path::new("/tmp/main.rs")), None));
+        assert!(is_rust_lldb_target(Some(&bin), None));
+        assert!(is_rust_lldb_target(None, Some(&crate_dir)));
+        assert!(!is_rust_lldb_target(
+            Some(Path::new("/tmp/main.c")),
+            Some(tmp.path())
+        ));
+    }
 }

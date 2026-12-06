@@ -281,7 +281,9 @@ impl App {
         // The bare name is libtest's substring filter (run-at-cursor has no
         // full module path); --nocapture keeps output visible.
         let args = vec![name.to_string(), String::from("--nocapture")];
-        let request = crate::dap::session::lldb_test_launch_request(binary, &args);
+        let mut request = crate::dap::session::lldb_test_launch_request(binary, &args);
+        let cmds = crate::dap::session::rust_lldb_init_commands(Some(&root));
+        request = crate::dap::session::with_lldb_init_commands(request, &cmds);
         match crate::dap::session::DapSession::launch_with(
             &adapter,
             &[],

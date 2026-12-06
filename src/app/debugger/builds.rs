@@ -168,11 +168,18 @@ impl App {
             .parent()
             .unwrap_or(self.workspace_root())
             .to_path_buf();
+        let mut request = crate::dap::session::lldb_launch_request(binary, false);
+        if crate::dap::session::is_rust_lldb_target(Some(label_path), Some(&cwd))
+            || crate::dap::session::is_rust_lldb_target(Some(binary), Some(&cwd))
+        {
+            let cmds = crate::dap::session::rust_lldb_init_commands(Some(&cwd));
+            request = crate::dap::session::with_lldb_init_commands(request, &cmds);
+        }
         match crate::dap::session::DapSession::launch_with(
             &adapter,
             &[],
             &cwd,
-            crate::dap::session::lldb_launch_request(binary, false),
+            request,
             breakpoints,
         ) {
             Ok(session) => {

@@ -1138,7 +1138,8 @@ impl RunDebugPanel {
                     } else {
                         Style::default().fg(cx.theme.ui(DBG_NAME))
                     };
-                    x = put_clipped(buf, x, row_y, right, name, with_bg(name_style, bg));
+                    let display_name = display_frame_name(name);
+                    x = put_clipped(buf, x, row_y, right, &display_name, with_bg(name_style, bg));
                     x = put_clipped(buf, x, row_y, right, " ", with_bg(Style::default(), bg));
                     put_clipped(
                         buf,
@@ -1779,6 +1780,30 @@ impl RunDebugPanel {
         }
         let _ = next_y;
     }
+}
+
+/// Strip rustc's 16-hex-digit symbol disambiguator hash (`::h0123456789abcdef`)
+/// from a call-stack frame name (at end of name or before `(`) so Rust stack
+/// traces read cleanly like CodeLLDB (#998).
+fn display_frame_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let is_hash = |s: &str| {
+        s.len() == 19
+            && s.starts_with("::h")
+            && s[3..]
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if let Some(paren) = name.find('(') {
+        if paren >= 19 && is_hash(&name[paren - 19..paren]) {
+            let mut out = String::with_capacity(name.len() - 19);
+            out.push_str(&name[..paren - 19]);
+            out.push_str(&name[paren..]);
+            return std::borrow::Cow::Owned(out);
+        }
+    } else if name.len() >= 19 && is_hash(&name[name.len() - 19..]) {
+        return std::borrow::Cow::Borrowed(&name[..name.len() - 19]);
+    }
+    std::borrow::Cow::Borrowed(name)
 }
 
 #[cfg(test)]
@@ -3137,5 +3162,19 @@ mod tests {
             "b, now first, not c"
         );
         assert_eq!(panel.watch_remove_at(ax, ay, &after_a), None, "a is gone");
+    }
+
+    #[test]
+    fn display_frame_name_strips_rust_symbol_hash_suffix() {
+        assert_eq!(
+            display_frame_name("rdbg::total::h5047910c54b25c1a"),
+            "rdbg::total"
+        );
+        assert_eq!(
+            display_frame_name("rdbg::total::h5047910c54b25c1a(o=0x1)"),
+            "rdbg::total(o=0x1)"
+        );
+        assert_eq!(display_frame_name("main::total"), "main::total");
+        assert_eq!(display_frame_name("foo::h1234"), "foo::h1234");
     }
 }

@@ -2386,3 +2386,40 @@ fn cargo_builds_the_program_or_says_why_not() {
         "{err}"
     );
 }
+
+/// #998: `lldb_request` injects rustc's LLDB pretty-printer `initCommands` for
+/// Cargo/Rust configs (merging ahead of user `initCommands`) and leaves plain
+/// non-Rust configs untouched.
+#[test]
+fn lldb_request_loads_rust_formatters_for_cargo_configs_only() {
+    let rust_cmds = crate::dap::session::rust_lldb_init_commands(None);
+    let mut cfg = config(
+        r#"[{
+            "name": "Cargo Bin",
+            "type": "lldb",
+            "cargo": { "args": ["build"] },
+            "initCommands": ["settings set target.x86-disassembly-flavor intel"]
+        }]"#,
+    );
+    let mut rc = resolve(&cfg, &ctx()).unwrap();
+    rc.program = Some(String::from("/w/target/debug/rc"));
+    let req = lldb_request(&rc);
+    let init = req["arguments"]["initCommands"]
+        .as_array()
+        .expect("initCommands array");
+    if !rust_cmds.is_empty() {
+        assert_eq!(init[0].as_str(), Some(rust_cmds[0].as_str()));
+        assert_eq!(init[1].as_str(), Some(rust_cmds[1].as_str()));
+        assert_eq!(
+            init[2].as_str(),
+            Some("settings set target.x86-disassembly-flavor intel")
+        );
+    }
+
+    cfg = config(r#"[{ "name": "C Bin", "type": "lldb", "program": "/t/debug/c_app" }]"#);
+    let plain = lldb_request(&resolve(&cfg, &ctx()).unwrap());
+    assert!(
+        plain["arguments"].get("initCommands").is_none(),
+        "non-Rust target must not inject Rust formatters: {plain}"
+    );
+}
