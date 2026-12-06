@@ -87,7 +87,7 @@ pub(crate) fn pair_record_path(workspace: &Path) -> PathBuf {
 /// A record an older croft left in the cache's sessions folder moves over
 /// once; the cache is what a cleaner deletes, the record is the user's own
 /// choice of backend.
-fn migrate_legacy_pair_record(path: &Path) {
+pub(crate) fn migrate_legacy_pair_record(path: &Path) {
     let Some(name) = path.file_name() else {
         return;
     };

@@ -11,12 +11,13 @@
 
 use serde_json::Value;
 
-/// The room kept for the answer under `limit`: the configured reply cap
-/// (8192 unless `--max-tokens` says otherwise), or a quarter of a window
-/// too small for it. The request's `max_tokens` is
-/// this same number, so prompt plus answer never exceeds the window.
-pub(crate) fn reserve(limit: usize) -> usize {
-    (super::local::configured_reply_cap() as usize).min(limit / 4)
+/// The room kept for the answer under `limit`: the reply cap the turn will
+/// ask for (`local::reply_cap`: the explicit cap, else the model's own
+/// output room, else 8192), or a quarter of a window too small for it. The
+/// request's `max_tokens` is capped at this same number, so prompt plus
+/// answer never exceeds the window.
+pub(crate) fn reserve(limit: usize, reply_cap: u64) -> usize {
+    (reply_cap as usize).min(limit / 4)
 }
 
 /// Estimated tokens for `text`.
@@ -46,8 +47,8 @@ pub(crate) enum Fit {
 /// Drop the oldest messages (always in whole exchanges, so the conversation
 /// still opens on a user message) until the request fits `limit` minus the
 /// answer reserve. The LAST message (the new user turn) is never dropped.
-pub(crate) fn fit(system: &str, messages: &mut Vec<Value>, limit: usize) -> Fit {
-    let budget = limit.saturating_sub(reserve(limit));
+pub(crate) fn fit(system: &str, messages: &mut Vec<Value>, limit: usize, reserve: usize) -> Fit {
+    let budget = limit.saturating_sub(reserve);
     let mut dropped = 0;
     while estimate(system, messages) > budget && messages.len() > 1 {
         let n = if messages.len() >= 3 { 2 } else { 1 };
