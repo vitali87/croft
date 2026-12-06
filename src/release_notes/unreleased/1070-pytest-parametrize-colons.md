@@ -1,0 +1,1 @@
+fix: Testing view no longer splits pytest parametrize IDs containing `::` (such as `test_parse_sku[food::12]` or `test_ipv6[::1]`) into fake suites, restoring suite grouping, jump-to-source, and failure-banner matching.
