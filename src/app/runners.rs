@@ -1159,7 +1159,7 @@ impl App {
         let matcher = task
             .problem_matcher
             .as_ref()
-            .and_then(crate::problem_matchers::from_tasks_json)
+            .and_then(|v| crate::problem_matchers::from_tasks_json_in(v, &folder))
             .map(std::sync::Arc::new);
         // The line cleared first: the idle shell's line editor may hold a
         // half-typed command that would otherwise concatenate and run

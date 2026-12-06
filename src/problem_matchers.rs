@@ -29,7 +29,7 @@
 //! surfaced once at load; the stream path only ever sees compiled regexes.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use regex::Regex;
@@ -91,6 +91,211 @@ pub struct Background {
     active_on_start: bool,
 }
 
+/// How a tasks.json `problemMatcher`'s `fileLocation` resolves captured file
+/// paths (#1065), following VS Code's schema.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum FileLocation {
+    /// Unspecified: leave captured paths untouched for the caller to resolve
+    /// against the pane's cwd / workspace root.
+    #[default]
+    Default,
+    /// `"absolute"` or `["absolute"]`.
+    Absolute,
+    /// `"relative"` or `["relative", "<dir>"]`.
+    Relative(PathBuf),
+    /// `"autoDetect"` or `["autoDetect", "<dir>"]`: try `base`, else
+    /// `workspace` when the file exists there.
+    AutoDetect { base: PathBuf, workspace: PathBuf },
+    /// `["search", { "include": [...], "exclude": [...] }]`.
+    Search {
+        include: Vec<PathBuf>,
+        exclude: Vec<PathBuf>,
+    },
+}
+
+/// Normalize `.` and `..` segments lexically so resolved paths match editor
+/// keys in `build_diagnostics` (e.g. `src/./pkg/mod.py` -> `src/pkg/mod.py`).
+fn clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn expand_location_dir(raw: &str, workspace: &Path) -> PathBuf {
+    let ws = workspace.to_string_lossy();
+    let expanded = raw
+        .replace("${workspaceFolder}", &ws)
+        .replace("${workspaceRoot}", &ws);
+    let p = PathBuf::from(&expanded);
+    if p.is_absolute() || workspace.as_os_str().is_empty() {
+        clean_path(&p)
+    } else {
+        clean_path(&workspace.join(p))
+    }
+}
+
+fn parse_dir_list(v: Option<&serde_json::Value>, workspace: &Path) -> Vec<PathBuf> {
+    match v {
+        Some(serde_json::Value::String(s)) => vec![expand_location_dir(s, workspace)],
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|i| i.as_str())
+            .map(|s| expand_location_dir(s, workspace))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_file_location(v: &serde_json::Value, workspace: &Path) -> Option<FileLocation> {
+    match v {
+        serde_json::Value::String(s) => match s.as_str() {
+            "absolute" => Some(FileLocation::Absolute),
+            "relative" => Some(FileLocation::Relative(workspace.to_path_buf())),
+            "autoDetect" => Some(FileLocation::AutoDetect {
+                base: workspace.to_path_buf(),
+                workspace: workspace.to_path_buf(),
+            }),
+            _ => None,
+        },
+        serde_json::Value::Array(items) => {
+            let mode = items.first()?.as_str()?;
+            match mode {
+                "absolute" => Some(FileLocation::Absolute),
+                "relative" => {
+                    let base = items
+                        .get(1)
+                        .and_then(|v| v.as_str())
+                        .map(|s| expand_location_dir(s, workspace))
+                        .unwrap_or_else(|| workspace.to_path_buf());
+                    Some(FileLocation::Relative(base))
+                }
+                "autoDetect" => {
+                    let base = items
+                        .get(1)
+                        .and_then(|v| v.as_str())
+                        .map(|s| expand_location_dir(s, workspace))
+                        .unwrap_or_else(|| workspace.to_path_buf());
+                    Some(FileLocation::AutoDetect {
+                        base,
+                        workspace: workspace.to_path_buf(),
+                    })
+                }
+                "search" => {
+                    let obj = items.get(1).and_then(|v| v.as_object());
+                    let mut include = parse_dir_list(obj.and_then(|o| o.get("include")), workspace);
+                    if include.is_empty() && !workspace.as_os_str().is_empty() {
+                        include.push(workspace.to_path_buf());
+                    }
+                    let exclude = parse_dir_list(obj.and_then(|o| o.get("exclude")), workspace);
+                    Some(FileLocation::Search { include, exclude })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+impl FileLocation {
+    fn resolve(&self, raw: &str) -> String {
+        let p = Path::new(raw);
+        match self {
+            FileLocation::Default | FileLocation::Absolute => raw.to_string(),
+            FileLocation::Relative(base) => {
+                if p.is_absolute() || base.as_os_str().is_empty() {
+                    raw.to_string()
+                } else {
+                    clean_path(&base.join(p)).to_string_lossy().into_owned()
+                }
+            }
+            FileLocation::AutoDetect { base, workspace } => {
+                if p.is_absolute() {
+                    return raw.to_string();
+                }
+                if !base.as_os_str().is_empty() {
+                    let cand = clean_path(&base.join(p));
+                    if cand.is_file() {
+                        return cand.to_string_lossy().into_owned();
+                    }
+                    if !workspace.as_os_str().is_empty() {
+                        let ws_cand = clean_path(&workspace.join(p));
+                        if ws_cand.is_file() {
+                            return ws_cand.to_string_lossy().into_owned();
+                        }
+                    }
+                    return cand.to_string_lossy().into_owned();
+                }
+                raw.to_string()
+            }
+            FileLocation::Search { include, exclude } => {
+                if p.is_absolute() {
+                    return raw.to_string();
+                }
+                for dir in include {
+                    if exclude.iter().any(|ex| dir.starts_with(ex)) {
+                        continue;
+                    }
+                    let direct = clean_path(&dir.join(p));
+                    if direct.is_file() {
+                        return direct.to_string_lossy().into_owned();
+                    }
+                }
+                // Bounded BFS through included folders for nested matches.
+                let mut queue: std::collections::VecDeque<PathBuf> =
+                    include.iter().cloned().collect();
+                let mut visited = 0usize;
+                while let Some(dir) = queue.pop_front() {
+                    if visited >= 2_000 {
+                        break;
+                    }
+                    visited += 1;
+                    if exclude.iter().any(|ex| dir.starts_with(ex)) {
+                        continue;
+                    }
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let mut subdirs: Vec<PathBuf> = entries
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .filter(|path| {
+                            path.is_dir()
+                                && !matches!(
+                                    path.file_name().and_then(|n| n.to_str()),
+                                    Some(".git" | "node_modules" | "target")
+                                )
+                        })
+                        .collect();
+                    subdirs.sort();
+                    for sub in subdirs {
+                        if exclude.iter().any(|ex| sub.starts_with(ex)) {
+                            continue;
+                        }
+                        let cand = clean_path(&sub.join(p));
+                        if cand.is_file() {
+                            return cand.to_string_lossy().into_owned();
+                        }
+                        queue.push_back(sub);
+                    }
+                }
+                raw.to_string()
+            }
+        }
+    }
+}
+
 /// One matcher, from any source, compiled and ready to scan.
 #[derive(Clone, Debug)]
 pub struct CompiledMatcher {
@@ -106,6 +311,8 @@ pub struct CompiledMatcher {
     /// Glob over the finished command line (batch scans only): the matcher
     /// fires only for commands it claims. No glob ⇒ every command.
     applies_to: Option<String>,
+    /// How captured file paths are resolved (`tasks.json` `fileLocation`, #1065).
+    file_location: FileLocation,
     pub background: Option<Background>,
     /// The rest of a tasks.json matcher list (`["$tsc", "$eslint-stylish"]`):
     /// batch scans run each and concatenate, as VS Code does (#1240).
@@ -179,20 +386,27 @@ impl CompiledMatcher {
     /// [`Self::scan_batch`] for this matcher alone, without the rest of its
     /// list.
     fn scan_batch_own(&self, output: &str) -> Vec<BuildDiag> {
-        if self.patterns.is_empty() {
+        let mut out = if self.patterns.is_empty() {
             let mut diags = crate::build_matchers::scan(output);
             if let Some(tag) = self.builtin_filter {
                 diags.retain(|d| d.source == tag);
             }
-            return diags;
-        }
-        let lines: Vec<&str> = output.lines().collect();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < lines.len() {
-            match self.try_sequence_at(&lines, i, &mut out) {
-                Some(consumed) => i += consumed.max(1),
-                None => i += 1,
+            diags
+        } else {
+            let lines: Vec<&str> = output.lines().collect();
+            let mut diags = Vec::new();
+            let mut i = 0;
+            while i < lines.len() {
+                match self.try_sequence_at(&lines, i, &mut diags) {
+                    Some(consumed) => i += consumed.max(1),
+                    None => i += 1,
+                }
+            }
+            diags
+        };
+        if self.file_location != FileLocation::Default {
+            for d in &mut out {
+                d.file = self.file_location.resolve(&d.file);
             }
         }
         out
@@ -539,6 +753,7 @@ fn compile_row(row: MatcherRow) -> Result<CompiledMatcher, String> {
         builtin_filter: None,
         severity_map,
         applies_to: row.applies_to,
+        file_location: FileLocation::Default,
         background,
         also: Vec::new(),
     })
@@ -562,6 +777,7 @@ pub fn well_known(name: &str) -> Option<CompiledMatcher> {
                 builtin_filter: Some("tsc"),
                 severity_map: BTreeMap::new(),
                 applies_to: None,
+                file_location: FileLocation::Default,
                 background: Some(Background {
                     begins: Regex::new(
                         r"Starting compilation in watch mode|File change detected\. Starting incremental compilation",
@@ -581,6 +797,7 @@ pub fn well_known(name: &str) -> Option<CompiledMatcher> {
         builtin_filter: Some(filter),
         severity_map: BTreeMap::new(),
         applies_to: None,
+        file_location: FileLocation::Default,
         background: None,
         also: Vec::new(),
     })
@@ -591,6 +808,12 @@ pub fn well_known(name: &str) -> Option<CompiledMatcher> {
 /// usable matcher": unknown `$names` and untranslatable shapes degrade to
 /// the built-in first-match-wins scan rather than erroring.
 pub fn from_tasks_json(value: &serde_json::Value) -> Option<CompiledMatcher> {
+    from_tasks_json_in(value, Path::new(""))
+}
+
+/// Like [`from_tasks_json`], resolving `fileLocation` variables such as
+/// `${workspaceFolder}` against `workspace` (#1065).
+pub fn from_tasks_json_in(value: &serde_json::Value, workspace: &Path) -> Option<CompiledMatcher> {
     match value {
         serde_json::Value::String(s) => {
             let known = well_known(s);
@@ -608,7 +831,10 @@ pub fn from_tasks_json(value: &serde_json::Value) -> Option<CompiledMatcher> {
             known
         }
         serde_json::Value::Array(items) => {
-            let mut all: Vec<CompiledMatcher> = items.iter().filter_map(from_tasks_json).collect();
+            let mut all: Vec<CompiledMatcher> = items
+                .iter()
+                .filter_map(|item| from_tasks_json_in(item, workspace))
+                .collect();
             // A background entry anywhere makes it a watch task (VS Code), and
             // the pane's watch engine reads the head's `background`.
             let head = all.iter().position(|m| m.background.is_some()).unwrap_or(0);
@@ -619,16 +845,23 @@ pub fn from_tasks_json(value: &serde_json::Value) -> Option<CompiledMatcher> {
             head.also.extend(all);
             Some(head)
         }
-        serde_json::Value::Object(o) => from_vscode_object(o),
+        serde_json::Value::Object(o) => from_vscode_object(o, workspace),
         _ => None,
     }
 }
 
 /// An inline VS Code problemMatcher object: `pattern` uses NUMERIC group
-/// indices (`"file": 1`), `background.beginsPattern`/`endsPattern` gate
-/// watch mode. `base` (`"$tsc"`-style) supplies what the object omits.
-fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<CompiledMatcher> {
+/// indices (`"file": 1`), `fileLocation` resolves captured paths (#1065),
+/// `background.beginsPattern`/`endsPattern` gate watch mode. `base`
+/// (`"$tsc"`-style) supplies what the object omits.
+fn from_vscode_object(
+    o: &serde_json::Map<String, serde_json::Value>,
+    workspace: &Path,
+) -> Option<CompiledMatcher> {
     let base = o.get("base").and_then(|b| b.as_str()).and_then(well_known);
+    let file_location = o
+        .get("fileLocation")
+        .and_then(|v| parse_file_location(v, workspace));
     let idx = |v: Option<&serde_json::Value>, default: usize| -> GroupRef {
         match v.and_then(|v| v.as_u64()) {
             Some(i) => GroupRef::Index(i as usize),
@@ -659,11 +892,23 @@ fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<
                 .collect();
             // A partially-compiled sequence would mis-consume lines.
             if compiled.len() != seq.len() {
-                return base;
+                return base.map(|mut b| {
+                    if let Some(loc) = file_location {
+                        b.file_location = loc;
+                    }
+                    b
+                });
             }
             compiled
         }
-        Some(serde_json::Value::String(s)) => return well_known(s).or(base),
+        Some(serde_json::Value::String(s)) => {
+            return well_known(s).or(base).map(|mut m| {
+                if let Some(loc) = file_location {
+                    m.file_location = loc;
+                }
+                m
+            });
+        }
         _ => Vec::new(),
     };
     let pattern_str = |v: Option<&serde_json::Value>| -> Option<Regex> {
@@ -681,7 +926,7 @@ fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<
                 .unwrap_or(false),
         })
     });
-    if patterns.is_empty() && background.is_none() {
+    if patterns.is_empty() && background.is_none() && file_location.is_none() {
         return base;
     }
     let owner = o
@@ -695,6 +940,7 @@ fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<
         builtin_filter: None,
         severity_map: BTreeMap::new(),
         applies_to: None,
+        file_location: FileLocation::Default,
         background: None,
         also: Vec::new(),
     });
@@ -712,6 +958,7 @@ fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<
         builtin_filter: base.builtin_filter,
         severity_map: base.severity_map,
         applies_to: None,
+        file_location: file_location.unwrap_or(base.file_location),
         background: background.or(base.background),
         also: Vec::new(),
     })
@@ -1316,5 +1563,88 @@ mod tests {
         assert!(glob_match("l?nt", "lint"));
         assert!(!glob_match("mylint*", "cargo build"));
         assert!(glob_match("*", "anything at all"));
+    }
+
+    #[test]
+    fn tasks_json_file_location_resolves_relative_autodetect_absolute_and_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src/pkg")).unwrap();
+        std::fs::create_dir_all(ws.join("packages/ui/components")).unwrap();
+        std::fs::write(ws.join("src/pkg/mod.py"), "x = undefined_name\n").unwrap();
+        std::fs::write(ws.join("root.py"), "y = 1\n").unwrap();
+        std::fs::write(ws.join("packages/ui/components/btn.ts"), "export {}\n").unwrap();
+
+        // ["relative", "${workspaceFolder}/src"] (the #1065 repro)
+        let rel_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["relative", "${workspaceFolder}/src"],
+            "pattern": {
+                "regexp": r"^(.+)\((\d+),(\d+)\): (error|warning) (\w+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "severity": 4, "code": 5, "message": 6
+            }
+        });
+        let rel_m = from_tasks_json_in(&rel_val, ws).expect("relative matcher");
+        let diags = rel_m.scan_batch("pkg/mod.py(2,12): error LNT001: undefined name");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(PathBuf::from(&diags[0].file), ws.join("src/pkg/mod.py"));
+
+        // ["autoDetect", "${workspaceFolder}/src"]: prefers src/ when present,
+        // falls back to workspace root when the file sits there.
+        let auto_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["autoDetect", "${workspaceFolder}/src"],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let auto_m = from_tasks_json_in(&auto_val, ws).expect("autoDetect matcher");
+        let diags = auto_m.scan_batch("pkg/mod.py:1:1: in src\nroot.py:1:1: in root\n");
+        assert_eq!(diags.len(), 2);
+        assert_eq!(PathBuf::from(&diags[0].file), ws.join("src/pkg/mod.py"));
+        assert_eq!(PathBuf::from(&diags[1].file), ws.join("root.py"));
+
+        // "absolute" keeps absolute paths intact.
+        let abs_file = ws.join("src/pkg/mod.py");
+        let abs_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": "absolute",
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let abs_m = from_tasks_json_in(&abs_val, ws).expect("absolute matcher");
+        let diags = abs_m.scan_batch(&format!("{}:1:1: abs err", abs_file.display()));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(PathBuf::from(&diags[0].file), abs_file);
+
+        // ["search", { "include": ["${workspaceFolder}/packages"] }] finds nested files.
+        let search_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["search", { "include": ["${workspaceFolder}/packages"] }],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let search_m = from_tasks_json_in(&search_val, ws).expect("search matcher");
+        let diags = search_m.scan_batch("components/btn.ts:1:1: found via search");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("packages/ui/components/btn.ts")
+        );
+
+        // Extending a built-in base with only `fileLocation` still applies it.
+        let base_val = serde_json::json!({
+            "base": "$gcc",
+            "fileLocation": ["relative", "${workspaceFolder}/src"]
+        });
+        let base_m = from_tasks_json_in(&base_val, ws).expect("base + fileLocation");
+        let diags = base_m.scan_batch("pkg/mod.py:1:1: error: boom");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(PathBuf::from(&diags[0].file), ws.join("src/pkg/mod.py"));
     }
 }
