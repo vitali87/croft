@@ -443,9 +443,9 @@ pub enum CliCommand {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Configure Ghostty for Croft: forward every croft chord (Cmd+T, Cmd+W,
-    /// Cmd+[ / Cmd+], Cmd+1..9, etc.) to croft as a CSI-u sequence instead of
-    /// letting Ghostty's own keybinds (new_tab, goto_tab, ...) swallow them.
+    /// Configure Ghostty for Croft: forward croft chords as CSI-u sequences
+    /// instead of letting Ghostty's own keybinds swallow them (`Cmd` chords on
+    /// macOS; colliding `Ctrl+Shift` chords on Linux).
     SetupGhostty {
         /// Skip confirmation prompt
         #[arg(short, long, default_value_t = false)]
