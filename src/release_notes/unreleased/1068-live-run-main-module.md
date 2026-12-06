@@ -1,1 +1,0 @@
-- Python Live Run now installs the running buffer as the real `sys.modules["__main__"]` module and adds `encoding`, `errors`, `reconfigure()`, and `buffer` to captured `sys.stdout`/`sys.stderr`, so `unittest.main()`, `doctest.testmod()`, `pickle`, `typing.get_type_hints`, and stdout stream helpers behave like a normal terminal run.
