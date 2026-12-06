@@ -588,9 +588,12 @@ impl SymbolView {
                     // A multi-site rename (F2 Rename Symbol, Replace All) turns
                     // into one spanning edit that straddles the symbol's range
                     // end and lands here. Re-anchor to the same-shape symbol
-                    // sitting on the carried head line unless its name already
-                    // belonged to another symbol (which would mean this symbol
-                    // was deleted and a neighbour slid into its place, #1047).
+                    // sitting on the carried head line when it is a genuinely
+                    // new occurrence of that name (`new_count > old_count`): a
+                    // sibling method already bearing that name in another impl
+                    // does not block the rename, while a neighbour sliding onto
+                    // this line after deletion keeps the count unchanged and
+                    // still reports `Gone` (#1047).
                     let want_head = if old_edit_last == new_edit_last {
                         Some(old_head_line)
                     } else if old_head_line == edit_first {
@@ -609,10 +612,15 @@ impl SymbolView {
                             .min_by_key(|s| s.range_end_line.saturating_sub(s.range_start_line))?;
                         let old_symbols =
                             crate::outline_syntax::symbols_for(k, self.text.as_bytes());
-                        let preexisted = old_symbols
+                        let old_count = old_symbols
                             .iter()
-                            .any(|o| o.name == candidate.name && (o.kind, o.depth) == shape);
-                        (!preexisted).then(|| candidate.clone())
+                            .filter(|o| o.name == candidate.name && (o.kind, o.depth) == shape)
+                            .count();
+                        let new_count = symbols
+                            .iter()
+                            .filter(|s| s.name == candidate.name && (s.kind, s.depth) == shape)
+                            .count();
+                        (new_count > old_count).then(|| candidate.clone())
                     });
                     match renamed_sym {
                         Some(sym) => {
@@ -1233,5 +1241,61 @@ def gamma():
             v3.follow(String::from(deleted), 2, py(), None),
             ViewUpdate::Gone
         );
+
+        // Method rename whose target name already exists on another type in the
+        // same file (`Widget::display` -> `render` while `Gadget::render`
+        // exists) must still keep and retitle the tab.
+        let src_method = "\
+impl Widget {
+    fn display(&self) {}
+}
+
+impl Gadget {
+    fn render(&self) {}
+}
+
+fn use_widget(w: &Widget) {
+    w.display();
+}
+";
+        let mut v4 = SymbolView::new(
+            String::from("display"),
+            String::from(src_method),
+            1,
+            1,
+            1,
+            rust(),
+        );
+        let renamed_method = src_method.replace("display", "render");
+        assert_eq!(
+            v4.follow(renamed_method, 2, rust(), None),
+            ViewUpdate::Renamed(String::from("display"))
+        );
+        assert_eq!(v4.name, "render");
+        assert_eq!((v4.first, v4.last), (1, 1));
+
+        // Negative: deleting `Widget::display` so a neighbouring `Widget::render`
+        // slides onto its line still reports `Gone`, even when `Gadget::render`
+        // also exists.
+        let src_method_del = "\
+impl Widget {
+    fn display(&self) {}
+    fn render(&self) {}
+}
+
+impl Gadget {
+    fn render(&self) {}
+}
+";
+        let mut v5 = SymbolView::new(
+            String::from("display"),
+            String::from(src_method_del),
+            1,
+            1,
+            1,
+            rust(),
+        );
+        let deleted_method = src_method_del.replace("    fn display(&self) {}\n", "");
+        assert_eq!(v5.follow(deleted_method, 2, rust(), None), ViewUpdate::Gone);
     }
 }
