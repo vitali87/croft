@@ -3180,6 +3180,10 @@ pub struct App {
     pub session_channel: Option<crate::session_host::InnerChannel>,
     /// Roster last read from the session host's presence sidecar.
     pub session_participants: Vec<crate::session_host::Participant>,
+    /// True after all participants have detached from the persistent session
+    /// so the next reattach announces `"Reattached to the session"` instead of
+    /// showing a stale `"A participant detached (0 attached)"` message (#977).
+    session_detached_empty: bool,
     /// Whether the host's stale-image marker (#238) has already been
     /// announced, so the status hint fires once per session, not per poll.
     session_host_stale_seen: bool,
@@ -4325,6 +4329,7 @@ impl App {
             list_picker: None,
             session_channel: crate::session_host::InnerChannel::from_env(),
             session_participants: Vec::new(),
+            session_detached_empty: false,
             session_host_stale_seen: false,
             session_stale_notice: None,
             session_typist: None,

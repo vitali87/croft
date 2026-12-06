@@ -931,20 +931,7 @@ impl App {
             self.status = notice;
             return true;
         }
-        let before = self.session_participants.len();
-        let after = roster.len();
-        self.session_participants = roster;
-        // before == 0 is the initial self-only read; not worth announcing.
-        if after > before && before > 0 {
-            self.status = format!(
-                "A participant attached read-only ({after} attached). Manage via Session: Participants (Cmd+K A)"
-            );
-        } else if after < before {
-            self.status = format!("A participant detached ({after} attached)");
-        }
-        if let Some(notice) = stale {
-            self.status = notice;
-        }
+        self.apply_session_roster(roster, stale);
         // Keep an open participants picker live without wiping the user's
         // typed filter, highlight, or scroll (any client resizing churns the
         // roster within the poll window; a naive rebuild would reset it).
@@ -963,6 +950,50 @@ impl App {
             }
         }
         true
+    }
+
+    /// Update `self.session_participants` and the status bar from a changed
+    /// presence roster (#977). Never posts `"A participant detached (0
+    /// attached)"` when the last client leaves (no one is attached to see it);
+    /// clears stale participant notices on empty and announces reattachment
+    /// when a client comes back.
+    pub(super) fn apply_session_roster(
+        &mut self,
+        roster: Vec<crate::session_host::Participant>,
+        stale: Option<String>,
+    ) {
+        let before = self.session_participants.len();
+        let after = roster.len();
+        let all_replaced = before > 0
+            && after > 0
+            && !roster
+                .iter()
+                .any(|p| self.session_participants.iter().any(|old| old.id == p.id));
+        self.session_participants = roster;
+        if after == 0 && before > 0 {
+            self.session_detached_empty = true;
+            if self.status.starts_with("A participant ") {
+                self.status = String::from("Ready");
+            }
+        } else if (before == 0 && after > 0 && std::mem::take(&mut self.session_detached_empty))
+            || all_replaced
+        {
+            self.session_detached_empty = false;
+            self.status = if after > 1 {
+                format!("Reattached to the session ({after} attached)")
+            } else {
+                String::from("Reattached to the session")
+            };
+        } else if after > before && before > 0 {
+            self.status = format!(
+                "A participant attached read-only ({after} attached). Manage via Session: Participants (Cmd+K A)"
+            );
+        } else if after < before && after > 0 {
+            self.status = format!("A participant detached ({after} attached)");
+        }
+        if let Some(notice) = stale {
+            self.status = notice;
+        }
     }
 
     /// Drain typing attribution from the session host: when the typing
