@@ -223,77 +223,196 @@ fn is_excluded_path(path: &Path, exclude: &[PathBuf]) -> bool {
     exclude.iter().any(|ex| path.starts_with(ex))
 }
 
-/// Collect searchable subdirectories under `include` (excluding `exclude` and
-/// common build/VCS trees) once per batch scan, bounded by both directory count
-/// and wall-clock time so large workspaces never stall the UI or terminal
-/// reader thread (#1065).
-fn collect_search_dirs(include: &[PathBuf], exclude: &[PathBuf]) -> Vec<PathBuf> {
-    const MAX_DIRS: usize = 500;
-    const TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
+/// Single-pass inverted-index BFS for `FileLocation::Search` (#1065).
+///
+/// Instead of probing `dir.join(raw).is_file()` for every `(dir, diagnostic)`
+/// pair (which is O(dirs * distinct_diagnostics) syscalls), we index unresolved
+/// diagnostics by their basename once and inspect entries yielded by a single
+/// bounded `read_dir` BFS walk using `DirEntry::file_type()`. A workspace with
+/// hundreds of packages is covered cleanly while thousands of unresolved
+/// distinct paths cost zero per-diagnostic `is_file()` calls.
+fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [BuildDiag]) {
+    use std::collections::{HashMap, VecDeque};
+    use std::ffi::OsString;
+
+    const MAX_DIRS: usize = 4_000;
+    const MAX_DIRECT_PROBES: usize = 500;
+    const TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
     let started = std::time::Instant::now();
-    let mut dirs = Vec::new();
-    let mut queue: std::collections::VecDeque<PathBuf> = include.iter().cloned().collect();
-    let mut visited = 0usize;
-    while let Some(dir) = queue.pop_front() {
-        if visited >= MAX_DIRS || started.elapsed() >= TIME_BUDGET {
-            break;
-        }
-        visited += 1;
-        if is_excluded_path(&dir, exclude) {
+    let roots: Vec<PathBuf> = include
+        .iter()
+        .map(|d| clean_path(d))
+        .filter(|d| !is_excluded_path(d, exclude))
+        .collect();
+    if roots.is_empty() {
+        return;
+    }
+
+    // Deduplicate relative diagnostic paths so repeated files resolve once.
+    let mut raw_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut targets: Vec<PathBuf> = Vec::new();
+    let mut by_basename: HashMap<OsString, Vec<usize>> = HashMap::new();
+    let mut parent_rel_indices: Vec<usize> = Vec::new();
+
+    for d in diags.iter() {
+        if raw_to_idx.contains_key(&d.file) {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let p = Path::new(&d.file);
+        if p.is_absolute() {
             continue;
-        };
-        let mut subdirs: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|path| {
-                path.is_dir()
-                    && !matches!(
-                        path.file_name().and_then(|n| n.to_str()),
-                        Some(".git" | "node_modules" | "target")
-                    )
-            })
-            .collect();
-        subdirs.sort();
-        for sub in subdirs {
-            if is_excluded_path(&sub, exclude) {
-                continue;
+        }
+        let norm = clean_path(p);
+        let idx = targets.len();
+        raw_to_idx.insert(d.file.clone(), idx);
+        let starts_with_parent = matches!(
+            norm.components().next(),
+            Some(std::path::Component::ParentDir)
+        );
+        if starts_with_parent {
+            parent_rel_indices.push(idx);
+        } else if let Some(name) = norm.file_name() {
+            by_basename
+                .entry(name.to_os_string())
+                .or_default()
+                .push(idx);
+        }
+        targets.push(norm);
+    }
+
+    let mut resolved: Vec<Option<String>> = vec![None; targets.len()];
+
+    // Handle relative paths beginning with `..` against each include root,
+    // bounded by both probe count and the batch wall-clock budget.
+    let mut probes = 0usize;
+    'parent_loop: for idx in parent_rel_indices {
+        for root in &roots {
+            if probes >= MAX_DIRECT_PROBES || started.elapsed() >= TIME_BUDGET {
+                break 'parent_loop;
             }
-            dirs.push(sub.clone());
-            queue.push_back(sub);
+            probes += 1;
+            let cand = clean_path(&root.join(&targets[idx]));
+            if !is_excluded_path(&cand, exclude) && cand.is_file() {
+                resolved[idx] = Some(cand.to_string_lossy().into_owned());
+                break;
+            }
         }
     }
-    dirs
+
+    // Single BFS walk across `roots`, matching filenames via the inverted
+    // basename table with `strip_prefix(root).ends_with(norm)`.
+    let mut remaining: usize = by_basename.values().map(Vec::len).sum();
+    if remaining > 0 {
+        let mut queue: VecDeque<(usize, PathBuf)> = roots
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.clone()))
+            .collect();
+        let mut visited = 0usize;
+        while let Some((root_idx, dir)) = queue.pop_front() {
+            if remaining == 0 || visited >= MAX_DIRS || started.elapsed() >= TIME_BUDGET {
+                break;
+            }
+            visited += 1;
+            if is_excluded_path(&dir, exclude) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut subdirs: Vec<PathBuf> = Vec::new();
+            let mut matched_files: Vec<(OsString, PathBuf)> = Vec::new();
+            for entry in entries.filter_map(Result::ok) {
+                let name = entry.file_name();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if matches!(name.to_str(), Some(".git" | "node_modules" | "target")) {
+                        continue;
+                    }
+                    let sub = entry.path();
+                    if !is_excluded_path(&sub, exclude) {
+                        subdirs.push(sub);
+                    }
+                } else if by_basename.contains_key(&name) {
+                    let path = entry.path();
+                    let is_file = ft.is_file() || (ft.is_symlink() && path.is_file());
+                    if is_file && !is_excluded_path(&path, exclude) {
+                        matched_files.push((name, path));
+                    }
+                }
+            }
+            matched_files.sort_by(|a, b| a.1.cmp(&b.1));
+            for (name, path) in matched_files {
+                let Ok(rel) = path.strip_prefix(&roots[root_idx]) else {
+                    continue;
+                };
+                if let Some(indices) = by_basename.get(&name) {
+                    for &idx in indices {
+                        if resolved[idx].is_none() && rel.ends_with(&targets[idx]) {
+                            resolved[idx] = Some(clean_path(&path).to_string_lossy().into_owned());
+                            remaining -= 1;
+                        }
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+            subdirs.sort();
+            for sub in subdirs {
+                queue.push_back((root_idx, sub));
+            }
+        }
+    }
+
+    for d in diags.iter_mut() {
+        if let Some(&idx) = raw_to_idx.get(&d.file)
+            && let Some(hit) = resolved[idx].as_ref()
+        {
+            d.file = hit.clone();
+        }
+    }
 }
 
 impl FileLocation {
     /// Resolve every diagnostic's file path in `diags`, memoizing repeated
-    /// filenames and performing at most one bounded directory walk per batch
-    /// when `FileLocation::Search` is active (#1065).
+    /// filenames and bounding filesystem probes per batch (#1065).
     fn resolve_batch(&self, diags: &mut [BuildDiag]) {
         if *self == FileLocation::Default || diags.is_empty() {
             return;
         }
+        if let FileLocation::Search { include, exclude } = self {
+            resolve_search_batch(include, exclude, diags);
+            return;
+        }
+        const AUTO_DETECT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+        let started = std::time::Instant::now();
         let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        let mut walked: Option<Vec<PathBuf>> = None;
         for d in diags.iter_mut() {
             if let Some(cached) = cache.get(&d.file) {
                 d.file = cached.clone();
                 continue;
             }
             let raw = d.file.clone();
-            let resolved = self.resolve_one(&raw, &mut walked);
+            let probe = started.elapsed() < AUTO_DETECT_BUDGET;
+            let resolved = self.resolve_non_search(&raw, probe);
             cache.insert(raw, resolved.clone());
             d.file = resolved;
         }
     }
 
-    fn resolve_one(&self, raw: &str, walked: &mut Option<Vec<PathBuf>>) -> String {
+    fn resolve_non_search(&self, raw: &str, probe: bool) -> String {
         let p = Path::new(raw);
         match self {
-            FileLocation::Default | FileLocation::Absolute => raw.to_string(),
+            FileLocation::Default | FileLocation::Absolute | FileLocation::Search { .. } => {
+                raw.to_string()
+            }
             FileLocation::Relative(base) => {
                 if p.is_absolute() || base.as_os_str().is_empty() {
                     raw.to_string()
@@ -307,38 +426,18 @@ impl FileLocation {
                 }
                 if !base.as_os_str().is_empty() {
                     let cand = clean_path(&base.join(p));
-                    if cand.is_file() {
-                        return cand.to_string_lossy().into_owned();
-                    }
-                    if !workspace.as_os_str().is_empty() {
-                        let ws_cand = clean_path(&workspace.join(p));
-                        if ws_cand.is_file() {
-                            return ws_cand.to_string_lossy().into_owned();
+                    if probe {
+                        if cand.is_file() {
+                            return cand.to_string_lossy().into_owned();
+                        }
+                        if !workspace.as_os_str().is_empty() {
+                            let ws_cand = clean_path(&workspace.join(p));
+                            if ws_cand.is_file() {
+                                return ws_cand.to_string_lossy().into_owned();
+                            }
                         }
                     }
                     return cand.to_string_lossy().into_owned();
-                }
-                raw.to_string()
-            }
-            FileLocation::Search { include, exclude } => {
-                if p.is_absolute() {
-                    return raw.to_string();
-                }
-                for dir in include {
-                    if is_excluded_path(dir, exclude) {
-                        continue;
-                    }
-                    let direct = clean_path(&dir.join(p));
-                    if !is_excluded_path(&direct, exclude) && direct.is_file() {
-                        return direct.to_string_lossy().into_owned();
-                    }
-                }
-                let dirs = walked.get_or_insert_with(|| collect_search_dirs(include, exclude));
-                for sub in dirs.iter() {
-                    let cand = clean_path(&sub.join(p));
-                    if !is_excluded_path(&cand, exclude) && cand.is_file() {
-                        return cand.to_string_lossy().into_owned();
-                    }
                 }
                 raw.to_string()
             }
@@ -1735,5 +1834,67 @@ mod tests {
         let diags = base_m.scan_batch("pkg/mod.py:1:1: error: boom");
         assert_eq!(diags.len(), 1);
         assert_eq!(PathBuf::from(&diags[0].file), ws.join("src/pkg/mod.py"));
+
+        // Search does not falsely match a file against the include root's own
+        // trailing directory name (`include: [ws/src]` must not match
+        // `ws/src/main.ts` when searching for `src/main.ts`).
+        std::fs::write(ws.join("src/main.ts"), "export {};\n").unwrap();
+        let root_name_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["search", { "include": ["${workspaceFolder}/src"] }],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let root_name_m = from_tasks_json_in(&root_name_val, ws).expect("root name search");
+        let diags = root_name_m.scan_batch("src/main.ts:1:1: not nested under src/src");
+        assert_eq!(diags[0].file, "src/main.ts");
+    }
+
+    /// #1065: `fileLocation: "search"` scales cleanly to large workspaces (600+
+    /// packages) AND stays fast on thousands of distinct unresolved diagnostic
+    /// paths because it uses a single-pass inverted basename index instead of
+    /// O(dirs * files) `is_file()` probes.
+    #[test]
+    fn search_file_location_covers_600_packages_and_stays_bounded_on_unresolved_batches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        for i in 0..605 {
+            let pkg = ws.join(format!("pkg-{i:04}"));
+            if i == 604 {
+                std::fs::create_dir_all(pkg.join("src")).unwrap();
+                std::fs::write(pkg.join("src/late_hit.ts"), "export const ok = 1;\n").unwrap();
+            } else {
+                std::fs::create_dir_all(&pkg).unwrap();
+            }
+        }
+        let search_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": "search",
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let matcher = from_tasks_json_in(&search_val, ws).expect("search matcher");
+        let mut output = String::from("src/late_hit.ts:1:1: found past dir 600\n");
+        for i in 0..2_000 {
+            output.push_str(&format!("missing_{i}.ts:1:1: unresolved\n"));
+        }
+        let started = std::time::Instant::now();
+        let diags = matcher.scan_batch(&output);
+        let elapsed = started.elapsed();
+        assert_eq!(diags.len(), 2_001);
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("pkg-0604/src/late_hit.ts"),
+            "search must discover files beyond 500 directories"
+        );
+        assert_eq!(diags[1].file, "missing_0.ts");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "2,000 unresolved distinct paths across 605 dirs took too long: {elapsed:?}"
+        );
     }
 }
