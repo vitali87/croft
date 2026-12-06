@@ -175,7 +175,7 @@ git -C <repo> show --no-color --no-ext-diff c59cbc2d25b7cff77ef7bcd3426317cfc363
 git -C <repo> log --follow --first-parent -n10 --name-only --relative --format=%x1e%H -- a.txt
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## show_commit
-git -C <repo> show --no-color --no-ext-diff --stat --patch c59cbc2d25b7cff77ef7bcd3426317cfc363251d
+git -C <repo> show --no-color --no-ext-diff --stat --patch -m --first-parent c59cbc2d25b7cff77ef7bcd3426317cfc363251d
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## commit_graph
 git -C <repo> log --branches --tags HEAD --topo-order -n50 '--format=%H%h%P%D%s%an%ct'
