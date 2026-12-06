@@ -18065,13 +18065,21 @@ fn sort_lines_collates_case_and_diacritics_like_vscode() {
     expected_desc.reverse();
     assert_eq!(e.lines, expected_desc);
 
-    // Also verify unaccented vs accented and lowercase vs uppercase ties.
+    // Also verify unaccented vs accented, diacritic position, and lowercase vs
+    // uppercase ties.
     let mut ties = editor_with("\u{00c9}clair\nEclair\n\u{00e9}clair\neclair");
     ties.sort_lines(true);
     assert_eq!(
         ties.lines,
         vec!["eclair", "Eclair", "\u{00e9}clair", "\u{00c9}clair"]
     );
+
+    // Secondary diacritic comparison respects per-character position (an
+    // accented earlier letter sorts after an unaccented earlier letter even
+    // when a later letter carries an accent).
+    let mut pos = editor_with("c\u{00e1}f\u{00e9}\ncaf\u{00e9}\ncafe");
+    pos.sort_lines(true);
+    assert_eq!(pos.lines, vec!["cafe", "caf\u{00e9}", "c\u{00e1}f\u{00e9}"]);
 }
 
 // ---- Trim Trailing Whitespace ----
