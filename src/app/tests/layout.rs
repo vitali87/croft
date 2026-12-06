@@ -2261,35 +2261,118 @@ fn chrome_keeps_the_secondary_side_bar_when_it_fits() {
 }
 
 #[test]
-fn panel_band_center_and_justify_fill_the_band() {
-    let band = Rect {
-        x: 10,
-        y: 5,
-        width: 40,
-        height: 8,
-    };
-    assert_eq!(panel_band_rect(band, PanelAlignment::Center), band);
-    assert_eq!(panel_band_rect(band, PanelAlignment::Justify), band);
+fn panel_band_center_left_right_and_justify_follow_vscode_alignment() {
+    let main = Rect::new(0, 0, 120, 40);
+    // Activity(4) + Primary(26) on the left; Secondary(20) on the right;
+    // Editor column spans [30..100) (width 70).
+    let editor = Rect::new(30, 0, 70, 40);
+    let center = panel_band_rect(main, editor, 26, 14, PanelAlignment::Center);
+    assert_eq!(center, Rect::new(30, 26, 70, 14));
+
+    let left = panel_band_rect(main, editor, 26, 14, PanelAlignment::Left);
+    assert_eq!(left, Rect::new(0, 26, 100, 14));
+
+    let right = panel_band_rect(main, editor, 26, 14, PanelAlignment::Right);
+    assert_eq!(right, Rect::new(30, 26, 90, 14));
+
+    let justify = panel_band_rect(main, editor, 26, 14, PanelAlignment::Justify);
+    assert_eq!(justify, Rect::new(0, 26, 120, 14));
+
+    // When the primary side bar is on the right and no secondary bar is shown,
+    // editor starts at x=0 so Left equals Center.
+    let editor_left = Rect::new(0, 0, 90, 40);
+    assert_eq!(
+        panel_band_rect(main, editor_left, 26, 14, PanelAlignment::Left),
+        panel_band_rect(main, editor_left, 26, 14, PanelAlignment::Center)
+    );
 }
 
+/// #1429: Panel Alignment Left/Right extend the bottom panel under the side
+/// bar on that side (shortening that side bar and activity bar to stop at the
+/// panel's top edge) and never shrink the panel narrower than the editor.
 #[test]
-fn panel_band_left_hugs_left_right_hugs_right() {
-    let band = Rect {
-        x: 10,
-        y: 5,
-        width: 60,
-        height: 8,
+fn panel_alignment_extends_under_sidebar_and_never_shrinks_below_editor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("a.rs");
+    std::fs::write(&f, "fn main() {}\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.show_tree = true;
+    app.show_terminal = true;
+    app.activity_bar_visible = true;
+    app.secondary_side_bar_visible = false;
+    app.side_bar_position = SideBarPosition::Left;
+
+    let render = |app: &mut App| {
+        let backend = ratatui::backend::TestBackend::new(160, 45);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
     };
-    let left = panel_band_rect(band, PanelAlignment::Left);
-    assert_eq!(left.x, 10);
-    assert_eq!(left.width, 30);
-    let right = panel_band_rect(band, PanelAlignment::Right);
+
+    // Left alignment with primary side bar on the left: panel starts at x=0,
+    // ends at the editor column's right edge, and the side bar stops at panel.y.
+    app.panel_alignment = PanelAlignment::Left;
+    render(&mut app);
+    let panel = app.last_panel_area.expect("panel area");
+    let sidebar = app.last_sidebar_area.expect("sidebar area");
+    let (ed_x, ed_w) = editor_column(&app);
+    assert_eq!(panel.x, 0, "Left panel reaches window left edge");
     assert_eq!(
-        right.x,
-        10 + 60 - 30,
-        "right-aligned panel ends at the band's right edge"
+        panel.x + panel.width,
+        ed_x + ed_w,
+        "Left panel ends at editor right edge"
     );
-    assert_eq!(right.width, 30);
+    assert_eq!(
+        sidebar.y + sidebar.height,
+        panel.y,
+        "left side bar stops at panel top edge"
+    );
+    assert!(panel.width > ed_w);
+
+    // Left alignment with primary side bar on the right (no secondary bar)
+    // matches Center alignment.
+    app.side_bar_position = SideBarPosition::Right;
+    app.panel_alignment = PanelAlignment::Center;
+    render(&mut app);
+    let center_panel = app.last_panel_area.expect("center panel");
+    app.panel_alignment = PanelAlignment::Left;
+    render(&mut app);
+    let left_with_right_bar = app.last_panel_area.expect("left panel");
+    assert_eq!(left_with_right_bar, center_panel);
+
+    // Right alignment with primary side bar on the right extends under it to
+    // the window's right edge and shortens the right side bar.
+    app.panel_alignment = PanelAlignment::Right;
+    render(&mut app);
+    let right_panel = app.last_panel_area.expect("right panel");
+    let right_sidebar = app.last_sidebar_area.expect("right sidebar");
+    let (ed_rx, _) = editor_column(&app);
+    assert_eq!(right_panel.x, ed_rx);
+    assert_eq!(right_panel.x + right_panel.width, 160);
+    assert_eq!(right_sidebar.y + right_sidebar.height, right_panel.y);
+
+    // Across every combination, no alignment makes the panel narrower than the editor.
+    for pos in [SideBarPosition::Left, SideBarPosition::Right] {
+        for secondary in [false, true] {
+            for align in [
+                PanelAlignment::Left,
+                PanelAlignment::Center,
+                PanelAlignment::Right,
+                PanelAlignment::Justify,
+            ] {
+                app.side_bar_position = pos;
+                app.secondary_side_bar_visible = secondary;
+                app.panel_alignment = align;
+                render(&mut app);
+                let p = app.last_panel_area.expect("panel");
+                let (_, ew) = editor_column(&app);
+                assert!(
+                    p.width >= ew,
+                    "panel narrower than editor for pos={pos:?} secondary={secondary} align={align:?}: panel={p:?} editor_w={ew}"
+                );
+            }
+        }
+    }
 }
 
 // --- Zen Mode snapshot / restore ------------------------------------------
