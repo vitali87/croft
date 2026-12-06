@@ -255,6 +255,7 @@ impl Editor {
             let r = &self.linked_ranges[j];
             (r.row, std::cmp::Reverse(r.start))
         });
+        let mut cursor_shift: isize = 0;
         for j in order {
             let r = self.linked_ranges[j];
             // Siblings after the edit on the edited row already shifted.
@@ -263,10 +264,18 @@ impl Editor {
             } else {
                 r.start
             };
+            // Siblings before the edit on the same row move the edited range
+            // (and the caret inside it) when their length changes (#1077).
+            if r.row == erow && r.start < src.start {
+                cursor_shift += new_len as isize - r.len as isize;
+            }
             let line = &mut self.lines[r.row];
             let from = char_byte(line, start);
             let to = char_byte(line, start + r.len);
             line.replace_range(from..to, &text);
+        }
+        if cursor_shift != 0 && self.cursor_row == erow {
+            self.cursor_col = (self.cursor_col as isize + cursor_shift).max(0) as usize;
         }
         // Recompute stored positions: every range now has `new_len`; on
         // each row, starts shift by the accumulated growth of preceding

@@ -18287,6 +18287,33 @@ fn linked_editing_mirrors_typing_over_selected_tag_name() {
     }
     assert_eq!(same.lines[0], "<span>hi</span>");
 
+    // Same-row pair replacing the CLOSING tag: shrinking the earlier opening
+    // tag must rebase `cursor_col` so subsequent keystrokes stay inside the
+    // closing tag rather than landing after `>`.
+    let mut closing = editor_with("<div>hi</div>");
+    closing.set_linked_ranges(&[(0, 1, 0, 4), (0, 9, 0, 12)]);
+    closing.cursor_row = 0;
+    closing.cursor_col = 12;
+    closing.selection = Some(EditorSelection {
+        anchor: (0, 9),
+        head: (0, 12),
+    });
+    for ch in "span".chars() {
+        closing.insert_char(ch);
+        assert!(
+            closing.mirror_linked_edit(),
+            "closing-tag '{ch}' must mirror"
+        );
+        assert!(
+            closing.linked_ranges_contain(closing.cursor_row, closing.cursor_col),
+            "caret must stay inside closing range after '{ch}' (col={}, line={:?})",
+            closing.cursor_col,
+            closing.lines[0]
+        );
+    }
+    assert_eq!(closing.lines[0], "<span>hi</span>");
+    assert_eq!(closing.cursor_col, 14);
+
     // Partial selection inside the tag name (`iv` -> `l`).
     let mut partial = editor_with("<div>\n</div>");
     partial.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
