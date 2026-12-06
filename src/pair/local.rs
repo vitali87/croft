@@ -53,15 +53,6 @@ pub(crate) fn reply_cap(base_url: &str, model: &str) -> u64 {
     plan(info.as_ref(), base_url, None, explicit_max_tokens()).max_tokens
 }
 
-/// Whether a record pins the OpenAI wire, which the inline-suggestion worker
-/// (Anthropic `/v1/messages` only) cannot speak.
-pub(crate) fn pins_openai(tuning: &crate::session::PairTuning) -> bool {
-    tuning
-        .api
-        .as_deref()
-        .is_some_and(|a| a.eq_ignore_ascii_case("openai"))
-}
-
 /// Endpoints whose `/v1/messages` was a route-level 404 this session; their
 /// turns go straight to `/v1/chat/completions`.
 static OPENAI_ENDPOINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -391,11 +382,12 @@ fn stream_turn_with(
             );
         }
     }
+    let configured = base_url;
     let base_url = plan.base_url.as_str();
     // The model's own room and any explicit cap, never above what a small
     // declared window kept for the answer.
     let max_tok = plan.max_tokens.min(ceiling);
-    let token = super::providers::token_for(base_url);
+    let token = super::providers::token_for_route(configured, base_url);
     let (api_key, bearer) = auth_for(base_url, token.as_deref());
     let send = |api: Api| {
         let (path, req) = match api {
@@ -496,9 +488,15 @@ fn stream_turn_with(
             Ok(mut r) if r.status().as_u16() == 404 => {
                 let body = r.body_mut().read_to_string().unwrap_or_default();
                 if is_missing_route(404, &body) {
-                    OPENAI_ENDPOINTS.lock().unwrap().push(base_url.to_string());
                     api = Api::OpenAi;
-                    send(api)
+                    let tried = send(api);
+                    // Remember the wire only once it has worked: a brief 404
+                    // on /v1/messages followed by a failing fallback leaves the
+                    // endpoint unclassified so the next turn tries it again.
+                    if tried.as_ref().is_ok_and(|r| r.status().is_success()) {
+                        OPENAI_ENDPOINTS.lock().unwrap().push(base_url.to_string());
+                    }
+                    tried
                 } else {
                     messages.pop();
                     end_turn(
@@ -764,13 +762,28 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let outcome = failure.unwrap_or("ok");
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The log holds the submitted buffers: owner-only, however the
+        // umask is set.
+        opts.mode(0o600);
+    }
+    let Ok(mut f) = opts.open(path) else {
         return;
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // An older file may be wider than that; narrow it before appending.
+        if f.metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+        {
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
     if !SYSTEM_LOGGED.swap(true, Ordering::Relaxed) {
         let _ = writeln!(f, "===== system prompt =====\n{system}\n===== end =====");
     }

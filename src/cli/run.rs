@@ -399,10 +399,21 @@ impl Cli {
                         .map(str::to_owned)
                         .unwrap_or_else(|| String::from("claude"))
                 };
-                let same_server = listed.as_ref().is_none_or(|p| {
-                    current.as_ref().and_then(|r| r.base_url.as_deref())
-                        == Some(p.base_url.as_str())
-                });
+                // The effective address: the entry's, else the one the flag gave.
+                // Server-specific settings (wire pin, limits, model) are
+                // inherited only when it is the recorded server.
+                let same_server = listed
+                    .as_ref()
+                    .map(|p| p.base_url.as_str())
+                    .or(base_url.as_deref())
+                    .is_none_or(|eff| {
+                        current
+                            .as_ref()
+                            .and_then(|r| r.base_url.as_deref())
+                            .is_some_and(|rec| {
+                                rec.trim_end_matches('/') == eff.trim_end_matches('/')
+                            })
+                    });
                 let inherit =
                     (provider.is_none() || normal(&provider) == normal(&recorded)) && same_server;
                 let model = model.or_else(|| {

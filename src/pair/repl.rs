@@ -15,7 +15,11 @@ pub fn run(cfg: PairConfig) -> Result<()> {
                 .context("a local provider needs --model (there is no CLI default)")?;
             seat_local(
                 &cfg.socket,
-                Some(crate::pair::history_path(&cfg.workspace, &cfg.name)),
+                Some(crate::pair::history_path(
+                    &cfg.workspace,
+                    &cfg.name,
+                    base_url,
+                )),
                 &cfg.name,
                 base_url,
                 *context,

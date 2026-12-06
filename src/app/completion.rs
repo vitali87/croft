@@ -1035,9 +1035,18 @@ impl App {
         }
         let local = crate::session::read_pair_record(&crate::session::pair_record_path(&self.tree.root))
                 .filter(|r| crate::pair::is_local(r.provider.as_deref()))
-                // The inline worker only speaks /v1/messages: an OpenAI-wire
-                // record would 404 every request and shadow a working key.
-                .filter(|r| !crate::pair::local::pins_openai(&r.tuning))
+                // The inline worker only speaks /v1/messages and has no
+                // fallback to /v1/chat/completions: a local server is used
+                // only when the record says it speaks that wire
+                // (`api = "anthropic"`). Otherwise a server with no such route
+                // would 404 every request and shadow a working key or the
+                // language server.
+                .filter(|r| {
+                    r.tuning
+                        .api
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case("anthropic"))
+                })
                 .map(|r| {
                     (
                         r.base_url

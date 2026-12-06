@@ -49,8 +49,16 @@ fn dir_in(state: &Path) -> PathBuf {
     state.join("pair")
 }
 
-pub(crate) fn local_path(workspace: &Path, name: &str) -> PathBuf {
-    dir_in(&crate::paths::state_dir()).join(format!("{}.messages.json", key(workspace, name)))
+/// The conversation a local seat resumes. The server is part of the key: a
+/// switch from a loopback model to a hosted one starts empty, and the hosted
+/// server never receives what the local one was sent (buffer contents
+/// included). The same server resumes.
+pub(crate) fn local_path(workspace: &Path, name: &str, base_url: &str) -> PathBuf {
+    let server = base_url.trim_end_matches('/');
+    dir_in(&crate::paths::state_dir()).join(format!(
+        "{}.messages.json",
+        key(workspace, &format!("{name}@{server}"))
+    ))
 }
 
 fn session_path(workspace: &Path, name: &str) -> PathBuf {
@@ -171,12 +179,31 @@ fn new_uuid() -> String {
 
 /// True when the claude CLI already has a transcript for `id` under any
 /// project directory of its config dir.
-fn claude_knows(config: &Path, id: &str) -> bool {
-    let Ok(rd) = std::fs::read_dir(config.join("projects")) else {
-        return false;
-    };
-    rd.flatten()
-        .any(|e| e.path().join(format!("{id}.jsonl")).is_file())
+fn claude_knows(config: &Path, id: &str) -> Known {
+    match std::fs::read_dir(config.join("projects")) {
+        Ok(rd) => {
+            if rd
+                .flatten()
+                .any(|e| e.path().join(format!("{id}.jsonl")).is_file())
+            {
+                Known::Yes
+            } else {
+                Known::No
+            }
+        }
+        // No projects folder: the CLI has no transcripts at all.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Known::No,
+        // Unreadable right now: do not conclude the transcript is gone.
+        Err(_) => Known::Unknown,
+    }
+}
+
+/// Whether the claude CLI has a transcript: a failed lookup is not "no".
+#[derive(Debug, PartialEq, Eq)]
+enum Known {
+    Yes,
+    No,
+    Unknown,
 }
 
 fn claude_config_dir() -> PathBuf {
@@ -210,13 +237,22 @@ pub(crate) fn claude_args_in(path: &Path, config: &Path, mode: Mode) -> Vec<Stri
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    if mode == Mode::On
+    let known = match (&mode, &saved) {
+        (Mode::On, Some(id)) => claude_knows(config, id),
+        _ => Known::No,
+    };
+    if known == Known::Yes
         && let Some(id) = &saved
-        && claude_knows(config, id)
     {
         return vec!["--resume".into(), id.clone()];
     }
     let id = new_uuid();
+    if known == Known::Unknown {
+        // The lookup failed: start an empty conversation for this run but
+        // keep the saved id, so the real one resumes when the config dir
+        // is readable again.
+        return vec!["--session-id".into(), id];
+    }
     if let Some(parent) = path.parent() {
         private_dir(parent);
     }

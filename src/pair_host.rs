@@ -94,7 +94,11 @@ impl PairHost {
                 let (tx, rx) = channel();
                 let pilot = seat_local(
                     &cfg.socket,
-                    Some(crate::pair::history_path(&cfg.workspace, &cfg.name)),
+                    Some(crate::pair::history_path(
+                        &cfg.workspace,
+                        &cfg.name,
+                        base_url,
+                    )),
                     &cfg.name,
                     base_url,
                     *context,

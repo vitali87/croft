@@ -88,6 +88,16 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Provider>, String> {
                 "providers.toml [{name}]: api must be openai or anthropic"
             ));
         }
+        if let Some(other) = out
+            .iter()
+            .find(|o: &&Provider| same_origin(&o.base_url, &base_url))
+        {
+            return Err(format!(
+                "providers.toml [{name}]: base_url is the same server as [{}]; \
+                 one entry per server (its key is looked up by address)",
+                other.name
+            ));
+        }
         out.push(Provider {
             name,
             base_url,
@@ -143,9 +153,52 @@ pub(crate) fn for_base(providers: &[Provider], base_url: &str) -> Option<Provide
 /// The token to send to `base_url`: its provider's own key when the list
 /// has one, else `ANTHROPIC_AUTH_TOKEN` (the single-server setup).
 pub(crate) fn token_for(base_url: &str) -> Option<String> {
-    for_base(&load(), base_url)
-        .and_then(|p| p.key())
-        .or_else(|| std::env::var("ANTHROPIC_AUTH_TOKEN").ok())
+    token_in(&load(), base_url)
+}
+
+/// [`token_for`] over a given list. A matched entry sends its own key and,
+/// when that variable is unset or empty, NO token: another provider's
+/// credential never stands in for it. `ANTHROPIC_AUTH_TOKEN` is for a server
+/// that has no entry at all (the single-server setup).
+pub(crate) fn token_in(providers: &[Provider], base_url: &str) -> Option<String> {
+    match for_base(providers, base_url) {
+        Some(p) => p.key(),
+        None => std::env::var("ANTHROPIC_AUTH_TOKEN").ok(),
+    }
+}
+
+/// The token for a request routed to `dest` when the user configured
+/// `configured`. A model list may name another origin for a wire
+/// (`wire_base`); a credential follows only to the configured origin or to a
+/// destination that has its own `providers.toml` entry (and so its own key).
+pub(crate) fn token_for_route(configured: &str, dest: &str) -> Option<String> {
+    token_route_in(&load(), configured, dest)
+}
+
+pub(crate) fn token_route_in(
+    providers: &[Provider],
+    configured: &str,
+    dest: &str,
+) -> Option<String> {
+    if same_origin(configured, dest) || for_base(providers, dest).is_some() {
+        token_in(providers, dest)
+    } else {
+        None
+    }
+}
+
+/// Whether two base URLs name the same scheme, host and port.
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |u: &str| {
+        url::Url::parse(u).ok().map(|u| {
+            (
+                u.scheme().to_string(),
+                u.host_str().map(str::to_owned),
+                u.port_or_known_default(),
+            )
+        })
+    };
+    matches!((origin(a), origin(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Tests share one config directory, so one that writes `providers.toml`
@@ -179,6 +232,52 @@ api = "openai"
         assert_eq!(list[1].key_env.as_deref(), Some("OPENCODE_API_KEY"));
         assert_eq!(list[1].tuning.api.as_deref(), Some("openai"));
         assert_eq!(list[1].tuning.max_tokens, Some(16384));
+    }
+
+    #[test]
+    fn a_matched_entry_never_borrows_another_providers_token() {
+        let list = parse(
+            "[a]\nbase_url = \"https://a.example/v1\"\nkey_env = \"CROFT_TEST_KEY_THAT_IS_NOT_SET\"\n",
+        )
+        .unwrap();
+        assert_eq!(token_in(&list, "https://a.example/v1"), None);
+    }
+
+    #[test]
+    fn a_credential_stays_on_the_configured_origin() {
+        let list = parse(
+            "[a]\nbase_url = \"https://a.example/v1\"\nkey_env = \"PATH\"\n\
+             [b]\nbase_url = \"https://b.example/v1\"\nkey_env = \"CROFT_TEST_KEY_THAT_IS_NOT_SET\"\n",
+        )
+        .unwrap();
+        // The list's own wire base on the same origin: the entry's key.
+        assert!(
+            token_route_in(
+                &list,
+                "https://a.example/v1",
+                "https://a.example/go/openai/v1"
+            )
+            .is_some()
+        );
+        // Another origin that is not configured: nothing goes there.
+        assert_eq!(
+            token_route_in(&list, "https://a.example/v1", "https://evil.example/v1"),
+            None
+        );
+        // Another configured origin: its own key (here unset: none).
+        assert_eq!(
+            token_route_in(&list, "https://a.example/v1", "https://b.example/v1"),
+            None
+        );
+    }
+
+    #[test]
+    fn two_entries_for_one_server_are_refused() {
+        let e = parse(
+            "[a]\nbase_url = \"http://localhost:1/v1\"\n[b]\nbase_url = \"http://localhost:1/other\"\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("[b]") && e.contains("[a]"), "{e}");
     }
 
     #[test]
