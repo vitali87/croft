@@ -1621,10 +1621,11 @@ impl App {
                 let Some(file) = ed.path.as_ref().and_then(|p| collab_file_key(&root, p)) else {
                     continue;
                 };
-                if ed.collab_doc_gen == 0
-                    || ed.edit_seq == ed.collab_synced_seq
-                    || !session.is_live(&file)
-                {
+                if ed.collab_doc_gen == 0 || !session.is_live(&file) {
+                    continue;
+                }
+                session.set_doc_final_newline(&file, ed.has_final_newline());
+                if ed.edit_seq == ed.collab_synced_seq {
                     continue;
                 }
                 session.local_change(&file, &ed.lines.join("\n"));
@@ -1640,7 +1641,7 @@ impl App {
         // requested file as a background tab when needed, so guest edits
         // land in a real buffer that saves, auto-saves, and reloads through
         // the one code path.
-        let events = session.poll(|file| self.owner_buffer_text(&root, file));
+        let events = session.poll_with_meta(|file| self.owner_buffer_doc(&root, file));
         for event in events {
             changed = true;
             match event {
@@ -1966,7 +1967,12 @@ impl App {
     /// buffer if any, else open it as a background tab (keeping the owner's
     /// focus where it was) and read that. None declines the request
     /// (missing, unreadable, or not a text buffer).
+    #[cfg(test)]
     pub(super) fn owner_buffer_text(&mut self, root: &Path, file: &str) -> Option<String> {
+        self.owner_buffer_doc(root, file).map(|(text, _)| text)
+    }
+
+    pub(super) fn owner_buffer_doc(&mut self, root: &Path, file: &str) -> Option<(String, bool)> {
         let path = crate::collab::contained_path(root, file)?;
         // First TEXT tab with the path: a diff tab of the same file found
         // first must not make the owner decline a share its real buffer
@@ -1983,7 +1989,7 @@ impl App {
             .flat_map(|g| g.editors.iter())
             .find(is_text)
         {
-            return Some(ed.lines.join("\n"));
+            return Some((ed.lines.join("\n"), ed.has_final_newline()));
         }
         if !path.is_file() {
             return None;
@@ -1993,7 +1999,8 @@ impl App {
         let opened = self.editor.active_index();
         self.editor.select(keep);
         let ed = &self.editor.editors[opened];
-        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none()).then(|| ed.lines.join("\n"))
+        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none())
+            .then(|| (ed.lines.join("\n"), ed.has_final_newline()))
     }
 
     /// Close a remote undo group in every text tab of `file` (#1207).
