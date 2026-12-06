@@ -2347,7 +2347,9 @@ impl App {
                         right.paint_str(PILL_CAP_L, cap_style);
                         right.paint_str(
                             lang_glyph_str,
-                            Style::default().fg(language_icon.color).bg(fill),
+                            Style::default()
+                                .fg(self.theme.icon_fg(language_icon.color))
+                                .bg(fill),
                         );
                         right.paint_str(" ", text_style);
                         right.paint_str(lang_label, text_style);

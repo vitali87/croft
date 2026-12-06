@@ -1343,7 +1343,7 @@ fn render_finder_card(
         let icon = crate::icons::for_path(file_part, &suffix);
         let glyph = Span::styled(
             icon.glyph.to_string(),
-            Style::default().fg(theme.ui(icon.color)),
+            Style::default().fg(theme.icon_fg(icon.color)),
         );
         let mut label = qi::highlighted(
             file_part,
