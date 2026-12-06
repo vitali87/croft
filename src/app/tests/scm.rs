@@ -5160,6 +5160,119 @@ fn copy_commit_hash_for_line_copies_the_lines_commit() {
     assert_eq!(crate::clipboard::last_copy().as_deref(), Some(head.trim()));
 }
 
+/// #1079: inserting a line at the top of a blamed file refreshes inline blame
+/// both while dirty (after the edit debounce via `git blame --contents -`) and
+/// immediately on save (resetting `blame_fetched`), so untouched committed
+/// lines keep their annotation without switching tabs.
+#[test]
+fn inline_blame_refreshes_after_inserting_a_line_while_dirty_and_on_save() {
+    let tmp = make_committed_repo();
+    let p = tmp.path();
+    let f = p.join("f.py");
+    std::fs::write(&f, "alpha = 1\nbeta = 2\ngamma = 3\n").unwrap();
+    assert!(git_succeeds(p, &["add", "f.py"]));
+    assert!(git_succeeds(
+        p,
+        &[
+            "commit",
+            "-qm",
+            "add alpha beta gamma",
+            "--author=Alice <alice@example.com>",
+        ]
+    ));
+
+    let mut app = App::new(p.to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_row = 0;
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "initial blame",
+        || {
+            app.drain_blame();
+            app.editor.blame_lines.is_some()
+        },
+    );
+    assert!(
+        app.editor
+            .current_line_blame_annotation()
+            .is_some_and(|s| s.contains("Alice") && s.contains("add alpha beta gamma")),
+        "precondition: line 1 shows Alice's blame"
+    );
+
+    // Insert a new first line without saving yet.
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    for ch in "import os".chars() {
+        app.editor.insert_char(ch);
+    }
+    app.editor.insert_newline();
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines[1], "alpha = 1");
+
+    // Simulate debounce elapsing so live `--contents -` blame fires while dirty.
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "live dirty blame",
+        || {
+            app.drain_blame();
+            app.editor.blame_lines.as_ref().map(|b| b.len()) == Some(4)
+        },
+    );
+    app.editor.cursor_row = 0;
+    assert_eq!(
+        app.editor.current_line_blame_annotation().as_deref(),
+        Some("Uncommitted changes"),
+        "newly inserted line shows Uncommitted changes while dirty"
+    );
+    app.editor.cursor_row = 1;
+    assert!(
+        app.editor
+            .current_line_blame_annotation()
+            .is_some_and(|s| s.contains("Alice") && s.contains("add alpha beta gamma")),
+        "shifted committed line keeps Alice's blame while dirty: {:?}",
+        app.editor.current_line_blame_annotation()
+    );
+
+    // Insert another line and immediately save (before debounce): save must
+    // invalidate `blame_fetched` so `sync_blame` refreshes right away.
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    for ch in "import sys".chars() {
+        app.editor.insert_char(ch);
+    }
+    app.editor.insert_newline();
+    assert_eq!(app.editor.lines.len(), 5);
+    app.save();
+    assert!(!app.editor.dirty);
+    assert!(
+        app.blame_fetched.is_none(),
+        "saving the active file must invalidate blame_fetched"
+    );
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "post-save blame",
+        || {
+            app.drain_blame();
+            app.editor.blame_lines.as_ref().map(|b| b.len()) == Some(5)
+        },
+    );
+    app.editor.cursor_row = 2;
+    assert_eq!(app.editor.lines[2], "alpha = 1");
+    assert!(
+        app.editor
+            .current_line_blame_annotation()
+            .is_some_and(|s| s.contains("Alice") && s.contains("add alpha beta gamma")),
+        "committed line shows Alice's blame again after save: {:?}",
+        app.editor.current_line_blame_annotation()
+    );
+}
+
 /// #1556: the pointer resting on line 2's inline blame shows its commit's
 /// card, with the email and the whole message the annotation leaves out;
 /// it stays along the annotation, goes off it, and a click opens the diff.
