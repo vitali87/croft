@@ -556,6 +556,32 @@ pub struct LspClient {
     watched: Arc<Mutex<WatchedFiles>>,
 }
 
+/// Configure environment variables for a spawned language server process:
+/// - For Python servers, look up the project's virtual environment via the
+///   shared [`crate::python_env::venv_dir_in`] helper (`.venv`, `venv`, `.env`)
+///   so `ty`, `basedpyright`, and `pyright` resolve third-party packages from
+///   the same venv as Run, Debug, and Testing (#1372).
+/// - Prepend `<venv>/bin` (when found) and `extra_path` (e.g. version-manager
+///   node dirs for JS/TS servers' shebangs) onto `PATH`.
+fn configure_server_env(
+    command: &mut Command,
+    config: &ServerConfig,
+    workspace_root: &Path,
+    extra_path: &[std::path::PathBuf],
+) {
+    let mut path_prefixes: Vec<std::path::PathBuf> = Vec::new();
+    if config.language.lsp_id() == "python"
+        && let Some(venv_dir) = crate::python_env::venv_dir_in(workspace_root)
+    {
+        path_prefixes.push(venv_dir.join("bin"));
+        command.env("VIRTUAL_ENV", &venv_dir);
+    }
+    path_prefixes.extend(extra_path.iter().cloned());
+    if !path_prefixes.is_empty() {
+        command.env("PATH", crate::lsp::install::prepend_paths(&path_prefixes));
+    }
+}
+
 impl LspClient {
     /// True once the server process is gone (exited, crashed or killed),
     /// so nothing sent to this client will be answered.
@@ -612,11 +638,7 @@ impl LspClient {
 
         let mut command = Command::new(&config.command);
         command.args(&config.args).current_dir(workspace_root);
-        // Version-manager node dirs aren't on croft's inherited PATH; prepend
-        // them so a server like vtsls can find `node` for its shebang.
-        if !extra_path.is_empty() {
-            command.env("PATH", crate::lsp::install::prepend_paths(extra_path));
-        }
+        configure_server_env(&mut command, config, workspace_root, extra_path);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2661,5 +2683,99 @@ mod tests {
                 "f32 widening noise leaked into {outgoing}"
             );
         }
+    }
+
+    /// #1372: spawning a Python language server sets `VIRTUAL_ENV` and prepends
+    /// `<venv>/bin` to `PATH` for `.venv`, `venv`, and `.env` (in that order),
+    /// leaves `VIRTUAL_ENV` untouched when no project venv exists, and never
+    /// touches non-Python servers.
+    #[test]
+    fn python_server_spawn_env_picks_up_project_venv_folders() {
+        let make_venv = |root: &Path, name: &str| {
+            let bin = root.join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let py = bin.join("python");
+            std::fs::write(&py, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            root.join(name)
+        };
+        let env_map = |cmd: &Command| -> std::collections::HashMap<String, Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+        let py_cfg = ServerConfig {
+            name: "ty",
+            command: String::from("ty"),
+            args: vec![String::from("server")],
+            language: crate::lsp::Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        };
+        let node_extra = std::path::PathBuf::from("/opt/node/bin");
+
+        // `venv/` is picked up and `<root>/venv/bin` precedes `extra_path` on PATH.
+        let tmp = tempfile::tempdir().unwrap();
+        let venv_dir = make_venv(tmp.path(), "venv");
+        let mut cmd = Command::new(&py_cfg.command);
+        configure_server_env(
+            &mut cmd,
+            &py_cfg,
+            tmp.path(),
+            std::slice::from_ref(&node_extra),
+        );
+        let envs = env_map(&cmd);
+        assert_eq!(
+            envs.get("VIRTUAL_ENV").and_then(|v| v.as_deref()),
+            Some(venv_dir.to_string_lossy().as_ref())
+        );
+        let path = envs
+            .get("PATH")
+            .and_then(|v| v.as_deref())
+            .expect("PATH set");
+        let parts: Vec<std::path::PathBuf> = std::env::split_paths(path).collect();
+        assert_eq!(parts[0], venv_dir.join("bin"));
+        assert_eq!(parts[1], node_extra);
+
+        // `.venv/` takes precedence over `venv/`.
+        let dot_venv = make_venv(tmp.path(), ".venv");
+        let mut cmd2 = Command::new(&py_cfg.command);
+        configure_server_env(&mut cmd2, &py_cfg, tmp.path(), &[]);
+        assert_eq!(
+            env_map(&cmd2).get("VIRTUAL_ENV").and_then(|v| v.as_deref()),
+            Some(dot_venv.to_string_lossy().as_ref())
+        );
+
+        // `.env/` is also discovered when neither `.venv/` nor `venv/` exists.
+        let tmp_env = tempfile::tempdir().unwrap();
+        let dot_env = make_venv(tmp_env.path(), ".env");
+        let mut cmd3 = Command::new(&py_cfg.command);
+        configure_server_env(&mut cmd3, &py_cfg, tmp_env.path(), &[]);
+        assert_eq!(
+            env_map(&cmd3).get("VIRTUAL_ENV").and_then(|v| v.as_deref()),
+            Some(dot_env.to_string_lossy().as_ref())
+        );
+
+        // No venv folder: `VIRTUAL_ENV` is not overridden (inherited env kept).
+        let empty = tempfile::tempdir().unwrap();
+        let mut cmd4 = Command::new(&py_cfg.command);
+        configure_server_env(&mut cmd4, &py_cfg, empty.path(), &[]);
+        assert!(!env_map(&cmd4).contains_key("VIRTUAL_ENV"));
+
+        // Non-Python servers never get `VIRTUAL_ENV` even when `venv/` exists.
+        let rs_cfg = ServerConfig::rust_analyzer();
+        let mut cmd5 = Command::new(&rs_cfg.command);
+        configure_server_env(&mut cmd5, &rs_cfg, tmp.path(), &[]);
+        assert!(!env_map(&cmd5).contains_key("VIRTUAL_ENV"));
     }
 }

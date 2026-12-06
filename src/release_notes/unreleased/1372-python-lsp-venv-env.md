@@ -1,0 +1,1 @@
+- Python language servers (`ty`, `basedpyright`, `pyright`) now inherit the project's `.venv/`, `venv/`, or `.env/` environment (`VIRTUAL_ENV` and `<venv>/bin` prepended to `PATH`), matching Run, Debug, and Testing.
