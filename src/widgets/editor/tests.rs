@@ -18300,6 +18300,140 @@ fn set_linked_ranges_rejects_multiline_and_singleton_sets() {
     assert!(!e.has_linked_ranges(), "a single range cannot mirror");
 }
 
+/// #1077: selecting a tag name (double-click / Ctrl+D) and typing the new name
+/// must mirror across the closing tag instead of dropping the link on the
+/// first keystroke, while selections that cross outside the linked range must
+/// still be rejected.
+#[test]
+fn linked_editing_mirrors_typing_over_selected_tag_name() {
+    let mut e = editor_with("<div class=\"card\">\n  <p>Hello</p>\n</div>");
+    e.set_linked_ranges(&[(0, 1, 0, 4), (2, 2, 2, 5)]);
+    e.cursor_row = 0;
+    e.cursor_col = 4;
+    e.selection = Some(EditorSelection {
+        anchor: (0, 1),
+        head: (0, 4),
+    });
+    for ch in "section".chars() {
+        e.insert_char(ch);
+        assert!(e.mirror_linked_edit(), "char '{ch}' must mirror");
+    }
+    assert_eq!(e.lines[0], "<section class=\"card\">");
+    assert_eq!(e.lines[2], "</section>");
+
+    // Same-row pair with reverse selection (head at start of range).
+    let mut same = editor_with("<div>hi</div>");
+    same.set_linked_ranges(&[(0, 1, 0, 4), (0, 9, 0, 12)]);
+    same.cursor_row = 0;
+    same.cursor_col = 1;
+    same.selection = Some(EditorSelection {
+        anchor: (0, 4),
+        head: (0, 1),
+    });
+    for ch in "span".chars() {
+        same.insert_char(ch);
+        assert!(same.mirror_linked_edit(), "same-row '{ch}' must mirror");
+    }
+    assert_eq!(same.lines[0], "<span>hi</span>");
+
+    // Same-row pair replacing the CLOSING tag: shrinking the earlier opening
+    // tag must rebase `cursor_col` so subsequent keystrokes stay inside the
+    // closing tag rather than landing after `>`.
+    let mut closing = editor_with("<div>hi</div>");
+    closing.set_linked_ranges(&[(0, 1, 0, 4), (0, 9, 0, 12)]);
+    closing.cursor_row = 0;
+    closing.cursor_col = 12;
+    closing.selection = Some(EditorSelection {
+        anchor: (0, 9),
+        head: (0, 12),
+    });
+    for ch in "span".chars() {
+        closing.insert_char(ch);
+        assert!(
+            closing.mirror_linked_edit(),
+            "closing-tag '{ch}' must mirror"
+        );
+        assert!(
+            closing.linked_ranges_contain(closing.cursor_row, closing.cursor_col),
+            "caret must stay inside closing range after '{ch}' (col={}, line={:?})",
+            closing.cursor_col,
+            closing.lines[0]
+        );
+    }
+    assert_eq!(closing.lines[0], "<span>hi</span>");
+    assert_eq!(closing.cursor_col, 14);
+
+    // Partial selection inside the tag name (`iv` -> `l`).
+    let mut partial = editor_with("<div>\n</div>");
+    partial.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    partial.cursor_row = 0;
+    partial.cursor_col = 4;
+    partial.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 4),
+    });
+    partial.insert_char('l');
+    assert!(partial.mirror_linked_edit());
+    assert_eq!(partial.lines[0], "<dl>");
+    assert_eq!(partial.lines[1], "</dl>");
+
+    // Negative: selection extending outside the linked range (`<d` includes `<`)
+    // must clear the set rather than corrupting the closing tag.
+    let mut outside_left = editor_with("<div>\n</div>");
+    outside_left.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    outside_left.cursor_row = 0;
+    outside_left.cursor_col = 2;
+    outside_left.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 2),
+    });
+    outside_left.insert_char('x');
+    assert!(!outside_left.mirror_linked_edit());
+    assert!(!outside_left.has_linked_ranges());
+    assert_eq!(outside_left.lines[1], "</div>");
+
+    // Negative: selection extending past the end of the linked range (`div `)
+    // must also be rejected.
+    let mut outside_right = editor_with("<div class=\"c\">\n</div>");
+    outside_right.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    outside_right.cursor_row = 0;
+    outside_right.cursor_col = 1;
+    outside_right.selection = Some(EditorSelection {
+        anchor: (0, 5),
+        head: (0, 1),
+    });
+    outside_right.insert_char('x');
+    assert!(!outside_right.mirror_linked_edit());
+    assert!(!outside_right.has_linked_ranges());
+    assert_eq!(outside_right.lines[1], "</div>");
+
+    // Snippet placeholder with linked ranges active: mirroring a much longer
+    // replacement (`div` -> `section`, +4 chars) must rebase later snippet tab
+    // stops on the same row in the same coordinate space as `snippet_next()`.
+    let mut snip = editor_with("");
+    snip.expand_snippet("<${1:div}></div>${2:hello}$0", 0);
+    assert_eq!(snip.lines[0], "<div></div>hello");
+    assert_eq!(snip.selection_text(), "div");
+    snip.set_linked_ranges(&[(0, 1, 0, 4), (0, 7, 0, 10)]);
+    for ch in "section".chars() {
+        snip.insert_char(ch);
+        assert!(snip.mirror_linked_edit());
+    }
+    assert_eq!(snip.lines[0], "<section></section>hello");
+    assert!(snip.snippet_next());
+    assert_eq!(
+        snip.selection_text(),
+        "hello",
+        "pending snippet stop must track sibling tag growth across multi-char growth"
+    );
+    assert!(snip.snippet_next());
+    assert_eq!(
+        snip.cursor_col,
+        "<section></section>hello".len(),
+        "final $0 stop must land at EOL"
+    );
+}
+
 #[test]
 fn expand_selection_syntax_walks_rust_node_ancestry_and_shrink_retraces() {
     let mut e = editor_with("fn main() {\n    let value = compute(1, 2);\n}");
