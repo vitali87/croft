@@ -425,13 +425,20 @@ impl TestingPanel {
         {
             return Some(name.to_string());
         }
-        if let Some(scope) = self.watch.scope()
-            && let Some(c) = self
+        if let Some(scope) = self.watch.scope() {
+            if let Some(c) = self
                 .cases
                 .iter()
                 .find(|c| c.status == TestStatus::Failed && case_in_watch_scope(c, scope))
-        {
-            return Some(c.name.clone());
+            {
+                return Some(c.name.clone());
+            }
+            // When the watched run itself failed without reporting any case in
+            // scope (e.g. a syntax or import error), do not fall back to an
+            // unrelated stale failure outside the watch scope (#1073).
+            if self.failed_run {
+                return None;
+            }
         }
         self.cases
             .iter()

@@ -2022,4 +2022,9 @@ fn watch_mode_newly_red_names_watched_failure_over_stale_tree_failure() {
     app.testing.on_finished(Some(false));
     assert!(app.tick_test_watch());
     assert_eq!(app.status, "Watched tests failed");
+    assert_eq!(
+        app.testing.first_failed(),
+        None,
+        "Go to First Failure must not open an unrelated stale failure when the watched run failed without case results"
+    );
 }
