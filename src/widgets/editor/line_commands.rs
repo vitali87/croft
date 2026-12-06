@@ -524,9 +524,11 @@ impl Editor {
     }
 
     /// VS Code "Sort Lines Ascending/Descending": sort the selected lines
-    /// lexicographically, or the whole buffer when nothing is selected. With
-    /// several carets each selection's lines are sorted on their own. No-op
-    /// on a single line.
+    /// using a locale-style collation key (case- and diacritic-folded primary
+    /// order, then diacritics, then lowercase-before-uppercase, then raw text),
+    /// or the whole buffer when nothing is selected (#1018). With several
+    /// carets each selection's lines are sorted on their own. No-op on a
+    /// single line.
     pub fn sort_lines(&mut self, ascending: bool) {
         let blocks = if self.carets.is_empty() {
             vec![match &self.selection {
@@ -553,11 +555,15 @@ impl Editor {
         }
         self.push_undo(EditKind::SortLines);
         for &(start, end) in &blocks {
-            let mut block: Vec<String> = self.lines[start..=end].to_vec();
-            block.sort();
-            if !ascending {
-                block.reverse();
-            }
+            let mut keyed: Vec<(String, LineCollationKey)> = self.lines[start..=end]
+                .iter()
+                .map(|line| (line.clone(), line_collation_key(line)))
+                .collect();
+            keyed.sort_by(|(line_a, key_a), (line_b, key_b)| {
+                let ord = key_a.cmp(key_b).then_with(|| line_a.cmp(line_b));
+                if ascending { ord } else { ord.reverse() }
+            });
+            let block: Vec<String> = keyed.into_iter().map(|(line, _)| line).collect();
             self.lines.splice(start..=end, block);
             self.forget_folds_in(start, end);
         }
@@ -802,6 +808,52 @@ pub(super) fn merge_row_blocks(
         }
     }
     out
+}
+
+/// Three-level collation key for Sort Lines (#1018), matching VS Code's
+/// default `Intl.Collator` order:
+/// 1. `primary`: case-folded base characters with combining diacritics
+///    stripped (grouping `Apple` with `apple` and `Éclair` with `eclair`).
+/// 2. `marks`: combining marks per base position in NFD order (so unaccented
+///    `eclair` sorts before accented `éclair`).
+/// 3. `cases`: uppercase flags per emitted character (`false < true`, so
+///    `apple` sorts before `Apple`).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct LineCollationKey {
+    primary: String,
+    marks: Vec<String>,
+    cases: Vec<bool>,
+}
+
+/// Build the [`LineCollationKey`] for one line (#1018).
+fn line_collation_key(line: &str) -> LineCollationKey {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::is_combining_mark;
+
+    let mut primary = String::with_capacity(line.len());
+    let mut marks: Vec<String> = Vec::new();
+    let mut cases: Vec<bool> = Vec::new();
+    for c in line.nfd() {
+        if is_combining_mark(c) {
+            if let Some(last) = marks.last_mut() {
+                last.push(c);
+            } else {
+                marks.push(c.to_string());
+            }
+        } else {
+            let upper = c.is_uppercase();
+            for lc in c.to_lowercase() {
+                primary.push(lc);
+                marks.push(String::new());
+                cases.push(upper);
+            }
+        }
+    }
+    LineCollationKey {
+        primary,
+        marks,
+        cases,
+    }
 }
 
 /// How many rows the blocks that `keep` picks span.
