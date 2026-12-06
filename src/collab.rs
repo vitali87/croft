@@ -595,9 +595,11 @@ struct RelayState {
     empty_since: Option<std::time::Instant>,
     /// True once the relay's binary on disk has been replaced.
     binary_stale: bool,
-    /// Grace duration to honour once `binary_stale` is true (zero after a real
+    /// Grace duration to honour once `binary_stale` is true: zero after a real
     /// client disconnects or when going stale while already idle; short grace
-    /// only if a liveness probe raced in while already stale).
+    /// after a zero-byte liveness probe (even if staleness is discovered by
+    /// the probe's wake) so the caller `ensure_relay` just approved can still
+    /// connect (#1099).
     stale_grace: std::time::Duration,
 }
 
@@ -664,6 +666,7 @@ fn relay_serve_with(socket: &std::path::Path, config: RelayConfig) -> anyhow::Re
     }));
 
     let mut last_check = std::time::Instant::now();
+    let mut missing_binary_checks: u8 = 0;
     let mut woke = false;
     let mut drain_buf = [0u8; 64];
 
@@ -692,10 +695,25 @@ fn relay_serve_with(socket: &std::path::Path, config: RelayConfig) -> anyhow::Re
         if woke || last_check.elapsed() >= config.binary_check_interval {
             woke = false;
             last_check = std::time::Instant::now();
-            if let Some((ref exe, start_id)) = config.binary_watch
-                && path_identity(exe).is_some_and(|now| now != start_id)
-            {
-                state.lock().unwrap().binary_stale = true;
+            if let Some((ref exe, start_id)) = config.binary_watch {
+                match path_identity(exe) {
+                    Some(now) if now != start_id => {
+                        state.lock().unwrap().binary_stale = true;
+                        missing_binary_checks = 0;
+                    }
+                    Some(_) => {
+                        missing_binary_checks = 0;
+                    }
+                    None => {
+                        // Treat a watched executable that stays unlinked across
+                        // consecutive checks as stale (avoiding false positives
+                        // from a single transient unlink during atomic install).
+                        missing_binary_checks = missing_binary_checks.saturating_add(1);
+                        if missing_binary_checks >= 2 {
+                            state.lock().unwrap().binary_stale = true;
+                        }
+                    }
+                }
             }
             if let Some(id) = socket_id
                 && path_identity(socket) != Some(id)
@@ -1742,7 +1760,7 @@ fn relay_client(
         if st.clients.is_empty() {
             st.empty_since = Some(std::time::Instant::now());
             let is_probe = !received_any && connected_at.elapsed() < RELAY_PROBE_MAX_LIFE;
-            st.stale_grace = if is_probe && st.binary_stale {
+            st.stale_grace = if is_probe {
                 stale_probe_grace
             } else {
                 std::time::Duration::ZERO
@@ -3188,5 +3206,77 @@ mod tests {
             !socket.exists(),
             "idle stale relay must unlink its socket before exiting"
         );
+    }
+
+    /// Regression (#1099 review): if the binary is replaced between periodic
+    /// checks and a zero-byte liveness probe (`ensure_relay`) disconnects
+    /// before `binary_stale` flips true, its wake triggers the binary check
+    /// but must still honour `stale_probe_grace` so the caller's real
+    /// connection succeeds instead of racing an immediate unlink.
+    #[test]
+    fn probe_before_binary_check_keeps_grace_for_following_client() {
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("croft-bin");
+        std::fs::write(&fake_bin, b"v1").unwrap();
+        let start_id = path_identity(&fake_bin).unwrap();
+        let socket = dir.path().join("probe-race.collab.sock");
+
+        let s = socket.clone();
+        let bin = fake_bin.clone();
+        let handle = std::thread::spawn(move || {
+            relay_serve_with(
+                &s,
+                RelayConfig {
+                    idle_timeout: Duration::from_secs(30),
+                    // Very long check interval so only the probe's wake checks
+                    // the binary before the client connects.
+                    binary_check_interval: Duration::from_secs(30),
+                    stale_probe_grace: Duration::from_millis(400),
+                    binary_watch: Some((bin, start_id)),
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "relay never bound");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Replace binary while binary_stale is still false, then run a
+        // zero-byte liveness probe (just like `ensure_relay`).
+        let replacement = dir.path().join("croft-bin.new");
+        std::fs::write(&replacement, b"v2").unwrap();
+        std::fs::rename(&replacement, &fake_bin).unwrap();
+        assert!(crate::session::is_alive(&socket));
+
+        // Give the probe's wake time to run the binary check and flip
+        // `binary_stale = true`, still well inside `stale_probe_grace`.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !handle.is_finished(),
+            "stale relay must keep stale_probe_grace after a pre-staleness probe"
+        );
+        let mut client =
+            UnixStream::connect(&socket).expect("real client connects during probe grace");
+        client
+            .write_all(&CollabMsg::OwnerHere {}.encode())
+            .expect("client writes frame");
+
+        // Once the real client leaves, the stale relay exits promptly.
+        drop(client);
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < exit_deadline,
+                "stale relay should exit promptly once real client leaves"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        handle.join().unwrap().expect("relay exited cleanly");
+        assert!(!socket.exists());
     }
 }
