@@ -2021,6 +2021,9 @@ fn watch_mode_newly_red_names_watched_failure_over_stale_tree_failure() {
     app.testing.start_single(&watched);
     app.testing.on_finished(Some(false));
     assert!(app.tick_test_watch());
+    // Mirror the production tick (`tick_debugger_and_tests`), which consumes
+    // the one-shot `failed_run` notification latch right after `tick_test_watch`.
+    assert!(app.testing.take_failed_run());
     assert_eq!(app.status, "Watched tests failed");
     assert_eq!(
         app.testing.first_failed(),

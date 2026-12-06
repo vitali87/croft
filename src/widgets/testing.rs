@@ -435,8 +435,11 @@ impl TestingPanel {
             }
             // When the watched run itself failed without reporting any case in
             // scope (e.g. a syntax or import error), do not fall back to an
-            // unrelated stale failure outside the watch scope (#1073).
-            if self.failed_run {
+            // unrelated stale failure outside the watch scope (#1073). Key on
+            // the persistent `last_run_ok` / `run_reported_failed` state rather
+            // than the one-shot `failed_run` notification latch, which the tick
+            // consumes right after `tick_test_watch`.
+            if self.last_run_ok == Some(false) && !self.run_reported_failed {
                 return None;
             }
         }
