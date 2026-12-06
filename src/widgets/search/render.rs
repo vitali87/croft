@@ -256,15 +256,21 @@ pub(super) fn render_field(
 ///   same root), include the shortest distinguishing trailing parent directory
 ///   segments (`lsp/mod.rs`, `dap/mod.rs`).
 /// - Unique basenames in a single-root workspace stay compact (`a.rs`).
-pub(super) fn hit_display_labels<'a>(
-    hits: &'a [SearchHit],
+pub(super) fn hit_display_labels(
+    hits: &[SearchHit],
     roots: &[PathBuf],
-) -> std::collections::HashMap<&'a Path, String> {
-    let mut unique: Vec<&'a Path> = Vec::new();
-    let mut seen: std::collections::HashSet<&'a Path> = std::collections::HashSet::new();
+) -> std::collections::HashMap<PathBuf, String> {
+    let mut unique: Vec<&Path> = Vec::new();
+    let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+    let mut prev: Option<&Path> = None;
     for hit in hits {
-        if seen.insert(hit.path.as_path()) {
-            unique.push(hit.path.as_path());
+        let p = hit.path.as_path();
+        if prev == Some(p) {
+            continue;
+        }
+        prev = Some(p);
+        if seen.insert(p) {
+            unique.push(p);
         }
     }
     let root_labels = if roots.len() > 1 {
@@ -283,7 +289,7 @@ pub(super) fn hit_display_labels<'a>(
         base_label: String,
     }
 
-    let entries: Vec<Entry<'a>> = unique
+    let entries: Vec<Entry<'_>> = unique
         .into_iter()
         .map(|path| {
             let owner_idx = roots
@@ -329,12 +335,12 @@ pub(super) fn hit_display_labels<'a>(
         groups.entry(e.base_label.clone()).or_default().push(idx);
     }
 
-    let mut out: std::collections::HashMap<&'a Path, String> =
+    let mut out: std::collections::HashMap<PathBuf, String> =
         std::collections::HashMap::with_capacity(entries.len());
     for idxs in groups.into_values() {
         if idxs.len() == 1 {
             let e = &entries[idxs[0]];
-            out.insert(e.path, e.base_label.clone());
+            out.insert(e.path.to_path_buf(), e.base_label.clone());
             continue;
         }
         let max_depth = idxs
@@ -365,7 +371,7 @@ pub(super) fn hit_display_labels<'a>(
             let mut uniq = std::collections::HashSet::with_capacity(candidates.len());
             if candidates.iter().all(|c| uniq.insert(c.as_str())) {
                 for (&i, label) in idxs.iter().zip(candidates) {
-                    out.insert(entries[i].path, label);
+                    out.insert(entries[i].path.to_path_buf(), label);
                 }
                 assigned = true;
                 break;
@@ -373,11 +379,41 @@ pub(super) fn hit_display_labels<'a>(
         }
         if !assigned {
             for &i in &idxs {
-                out.insert(entries[i].path, entries[i].path.display().to_string());
+                out.insert(
+                    entries[i].path.to_path_buf(),
+                    entries[i].path.display().to_string(),
+                );
             }
         }
     }
     out
+}
+
+/// Left-truncate a long disambiguated path label to `max_width` screen cells
+/// with a leading `…` so the filename stays readable and the line number and
+/// match preview retain space in a narrow Search sidebar (#1075 review).
+fn truncate_path_left(label: &str, max_width: usize) -> std::borrow::Cow<'_, str> {
+    if label.width() <= max_width {
+        return std::borrow::Cow::Borrowed(label);
+    }
+    if max_width == 0 {
+        return std::borrow::Cow::Borrowed("");
+    }
+    if max_width == 1 {
+        return std::borrow::Cow::Borrowed("\u{2026}");
+    }
+    let keep = max_width - 1;
+    let mut used = 0usize;
+    let mut start_byte = label.len();
+    for (idx, g) in unicode_segmentation::UnicodeSegmentation::grapheme_indices(label, true).rev() {
+        let gw = g.width();
+        if used + gw > keep {
+            break;
+        }
+        used += gw;
+        start_byte = idx;
+    }
+    std::borrow::Cow::Owned(format!("\u{2026}{}", &label[start_byte..]))
 }
 
 impl SearchPanel {
@@ -924,7 +960,33 @@ impl SearchPanel {
         let row_width = inner
             .width
             .saturating_sub(u16::from(scrollbar_metrics.is_some()));
-        let path_labels = hit_display_labels(&self.hits, &self.roots);
+        let cache_valid = self.path_labels_cache.as_ref().is_some_and(|c| {
+            c.revision == self.hits_revision
+                && c.run == self.run
+                && c.hits_len == self.hits.len()
+                && c.hits_ptr == self.hits.as_ptr() as usize
+                && c.first_path.as_deref() == self.hits.first().map(|h| h.path.as_path())
+                && c.last_path.as_deref() == self.hits.last().map(|h| h.path.as_path())
+                && c.roots == self.roots
+        });
+        if !cache_valid {
+            let labels = hit_display_labels(&self.hits, &self.roots);
+            self.path_labels_cache = Some(PathLabelCache {
+                revision: self.hits_revision,
+                run: self.run,
+                hits_len: self.hits.len(),
+                hits_ptr: self.hits.as_ptr() as usize,
+                first_path: self.hits.first().map(|h| h.path.clone()),
+                last_path: self.hits.last().map(|h| h.path.clone()),
+                roots: self.roots.clone(),
+                labels,
+            });
+        }
+        let path_labels = &self
+            .path_labels_cache
+            .as_ref()
+            .expect("populated above")
+            .labels;
         let end = (self.scroll + visible).min(self.hits.len());
         for (row_idx, hit_idx) in (self.scroll..end).enumerate() {
             let y = results_start_y + row_idx as u16;
@@ -1039,9 +1101,18 @@ impl SearchPanel {
                 _ => highlight_style,
             };
             let mut active_pending = is_selected;
+            let line_suffix = format!(":{}: ", hit.line_no);
+            // Bound expanded path labels in narrow sidebars so the line number
+            // and match/replace preview always retain visible columns (#1075).
+            let fixed = 1 + line_suffix.width();
+            let min_preview = (usize::from(row_width) / 3).min(12);
+            let path_budget = usize::from(row_width)
+                .saturating_sub(fixed + min_preview)
+                .max(usize::from(row_width).saturating_sub(fixed).min(8));
+            let path_shown = truncate_path_left(path_display, path_budget);
             let mut spans: Vec<Span> = vec![
-                Span::styled(format!(" {path_display}"), header_style),
-                Span::styled(format!(":{}: ", hit.line_no), line_no_style),
+                Span::styled(format!(" {path_shown}"), header_style),
+                Span::styled(line_suffix, line_no_style),
             ];
             // Inline replace preview (#123): while a replacement is typed,
             // each match renders dim and crossed out with the expanded

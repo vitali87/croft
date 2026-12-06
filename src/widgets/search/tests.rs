@@ -1889,4 +1889,24 @@ fn search_results_disambiguate_same_named_files_and_multi_root_paths() {
     assert!(rendered.contains("web/config.py:1:"), "{rendered}");
     assert!(rendered.contains("api/v1/mod.rs:5:"), "{rendered}");
     assert!(rendered.contains("api/v2/mod.rs:6:"), "{rendered}");
+
+    // Narrow default 32-column sidebar with a long multi-root folder name must
+    // still leave visible room for the line number and matched text (#1075).
+    let long_root = root.join("my-backend-service");
+    let other_root = root.join("my-frontend-service");
+    let mut narrow = SearchPanel::new(long_root.clone());
+    narrow.roots = vec![long_root.clone(), other_root];
+    narrow.query = String::from("PORT");
+    narrow.hits = vec![SearchHit {
+        path: long_root.join("config.py"),
+        line_no: 1,
+        line_text: String::from("PORT = 8000"),
+        matches: 1,
+    }];
+    let buf32 = render_panel(&mut narrow, &ViewCx::default(), 32);
+    let rendered32 = buffer_to_string(&buf32);
+    assert!(
+        rendered32.contains("config.py:1:") && rendered32.contains("PORT"),
+        "narrow sidebar must preserve line number and match preview:\n{rendered32}"
+    );
 }
