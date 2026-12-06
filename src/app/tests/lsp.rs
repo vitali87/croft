@@ -5116,6 +5116,147 @@ fn format_on_save_in_a_prettier_project_writes_prettiers_output() {
     );
 }
 
+/// #1089: with both Auto Save on Focus Change and Format on Save enabled,
+/// moving focus to the terminal, switching tabs, or losing window focus
+/// formats every due dirty buffer before writing it.
+#[cfg(unix)]
+#[test]
+fn auto_save_on_focus_change_formats_when_format_on_save_is_on() {
+    let tmp = prettier_project(true, PRETTIER_STUB);
+    let file = tmp.path().join("app.ts");
+    let other = tmp.path().join("other.ts");
+    std::fs::write(&other, "export const c = \"c\";\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save_on_focus_change = true;
+    app.format_on_save = true;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    // Prime the initial focus signature (launch never writes on its own).
+    assert!(!app.tick_auto_save());
+
+    // 1. Edit app.ts, then move focus to the terminal pane.
+    app.editor.cursor_row = 1;
+    app.editor.cursor_col = 0;
+    for ch in "// ".chars() {
+        app.editor.insert_char(ch);
+    }
+    assert!(app.editor.dirty);
+    app.focus_pane(Pane::Terminal);
+    assert!(app.tick_auto_save());
+    assert_eq!(app.save_after_format.as_deref(), Some(file.as_path()));
+    wait_for_prettier(&mut app);
+    assert!(!app.editor.dirty);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from './a'\n// export const b = 'b'\n",
+        "focus change to terminal must format before saving; status {:?}",
+        app.status
+    );
+
+    // 2. Edit app.ts again (reintroducing quotes + semicolons), then switch
+    // to other.ts: the background tab formats and saves while other.ts stays
+    // untouched.
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+    app.editor.lines[1] = String::from("export const b = \"b2\";");
+    app.editor.mark_dirty();
+    app.editor.open_pinned(&other).unwrap();
+    assert!(app.tick_auto_save());
+    wait_for_prettier(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from './a'\nexport const b = 'b2'\n",
+        "switching tabs must format the blurred tab before saving"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&other).unwrap(),
+        "export const c = \"c\";\n",
+        "the active clean tab must not be rewritten"
+    );
+
+    // 3. Edit BOTH app.ts and other.ts, then lose window focus: both files
+    // format and save sequentially via the queue.
+    app.editor.lines[0] = String::from("export const c = \"c2\";");
+    app.editor.mark_dirty();
+    app.editor.open_pinned(&file).unwrap();
+    app.editor.lines[1] = String::from("export const b = \"b3\";");
+    app.editor.mark_dirty();
+    assert!(app.on_window_focus_lost());
+    wait_for_prettier(&mut app);
+    wait_for_prettier(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from './a'\nexport const b = 'b3'\n",
+        "window focus loss formats the active file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&other).unwrap(),
+        "export const c = 'c2'\n",
+        "window focus loss formats queued background files too"
+    );
+}
+
+/// #1089: `afterDelay` auto-save must keep skipping Format on Save (matching
+/// VS Code), and a failing formatter during focus-change auto-save must still
+/// save the buffer unformatted so edits are never lost.
+#[cfg(unix)]
+#[test]
+fn after_delay_skips_format_and_failing_focus_formatter_still_saves() {
+    let tmp = prettier_project(true, PRETTIER_STUB);
+    let file = tmp.path().join("app.ts");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = true;
+    app.auto_save_on_focus_change = false;
+    app.format_on_save = true;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+
+    app.editor.cursor_row = 1;
+    app.editor.cursor_col = 0;
+    for ch in "// ".chars() {
+        app.editor.insert_char(ch);
+    }
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(5));
+    assert!(app.tick_auto_save());
+    assert!(
+        app.prettier_job.is_none(),
+        "afterDelay must not spawn Prettier"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from \"./a\";\n// export const b = \"b\";\n",
+        "afterDelay writes unformatted"
+    );
+
+    // Failing formatter on focus-change auto-save still writes the buffer.
+    let tmp_fail = prettier_project(true, "echo 'boom' >&2; exit 1");
+    let fail_file = tmp_fail.path().join("app.ts");
+    let mut app_fail = App::new(tmp_fail.path().to_path_buf()).unwrap();
+    app_fail.auto_save_on_focus_change = true;
+    app_fail.format_on_save = true;
+    app_fail.editor.open_pinned(&fail_file).unwrap();
+    app_fail.focus_pane(Pane::Editor);
+    app_fail.tick_auto_save();
+
+    app_fail.editor.cursor_row = 1;
+    app_fail.editor.cursor_col = 0;
+    for ch in "// ".chars() {
+        app_fail.editor.insert_char(ch);
+    }
+    app_fail.focus_pane(Pane::Terminal);
+    assert!(app_fail.tick_auto_save());
+    wait_for_prettier(&mut app_fail);
+    assert!(!app_fail.editor.dirty);
+    assert_eq!(
+        std::fs::read_to_string(&fail_file).unwrap(),
+        "import { a } from \"./a\";\n// export const b = \"b\";\n",
+        "failing formatter must still save unformatted"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn without_a_prettier_config_the_language_server_still_formats() {

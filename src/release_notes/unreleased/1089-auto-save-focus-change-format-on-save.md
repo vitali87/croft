@@ -1,0 +1,1 @@
+- Auto Save on Focus Change (including window focus loss) now runs Format on Save when both are enabled, while `afterDelay` auto-save continues to skip formatting (#1089).

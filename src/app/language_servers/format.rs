@@ -5,6 +5,43 @@
 use super::*;
 
 impl App {
+    /// Locate the buffer tab holding `path` across the active group and all
+    /// inactive split groups (#1089).
+    pub(in crate::app) fn find_open_tab_for_format(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<&crate::widgets::editor::Editor> {
+        if let Some(idx) = self.editor.find_buffer_tab(path) {
+            return Some(&self.editor.editors[idx]);
+        }
+        for group in self.editor_layout.inactive_groups() {
+            if let Some(idx) = group.find_buffer_tab(path) {
+                return Some(&group.editors[idx]);
+            }
+        }
+        None
+    }
+
+    /// Apply format edits to the buffer tab holding `path` in either the
+    /// active group or an inactive split group (#1089).
+    pub(in crate::app) fn apply_format_edits_to_open_tab(
+        &mut self,
+        path: &std::path::Path,
+        edits: &[crate::widgets::editor::TextSpanEdit],
+    ) -> Option<usize> {
+        if let Some(applied) = self.editor.apply_rename_to_open_tab(path, edits) {
+            self.editor.clamp_cursor();
+            return Some(applied);
+        }
+        for group in self.editor_layout.inactive_groups_mut() {
+            if let Some(applied) = group.apply_rename_to_open_tab(path, edits) {
+                group.clamp_cursor();
+                return Some(applied);
+            }
+        }
+        None
+    }
+
     /// VS Code "Format Document" (Cmd+Opt+Shift+F): ask the language server to
     /// reformat the active buffer. No-op on read-only diff / sheet / image
     /// tabs. The reply is applied in [`drain_lsp_format`].
@@ -16,39 +53,63 @@ impl App {
             self.status = String::from("No file open");
             return;
         };
+        self.start_format_document_for(path);
+    }
+
+    /// Request formatting (Prettier or LSP) for an open buffer tab at `path`,
+    /// whether it is active, a background tab, or in an inactive split (#1089).
+    /// Returns true if a format job/request was started.
+    pub(in crate::app) fn start_format_document_for(&mut self, path: PathBuf) -> bool {
+        let Some((has_non_text, sent, indent, seq)) =
+            self.find_open_tab_for_format(&path).map(|tab| {
+                (
+                    tab.has_non_text_view(),
+                    tab.document_text(),
+                    tab.indent_preference(),
+                    tab.edit_seq,
+                )
+            })
+        else {
+            return false;
+        };
+        if has_non_text {
+            return false;
+        }
         // A Prettier project formats with its own Prettier and config, as
         // VS Code's Prettier extension does; tsserver's formatter knows
         // neither (#1255).
         if let Some(bin) = crate::prettier::for_file(&path) {
-            let sent = self.editor.document_text();
             self.prettier_job = Some(crate::prettier::Job::spawn(bin, path, sent));
             self.status = String::from("Formatting document with Prettier");
-            return;
+            return true;
         }
         if self.lsp.manager.is_none() {
             self.status = String::from("No language server for this file");
-            return;
+            return false;
         }
+        // Flush any unsent didOpen/didChange before requesting formatting so
+        // focus-change auto-save (which runs earlier in the tick than
+        // `sync_lsp`) never asks the server to format stale text (#1089).
+        self.sync_lsp();
         // Mirror the editor's indentation preference; servers that carry their
         // own config (rustfmt, ruff) ignore these but the fields are
         // required by the LSP request.
-        let (tab_size, insert_spaces) = self.editor.indent_preference();
-        let seq = self.format_target_seq(&path);
+        let (tab_size, insert_spaces) = indent;
         let Some(lsp) = self.lsp.manager.as_mut() else {
-            return;
+            return false;
         };
         let id = lsp.request_formatting(path, tab_size, insert_spaces);
         self.format_request_id = Some(id);
-        self.format_request_seq = seq;
+        self.format_request_seq = Some(seq);
         self.format_request_selection = false;
         self.status = String::from("Formatting document");
+        true
     }
 
-    /// The `edit_seq` of the tab a format reply for `path` lands in (the
-    /// one `apply_rename_to_open_tab` picks), or `None` when no tab holds it.
+    /// The `edit_seq` of the tab a format reply for `path` lands in (active
+    /// group or inactive split), or `None` when no tab holds it.
     pub(in crate::app) fn format_target_seq(&self, path: &std::path::Path) -> Option<u64> {
-        let idx = self.editor.find_buffer_tab(path)?;
-        Some(self.editor.editors[idx].edit_seq)
+        self.find_open_tab_for_format(path).map(|e| e.edit_seq)
     }
 
     /// "Format Selection" (#254): `textDocument/rangeFormatting` over the
@@ -110,9 +171,8 @@ impl App {
                 return true;
             }
         };
-        let tab = self.editor.find_buffer_tab(&job.path);
-        let buffer = tab
-            .map(|i| &self.editor.editors[i])
+        let buffer = self
+            .find_open_tab_for_format(&job.path)
             .map(|e| (e.document_text(), e.lines.clone(), e.has_final_newline()));
         self.status = match buffer {
             Some((text, lines, final_newline)) if text == job.sent => {
@@ -127,8 +187,7 @@ impl App {
                         false => &formatted,
                     };
                     let edits = crate::prettier::edits_for(&lines, body);
-                    self.editor.apply_rename_to_open_tab(&job.path, &edits);
-                    self.editor.clamp_cursor();
+                    self.apply_format_edits_to_open_tab(&job.path, &edits);
                     String::from("Formatted document with Prettier")
                 }
             }
@@ -258,9 +317,8 @@ impl App {
                 return;
             }
             (Some(edits), Some(path)) if !edits.is_empty() => {
-                match self.editor.apply_rename_to_open_tab(&path, &edits) {
+                match self.apply_format_edits_to_open_tab(&path, &edits) {
                     Some(_) => {
-                        self.editor.clamp_cursor();
                         self.status = if selection {
                             String::from("Formatted selection")
                         } else {

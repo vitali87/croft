@@ -1651,6 +1651,13 @@ pub struct App {
     /// Latch set while a save is waiting on a format reply. `drain_lsp_format`
     /// consumes it to write the (now formatted) buffer to disk.
     save_after_format: Option<PathBuf>,
+    /// True when `save_after_format` was armed by focus-change auto-save rather
+    /// than an explicit Cmd+S, so completing it uses auto-save semantics
+    /// (#1089, #1455).
+    save_after_format_auto: bool,
+    /// Additional dirty files queued for format-then-save by focus-change
+    /// auto-save when multiple eligible files lose focus together (#1089).
+    auto_format_save_queue: std::collections::VecDeque<PathBuf>,
     /// The project's Prettier formatting the active file (#1255), whose
     /// reply completes a deferred save like an LSP format reply does.
     prettier_job: Option<crate::prettier::Job>,
@@ -3804,6 +3811,8 @@ impl App {
             auto_save_on_focus_change: built.auto_save_on_focus_change,
             last_focus_signature: None,
             save_after_format: None,
+            save_after_format_auto: false,
+            auto_format_save_queue: std::collections::VecDeque::new(),
             prettier_job: None,
 
             format_save_deadline: None,
