@@ -18132,6 +18132,50 @@ fn sort_lines_without_selection_sorts_whole_buffer() {
     assert_eq!(e.lines, vec!["a", "b", "c"]);
 }
 
+/// #1018: Sort Lines uses a locale-style collation key (case-folded and
+/// diacritic-folded primary order, unaccented before accented, lowercase
+/// before uppercase) instead of raw UTF-8 byte order, and Descending is its
+/// exact reverse.
+#[test]
+fn sort_lines_collates_case_and_diacritics_like_vscode() {
+    let input = "banana\nzebra\nApple\n\u{00c9}clair\ncherry\napple\neclair\nBanana";
+    let mut e = editor_with(input);
+    e.sort_lines(true);
+    let expected_asc = vec![
+        "apple",
+        "Apple",
+        "banana",
+        "Banana",
+        "cherry",
+        "eclair",
+        "\u{00c9}clair",
+        "zebra",
+    ];
+    assert_eq!(e.lines, expected_asc);
+
+    // Descending is the reverse of the same collation order.
+    e.sort_lines(false);
+    let mut expected_desc = expected_asc;
+    expected_desc.reverse();
+    assert_eq!(e.lines, expected_desc);
+
+    // Also verify unaccented vs accented, diacritic position, and lowercase vs
+    // uppercase ties.
+    let mut ties = editor_with("\u{00c9}clair\nEclair\n\u{00e9}clair\neclair");
+    ties.sort_lines(true);
+    assert_eq!(
+        ties.lines,
+        vec!["eclair", "Eclair", "\u{00e9}clair", "\u{00c9}clair"]
+    );
+
+    // Secondary diacritic comparison respects per-character position (an
+    // accented earlier letter sorts after an unaccented earlier letter even
+    // when a later letter carries an accent).
+    let mut pos = editor_with("c\u{00e1}f\u{00e9}\ncaf\u{00e9}\ncafe");
+    pos.sort_lines(true);
+    assert_eq!(pos.lines, vec!["cafe", "caf\u{00e9}", "c\u{00e1}f\u{00e9}"]);
+}
+
 // ---- Trim Trailing Whitespace ----
 
 #[test]
