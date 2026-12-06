@@ -3225,6 +3225,11 @@ pub struct App {
     /// pane's next scanned command replaces its previous run's diagnostics
     /// (VS Code clears a task's problems when the task re-runs).
     build_diag_files_by_pane: std::collections::HashMap<u64, Vec<PathBuf>>,
+    /// Per-pane map from diagnostic `source` (matcher name) to the command
+    /// line that last produced its rows, so an unrelated command (`ls`,
+    /// `git status`, `cd`) never wipes an earlier build's PROBLEMS (#948).
+    build_diag_producers_by_pane:
+        std::collections::HashMap<u64, std::collections::HashMap<String, String>>,
     /// The HEAD a warned Undo Last Commit (#1350) is armed for: a commit
     /// already on its upstream is undone on the second ask at that HEAD.
     undo_pushed_commit_armed: Option<String>,
@@ -4334,6 +4339,7 @@ impl App {
             git_output_log: Vec::new(),
             build_diagnostics: std::collections::HashMap::new(),
             build_diag_files_by_pane: std::collections::HashMap::new(),
+            build_diag_producers_by_pane: std::collections::HashMap::new(),
             undo_pushed_commit_armed: None,
             reset_hard_armed: None,
             pending_discard_all: false,

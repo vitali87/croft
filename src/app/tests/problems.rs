@@ -739,9 +739,68 @@ fn a_custom_matcher_from_matchers_json_feeds_problems() {
     assert_eq!((g.items[0].line, g.items[0].col), (11, 4));
 
     // The applies_to glob keeps the matcher off other commands: the same
-    // output under `cargo build` matches nothing, clearing the pane.
-    assert!(app.apply_build_scan(0, Some(&cwd), "cargo build", out));
-    assert!(app.problems.groups().is_empty(), "non-matching command");
+    // output under `cargo build` matches nothing in a fresh pane, and leaves
+    // pane 0's `mylint` rows intact until `mylint` itself reruns clean (#948).
+    assert!(!app.apply_build_scan(1, Some(&cwd), "cargo build", out));
+    assert!(!app.apply_build_scan(0, Some(&cwd), "cargo build", out));
+    assert_eq!(
+        app.problems.groups().len(),
+        1,
+        "unrelated command keeps mylint rows"
+    );
+    assert!(app.apply_build_scan(0, Some(&cwd), "mylint src/", "ok\n"));
+    assert!(
+        app.problems.groups().is_empty(),
+        "clean rerun clears mylint rows"
+    );
+}
+
+/// #948: unrelated terminal commands (`ls`, `git status`, `cd`, `cat`) in the
+/// same pane never wipe PROBLEMS produced by an earlier build, traceback, or
+/// custom matcher; rerunning the matching producer clean clears only its own
+/// rows.
+#[test]
+fn unrelated_terminal_commands_preserve_problems_until_producer_reruns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.matchers = std::sync::Arc::new(crate::problem_matchers::MatcherSet::from_json(
+        r##"[ { "name": "mylint",
+               "pattern": "^(?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+) (?P<severity>\\w+) (?P<message>.+)$",
+               "severity_map": { "E": "error" },
+               "applies_to": "python3 mylint.py*" } ]"##,
+    ));
+
+    // 1. Python traceback in pane 0 survives `ls`, `git status`, `cd`, `cat`.
+    let traceback = "Traceback (most recent call last):\n  File \"accounts.py\", line 2, in <module>\n    print(DB)\nNameError: name 'DB' is not defined\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 app.py", traceback));
+    assert_eq!(app.problems.total_count(), 1);
+    for cmd in ["ls -la", "git status --short", "cd src", "cat accounts.py"] {
+        assert!(
+            !app.apply_build_scan(0, Some(&cwd), cmd, "some output\n"),
+            "{cmd} must not wipe python traceback problems"
+        );
+        assert_eq!(app.problems.total_count(), 1, "after {cmd}");
+    }
+
+    // 2. Running a custom matcher in the same pane adds its rows alongside
+    //    the python traceback without wiping it, and survives `ls` / `python3`.
+    let lint_out = "src/a.py:3:1 E bad style\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 mylint.py", lint_out));
+    assert_eq!(app.problems.total_count(), 2);
+    assert!(!app.apply_build_scan(0, Some(&cwd), "ls", "accounts.py\n"));
+    assert_eq!(app.problems.total_count(), 2);
+
+    // 3. Rerunning `python3 app.py` clean clears the `python` traceback while
+    //    leaving `mylint`'s row intact (because `applies_to` is `python3 mylint.py*`).
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 app.py", "ok\n"));
+    assert_eq!(app.problems.total_count(), 1);
+    assert_eq!(app.problems.groups()[0].items[0].source, "mylint");
+
+    // 4. Rerunning `python3 mylint.py` clean clears `mylint`'s row.
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 mylint.py", "clean\n"));
+    assert!(app.problems.groups().is_empty());
 }
 
 /// A checker that failed to RUN must not read as a clean project (#256).

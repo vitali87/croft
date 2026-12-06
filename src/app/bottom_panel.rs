@@ -671,15 +671,86 @@ impl App {
         if self.watch_published_panes.remove(&pane) {
             return false;
         }
-        // A task-declared problemMatcher is exclusive for its pane
-        // (VS Code's model); otherwise user matchers claiming the command
-        // run alongside the built-in table.
-        let diags = match self.task_matcher_by_pane.get(&pane) {
-            Some(m) => m.scan_batch(output),
-            None => self.matchers.scan_batch(output, cmd),
-        };
+        // A task-declared problemMatcher is exclusive for its pane (VS Code's
+        // model), and the whole-project checker owns its own synthetic pane;
+        // both replace their pane's batch wholesale.
+        if let Some(m) = self.task_matcher_by_pane.get(&pane) {
+            let diags = m.scan_batch(output);
+            let tabstop = crate::build_matchers::tabstop_from_command(cmd);
+            return self.install_build_diags(pane, cwd, diags, tabstop);
+        }
+        if pane == Self::PROJECT_CHECK_ID {
+            let diags = self.matchers.scan_batch(output, cmd);
+            let tabstop = crate::build_matchers::tabstop_from_command(cmd);
+            return self.install_build_diags(pane, cwd, diags, tabstop);
+        }
+        // Interactive terminal pane (#948): scan with user + built-in
+        // matchers, and clear only sources that this command produced fresh
+        // diagnostics for or actually claims (via `applies_to`, built-in tool
+        // family, or rerunning the same producer command). Unrelated commands
+        // (`ls`, `git status`, `cd`) leave existing PROBLEMS intact.
+        let diags = self.matchers.scan_batch(output, cmd);
         let tabstop = crate::build_matchers::tabstop_from_command(cmd);
-        self.install_build_diags(pane, cwd, diags, tabstop)
+        let cleared_sources = self.build_sources_cleared_by_command(pane, cmd, &diags);
+        self.install_build_diags_scoped(pane, cwd, diags, tabstop, Some((cmd, &cleared_sources)))
+    }
+
+    /// Which diagnostic sources currently owned by `pane` a finished command
+    /// `cmd` is allowed to replace or clear (#948).
+    fn build_sources_cleared_by_command(
+        &self,
+        pane: u64,
+        cmd: &str,
+        new_diags: &[crate::build_matchers::BuildDiag],
+    ) -> std::collections::HashSet<String> {
+        let mut cleared = std::collections::HashSet::new();
+        for d in new_diags {
+            cleared.insert(d.source.clone());
+        }
+        let Some(producers) = self.build_diag_producers_by_pane.get(&pane) else {
+            return cleared;
+        };
+        // A command explicitly claimed by a scoped custom matcher (e.g.
+        // `applies_to: "python3 mylint.py*"`) owns its own matcher's rows and
+        // must not wipe unrelated built-in diagnostics that happen to share
+        // the same interpreter (`python3 app.py` -> `python`), unless it is a
+        // direct rerun of the exact command that produced them.
+        let claimed_by_scoped_custom = self
+            .matchers
+            .matchers
+            .iter()
+            .any(|m| !m.applies_to_command("\x00") && m.applies_to_command(cmd));
+        for (source, prev_cmd) in producers {
+            if cleared.contains(source) {
+                continue;
+            }
+            // Custom matchers with an explicit `applies_to` glob define
+            // exactly which commands may clear their own rows.
+            let custom_scoped: Vec<_> = self
+                .matchers
+                .matchers
+                .iter()
+                .filter(|m| m.name == *source && !m.applies_to_command("\x00"))
+                .collect();
+            if !custom_scoped.is_empty() {
+                if custom_scoped.iter().any(|m| m.applies_to_command(cmd)) {
+                    cleared.insert(source.clone());
+                }
+                continue;
+            }
+            if claimed_by_scoped_custom {
+                if !cmd.trim().is_empty() && cmd.trim() == prev_cmd.trim() {
+                    cleared.insert(source.clone());
+                }
+                continue;
+            }
+            if crate::build_matchers::builtin_source_claims_command(source, cmd)
+                || crate::build_matchers::same_producer_command(cmd, prev_cmd)
+            {
+                cleared.insert(source.clone());
+            }
+        }
+        cleared
     }
 
     /// Install `diags` as pane `pane`'s PROBLEMS contribution (#119/#252).
@@ -690,8 +761,25 @@ impl App {
         &mut self,
         pane: u64,
         cwd: Option<&Path>,
+        diags: Vec<crate::build_matchers::BuildDiag>,
+        tabstop: usize,
+    ) -> bool {
+        self.install_build_diags_scoped(pane, cwd, diags, tabstop, None)
+    }
+
+    /// Core installer for [`Self::install_build_diags`] and
+    /// [`Self::apply_build_scan`]. When `scoped` is `None`, replaces every row
+    /// owned by `pane` (watch batches, exclusive task matchers, whole-project
+    /// checks). When `scoped` is `Some((cmd, cleared_sources))`, clears only
+    /// `pane`'s rows whose `source` is in `cleared_sources` and preserves
+    /// rows from unrelated producers (#948).
+    fn install_build_diags_scoped(
+        &mut self,
+        pane: u64,
+        cwd: Option<&Path>,
         mut diags: Vec<crate::build_matchers::BuildDiag>,
         tabstop: usize,
+        scoped: Option<(&str, &std::collections::HashSet<String>)>,
     ) -> bool {
         crate::build_matchers::convert_columns(
             &mut diags,
@@ -703,24 +791,65 @@ impl App {
             .build_diag_files_by_pane
             .get(&pane)
             .is_some_and(|v| !v.is_empty());
-        if diags.is_empty() && !had_old {
+        if let Some((_, cleared)) = scoped {
+            if diags.is_empty() && cleared.is_empty() {
+                return false;
+            }
+        } else if diags.is_empty() && !had_old {
             return false;
         }
+        let mut remaining_files = Vec::new();
+        let mut removed_any = false;
         if let Some(files) = self.build_diag_files_by_pane.remove(&pane) {
             for f in files {
                 // Filter, never remove: another producer may hold rows on
                 // this same file, and dropping the entry took them too
                 // (#532). The entry goes only once nothing is left in it.
+                let mut pane_still_present = false;
                 if let Some(rows) = self.build_diagnostics.get_mut(&f) {
-                    rows.retain(|(owner, _)| *owner != pane);
+                    let before = rows.len();
+                    rows.retain(|(owner, item)| {
+                        if *owner != pane {
+                            return true;
+                        }
+                        let drop_row = match scoped {
+                            None => true,
+                            Some((_, cleared)) => cleared.contains(&item.source),
+                        };
+                        if !drop_row {
+                            pane_still_present = true;
+                        }
+                        !drop_row
+                    });
+                    if rows.len() != before {
+                        removed_any = true;
+                    }
                     if rows.is_empty() {
                         self.build_diagnostics.remove(&f);
+                    }
+                }
+                if pane_still_present {
+                    remaining_files.push(f);
+                }
+            }
+        }
+        match scoped {
+            None => {
+                self.build_diag_producers_by_pane.remove(&pane);
+            }
+            Some((_, cleared)) => {
+                if let Some(producers) = self.build_diag_producers_by_pane.get_mut(&pane) {
+                    producers.retain(|src, _| !cleared.contains(src));
+                    if producers.is_empty() {
+                        self.build_diag_producers_by_pane.remove(&pane);
                     }
                 }
             }
         }
         let base = cwd.unwrap_or(self.workspace_root()).to_path_buf();
-        let mut touched = Vec::new();
+        let producer_cmd = scoped.map(|(cmd, _)| cmd).unwrap_or("");
+        let mut touched = remaining_files;
+        let mut added_any = false;
         for d in diags {
             let path = {
                 let p = Path::new(&d.file);
@@ -733,6 +862,11 @@ impl App {
             if d.needs_file && !path.is_file() {
                 continue;
             }
+            added_any = true;
+            self.build_diag_producers_by_pane
+                .entry(pane)
+                .or_default()
+                .insert(d.source.clone(), producer_cmd.to_string());
             let entry = self.build_diagnostics.entry(path.clone()).or_default();
             // Unconditionally: recording only when the entry was empty meant
             // the SECOND producer to reach a file never listed it, so its
@@ -757,7 +891,12 @@ impl App {
                 },
             ));
         }
-        self.build_diag_files_by_pane.insert(pane, touched);
+        if !touched.is_empty() {
+            self.build_diag_files_by_pane.insert(pane, touched);
+        }
+        if !removed_any && !added_any {
+            return false;
+        }
         self.rebuild_problems();
         true
     }
@@ -813,6 +952,7 @@ impl App {
     pub(super) fn forget_build_problems(&mut self) {
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        self.build_diag_producers_by_pane.clear();
         self.project_check = None;
         self.rebuild_problems();
         self.refresh_problems_badge();
@@ -822,6 +962,7 @@ impl App {
         let n: usize = self.build_diagnostics.values().map(Vec::len).sum();
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        self.build_diag_producers_by_pane.clear();
         self.rebuild_problems();
         self.status = format!(
             "Cleared {n} build diagnostic{}",

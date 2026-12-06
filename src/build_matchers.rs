@@ -507,6 +507,239 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
     out
 }
 
+/// Shell navigation and inspection commands that are never treated as a rerun
+/// of a build/test producer when matching command bases (#948).
+const NON_PRODUCER_COMMANDS: &[&str] = &[
+    "alias", "cat", "cd", "chmod", "chown", "clear", "cp", "date", "df", "diff", "dirname", "du",
+    "echo", "env", "export", "false", "fd", "file", "find", "git", "grep", "head", "history", "id",
+    "less", "ln", "ls", "mkdir", "more", "mv", "printf", "ps", "pwd", "readlink", "realpath", "rg",
+    "rm", "rmdir", "sed", "set", "stat", "tail", "tee", "touch", "tree", "true", "type", "uname",
+    "unset", "wc", "which", "whoami",
+];
+
+/// Split a shell command line into segments on unquoted `&&`, `||`, `;`, `|`.
+fn split_shell_segments(cmd: &str) -> Vec<&str> {
+    let bytes = cmd.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b';' | b'|' => {
+                segments.push(&cmd[start..i]);
+                i += if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
+                    2
+                } else {
+                    1
+                };
+                start = i;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                segments.push(&cmd[start..i]);
+                i += 2;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start <= cmd.len() {
+        segments.push(&cmd[start..]);
+    }
+    segments
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn exe_basename(tok: &str) -> String {
+    let unquoted = tok.trim_matches(['"', '\'']);
+    unquoted
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(unquoted)
+        .to_ascii_lowercase()
+}
+
+/// Extract lowercased executable basenames invoked by `cmd`, unwrapping
+/// leading `VAR=val` assignments and transparent runners (`env`, `time`,
+/// `npx`, `uv run`, `poetry run`, `pnpm exec`, `bundle exec`, …) (#948).
+pub fn command_executables(cmd: &str) -> Vec<String> {
+    let mut exes = Vec::new();
+    for seg in split_shell_segments(cmd) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let mut i = 0usize;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if is_env_assignment(tok) {
+                i += 1;
+                continue;
+            }
+            let base = exe_basename(tok);
+            if base.is_empty() {
+                i += 1;
+                continue;
+            }
+            match base.as_str() {
+                "env" => {
+                    i += 1;
+                    while i < tokens.len() {
+                        let t = tokens[i];
+                        if t == "-u" || t == "--unset" {
+                            i += 2;
+                        } else if t.starts_with('-') || is_env_assignment(t) {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                "time" | "nohup" | "command" | "exec" | "npx" | "bunx" => {
+                    i += 1;
+                    while i < tokens.len() && tokens[i].starts_with('-') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                "nice" | "sudo" => {
+                    i += 1;
+                    while i < tokens.len() {
+                        let t = tokens[i];
+                        if matches!(t, "-n" | "-u" | "-g") {
+                            i += 2;
+                        } else if t.starts_with('-') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                "uv" | "poetry" | "pipenv" if tokens.get(i + 1) == Some(&"run") => {
+                    if !exes.contains(&base) {
+                        exes.push(base);
+                    }
+                    i += 2;
+                    while i < tokens.len() && tokens[i].starts_with('-') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                "pnpm" | "yarn" | "npm" | "bun"
+                    if matches!(tokens.get(i + 1), Some(&"exec" | &"dlx")) =>
+                {
+                    i += 2;
+                    while i < tokens.len() && tokens[i].starts_with('-') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                "bundle" if tokens.get(i + 1) == Some(&"exec") => {
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    if !exes.contains(&base) {
+                        exes.push(base);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    exes
+}
+
+/// Whether built-in problem matcher `source` claims finished command `cmd`,
+/// so a clean run of `cmd` clears stale diagnostics from `source` (#948).
+pub fn builtin_source_claims_command(source: &str, cmd: &str) -> bool {
+    let exes = command_executables(cmd);
+    exes.iter().any(|exe| match source {
+        "rustc" => matches!(
+            exe.as_str(),
+            "cargo" | "rustc" | "clippy-driver" | "rustdoc"
+        ),
+        "tsc" => matches!(exe.as_str(), "tsc" | "vue-tsc" | "tsgo"),
+        "python" => {
+            matches!(
+                exe.as_str(),
+                "python" | "python3" | "pytest" | "uv" | "poetry" | "pipenv"
+            ) || exe.starts_with("python3.")
+                || exe.starts_with("python2")
+                || exe.starts_with("pypy")
+        }
+        "ruff" => exe == "ruff",
+        "go" => matches!(exe.as_str(), "go" | "golangci-lint" | "staticcheck"),
+        "eslint" | "eslint-compact" => matches!(exe.as_str(), "eslint" | "oxlint" | "biome"),
+        "lint" => matches!(
+            exe.as_str(),
+            "flake8" | "pylint" | "ruff" | "pycodestyle" | "pyflakes"
+        ),
+        "no-column" => matches!(
+            exe.as_str(),
+            "mypy" | "pyright" | "basedpyright" | "javac" | "gradle" | "gradlew" | "mvn"
+        ),
+        "build" => matches!(
+            exe.as_str(),
+            "gcc"
+                | "g++"
+                | "cc"
+                | "c++"
+                | "clang"
+                | "clang++"
+                | "make"
+                | "gmake"
+                | "cmake"
+                | "ninja"
+                | "meson"
+                | "bazel"
+                | "zig"
+        ),
+        "msCompile" => matches!(exe.as_str(), "msbuild" | "dotnet"),
+        _ => false,
+    })
+}
+
+/// Whether `cmd` is a rerun of the producer command `prev_cmd` (#948): either
+/// the same trimmed command line, or sharing a non-navigation executable.
+pub fn same_producer_command(cmd: &str, prev_cmd: &str) -> bool {
+    let a = cmd.trim();
+    let b = prev_cmd.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let a_exes = command_executables(a);
+    let b_exes = command_executables(b);
+    a_exes.iter().any(|exe| {
+        !NON_PRODUCER_COMMANDS.contains(&exe.as_str()) && b_exes.iter().any(|p| p == exe)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
