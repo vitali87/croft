@@ -195,11 +195,32 @@ pub(crate) fn fetch(base_url: &str) -> Result<Vec<ModelInfo>, String> {
     Ok(models)
 }
 
-/// One list per endpoint per run (a failed fetch is remembered too, so a
-/// server without `/models` is asked once, not every turn).
-static LISTS: Mutex<Vec<(String, Option<Vec<ModelInfo>>)>> = Mutex::new(Vec::new());
+/// One list per endpoint per run. A failed fetch is remembered only for
+/// [`RETRY_AFTER`] (a server without `/models` is asked once a while, not
+/// every turn, yet one that was down at start is picked up later), and a
+/// list the picker fetched replaces whatever was cached.
+type Cached = (String, Option<Vec<ModelInfo>>, std::time::Instant);
+static LISTS: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
 
-/// What the endpoint's list says about `model`, fetched once per endpoint.
+/// How long a failed discovery is believed.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Record `list` as the endpoint's current answer (None: the fetch failed),
+/// replacing any earlier entry.
+fn remember(base_url: &str, list: Option<Vec<ModelInfo>>) {
+    if let Ok(mut lists) = LISTS.lock() {
+        lists.retain(|(b, _, _)| b != base_url);
+        lists.push((base_url.to_string(), list, std::time::Instant::now()));
+    }
+}
+
+/// A list the picker fetched: later turns use it (wire, base URL, limits).
+pub(crate) fn publish(base_url: &str, list: &[ModelInfo]) {
+    remember(base_url, Some(list.to_vec()));
+}
+
+/// What the endpoint's list says about `model`, fetched once per endpoint
+/// (a failure is retried after [`RETRY_AFTER`]).
 /// None when the endpoint has no list, does not know the model, or (under
 /// test) always: the stream tests' one-shot stubs must not see an extra request.
 pub(crate) fn lookup(base_url: &str, model: &str) -> Option<ModelInfo> {
@@ -210,18 +231,31 @@ pub(crate) fn lookup(base_url: &str, model: &str) -> Option<ModelInfo> {
         .lock()
         .ok()?
         .iter()
-        .find(|(b, _)| b == base_url)
-        .map(|(_, l)| l.clone());
+        .find(|(b, _, _)| b == base_url)
+        .map(|(_, l, at)| (l.clone(), *at));
     let list = match cached {
-        Some(list) => list,
-        None => {
+        Some((Some(list), _)) => Some(list),
+        Some((None, at)) if at.elapsed() < RETRY_AFTER => None,
+        _ => {
             let list = fetch(base_url).ok();
-            LISTS
-                .lock()
-                .ok()?
-                .push((base_url.to_string(), list.clone()));
+            remember(base_url, list.clone());
             list
         }
     };
     list?.into_iter().find(|m| m.id == model)
+}
+
+#[cfg(test)]
+pub(crate) fn remember_failure_for_test(base_url: &str) {
+    remember(base_url, None);
+}
+
+#[cfg(test)]
+pub(crate) fn cached_for_test(base_url: &str) -> Option<Option<Vec<ModelInfo>>> {
+    LISTS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(b, _, _)| b == base_url)
+        .map(|(_, l, _)| l.clone())
 }

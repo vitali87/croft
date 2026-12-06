@@ -3225,18 +3225,21 @@ fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
         mk("user", "now"),
     ];
     assert!(matches!(
-        fit("sys", &mut m.clone(), 100_000),
+        fit("sys", &mut m.clone(), 100_000, 8192),
         Fit::Ok { .. }
     ));
     // 24k window: reserve is a quarter (6k) -> 18k budget: one big turn fits.
-    let r = fit("sys", &mut m, 24_000);
+    let r = fit("sys", &mut m, 24_000, 6_000);
     assert!(matches!(r, Fit::Trimmed { .. }), "{r:?}");
     assert_eq!(m.last().unwrap()["content"], "now");
     assert_eq!(m[0]["role"], "user");
     assert!(estimate("sys", &m) <= 18_000);
     // A single turn bigger than the whole window is refused, and kept.
     let mut one = vec![mk("user", &"y".repeat(300_000))];
-    assert!(matches!(fit("sys", &mut one, 24_000), Fit::TooBig { .. }));
+    assert!(matches!(
+        fit("sys", &mut one, 24_000, 6_000),
+        Fit::TooBig { .. }
+    ));
     assert_eq!(one.len(), 1);
     assert!(too_big_message(100_000, 24_000).contains("--context"));
 }
@@ -3245,8 +3248,32 @@ fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
 /// it, and that is what the request may ask for.
 #[test]
 fn a_small_context_window_caps_the_reply_it_asks_for() {
-    assert_eq!(context::reserve(4096), 1024);
-    assert_eq!(context::reserve(131_072), 8192);
+    assert_eq!(context::reserve(4096, 8192), 1024);
+    assert_eq!(context::reserve(131_072, 8192), 8192);
+    // A model with more output room keeps it, up to a quarter of the window.
+    assert_eq!(context::reserve(131_072, 65_536), 32_768);
+    assert_eq!(context::reserve(400_000, 65_536), 65_536);
+}
+
+/// A failed model-list fetch does not stand forever, and the picker's list
+/// replaces it.
+#[test]
+fn a_published_list_replaces_a_cached_failure() {
+    use super::models::{self, ModelInfo};
+    let base = "http://127.0.0.1:1/cache-test";
+    models::remember_failure_for_test(base);
+    let m = ModelInfo {
+        id: "m".into(),
+        chat: true,
+        wire: None,
+        wire_base: None,
+        context: None,
+        output: Some(32_000),
+        training: false,
+        free: false,
+    };
+    models::publish(base, std::slice::from_ref(&m));
+    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
 }
 
 /// History holds whole buffers: nobody else on the machine may read it.

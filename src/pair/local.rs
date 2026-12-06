@@ -44,10 +44,13 @@ enum Api {
     OpenAi,
 }
 
-/// The reply cap the user's settings ask for (8192 unless set), before the
-/// model's own limits or a small context window lower it.
-pub(crate) fn configured_reply_cap() -> u64 {
-    explicit_max_tokens().map_or(MAX_TOKENS, |n| n.clamp(256, 200_000))
+/// The reply cap a turn on `model` asks for: the user's explicit cap, else
+/// the model's own output room from the endpoint's list, else 8192. The
+/// context fit reserves exactly this much and the request's `max_tokens` is
+/// this number, so both read it once per turn from here.
+pub(crate) fn reply_cap(base_url: &str, model: &str) -> u64 {
+    let info = super::models::lookup(base_url, model);
+    plan(info.as_ref(), base_url, None, explicit_max_tokens()).max_tokens
 }
 
 /// Whether a record pins the OpenAI wire, which the inline-suggestion worker
