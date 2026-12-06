@@ -329,6 +329,15 @@ struct DocxTable {
     span: usize,
 }
 
+/// Maximum tracked `.docx` table nesting depth (#1145). Deeper nested tables
+/// stream directly into the deepest tracked cell so a crafted deeply nested
+/// document cannot trigger quadratic cell-copying.
+const MAX_NESTED_TABLE_DEPTH: usize = 8;
+
+/// Byte cap for nested-table text flattened into a single outer Markdown table
+/// cell (#1145).
+const MAX_NESTED_TABLE_BYTES: usize = 64 * 1024;
+
 /// Open `<w:p>` frame on the `.docx` walker's paragraph stack (#1145), so
 /// nested paragraphs (e.g. inside text boxes) do not wipe the enclosing
 /// paragraph's text.
@@ -337,6 +346,10 @@ struct DocxPara {
     text: String,
     heading: usize,
     listed: bool,
+    /// Active tracked table stack depth (`tables.len()`) when this paragraph
+    /// opened, so a table inside a text box inside an outer paragraph routes
+    /// its cell paragraphs into the table cell rather than the outer paragraph.
+    table_depth: usize,
 }
 
 /// Flatten a nested table's non-empty cells into single-line text suitable for
@@ -380,7 +393,11 @@ fn docx_to_md(
     let mut hidden_text_depth = 0usize;
     // Stack of open complex fields (`<w:fldChar>`): `false` while reading
     // instructions (`begin`..`separate`), `true` once past `separate` (result).
+    // `instr_fields` tracks how many stack entries are `false` so every text
+    // event checks instruction state in O(1) time (#1145).
     let mut field_stack: Vec<bool> = Vec::new();
+    let mut instr_fields = 0usize;
+    let mut table_nesting = 0usize;
     while let Ok(ev) = r.read_event() {
         let is_start = matches!(&ev, Event::Start(_));
         match &ev {
@@ -395,22 +412,35 @@ fn docx_to_md(
                             && let Ok(v) = a.decode_and_unescape_value(dec)
                         {
                             match v.as_ref() {
-                                "begin" => field_stack.push(false),
+                                "begin" => {
+                                    field_stack.push(false);
+                                    instr_fields += 1;
+                                }
                                 "separate" => {
-                                    if let Some(top) = field_stack.last_mut() {
+                                    if let Some(top) = field_stack.last_mut()
+                                        && !*top
+                                    {
                                         *top = true;
+                                        instr_fields = instr_fields.saturating_sub(1);
                                     }
                                 }
                                 "end" => {
-                                    field_stack.pop();
+                                    if let Some(in_result) = field_stack.pop()
+                                        && !in_result
+                                    {
+                                        instr_fields = instr_fields.saturating_sub(1);
+                                    }
                                 }
                                 _ => {}
                             }
                         }
                     }
                 }
-                b"p" if is_start => para_stack.push(DocxPara::default()),
-                b"gridSpan" => {
+                b"p" if is_start => para_stack.push(DocxPara {
+                    table_depth: tables.len(),
+                    ..DocxPara::default()
+                }),
+                b"gridSpan" if table_nesting == tables.len() => {
                     if let Some(t) = tables.last_mut() {
                         t.span = attr_count(e, dec, b"val");
                     }
@@ -435,16 +465,21 @@ fn docx_to_md(
                         p.listed = true;
                     }
                 }
-                b"tbl" if is_start => tables.push(DocxTable {
-                    rows: Vec::new(),
-                    span: 1,
-                }),
-                b"tr" if is_start => {
+                b"tbl" if is_start => {
+                    table_nesting += 1;
+                    if table_nesting <= MAX_NESTED_TABLE_DEPTH {
+                        tables.push(DocxTable {
+                            rows: Vec::new(),
+                            span: 1,
+                        });
+                    }
+                }
+                b"tr" if is_start && table_nesting == tables.len() => {
                     if let Some(t) = tables.last_mut() {
                         t.rows.push(Vec::new());
                     }
                 }
-                b"tc" => {
+                b"tc" if table_nesting == tables.len() => {
                     if let Some(t) = tables.last_mut() {
                         t.span = 1;
                         if let Some(row) = t.rows.last_mut() {
@@ -481,19 +516,22 @@ fn docx_to_md(
                         continue;
                     };
                     let text = finished.text.trim();
-                    if let Some(outer) = para_stack.last_mut() {
+                    if let Some(outer) = para_stack.last_mut()
+                        && outer.table_depth == finished.table_depth
+                    {
                         if !text.is_empty() {
                             if !outer.text.is_empty() {
                                 outer.text.push(' ');
                             }
                             outer.text.push_str(text);
                         }
-                    } else if let Some(cell) = tables
-                        .last_mut()
-                        .and_then(|t| t.rows.last_mut())
-                        .and_then(|r| r.last_mut())
+                    } else if finished.table_depth > 0
+                        && let Some(cell) = tables
+                            .last_mut()
+                            .and_then(|t| t.rows.last_mut())
+                            .and_then(|r| r.last_mut())
                     {
-                        if !text.is_empty() {
+                        if !text.is_empty() && cell.len() < MAX_NESTED_TABLE_BYTES {
                             if !cell.is_empty() {
                                 cell.push(' ');
                             }
@@ -512,7 +550,7 @@ fn docx_to_md(
                 }
                 // A merged cell holds every grid column it covers, so the
                 // cells after it stay under their own headers.
-                b"tc" => {
+                b"tc" if table_nesting == tables.len() => {
                     if let Some(t) = tables.last_mut() {
                         if let Some(row) = t.rows.last_mut() {
                             row.extend(std::iter::repeat_n(
@@ -524,31 +562,40 @@ fn docx_to_md(
                     }
                 }
                 b"tbl" => {
-                    if let Some(finished) = tables.pop() {
+                    if table_nesting == tables.len()
+                        && let Some(finished) = tables.pop()
+                    {
                         if let Some(parent_cell) = tables
                             .last_mut()
                             .and_then(|t| t.rows.last_mut())
                             .and_then(|r| r.last_mut())
                         {
                             let flat = flatten_nested_table(&finished.rows);
-                            if !flat.is_empty() {
+                            if !flat.is_empty() && parent_cell.len() < MAX_NESTED_TABLE_BYTES {
                                 if !parent_cell.is_empty() {
                                     parent_cell.push(' ');
                                 }
-                                parent_cell.push_str(&flat);
+                                let rem = MAX_NESTED_TABLE_BYTES.saturating_sub(parent_cell.len());
+                                if flat.len() <= rem {
+                                    parent_cell.push_str(&flat);
+                                } else {
+                                    let mut end = rem;
+                                    while end > 0 && !flat.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    parent_cell.push_str(&flat[..end]);
+                                }
                             }
                         } else {
                             push_table(&mut md, finished.rows, false);
                         }
                     }
+                    table_nesting = table_nesting.saturating_sub(1);
                 }
                 _ => {}
             },
             Event::Text(t) => {
-                if del_depth > 0
-                    || hidden_text_depth > 0
-                    || !field_stack.iter().all(|&in_result| in_result)
-                {
+                if del_depth > 0 || hidden_text_depth > 0 || instr_fields > 0 {
                     continue;
                 }
                 if let Ok(text) = t.xml_content()
@@ -1100,5 +1147,44 @@ mod tests {
         assert!(md.contains("Page 3 of contents: Section 1"), "{md}");
         assert!(!md.contains("PAGE"), "PAGE field code leaked: {md}");
         assert!(!md.contains("TOC"), "TOC field code leaked: {md}");
+
+        // Text-box table nested inside an anchor paragraph keeps its table
+        // structure, and deep table/field nesting stays bounded (#3040 review).
+        let p2 = tmp.path().join("textbox_and_deep.docx");
+        let f2 = std::fs::File::create(&p2).unwrap();
+        let mut z2 = zip::ZipWriter::new(f2);
+        z2.start_file("word/document.xml", o).unwrap();
+        let mut xml2 = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        );
+        xml2.push_str(
+            r#"<w:p><w:r><w:t>Anchor text</w:t></w:r><w:r><w:drawing><w:txbxContent><w:tbl>"#,
+        );
+        xml2.push_str(
+            r#"<w:tr><w:tc><w:p><w:r><w:t>BoxH1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BoxH2</w:t></w:r></w:p></w:tc></w:tr>"#,
+        );
+        xml2.push_str(
+            r#"<w:tr><w:tc><w:p><w:r><w:t>BoxV1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BoxV2</w:t></w:r></w:p></w:tc></w:tr>"#,
+        );
+        xml2.push_str(r#"</w:tbl></w:txbxContent></w:drawing></w:r></w:p>"#);
+        for _ in 0..40 {
+            xml2.push_str(r#"<w:tbl><w:tr><w:tc>"#);
+        }
+        xml2.push_str(r#"<w:p><w:r><w:t>DeepCell</w:t></w:r></w:p>"#);
+        for _ in 0..40 {
+            xml2.push_str(r#"</w:tc></w:tr></w:tbl>"#);
+        }
+        xml2.push_str(r#"</w:body></w:document>"#);
+        z2.write_all(xml2.as_bytes()).unwrap();
+        z2.finish().unwrap();
+
+        let md2 = to_markdown(&p2, tmp.path()).expect("recognised");
+        assert!(md2.contains("|BoxH1|BoxH2|"), "text-box table lost: {md2}");
+        assert!(
+            md2.contains("|BoxV1|BoxV2|"),
+            "text-box table row lost: {md2}"
+        );
+        assert!(md2.contains("Anchor text"), "anchor paragraph lost: {md2}");
+        assert!(md2.contains("DeepCell"), "deeply nested cell lost: {md2}");
     }
 }
