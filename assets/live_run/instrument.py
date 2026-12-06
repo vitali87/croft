@@ -300,6 +300,7 @@ class _CaptureBuffer(io.RawIOBase):
         mv = memoryview(b).cast("B")
         if not mv:
             return 0
+        self._capture._note_target_line()
         text = self._capture._decoder.decode(bytes(mv), final=False)
         if text:
             self._capture.write(text)
@@ -316,7 +317,21 @@ class Capture(io.TextIOBase):
         # bytes; decode lossily so raw binary output never aborts the script
         # while still handling multibyte characters split across writes (#1068).
         self._decoder = codecs.getincrementaldecoder(encoding)("replace")
+        self._last_lineno = None
         self._buffer = _CaptureBuffer(self)
+
+    def _note_target_line(self):
+        frame = sys._getframe(1)
+        while frame is not None and frame.f_code.co_filename != TARGET:
+            frame = frame.f_back
+        if frame is not None:
+            self._last_lineno = frame.f_lineno
+
+    def finalize(self):
+        """Flush any buffered incomplete multibyte sequence as U+FFFD (#1068)."""
+        tail = self._decoder.decode(b"", final=True)
+        if tail:
+            self._append(tail, self._last_lineno)
 
     @property
     def encoding(self):
@@ -342,6 +357,7 @@ class Capture(io.TextIOBase):
         new_enc = self._encoding if encoding is None else encoding
         new_err = self._errors if errors is None else errors
         decoder = codecs.getincrementaldecoder(new_enc)("replace")
+        self.finalize()
         self._encoding = new_enc
         self._errors = new_err
         self._decoder = decoder
@@ -349,21 +365,25 @@ class Capture(io.TextIOBase):
     def writable(self):
         return True
 
-    def write(self, s):
+    def _append(self, s, lineno):
         global stdout_len
-        if not isinstance(s, str):
-            s = str(s)
         if stdout_len < MAX_STDOUT:
             stdout_all.append(s[: MAX_STDOUT - stdout_len])
             stdout_len += len(s)
+        if lineno is None:
+            return
+        slot = outputs.setdefault(lineno, ["", 0])
+        slot[0] = (slot[0] + s)[-MAX_OUT_CHARS:]
+        slot[1] += s.count("\n")
+
+    def write(self, s):
+        if not isinstance(s, str):
+            s = str(s)
         frame = sys._getframe(1)
         while frame is not None and frame.f_code.co_filename != TARGET:
             frame = frame.f_back
-        if frame is None:
-            return len(s)
-        slot = outputs.setdefault(frame.f_lineno, ["", 0])
-        slot[0] = (slot[0] + s)[-MAX_OUT_CHARS:]
-        slot[1] += s.count("\n")
+        lineno = frame.f_lineno if frame is not None else None
+        self._append(s, lineno)
         return len(s)
 
 
@@ -434,6 +454,7 @@ def main():
               "stdout": "", "ms": 0, "timed_out": False}
     started = time.perf_counter()
     real_out, real_err = sys.stdout, sys.stderr
+    cap_out = cap_err = None
     saved_main = None
     installed_main = False
     stop_cov = None
@@ -464,8 +485,10 @@ def main():
         installed_main = True
         sys.argv = [TARGET]
         sys.path[0] = os.path.dirname(TARGET)
-        sys.stdout = Capture()
-        sys.stderr = Capture()
+        cap_out = Capture()
+        cap_err = Capture()
+        sys.stdout = cap_out
+        sys.stderr = cap_err
         if hasattr(signal, "setitimer"):
             signal.signal(signal.SIGALRM, _alarm)
             signal.setitimer(signal.ITIMER_REAL, BUDGET)
@@ -507,6 +530,10 @@ def main():
                 sys.modules["__main__"] = saved_main
             else:
                 sys.modules.pop("__main__", None)
+        if cap_out is not None:
+            cap_out.finalize()
+        if cap_err is not None:
+            cap_err.finalize()
         sys.stdout, sys.stderr = real_out, real_err
     report["ms"] = round((time.perf_counter() - started) * 1000, 1)
     report["covered"] = sorted(l for l in covered if l > 0)

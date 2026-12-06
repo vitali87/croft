@@ -827,6 +827,7 @@ mod tests {
                 "sys.stdout.reconfigure(encoding='utf-8')",
                 "sys.stdout.buffer.write(b'bytes-ok\\n')",
                 "n_raw = sys.stdout.buffer.write(b'\\xff\\xfe')",
+                "sys.stdout.buffer.write(b'tail\\xe2')",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -851,7 +852,7 @@ mod tests {
         assert_eq!(r.notes[&11][0].0, "doc_is_none = True");
         assert_eq!(r.notes[&12][0].0, "enc = 'utf-8'");
         assert_eq!(r.notes[&15][0].0, "n_raw = 2");
-        assert_eq!(r.stdout, "bytes-ok\n\u{fffd}\u{fffd}");
+        assert_eq!(r.stdout, "bytes-ok\n\u{fffd}\u{fffd}tail\u{fffd}");
     }
 
     /// What a script starts and leaves running is killed when its run ends,
