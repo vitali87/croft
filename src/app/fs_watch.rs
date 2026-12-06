@@ -195,6 +195,15 @@ impl FsWatch {
         self.poll_open_files = Self::stamp_all(open_paths);
     }
 
+    /// Rebaseline only the open paths just reloaded in-app (such as Search
+    /// Replace All, #1052), leaving every other open file's poll stamp
+    /// untouched so unrelated external edits are never hidden.
+    pub fn sync_reloaded_file_mtimes(&mut self, reloaded: &[PathBuf]) {
+        for p in reloaded {
+            self.poll_open_files.insert(p.clone(), Self::file_stamp(p));
+        }
+    }
+
     fn stamp_all(paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<(SystemTime, u64)>> {
         paths
             .iter()
@@ -465,7 +474,7 @@ impl FsWatch {
     /// last poll saw. A path we have no previous stamp for (a tab just opened)
     /// is only baselined — it is not a change — and a path that has gone away
     /// with its tab simply drops out.
-    fn poll_open_file_change(&mut self, open_paths: &[PathBuf]) -> bool {
+    pub(super) fn poll_open_file_change(&mut self, open_paths: &[PathBuf]) -> bool {
         let current = Self::stamp_all(open_paths);
         let changed = current.iter().any(
             |(path, stamp)| matches!(self.poll_open_files.get(path), Some(old) if old != stamp),

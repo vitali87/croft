@@ -459,11 +459,13 @@ impl App {
     ) {
         // The active file changed on disk under a clean buffer: its coverage
         // marks describe the old text now, so they dim like an edit's (#263).
-        if let Some(active) = self.editor.path.as_ref()
-            && report.reloaded.contains(active)
-            && let Some(lens) = self.editor.coverage.as_mut()
+        if let Some(active) = self.editor.path.clone()
+            && report.reloaded.contains(&active)
         {
-            lens.stale = true;
+            if let Some(lens) = self.editor.coverage.as_mut() {
+                lens.stale = true;
+            }
+            self.invalidate_blame_for(&active);
         }
         self.refresh_git_status_debounced();
         match (

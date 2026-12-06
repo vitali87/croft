@@ -1,0 +1,1 @@
+- Symbol tabs now follow multi-site renames (such as Rename Symbol / F2 or Search Replace All that also edit call sites outside the symbol's range) instead of closing with `"that symbol is gone"` (#1047).

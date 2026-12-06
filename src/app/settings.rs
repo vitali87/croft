@@ -1499,6 +1499,7 @@ impl App {
         if !p.disable_inline_blame && !self.inline_blame_enabled {
             // Re-enabling refetches, like toggle_inline_blame.
             self.blame_fetched = None;
+            self.blame_fetched_seq = None;
         }
         self.inline_blame_enabled = !p.disable_inline_blame;
         self.editor.blame_enabled = self.inline_blame_enabled;

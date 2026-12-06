@@ -240,7 +240,7 @@ fn parse_js(line: &str) -> Option<FailureSite> {
 /// directions. The name is compared whole, against the banner's own
 /// captured name.
 pub fn is_failure_banner(line: &str, name: &str) -> bool {
-    let leaf = name.rsplit("::").next().unwrap_or(name);
+    let leaf = super::leaf_name(name);
     let t = line.trim();
     // libtest: `---- tests::adds stdout ----`
     if let Some(rest) = t.strip_prefix("---- ")
@@ -249,7 +249,7 @@ pub fn is_failure_banner(line: &str, name: &str) -> bool {
         // Compare whole names, and the banner's own LEAF against a leaf
         // the caller passed: `adds` must match `---- tests::adds ----`
         // but never `---- tests::adds_two ----`.
-        let named_leaf = named.rsplit("::").next().unwrap_or(named);
+        let named_leaf = super::leaf_name(named);
         return named == name || named_leaf == leaf;
     }
     // pytest: `___ test_adds ___` / `=== FAILURES ===` sections name the
@@ -258,11 +258,12 @@ pub fn is_failure_banner(line: &str, name: &str) -> bool {
     if (t.starts_with('_') || t.starts_with('=')) && !stripped.is_empty() {
         // pytest prints `TestClass.test_adds` for class-based tests (a
         // DOT), `TestClass::test_adds` in a node id, or a bare function
-        // name. Split on both so a `unittest.TestCase` subclass — entirely
-        // idiomatic — is not silently unsupported.
-        let named = stripped
-            .rsplit(['.', ':'])
-            .next()
+        // name. Split only before `[` so colons or dots inside a parametrize
+        // suffix (`test_parse_sku[food::12]`, `test_x[1.5]`) stay intact.
+        let head_end = stripped.find('[').unwrap_or(stripped.len());
+        let named = stripped[..head_end]
+            .rfind(['.', ':'])
+            .and_then(|i| stripped.get(i + 1..))
             .filter(|s| !s.is_empty())
             .unwrap_or(stripped);
         return stripped == name || named == leaf;
@@ -517,6 +518,15 @@ thread 'tests::formats' panicked at src/render.rs:88:9:
             "test_adds"
         ));
         assert!(!is_failure_banner("____ test_adds_two ____", "test_adds"));
+        // Colons or dots inside pytest parametrize brackets stay part of the leaf.
+        assert!(is_failure_banner(
+            "____ test_parse_sku[food::12] ____",
+            "tests/unit/test_pricing.py::test_parse_sku[food::12]"
+        ));
+        assert!(is_failure_banner(
+            "____ TestPricing.test_parse_sku[food::12] ____",
+            "tests/unit/test_pricing.py::TestPricing::test_parse_sku[food::12]"
+        ));
     }
 
     /// A location the user cannot act on is worse than none: a breakpoint
