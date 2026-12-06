@@ -1406,7 +1406,7 @@ impl Renderer<'_> {
         let status = if out.timed_out {
             Span::styled(
                 " still running".to_string(),
-                Style::default().fg(self.theme.ui(Color::Rgb(0xff, 0xd7, 0x4a))),
+                Style::default().fg(self.theme.ui(Color::Rgb(0xeb, 0xcb, 0x8b))),
             )
         } else {
             match out.exit {

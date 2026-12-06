@@ -681,7 +681,6 @@ fn light_vocab((r, g, b): (u8, u8, u8)) -> Option<(u8, u8, u8)> {
         (0x4e, 0x9a, 0xff) => (0x00, 0x5f, 0xb8),
         (0x88, 0xc0, 0xd0) => (0x00, 0x5f, 0xb8),
         // -- status hues (dark-tuned pastels -> saturated-on-white) ----
-        (0xff, 0xd7, 0x4a) => (0x8a, 0x5b, 0x00),
         (0xe5, 0xc0, 0x7b) => (0x8a, 0x5b, 0x00),
         (0xeb, 0xcb, 0x8b) => (0x8a, 0x5b, 0x00),
         (0xcc, 0xa7, 0x00) => (0x8a, 0x5b, 0x00),
@@ -697,12 +696,12 @@ fn light_vocab((r, g, b): (u8, u8, u8)) -> Option<(u8, u8, u8)> {
         // The luminance flip would land both on one dull plum, losing hover.
         (0xdb, 0x61, 0xa2) => (0xbf, 0x39, 0x89),
         (0xf7, 0x78, 0xba) => (0x99, 0x28, 0x6e),
-        // Fills that carry BLACK text (the editor block cursor, the
-        // active search-match band): they must stay light so the black
-        // glyph keeps its contrast, not be darkened as if they were
-        // foregrounds (review round 1).
+        // Fills that carry BLACK text (the editor block cursor, search-match
+        // bands, quick-select badges): they must stay light enough for black
+        // glyphs to keep >= 4.5:1 contrast, not be darkened as foregrounds.
         (0xae, 0xc6, 0xff) => (0xad, 0xd6, 0xff),
         (0xff, 0x8c, 0x2a) => (0xff, 0x8c, 0x2a),
+        (0xff, 0xd7, 0x4a) => (0xbf, 0x88, 0x03),
         _ => return None,
     })
 }
@@ -2218,7 +2217,8 @@ osk_armed = "#3366cc"
         for dark_amber in [
             Color::Yellow,
             Color::Rgb(0xeb, 0xcb, 0x8b),
-            Color::Rgb(0xff, 0xd7, 0x4a),
+            Color::Rgb(0xe5, 0xc0, 0x7b),
+            Color::Rgb(0xcc, 0xa7, 0x00),
         ] {
             let Color::Rgb(r, g, b) = light.ui(dark_amber) else {
                 panic!("expected rgb amber");
@@ -2229,6 +2229,15 @@ osk_armed = "#3366cc"
                 "amber {dark_amber:?} -> ({r:#x},{g:#x},{b:#x}) contrast {ratio:.2} < 4.5 on #e8e8e8"
             );
         }
+        // Search-highlight gold carries BLACK text, so it must keep >= 4.5:1
+        // contrast against black on Croft Light.
+        let Color::Rgb(gr, gg, gb) = light.ui(Color::Rgb(0xff, 0xd7, 0x4a)) else {
+            panic!("expected rgb search highlight gold");
+        };
+        assert!(
+            contrast_ratio((0, 0, 0), (gr, gg, gb)) >= 4.5,
+            "black text on light search-highlight gold ({gr:#x},{gg:#x},{gb:#x}) must meet WCAG AA"
+        );
         // Negative: dark themes pass icon colors straight through `ui`.
         let black = Theme::BLACK;
         let py = crate::icons::for_path("app.py", ".py").color;
