@@ -5273,6 +5273,103 @@ fn inline_blame_refreshes_after_inserting_a_line_while_dirty_and_on_save() {
     );
 }
 
+/// #1079: live dirty blame preserves CRLF line endings (so untouched lines in
+/// a CRLF-committed file keep their commit attribution instead of turning into
+/// "Uncommitted changes") and keeps at most one blame job in flight at a time.
+#[test]
+fn live_blame_preserves_crlf_and_coalesces_overlapping_requests() {
+    let tmp = make_committed_repo();
+    let p = tmp.path();
+    assert!(git_succeeds(p, &["config", "core.autocrlf", "false"]));
+    let f = p.join("win.txt");
+    std::fs::write(&f, "line1\r\nline2\r\nline3\r\n").unwrap();
+    assert!(git_succeeds(p, &["add", "win.txt"]));
+    assert!(git_succeeds(
+        p,
+        &[
+            "commit",
+            "-qm",
+            "crlf commit",
+            "--author=Bob <bob@example.com>",
+        ]
+    ));
+
+    let mut app = App::new(p.to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "initial crlf blame",
+        || {
+            app.drain_blame();
+            app.editor.blame_lines.is_some()
+        },
+    );
+
+    // Edit only line 1 without saving; untouched lines 2 & 3 must keep Bob's
+    // commit attribution because CRLF endings are preserved in `--contents -`.
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 5;
+    app.editor.insert_char('!');
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "dirty crlf blame",
+        || {
+            app.drain_blame();
+            app.blame_in_flight.is_none()
+        },
+    );
+    app.editor.cursor_row = 0;
+    assert_eq!(
+        app.editor.current_line_blame_annotation().as_deref(),
+        Some("Uncommitted changes")
+    );
+    app.editor.cursor_row = 1;
+    assert!(
+        app.editor
+            .current_line_blame_annotation()
+            .is_some_and(|s| s.contains("Bob") && s.contains("crlf commit")),
+        "untouched CRLF line 2 must keep Bob's blame: {:?}",
+        app.editor.current_line_blame_annotation()
+    );
+
+    // Single-flight coalescing: while a blame job is in flight, repeated edits
+    // queue a single follow-up instead of spawning overlapping git processes.
+    app.blame_in_flight = Some(app.blame_gen);
+    let gen_before = app.blame_gen;
+    app.editor.cursor_row = 0;
+    app.editor.insert_char('?');
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+    app.sync_blame();
+    assert_eq!(
+        app.blame_gen, gen_before,
+        "must not spawn overlapping blame while one is in flight"
+    );
+    assert!(app.blame_refetch_queued, "follow-up refresh must be queued");
+
+    // When the in-flight job settles, `drain_blame` launches the queued refresh.
+    let _ = app
+        .blame_tx
+        .send((gen_before, f.clone(), crate::git::Blame::default()));
+    app.drain_blame();
+    assert!(
+        app.blame_gen > gen_before && !app.blame_refetch_queued,
+        "queued refresh should start once in-flight job completes"
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "coalesced follow-up blame",
+        || {
+            app.drain_blame();
+            app.blame_in_flight.is_none()
+        },
+    );
+}
+
 /// #1556: the pointer resting on line 2's inline blame shows its commit's
 /// card, with the email and the whole message the annotation leaves out;
 /// it stays along the annotation, goes off it, and a click opens the diff.

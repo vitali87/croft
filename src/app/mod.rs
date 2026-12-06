@@ -1679,6 +1679,12 @@ pub struct App {
     blame_tx: std::sync::mpsc::Sender<(u64, PathBuf, crate::git::Blame)>,
     /// Monotonic generation for in-flight blame fetches.
     blame_gen: u64,
+    /// Generation of the single currently running blame thread, if any, so
+    /// slow repos never pile up overlapping `git blame` processes (#1079).
+    blame_in_flight: Option<u64>,
+    /// Set when another blame refresh was requested while `blame_in_flight`
+    /// was running; drained into one fresh fetch once the active job finishes.
+    blame_refetch_queued: bool,
     /// The file blame has been fetched (or is in flight) for; reset to `None`
     /// on HEAD move, save, or external reload so line alignment refreshes.
     blame_fetched: Option<PathBuf>,
@@ -3849,6 +3855,8 @@ impl App {
             blame_rx,
             blame_tx,
             blame_gen: 0,
+            blame_in_flight: None,
+            blame_refetch_queued: false,
             blame_fetched: None,
             blame_fetched_seq: None,
             blame_hover: None,

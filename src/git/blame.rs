@@ -101,7 +101,7 @@ pub fn blame(root: &Path, rel_path: &str) -> Blame {
 /// `git blame --porcelain --contents - -- <path>` (#1079). Commits are
 /// aligned to the buffer's current lines so insertions and deletions do not
 /// blank blame across untouched committed lines before the file is saved.
-pub fn blame_contents(root: &Path, rel_path: &str, contents: &str) -> Blame {
+pub fn blame_contents(root: &Path, rel_path: &str, contents: &[u8]) -> Blame {
     let (dir, name) = file_cwd(root, rel_path);
     let Some(path_str) = dir.to_str() else {
         return Blame::default();
@@ -117,7 +117,6 @@ pub fn blame_contents(root: &Path, rel_path: &str, contents: &str) -> Blame {
     let Ok(mut child) = cmd.spawn() else {
         return Blame::default();
     };
-    let bytes = contents.as_bytes();
     let stdin = child.stdin.take();
     // Write stdin on a scoped thread while reading stdout so large buffers
     // cannot deadlock on a full pipe.
@@ -125,7 +124,7 @@ pub fn blame_contents(root: &Path, rel_path: &str, contents: &str) -> Blame {
         if let Some(mut stdin) = stdin {
             s.spawn(move || {
                 use std::io::Write as _;
-                let _ = stdin.write_all(bytes);
+                let _ = stdin.write_all(contents);
             });
         }
         child.wait_with_output()

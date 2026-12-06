@@ -314,6 +314,7 @@ impl App {
                 }
                 self.blame_fetched = None;
                 self.blame_fetched_seq = None;
+                self.blame_gen = self.blame_gen.wrapping_add(1);
             }
         }
         if changed {
@@ -609,6 +610,7 @@ impl App {
         if self.blame_fetched.as_deref() == Some(path) {
             self.blame_fetched = None;
             self.blame_fetched_seq = None;
+            self.blame_gen = self.blame_gen.wrapping_add(1);
         }
     }
 
@@ -629,11 +631,13 @@ impl App {
         self.editor.whitespace_mode =
             whitespace_mode_in(&self.language_prefs, self.whitespace_mode, scope);
         if !self.inline_blame_enabled {
+            self.blame_refetch_queued = false;
             return;
         }
         if self.editor.path.is_none() {
             self.blame_fetched = None;
             self.blame_fetched_seq = None;
+            self.blame_refetch_queued = false;
             return;
         }
         let seq = self.editor.edit_seq;
@@ -660,6 +664,13 @@ impl App {
             self.blame_fetched_seq = Some(seq);
             return;
         }
+        // Keep at most one `git blame` running at a time: if an earlier fetch
+        // is still in flight on a slow repo, queue a single follow-up refresh
+        // once it finishes instead of piling up overlapping git processes (#1079).
+        if self.blame_in_flight.is_some() {
+            self.blame_refetch_queued = true;
+            return;
+        }
         self.blame_fetched = Some(path.clone());
         self.blame_fetched_seq = Some(seq);
         // Pair `-C` and the pathspec with the OWNING workspace root
@@ -682,13 +693,15 @@ impl App {
             return;
         };
         let contents = (dirty_live && self.editor.lines.len() <= LIVE_BLAME_MAX_LINES)
-            .then(|| self.editor.document_text());
+            .then(|| self.editor.disk_bytes_for_blame());
         self.blame_gen = self.blame_gen.wrapping_add(1);
         let generation = self.blame_gen;
+        self.blame_in_flight = Some(generation);
+        self.blame_refetch_queued = false;
         let tx = self.blame_tx.clone();
         std::thread::spawn(move || {
             let blame = match contents {
-                Some(text) => crate::git::blame_contents(&root, &rel, &text),
+                Some(bytes) => crate::git::blame_contents(&root, &rel, &bytes),
                 None => crate::git::blame(&root, &rel),
             };
             let _ = tx.send((generation, path, blame));
@@ -701,12 +714,20 @@ impl App {
     /// the frame redraws with it.
     pub(super) fn drain_blame(&mut self) -> bool {
         let mut changed = false;
+        let mut finished_in_flight = false;
         while let Ok((generation, path, blame)) = self.blame_rx.try_recv() {
+            if self.blame_in_flight == Some(generation) {
+                self.blame_in_flight = None;
+                finished_in_flight = true;
+            }
             if generation == self.blame_gen && self.editor.path.as_deref() == Some(path.as_path()) {
                 let data = if blame.is_empty() { None } else { Some(blame) };
                 self.editor.set_blame(path, data);
                 changed = true;
             }
+        }
+        if finished_in_flight && std::mem::take(&mut self.blame_refetch_queued) {
+            self.sync_blame();
         }
         changed
     }
