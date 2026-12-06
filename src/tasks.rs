@@ -718,14 +718,24 @@ fn js_runner(root: &Path) -> &'static str {
 
 /// Whether a trimmed Makefile line starts a `define ... endef` block
 /// (including optional `override` / `export` / `private` qualifiers), while
-/// leaving a target literally named `define:` untouched (#1081).
+/// leaving a target (`define:`) or ordinary assignment (`define = value`,
+/// `define += value`) untouched (#1081).
 fn opens_make_define(trimmed: &str) -> bool {
     let mut words = trimmed.split_whitespace();
     let mut word = words.next();
     while matches!(word, Some("override" | "export" | "private")) {
         word = words.next();
     }
-    word == Some("define") && words.next().is_some_and(|name| !name.starts_with(':'))
+    if word != Some("define") {
+        return false;
+    }
+    let Some(name) = words.next() else {
+        return false;
+    };
+    !name.starts_with([':', '='])
+        && !name.starts_with("+=")
+        && !name.starts_with("?=")
+        && !name.starts_with("!=")
 }
 
 /// Whether a trimmed Makefile line closes a `define ... endef` block (#1081).
@@ -776,38 +786,44 @@ fn makefile_tasks(root: &Path) -> Vec<Task> {
     };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut in_define = false;
+    let mut define_depth: usize = 0;
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if in_define {
-            if closes_make_define(trimmed) {
-                in_define = false;
+        if define_depth > 0 {
+            if opens_make_define(trimmed) {
+                define_depth += 1;
+            } else if closes_make_define(trimmed) {
+                define_depth -= 1;
             }
             continue;
         }
         if opens_make_define(trimmed) {
-            in_define = true;
+            define_depth = 1;
             continue;
         }
         // Recipe lines are tab-indented; rules start at column zero.
         if line.starts_with(['\t', ' ', '#']) {
             continue;
         }
-        // `target: deps` (and double-colon rules `target:: deps`) — skip
-        // assignments (`=`, `:=`, `::=`, `:::=`), pattern rules (`%.o:`),
-        // special targets (`.PHONY:`), and directives (`vpath`, `ifeq`, …).
+        // `target: deps` (and double-colon `target:: deps` / grouped `a b &:`)
+        // — skip assignments (`=`, `:=`, `::=`, `:::=`), computed heads
+        // (`$(addprefix ...)`), pattern rules (`%.o:`), special targets
+        // (`.PHONY:`), and multi-token directives (`vpath %.c a:b`, `include`).
         let Some((head, rest)) = line.split_once(':') else {
             continue;
         };
         if rest.starts_with('=')
             || rest.starts_with(":=")
             || rest.starts_with("::=")
-            || head.contains(['=', '#'])
+            || head.contains(['=', '#', '$', '(', ')'])
         {
             continue;
         }
+        let head = head.trim_end();
+        let head = head.strip_suffix('&').unwrap_or(head).trim_end();
+        let mut head_words = head.split_whitespace();
         if matches!(
-            head.split_whitespace().next(),
+            head_words.next(),
             Some(
                 "ifeq"
                     | "ifneq"
@@ -819,7 +835,8 @@ fn makefile_tasks(root: &Path) -> Vec<Task> {
                     | "vpath"
                     | "undefine"
             )
-        ) {
+        ) && head_words.next().is_some()
+        {
             continue;
         }
         for name in head.split_whitespace() {
@@ -3184,5 +3201,68 @@ alias h := helper
             "tasks.json",
             "a declared label wins"
         );
+    }
+
+    /// #1081 edge cases: ordinary `define = value` / `define += value`
+    /// assignments do not swallow later rules, nested `define` blocks stay
+    /// hidden until the outer `endef`, grouped rules (`a b &:`) do not emit a
+    /// bogus `make &` task, computed target heads (`$(addprefix ...)`) are
+    /// skipped whole, and targets literally named `include:` / `vpath:` still
+    /// resolve as tasks while multi-token directives (`vpath %.c a:b`) do not.
+    #[test]
+    fn makefile_parser_handles_define_assignments_nesting_grouped_rules_and_directive_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(
+            p.join("Makefile"),
+            "\
+define = value
+define += extra
+define OUTER
+define INNER
+nested_fake:
+endef
+outer_fake:
+endef
+$(addprefix app-, build fake):
+\t@true
+vpath %.c src:lib
+include:
+\t@true
+vpath:
+\t@true
+foo bar &:
+\t@true
+real_build:
+\t@true
+",
+        )
+        .unwrap();
+        let labels: Vec<String> = discover_tasks(p).into_iter().map(|t| t.label).collect();
+        for want in [
+            "make include",
+            "make vpath",
+            "make foo",
+            "make bar",
+            "make real_build",
+        ] {
+            assert!(
+                labels.contains(&want.to_string()),
+                "missing {want} in {labels:?}"
+            );
+        }
+        for bogus in [
+            "make &",
+            "make build",
+            "make fake",
+            "make app-,",
+            "make nested_fake",
+            "make outer_fake",
+        ] {
+            assert!(
+                !labels.contains(&bogus.to_string()),
+                "bogus task {bogus} leaked into {labels:?}"
+            );
+        }
     }
 }
