@@ -601,9 +601,11 @@ impl App {
     /// enclosing `fn` and runs it by name; results stream into the
     /// Testing view like any other run.
     pub(super) fn run_test_at_cursor(&mut self) {
-        let Some(name) =
-            crate::testing::locate::enclosing_fn_name(&self.editor.lines, self.editor.cursor_row)
-        else {
+        let Some(name) = crate::testing::locate::enclosing_test_name(
+            self.editor.path.as_deref(),
+            &self.editor.lines,
+            self.editor.cursor_row,
+        ) else {
             self.status = String::from("Run Test at Cursor: no function at the caret");
             return;
         };
@@ -806,9 +808,11 @@ impl App {
     /// tool. The report replaces the last one, and so describes only the
     /// code that test reached.
     pub(super) fn run_test_at_cursor_with_coverage(&mut self) {
-        let Some(name) =
-            crate::testing::locate::enclosing_fn_name(&self.editor.lines, self.editor.cursor_row)
-        else {
+        let Some(name) = crate::testing::locate::enclosing_test_name(
+            self.editor.path.as_deref(),
+            &self.editor.lines,
+            self.editor.cursor_row,
+        ) else {
             self.status =
                 String::from("Run Test at Cursor with Coverage: no function at the caret");
             return;

@@ -208,9 +208,15 @@ pub(super) fn run_filter_in(
             };
             run_streaming(tx, cmd, one(parse_pytest_line))
         }
-        Runner::Vitest => run_vitest(tx, root, &vitest_filter_args(pattern, suite)),
+        Runner::Vitest => {
+            let scoped = scope_js_pattern(root, pattern, file, suite);
+            let pat = scoped.as_deref().unwrap_or(pattern);
+            run_vitest(tx, root, &vitest_filter_args(pat, suite))
+        }
         Runner::Jest => {
-            let cmd = js_cmd(root, "jest", &jest_filter_args(pattern, suite));
+            let scoped = scope_js_pattern(root, pattern, file, suite);
+            let pat = scoped.as_deref().unwrap_or(pattern);
+            let cmd = js_cmd(root, "jest", &jest_filter_args(pat, suite));
             run_streaming(tx, cmd, |line| parse_jest_json(root, line))
         }
         Runner::Cargo => {
@@ -235,4 +241,21 @@ pub(super) fn run_filter_in(
     }
     .unwrap_or(false);
     tx.send(TestResponse::Finished { ok: Some(ok) });
+}
+
+/// Scope a bare JS/TS run-at-cursor title to its active test file relative to
+/// `root` (`src/math.test.ts::equal values`) so Vitest/Jest run only that file
+/// with `-t <title>` instead of matching every test file in the workspace
+/// (#1080).
+fn scope_js_pattern(
+    root: &Path,
+    pattern: &str,
+    file: Option<&Path>,
+    suite: bool,
+) -> Option<String> {
+    if suite || pattern.contains("::") {
+        return None;
+    }
+    let rel = file?.strip_prefix(root).ok()?.to_str()?;
+    crate::testing::parse::is_js_test_file(rel).then(|| format!("{rel}::{pattern}"))
 }

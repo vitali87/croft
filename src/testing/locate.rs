@@ -190,6 +190,32 @@ fn js_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> {
     Some((path, line1.saturating_sub(1) as u32))
 }
 
+/// The name of the nearest test or function at or above `cursor_row` for
+/// run-at-cursor and debug-at-cursor (#1080). In JS/TS files, scans upward for
+/// Vitest/Jest `it(...)` / `test(...)` calls (including modifiers like `.only`,
+/// `.skip`, `.concurrent`, `.each(...)`, `.for(...)`); in other languages,
+/// delegates to [`enclosing_fn_name`].
+pub fn enclosing_test_name(
+    path: Option<&Path>,
+    lines: &[String],
+    cursor_row: usize,
+) -> Option<String> {
+    if path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::testing::parse::is_js_test_file)
+    {
+        let start = cursor_row.min(lines.len().checked_sub(1)?);
+        for line in lines[..=start].iter().rev() {
+            if let Some(title) = js_test_title_in(line) {
+                return Some(title.to_owned());
+            }
+        }
+        return None;
+    }
+    enclosing_fn_name(lines, cursor_row)
+}
+
 /// The name of the nearest `fn` at or above `cursor_row` — the test the caret
 /// sits in, for run-at-cursor. Scans upward and returns the first `fn <ident>`
 /// it finds. `None` if the caret is above every function, or the buffer empty.
@@ -236,6 +262,9 @@ pub fn test_fn_on_line<'a>(
             .any(|p| name.starts_with(p));
         return runnable.then_some(name);
     }
+    if path.is_some_and(is_js_test_path) {
+        return js_test_title_in(line);
+    }
     if !file.ends_with(".rs") {
         return None;
     }
@@ -268,6 +297,135 @@ fn attr_marks_test(attr_line: &str) -> bool {
         .rsplit("::")
         .next()
         .is_some_and(|seg| seg == "test" || seg == "rstest")
+}
+
+/// Whether `path` follows Vitest/Jest test-file naming (`*.test.*`, `*.spec.*`,
+/// or a JS/TS file under a `__tests__/` directory) so gutter `▷` beads appear
+/// on test files without lighting up ordinary production JS/TS modules (#1080).
+fn is_js_test_path(path: &Path) -> bool {
+    let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !crate::testing::parse::is_js_test_file(file) {
+        return false;
+    }
+    let stem_matches = file.contains(".test.") || file.contains(".spec.");
+    let in_tests_dir = path.components().any(|c| c.as_os_str() == "__tests__");
+    stem_matches || in_tests_dir
+}
+
+/// Extract the quoted test title from a Vitest/Jest test declaration on `line`
+/// (`it('...', ...)`, `test("...", ...)`, `it.only(...)`, `test.each(...)(...)`,
+/// `it.skipIf(...)(...)`, `fit(...)`, `xit(...)`, `xtest(...)`), or `None`
+/// (#1080).
+fn js_test_title_in(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return None;
+    }
+    let ident_end = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(trimmed.len());
+    let callee = &trimmed[..ident_end];
+    if !matches!(callee, "it" | "test" | "fit" | "xit" | "xtest") {
+        return None;
+    }
+    let mut rest = &trimmed[ident_end..];
+    loop {
+        let r = rest.trim_start();
+        let Some(after_dot) = r.strip_prefix('.') else {
+            rest = r;
+            break;
+        };
+        let mod_end = after_dot
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after_dot.len());
+        let modifier = &after_dot[..mod_end];
+        if !matches!(
+            modifier,
+            "only"
+                | "skip"
+                | "todo"
+                | "concurrent"
+                | "sequential"
+                | "fails"
+                | "failing"
+                | "skipIf"
+                | "runIf"
+                | "each"
+                | "for"
+        ) {
+            return None;
+        }
+        rest = &after_dot[mod_end..];
+        if matches!(modifier, "skipIf" | "runIf" | "each" | "for") {
+            let arg = rest.trim_start();
+            if arg.starts_with('(') {
+                rest = skip_balanced_parens(arg)?;
+            } else if modifier == "each" && arg.starts_with('`') {
+                rest = skip_quoted(arg, '`')?.1;
+            }
+        }
+    }
+    let after_open = rest.strip_prefix('(')?.trim_start();
+    let quote = after_open.chars().next()?;
+    if !matches!(quote, '\'' | '"' | '`') {
+        return None;
+    }
+    let (title, _) = skip_quoted(after_open, quote)?;
+    (!title.is_empty()).then_some(title)
+}
+
+/// Consume a quoted JS string literal starting with `quote`, returning
+/// `(inner_slice, remainder_after_closing_quote)`.
+fn skip_quoted(s: &str, quote: char) -> Option<(&str, &str)> {
+    let body = s.strip_prefix(quote)?;
+    let mut escaped = false;
+    for (idx, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some((&body[..idx], &body[idx + ch.len_utf8()..]));
+        }
+    }
+    None
+}
+
+/// Skip a balanced `(...)` group starting at `s[0] == '('`, respecting quotes.
+fn skip_balanced_parens(s: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => in_quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(&s[idx + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Extract the identifier after a function keyword (`fn ` for Rust, `def ` for
@@ -731,6 +889,102 @@ mod tests {
             test_fn_on_line(None, &lines, 0),
             None,
             "an unsaved buffer has nothing a runner could target"
+        );
+    }
+
+    /// #1080: Vitest/Jest `it(...)` and `test(...)` calls (including modifiers
+    /// like `.only`, `.skip`, `.concurrent`, `.each(...)`, `.skipIf(...)`) get
+    /// editor gutter play beads and resolve for Run Test at Cursor, while
+    /// non-test files, comments, and unrelated calls stay ignored.
+    #[test]
+    fn js_ts_vitest_jest_tests_get_gutter_beads_and_run_at_cursor() {
+        let lines: Vec<String> = [
+            "import { describe, it, test, expect } from 'vitest'",
+            "describe('compare', () => {",
+            "  it('equal values', () => {",
+            "    expect(2).toBe(2)",
+            "  })",
+            "  test.only(\"handles \\\"quotes\\\"\", async () => {",
+            "    expect(true).toBe(true)",
+            "  })",
+            "  it.each([1, 2, 3])('doubles %i', (n) => {",
+            "    expect(n * 2).toBeGreaterThan(0)",
+            "  })",
+            "  test.each`a | b`('adds $a + $b', ({ a, b }) => {",
+            "    expect(a + b).toBe(a + b)",
+            "  })",
+            "  it.concurrent.skipIf(false)(`backtick title`, () => {",
+            "    expect(1).toBe(1)",
+            "  })",
+            "  // it('commented out', () => {})",
+            "  emit('not a test', 1)",
+            "  obj.test('method call', () => {})",
+            "})",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        let ts_test = Some(Path::new("src/math.test.ts"));
+        let tsx_spec = Some(Path::new("src/App.spec.tsx"));
+        let jest_dir = Some(Path::new("src/__tests__/math.js"));
+        let prod_ts = Some(Path::new("src/math.ts"));
+
+        assert_eq!(
+            test_fn_on_line(ts_test, &lines, 1),
+            None,
+            "describe is not a leaf test"
+        );
+        assert_eq!(test_fn_on_line(ts_test, &lines, 2), Some("equal values"));
+        assert_eq!(
+            test_fn_on_line(tsx_spec, &lines, 5),
+            Some(r#"handles \"quotes\""#)
+        );
+        assert_eq!(test_fn_on_line(jest_dir, &lines, 8), Some("doubles %i"));
+        assert_eq!(test_fn_on_line(ts_test, &lines, 11), Some("adds $a + $b"));
+        assert_eq!(test_fn_on_line(ts_test, &lines, 14), Some("backtick title"));
+        assert_eq!(test_fn_on_line(ts_test, &lines, 17), None, "commented test");
+        assert_eq!(
+            test_fn_on_line(ts_test, &lines, 18),
+            None,
+            "emit() is not it()"
+        );
+        assert_eq!(
+            test_fn_on_line(ts_test, &lines, 19),
+            None,
+            "obj.test() is not test()"
+        );
+        assert_eq!(
+            test_fn_on_line(prod_ts, &lines, 2),
+            None,
+            "production .ts file gets no automatic test play bead"
+        );
+
+        // Run Test at Cursor scans upward to the enclosing JS/TS test title.
+        assert_eq!(
+            enclosing_test_name(ts_test, &lines, 3).as_deref(),
+            Some("equal values")
+        );
+        assert_eq!(
+            enclosing_test_name(ts_test, &lines, 6).as_deref(),
+            Some(r#"handles \"quotes\""#)
+        );
+        assert_eq!(
+            enclosing_test_name(ts_test, &lines, 9).as_deref(),
+            Some("doubles %i")
+        );
+        assert_eq!(
+            enclosing_test_name(ts_test, &lines, 12).as_deref(),
+            Some("adds $a + $b")
+        );
+        assert_eq!(
+            enclosing_test_name(ts_test, &lines, 15).as_deref(),
+            Some("backtick title")
+        );
+        assert_eq!(
+            enclosing_test_name(ts_test, &lines, 1),
+            None,
+            "above every it()/test() returns None"
         );
     }
 }
