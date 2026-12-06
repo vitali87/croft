@@ -5978,3 +5978,71 @@ fn rendering_terminal_rows_reuses_scratch_buffers_without_per_frame_allocations(
         "plain row must not inherit highlight colour from earlier rows"
     );
 }
+
+/// #953: Toggle Timestamps reserves a real right-hand gutter so the PTY wraps
+/// inside the remaining columns and `HH:MM:SS` / `⚠ HH:MM:SS` never paints
+/// over the tail of full-width lines; blank rows below the prompt after `clear`
+/// do not display stale timestamps.
+#[test]
+fn timestamps_reserve_gutter_without_overwriting_output_or_cleared_rows() {
+    let (_tmp, mut pane) = quiet_pty();
+    pane.show_timestamps = true;
+    let area = Rect::new(0, 0, 62, 10); // inner = 60 x 8; PTY cols = 49, gutter = 11
+    let mut buf = Buffer::empty(area);
+    (&mut pane).render(area, &mut buf);
+    assert_eq!(
+        pane.last_inner.width,
+        60 - render::TIMESTAMP_GUTTER_COLS,
+        "PTY width must shrink by the reserved timestamp gutter"
+    );
+    let cols = pane.last_inner.width as usize;
+
+    // Emit a line that fills the entire PTY width ending in `status=FAILED`,
+    // followed by a second line after a stall gap so the `⚠ HH:MM:SS` form is
+    // exercised too.
+    let mut prev = 0i64;
+    let tail = "status=FAILED";
+    let head = "x".repeat(cols - tail.len());
+    let full_line = format!("{head}{tail}\r\n");
+    feed_pty(&pane, full_line.as_bytes());
+    pane.stamp_chunk_for_test(&mut prev, 1_000);
+    let tail2 = "status=OK";
+    let head2 = "y".repeat(cols - tail2.len());
+    let full_line2 = format!("{head2}{tail2}\r\n");
+    feed_pty(&pane, full_line2.as_bytes());
+    pane.stamp_chunk_for_test(&mut prev, 1_000 + STALL_GAP_MS + 500);
+
+    buf.reset();
+    (&mut pane).render(area, &mut buf);
+    let row_str =
+        |b: &Buffer, y: u16| -> String { (1..61).map(|x| b[(x, 1 + y)].symbol()).collect() };
+    let rows: Vec<String> = (0..8).map(|y| row_str(&buf, y)).collect();
+    let expected_ts = clock::hhmmss(1_000);
+    let r_failed = rows
+        .iter()
+        .find(|r| r.contains("status=FAILED"))
+        .unwrap_or_else(|| panic!("expected full-width status=FAILED row in {rows:?}"));
+    assert!(
+        r_failed.contains(&expected_ts),
+        "full-width row must keep both tail text and timestamp intact: {r_failed:?}"
+    );
+    let r_ok = rows
+        .iter()
+        .find(|r| r.contains("status=OK"))
+        .unwrap_or_else(|| panic!("expected stalled full-width status=OK row in {rows:?}"));
+    assert!(
+        r_ok.contains('\u{26a0}'),
+        "stalled full-width row must keep both tail text and stalled timestamp intact: {r_ok:?}"
+    );
+
+    // Clear screen (`CSI 2J CSI H`) and print a single prompt on row 0: blank
+    // rows below the cursor must not show stale timestamps from before clear.
+    feed_pty(&pane, b"\x1b[2J\x1b[H$ ");
+    buf.reset();
+    (&mut pane).render(area, &mut buf);
+    let r1_after = row_str(&buf, 1);
+    assert!(
+        !r1_after.contains(':') && !r1_after.contains('\u{26a0}'),
+        "blank row below prompt after clear must not show stale timestamp: {r1_after:?}"
+    );
+}
