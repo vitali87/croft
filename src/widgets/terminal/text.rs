@@ -432,13 +432,15 @@ pub(super) fn ansi_rows(term: &Term<VoidListener>, top: i32) -> Vec<(String, Str
     let mut lines = Vec::new();
     let mut l = top;
     while l <= bottom {
-        // Cells are collected as (char, style key) - three Copy values,
+        // Cells are collected as (col, base char, style key) - Copy values,
         // no allocation per cell - so trailing default-styled blanks can
-        // be trimmed before anything is serialised, and the SGR string
-        // is built once per run of equal style rather than once per
-        // cell. This runs under the term lock the reader thread shares,
-        // and a saturated scrollback is hundreds of thousands of rows.
-        let mut cells: Vec<(char, (AnsiColor, AnsiColor, Flags))> = Vec::with_capacity(ncols);
+        // be trimmed before anything is serialised, combining marks from
+        // `cell.zerowidth()` stay intact (#1046), and the SGR string is built
+        // once per run of equal style rather than once per cell. This runs
+        // under the term lock the reader thread shares, and a saturated
+        // scrollback is hundreds of thousands of rows.
+        let mut cells: Vec<(usize, char, (AnsiColor, AnsiColor, Flags))> =
+            Vec::with_capacity(ncols);
         for c in 0..ncols {
             let cell = &term.grid()[Point::new(Line(l), Column(c))];
             if cell
@@ -452,10 +454,20 @@ pub(super) fn ansi_rows(term: &Term<VoidListener>, top: i32) -> Vec<(String, Str
             // last cell and a wide char's own flag are not styles, and keyed
             // on them a run of one colour was reset and set again around them
             // (a cast wrote `w\e[0m\e[33mr` at the wrap column, #356).
-            cells.push((ch, (cell.fg, cell.bg, cell.flags & SGR_FLAGS)));
+            cells.push((c, ch, (cell.fg, cell.bg, cell.flags & SGR_FLAGS)));
         }
         let wraps_on = l < bottom && row_wraps(term, l);
-        let plain: String = cells.iter().map(|(ch, _)| *ch).collect::<String>();
+        let mut plain = String::with_capacity(cells.len());
+        for &(col, ch, _) in &cells {
+            plain.push(ch);
+            if let Some(marks) = term.grid()[Point::new(Line(l), Column(col))].zerowidth() {
+                for &m in marks {
+                    if !m.is_control() {
+                        plain.push(m);
+                    }
+                }
+            }
+        }
         // Trailing blanks trimmed only where the row does not wrap (see
         // `grid_lines_wrapped`).
         let plain = if wraps_on {
@@ -463,16 +475,19 @@ pub(super) fn ansi_rows(term: &Term<VoidListener>, top: i32) -> Vec<(String, Str
         } else {
             plain.trim_end().to_string()
         };
-        while cells
-            .last()
-            .is_some_and(|(ch, (fg, bg, flags))| *ch == ' ' && style_is_default(*fg, *bg, *flags))
-        {
+        while cells.last().is_some_and(|&(col, ch, (fg, bg, flags))| {
+            ch == ' '
+                && style_is_default(fg, bg, flags)
+                && term.grid()[Point::new(Line(l), Column(col))]
+                    .zerowidth()
+                    .is_none_or(<[char]>::is_empty)
+        }) {
             cells.pop();
         }
         let mut out = String::new();
         let mut current: Option<(AnsiColor, AnsiColor, Flags)> = None;
         let mut styled = false;
-        for (ch, key) in cells {
+        for (col, ch, key) in cells {
             if current != Some(key) {
                 if styled {
                     out.push_str("\x1b[0m");
@@ -483,6 +498,13 @@ pub(super) fn ansi_rows(term: &Term<VoidListener>, top: i32) -> Vec<(String, Str
                 current = Some(key);
             }
             out.push(ch);
+            if let Some(marks) = term.grid()[Point::new(Line(l), Column(col))].zerowidth() {
+                for &m in marks {
+                    if !m.is_control() {
+                        out.push(m);
+                    }
+                }
+            }
         }
         if styled {
             out.push_str("\x1b[0m");
@@ -544,6 +566,13 @@ fn push_row_text_into(term: &Term<VoidListener>, line_idx: i32, out: &mut String
             continue;
         }
         out.push(cell_glyph(cell.c));
+        if let Some(marks) = cell.zerowidth() {
+            for &m in marks {
+                if !m.is_control() {
+                    out.push(m);
+                }
+            }
+        }
     }
 }
 
@@ -568,6 +597,14 @@ pub(super) fn row_text_and_cols_into(
         }
         s.push(cell_glyph(cell.c));
         cols.push(c);
+        if let Some(marks) = cell.zerowidth() {
+            for &m in marks {
+                if !m.is_control() {
+                    s.push(m);
+                    cols.push(c);
+                }
+            }
+        }
     }
 }
 
