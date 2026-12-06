@@ -56,6 +56,16 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
         // `cargo llvm-cov [TESTNAME] [-- <libtest args>]`, as `cargo test`,
         // a suite anchored as its plain run anchors it.
         Runner::Cargo => {
+            if scope.exact
+                && !scope.suite
+                && let Some(filter) = cargo_doctest_filter(name)
+            {
+                return vec![
+                    String::from("--doc"),
+                    String::from("--"),
+                    filter.to_string(),
+                ];
+            }
             let name = if scope.suite {
                 crate::testing::suite_pattern(name)
             } else {

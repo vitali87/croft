@@ -2661,3 +2661,150 @@ fn a_run_of_one_file_uses_the_venv_nearest_it() {
     assert_ne!(pytest_launch_for(&root, None, Some(&empty)).0, python);
     assert_eq!(pytest_node_file(&root, "test_ok"), None);
 }
+
+/// #1383: running a single Rust doctest passes `cargo test --doc` with a
+/// whitespace-free filter (supporting both item and crate-level doctests)
+/// without `--exact`, while regular unit tests still run with `-- --exact`.
+#[test]
+fn cargo_one_args_routes_doctests_through_doc_without_exact() {
+    assert_eq!(
+        cargo_one_args("src/lib.rs - add (line 3)"),
+        vec!["test", "--doc", "--color=never", "--", "add"]
+    );
+    assert_eq!(
+        cargo_one_args("src/lib.rs - Foo::bar (line 12) - compile fail"),
+        vec!["test", "--doc", "--color=never", "--", "Foo::bar"]
+    );
+    assert_eq!(
+        cargo_one_args("src/lib.rs - (line 3)"),
+        vec!["test", "--doc", "--color=never", "--", "3)"]
+    );
+    assert_eq!(
+        cargo_one_args("tests::adds"),
+        vec!["test", "tests::adds", "--color=never", "--", "--exact"]
+    );
+    assert_eq!(
+        coverage_scope_args(
+            Runner::Cargo,
+            &CoverageScope {
+                name: String::from("src/lib.rs - add (line 3)"),
+                exact: true,
+                suite: false,
+            },
+        ),
+        vec![
+            String::from("--doc"),
+            String::from("--"),
+            String::from("add"),
+        ]
+    );
+    assert_eq!(
+        coverage_scope_args(
+            Runner::Cargo,
+            &CoverageScope {
+                name: String::from("src/lib.rs - (line 3)"),
+                exact: true,
+                suite: false,
+            },
+        ),
+        vec![
+            String::from("--doc"),
+            String::from("--"),
+            String::from("3)"),
+        ]
+    );
+}
+
+/// #1383: running one doctest in a multi-doctest crate (including a crate-level
+/// doctest and a failing sibling) runs and reports only the requested case.
+#[test]
+fn single_doctest_run_selects_item_and_crate_level_without_unrelated_failures() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"doctest_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        concat!(
+            "//! Crate doc\n",
+            "//! ```\n",
+            "//! assert_eq!(1 + 1, 2);\n",
+            "//! ```\n",
+            "\n",
+            "/// Alpha\n",
+            "/// ```\n",
+            "/// assert_eq!(2 + 2, 4);\n",
+            "/// ```\n",
+            "pub fn alpha() {}\n",
+            "/// Beta (line 12 shares the `2)` suffix with the crate-level test)\n",
+            "/// ```\n",
+            "/// assert_eq!(1, 2);\n",
+            "/// ```\n",
+            "pub fn beta() {}\n",
+        ),
+    )
+    .unwrap();
+
+    let run = |name: &str| -> (bool, Vec<TestCase>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let control = RunControl::default();
+        let etx = EpochTx {
+            tx: &tx,
+            epoch: 0,
+            codeql: Path::new("codeql"),
+            extensions: Path::new(NO_EXTENSIONS),
+            control: &control,
+            request: 1,
+            owners: None,
+            tag: None,
+        };
+        let args = cargo_one_args(name);
+        let mut cmd = cargo_cmd(tmp.path(), &args);
+        cmd.env("CARGO_TARGET_DIR", tmp.path().join("target"));
+        let ok = run_cargo_doctest_cmd(&etx, cmd, name).unwrap_or(false);
+        let cases: Vec<TestCase> = rx
+            .try_iter()
+            .filter_map(|(_, r)| match r {
+                TestResponse::Case(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        (ok, cases)
+    };
+
+    let (ok_alpha, cases_alpha) = run("src/lib.rs - alpha (line 7)");
+    assert!(ok_alpha, "alpha passes without beta poisoning it");
+    assert_eq!(
+        cases_alpha,
+        vec![TestCase {
+            name: String::from("src/lib.rs - alpha (line 7)"),
+            status: TestStatus::Passed,
+        }]
+    );
+
+    let (ok_crate, cases_crate) = run("src/lib.rs - (line 2)");
+    assert!(
+        ok_crate,
+        "crate-level doctest runs and passes even when line 12 fails"
+    );
+    assert_eq!(
+        cases_crate,
+        vec![TestCase {
+            name: String::from("src/lib.rs - (line 2)"),
+            status: TestStatus::Passed,
+        }]
+    );
+
+    let (ok_beta, cases_beta) = run("src/lib.rs - beta (line 12)");
+    assert!(!ok_beta, "failing doctest reports failure");
+    assert_eq!(
+        cases_beta,
+        vec![TestCase {
+            name: String::from("src/lib.rs - beta (line 12)"),
+            status: TestStatus::Failed,
+        }]
+    );
+}

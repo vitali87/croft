@@ -130,6 +130,78 @@ pub(super) fn run_one_case_seen(root: &Path, tx: &EpochTx, runner: Runner, name:
     })
 }
 
+/// Recognise a rustdoc doctest identifier — both item doctests
+/// (`src/lib.rs - add (line 3)`, `src/lib.rs - Foo::bar (line 12) - compile fail`)
+/// and crate-level doctests (`src/lib.rs - (line 3)`) — and return a single
+/// whitespace-free substring filter for `cargo test --doc` (#1383).
+///
+/// Rustdoc splits `--test-args` on whitespace, so passing the full doctest name
+/// turns `-` into a standalone filter that matches every doctest in the crate.
+/// Selecting the whitespace-free item name (or `<line>)` for crate-level
+/// doctests) keeps the filter to one token. Regular unit/integration test names
+/// are module paths (`a::b::c`) and return `None`.
+pub(super) fn cargo_doctest_filter(name: &str) -> Option<&str> {
+    let dash = name.find(" - ")?;
+    let after_dash = &name[dash + 3..];
+    let (item, after_line) = if let Some(rest) = after_dash.strip_prefix("(line ") {
+        ("", rest)
+    } else {
+        let rel_line = after_dash.rfind(" (line ")?;
+        (after_dash[..rel_line].trim(), &after_dash[rel_line + 7..])
+    };
+    let rel_close = after_line.find(')')?;
+    let digits = &after_line[..rel_close];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let line_token = &after_line[..=rel_close];
+    if !item.is_empty() && !item.chars().any(char::is_whitespace) {
+        Some(item)
+    } else if !item.is_empty() {
+        item.split_whitespace()
+            .filter(|t| !matches!(*t, "as" | "for" | "in"))
+            .max_by_key(|t| (t.contains("::"), t.len()))
+            .or(Some(line_token))
+    } else {
+        Some(line_token)
+    }
+}
+
+/// `cargo` arguments for running a single test by `name` (#1383): doctests
+/// require `--doc` and a single whitespace-free filter after `--` (without
+/// `--exact`, which rustdoc cannot match against space-separated doctest
+/// identifiers), while unit/integration tests keep `-- --exact`.
+pub(super) fn cargo_one_args(name: &str) -> Vec<&str> {
+    if let Some(filter) = cargo_doctest_filter(name) {
+        vec!["test", "--doc", "--color=never", "--", filter]
+    } else {
+        vec!["test", name, "--color=never", "--", "--exact"]
+    }
+}
+
+/// Run a single-doctest `cargo test --doc` command, forwarding only `name` to
+/// the UI and deriving pass/fail from that case's own outcome so a sibling
+/// doctest sharing the substring filter never updates another row or reports
+/// failure for a passing clicked doctest (#1383).
+pub(super) fn run_cargo_doctest_cmd(tx: &EpochTx, cmd: Command, name: &str) -> Option<bool> {
+    let target_outcome = std::cell::Cell::new(None);
+    let proc_ok = run_streaming(tx, cmd, |line| {
+        let Some(case) = parse_test_line(line) else {
+            return Vec::new();
+        };
+        if case.name == name {
+            target_outcome.set(Some(case.status));
+            vec![case]
+        } else {
+            Vec::new()
+        }
+    })?;
+    Some(match target_outcome.get() {
+        Some(status) => status != TestStatus::Failed,
+        None => proc_ok,
+    })
+}
+
 /// One test by its exact name under `runner`, its result streamed; true
 /// when the runner exited cleanly.
 pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str) -> bool {
@@ -149,8 +221,13 @@ pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str
             run_streaming(tx, cmd, |line| parse_jest_json(root, line))
         }
         Runner::Cargo => {
-            let cmd = cargo_cmd(root, &["test", name, "--color=never", "--", "--exact"]);
-            run_streaming(tx, cmd, one(parse_test_line))
+            let args = cargo_one_args(name);
+            let cmd = cargo_cmd(root, &args);
+            if cargo_doctest_filter(name).is_some() {
+                run_cargo_doctest_cmd(tx, cmd, name)
+            } else {
+                run_streaming(tx, cmd, one(parse_test_line))
+            }
         }
         Runner::Go => run_go(tx, root, &crate::testing::gotest::one_args(name)),
         Runner::Codeql => run_codeql(tx, root, &crate::testing::codeqltest::select_args(name)),

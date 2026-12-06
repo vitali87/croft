@@ -376,6 +376,7 @@ impl TestingPanel {
     /// Running dot forever.
     pub fn on_finished(&mut self, ok: Option<bool>) {
         let discovery = self.activity == Activity::Discovering;
+        let single_run = self.scoped && self.scope_filter.is_none() && self.prerun.len() == 1;
         self.scoped = false;
         self.scope_filter = None;
         self.activity = Activity::Idle;
@@ -393,6 +394,13 @@ impl TestingPanel {
                 continue; // it reported: keep the fresh result
             }
             match old {
+                // Clean exit from a single-test run with no result for the
+                // requested case means the filter matched nothing: clear its
+                // stale prior status to NotRun instead of leaving a fixed or
+                // renamed test stuck red/green (#1383).
+                Some(_) if ok == Some(true) && single_run => {
+                    self.cases[i].status = TestStatus::NotRun;
+                }
                 Some(status) => self.cases[i].status = status,
                 None => {
                     self.cases.remove(i);
@@ -2083,5 +2091,37 @@ mod tests {
         assert_eq!(drawn, "see OUTPUT");
         assert!(hint.x + hint.width < p.last_watch_all.x, "{hint:?}");
         assert_eq!(buf[(hint.x + hint.width, hint.y)].symbol(), " ");
+    }
+
+    /// #1383: when a single-test run exits cleanly (`ok == Some(true)`) without
+    /// reporting a result for the requested case (filter matched nothing), its
+    /// stale previous status is cleared to `NotRun` instead of staying Failed.
+    #[test]
+    fn unmatched_single_test_run_clears_stale_status_to_not_run() {
+        let mut p = TestingPanel::new();
+        p.on_busy_started(Activity::Running);
+        p.apply_case(TestCase {
+            name: "src/lib.rs - add (line 3)".into(),
+            status: TestStatus::Failed,
+        });
+        p.on_finished(Some(false));
+
+        // Clean exit with no case reported -> filter matched nothing -> NotRun.
+        p.start_single("src/lib.rs - add (line 3)");
+        p.on_finished(Some(true));
+        let case = p
+            .cases
+            .iter()
+            .find(|c| c.name == "src/lib.rs - add (line 3)")
+            .unwrap();
+        assert_eq!(
+            case.status,
+            TestStatus::NotRun,
+            "unmatched single-test run must clear stale Failed status"
+        );
+        assert_eq!(
+            p.run_outcome("add (line 3)", true, 0.2),
+            "add (line 3): no test ran (0.2 s)"
+        );
     }
 }
