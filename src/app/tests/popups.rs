@@ -1574,3 +1574,77 @@ fn non_modal_overlay_covering_welcome_logo_arms_clear_on_kitty() {
     assert!(!app.consume_popup_image_clear());
     assert!(app.welcome_image_emit_payload().is_some());
 }
+
+/// #966: clicking outside an open palette or picker closes it AND focuses the
+/// clicked pane (e.g. clicking the terminal from the Source Control commit box
+/// moves focus to the terminal so typing never lands in the commit box), while
+/// still never moving the editor caret or closing tabs behind the popup (#2674).
+#[test]
+fn clicking_outside_a_picker_closes_it_and_focuses_the_clicked_pane() {
+    const PICKERS: [Popup; 9] = [
+        Popup::FileFinder,
+        Popup::CommandPalette,
+        Popup::GoToSymbol,
+        Popup::WorkspaceSymbols,
+        Popup::ProcessPicker,
+        Popup::ZoxideJump,
+        Popup::BranchPicker,
+        Popup::InputPrompt,
+        Popup::ListPicker,
+    ];
+    for p in PICKERS {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.editor.open_pinned(&file).unwrap();
+        app.set_sidebar_view(SidebarView::SourceControl);
+        app.source_control.status.in_repo = true;
+        app.focus_pane(Pane::Tree);
+        draw(&mut app, 160, 40);
+
+        let term_area = app.terminals[0].last_area;
+        assert!(
+            term_area.width > 4 && term_area.height > 2,
+            "terminal must be visible for {p:?}"
+        );
+        let term_x = term_area.x + term_area.width - 2;
+        let term_y = term_area.y + term_area.height - 2;
+
+        let _hook = open(&mut app, p);
+        draw(&mut app, 160, 40);
+        assert!(p.is_open(&app), "{p:?} should be open");
+
+        left_click(&mut app, term_x, term_y);
+        assert!(!p.is_open(&app), "{p:?} should close on outside click");
+        assert!(
+            app.focus == Pane::Terminal,
+            "{p:?}: clicking the terminal outside the picker must focus Terminal instead of keeping focus in Source Control"
+        );
+        app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(
+            app.source_control.message.is_empty(),
+            "{p:?}: typing after clicking the terminal must not land in the Source Control commit box"
+        );
+
+        // And clicking the editor outside the picker focuses Editor without
+        // moving the editor caret.
+        let editor_area = app.editor.last_area;
+        let ed_x = editor_area.x + editor_area.width - 2;
+        let ed_y = editor_area.y + editor_area.height - 2;
+        let _hook = open(&mut app, p);
+        draw(&mut app, 160, 40);
+        left_click(&mut app, ed_x, ed_y);
+        assert!(!p.is_open(&app), "{p:?} should close on editor click");
+        assert!(
+            app.focus == Pane::Editor,
+            "{p:?}: clicking the editor outside the picker must focus Editor"
+        );
+        assert_eq!(
+            (app.editor.cursor_row, app.editor.cursor_col),
+            (0, 0),
+            "{p:?}: dismissing click must not move the editor caret"
+        );
+    }
+}
