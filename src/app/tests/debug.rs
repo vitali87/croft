@@ -7206,3 +7206,181 @@ fn run_debug_refreshes_when_opening_or_switching_files_while_shown() {
         "deferred post-session sync preserves session-end feedback"
     );
 }
+
+/// #1031: stopping in another file (Step Into, breakpoint, exception) opens it
+/// (reusing any open tab across groups, otherwise the preview slot), centers
+/// the stopped line, sets the stop arrow, lets the user switch tabs without
+/// being yanked back on later ticks, and switches files when selecting a frame
+/// in CALL STACK.
+#[test]
+fn debugger_stop_and_call_stack_selection_open_and_reveal_other_files() {
+    if !has_python3() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let main_py = tmp.path().join("main2.py");
+    let helper_py = tmp.path().join("helper.py");
+    std::fs::write(
+        &main_py,
+        "from helper import util\nvalue = util(20)\nprint('value', value)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &helper_py,
+        "def util(n):\n    doubled = n * 2\n    return doubled + 1\n",
+    )
+    .unwrap();
+
+    // Stand-in adapter: initial stop on main2.py:2, stepIn stops on helper.py:2
+    // with main2.py:2 as caller frame 2.
+    let script = format!(
+        r#"
+import json, sys
+seq = [0]
+stepped = [False]
+def read():
+    hdr = {{}}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        k, _, v = line.decode().partition(":")
+        hdr[k.strip().lower()] = v.strip()
+    n = int(hdr.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n))
+def send(msg):
+    seq[0] += 1
+    msg["seq"] = seq[0]
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+def reply(req, body=None):
+    send({{"type": "response", "request_seq": req["seq"], "success": True,
+          "command": req["command"], "body": body or {{}}}})
+def stop(reason):
+    send({{"type": "event", "event": "stopped", "body": {{"reason": reason, "threadId": 1}}}})
+while True:
+    req = read()
+    if req is None: break
+    c = req["command"]
+    if c == "initialize":
+        reply(req)
+        send({{"type": "event", "event": "initialized"}})
+    elif c == "configurationDone":
+        reply(req)
+        stop("breakpoint")
+    elif c == "threads":
+        reply(req, {{"threads": [{{"id": 1, "name": "main"}}]}})
+    elif c == "stackTrace":
+        if stepped[0]:
+            reply(req, {{"stackFrames": [
+                {{"id": 10, "name": "util", "line": 2, "column": 1, "source": {{"path": {helper}}}}},
+                {{"id": 11, "name": "<module>", "line": 2, "column": 1, "source": {{"path": {main}}}}}
+            ], "totalFrames": 2}})
+        else:
+            reply(req, {{"stackFrames": [
+                {{"id": 1, "name": "<module>", "line": 2, "column": 1, "source": {{"path": {main}}}}}
+            ], "totalFrames": 1}})
+    elif c == "stepIn":
+        stepped[0] = True
+        reply(req)
+        stop("step")
+    elif c == "disconnect":
+        reply(req)
+        break
+    else:
+        reply(req)
+"#,
+        main = serde_json::to_string(&main_py.display().to_string()).unwrap(),
+        helper = serde_json::to_string(&helper_py.display().to_string()).unwrap(),
+    );
+    let dap_script = tmp.path().join("cross_file_dap.py");
+    std::fs::write(&dap_script, script).unwrap();
+    let session = crate::dap::session::DapSession::launch_with(
+        "python3",
+        &[dap_script.display().to_string()],
+        tmp.path(),
+        serde_json::json!({"type": "request", "command": "launch", "arguments": {}}),
+        std::collections::BTreeMap::new(),
+    )
+    .expect("python3 spawns");
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&main_py).unwrap();
+    app.debug.sessions.push("P", session);
+
+    // 1. Initial stop on main2.py:2 reveals line 2 with stop arrow.
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "initial stop", || {
+        app.poll_dap();
+        app.editor.stop_line.as_ref().map(|(_, l)| *l) == Some(2)
+    });
+    assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
+    assert_eq!(app.editor.cursor_row, 1);
+
+    // 2. Step Into util in helper.py opens helper.py in the preview slot,
+    //    moves caret to line 2, and moves the stop arrow there.
+    app.debug_step("stepIn");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(2),
+        "step into helper.py",
+        || {
+            app.poll_dap();
+            app.editor.path.as_deref() == Some(helper_py.as_path())
+                && app.editor.stop_line.as_ref().map(|(_, l)| *l) == Some(2)
+        },
+    );
+    assert_eq!(app.editor.cursor_row, 1);
+    assert!(app.editor.preview, "opened cross-file stop in preview slot");
+    assert_eq!(
+        app.editor.editors[0].stop_line, None,
+        "previous tab's stop arrow must be cleared"
+    );
+
+    // 3. Manually switching tabs while paused must not yank back on later ticks.
+    app.editor.select(0);
+    assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
+    app.poll_dap();
+    assert_eq!(
+        app.editor.path.as_deref(),
+        Some(main_py.as_path()),
+        "manual tab switch while paused must not be undone by poll_dap"
+    );
+
+    // 4. Clicking the caller frame (main2.py:2) and callee frame (helper.py:2)
+    //    in CALL STACK reveals each frame's file without duplicating tabs.
+    app.refresh_debug_panel();
+    let helper_row = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r.kind,
+                crate::widgets::run_debug::DebugRowKind::Frame { id: 10, .. }
+            )
+        })
+        .expect("util frame row");
+    let main_row = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r.kind,
+                crate::widgets::run_debug::DebugRowKind::Frame { id: 11, .. }
+            )
+        })
+        .expect("caller frame row");
+
+    app.debug_panel_click(helper_row);
+    assert_eq!(app.editor.path.as_deref(), Some(helper_py.as_path()));
+    assert_eq!(app.editor.tab_count(), 2, "reuses existing helper.py tab");
+    assert_eq!(app.editor.stop_line.as_ref().map(|(_, l)| *l), Some(2));
+
+    app.debug_panel_click(main_row);
+    assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
+    assert_eq!(app.editor.tab_count(), 2, "reuses existing main2.py tab");
+    assert_eq!(app.editor.stop_line.as_ref().map(|(_, l)| *l), Some(2));
+
+    app.debug_stop();
+}
