@@ -209,7 +209,9 @@ impl App {
     /// group's tabs count, the active group's first: a file held only in
     /// another group stays open with its unsaved text, so a rename computed
     /// for it fits the buffer it lands in, not the disk (#915).
-    fn lsp_doc_tabs(&self) -> impl Iterator<Item = &crate::widgets::editor::Editor> + '_ {
+    pub(super) fn lsp_doc_tabs(
+        &self,
+    ) -> impl Iterator<Item = &crate::widgets::editor::Editor> + '_ {
         self.editor_layout
             .all_groups(&self.editor)
             .flat_map(|group| {

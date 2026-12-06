@@ -811,21 +811,40 @@ impl App {
         let Some(path) = self.editor.path.clone() else {
             return;
         };
-        self.arm_deferred_save_for(path, false);
+        let buffer_id = self.editor.buffer_id;
+        self.arm_deferred_save_for(path, Some(buffer_id), false);
     }
 
-    /// Arm the deferred write for `path` ahead of its format request. When
-    /// `automatic` is true (focus-change auto-save, #1089), completing the
-    /// write uses auto-save semantics.
-    pub(super) fn arm_deferred_save_for(&mut self, path: PathBuf, automatic: bool) {
-        self.auto_format_save_queue.retain(|q| q != &path);
+    /// Arm the deferred write for `(path, buffer_id)` ahead of its format
+    /// request. When `automatic` is true (focus-change auto-save, #1089),
+    /// completing the write uses auto-save semantics.
+    pub(super) fn arm_deferred_save_for(
+        &mut self,
+        path: PathBuf,
+        buffer_id: Option<u64>,
+        automatic: bool,
+    ) {
+        self.auto_format_save_queue
+            .retain(|(id, p)| match buffer_id {
+                Some(bid) => *id != bid,
+                None => p != &path,
+            });
         let prev_auto = std::mem::take(&mut self.save_after_format_auto);
+        let prev_buf = self.save_after_format_buffer.take();
         if let Some(pending) = std::mem::take(&mut self.save_after_format)
-            && pending != path
+            && (pending != path
+                || (prev_buf.is_some() && buffer_id.is_some() && prev_buf != buffer_id))
         {
-            self.write_tab_to_disk_for(&pending, prev_auto);
+            self.format_request_id = None;
+            self.format_request_seq = None;
+            self.format_request_buffer = None;
+            self.format_request_selection = false;
+            self.prettier_job = None;
+            self.prettier_job_buffer = None;
+            self.write_tab_to_disk_for(&pending, prev_buf, prev_auto);
         }
         self.save_after_format = Some(path);
+        self.save_after_format_buffer = buffer_id;
         self.save_after_format_auto = automatic;
         self.format_save_deadline = Some(std::time::Instant::now() + FORMAT_ON_SAVE_TIMEOUT);
     }
@@ -836,19 +855,22 @@ impl App {
     pub(super) fn complete_pending_save(&mut self) {
         self.format_save_deadline = None;
         let automatic = std::mem::take(&mut self.save_after_format_auto);
+        let buffer_id = self.save_after_format_buffer.take();
         let Some(path) = std::mem::take(&mut self.save_after_format) else {
             return;
         };
         if automatic {
-            self.write_tab_to_disk_for(&path, true);
-        } else if self.editor.path.as_deref() == Some(path.as_path()) {
+            self.write_tab_to_disk_for(&path, buffer_id, true);
+        } else if self.editor.path.as_deref() == Some(path.as_path())
+            && buffer_id.is_none_or(|id| self.editor.buffer_id == id)
+        {
             // Write the tab the save was ASKED for. The reply can land long
             // after the user moved on, and `write_current_to_disk` targets
             // whatever is active — which wrote an unrequested file and left
             // this one dirty.
             self.write_current_to_disk();
         } else {
-            self.write_tab_to_disk(&path);
+            self.write_tab_to_disk_for(&path, buffer_id, false);
         }
         // As in `save`: the file's other tabs hold the text just written.
         self.sync_symbol_views();
@@ -865,31 +887,34 @@ impl App {
     /// (#1089). Returns true when any format request or fallback write ran.
     pub(super) fn start_next_auto_format_save(&mut self) -> bool {
         let mut progressed = false;
-        while let Some(path) = self.auto_format_save_queue.pop_front() {
-            let eligible = self.find_open_tab_for_format(&path).is_some_and(|e| {
-                e.dirty
-                    && !e.scratch
-                    && !e.has_non_text_view()
-                    && !e.disk_conflict
-                    && !e.deleted_on_disk()
-                    && !e.encoding_loss
-                    && !e.write_protected
-                    && !e.merge.as_ref().is_some_and(|m| m.unresolved_count() > 0)
-                    && !e.disk_changed_externally()
-            });
+        while let Some((buffer_id, path)) = self.auto_format_save_queue.pop_front() {
+            let eligible = self
+                .find_open_tab_for_format(&path, Some(buffer_id))
+                .is_some_and(|e| {
+                    e.dirty
+                        && !e.scratch
+                        && !e.has_non_text_view()
+                        && !e.disk_conflict
+                        && !e.deleted_on_disk()
+                        && !e.encoding_loss
+                        && !e.write_protected
+                        && !e.merge.as_ref().is_some_and(|m| m.unresolved_count() > 0)
+                        && !e.disk_changed_externally()
+                });
             if !eligible {
                 continue;
             }
-            self.arm_deferred_save_for(path.clone(), true);
-            if self.start_format_document_for(path.clone()) {
+            self.arm_deferred_save_for(path.clone(), Some(buffer_id), true);
+            if self.start_format_document_for(path.clone(), Some(buffer_id)) {
                 return true;
             }
             // Formatter stopped between queueing and starting: flush now so
             // the file still saves unformatted rather than hanging dirty.
             self.format_save_deadline = None;
             self.save_after_format = None;
+            self.save_after_format_buffer = None;
             self.save_after_format_auto = false;
-            self.write_tab_to_disk_for(&path, true);
+            self.write_tab_to_disk_for(&path, Some(buffer_id), true);
             self.sync_symbol_views();
             progressed = true;
         }
@@ -1010,6 +1035,7 @@ impl App {
         let guest = self.is_collab_guest();
         let root = self.tree.root.clone();
         let pending_format = self.save_after_format.clone();
+        let pending_format_buf = self.save_after_format_buffer;
         let queued_format = self.auto_format_save_queue.clone();
         let due = |e: &crate::widgets::editor::Editor| {
             e.dirty
@@ -1046,10 +1072,9 @@ impl App {
                         .is_some_and(|p| collab_file_key(&root, p).is_some()))
                 // Do not overwrite a buffer whose format-on-save reply is
                 // already in flight or queued (#1089).
-                && pending_format.as_deref() != e.path.as_deref()
-                && e.path
-                    .as_deref()
-                    .is_none_or(|p| !queued_format.iter().any(|q| q == p))
+                && !(pending_format.as_deref() == e.path.as_deref()
+                    && pending_format_buf.is_none_or(|id| id == e.buffer_id))
+                && !queued_format.iter().any(|(id, _)| *id == e.buffer_id)
                 && (!require_delay
                     || e.last_edit_at
                         .is_some_and(|t| t.elapsed() >= Self::AUTO_SAVE_DELAY))
@@ -1057,7 +1082,7 @@ impl App {
         // Focus-change (and window-focus-lost) auto-saves run Format on Save
         // when enabled and a formatter is available (#1089), matching VS Code.
         // `afterDelay` (`require_delay == true`) deliberately skips formatting.
-        let mut to_format: Vec<PathBuf> = Vec::new();
+        let mut to_format: Vec<(u64, PathBuf)> = Vec::new();
         let mut foreign_notes: Vec<(PathBuf, String)> = Vec::new();
         if automatic && !require_delay {
             let mut collect = |editors: &[crate::widgets::editor::Editor], skip: Option<usize>| {
@@ -1068,7 +1093,11 @@ impl App {
                     let Some(path) = e.path.as_ref() else {
                         continue;
                     };
-                    if to_format.contains(path) || e.disk_changed_externally() {
+                    if to_format
+                        .iter()
+                        .any(|(id, p)| *id == e.buffer_id || (mirrored.contains(p) && p == path))
+                        || e.disk_changed_externally()
+                    {
                         continue;
                     }
                     let prettier = crate::prettier::for_file(path).is_some();
@@ -1082,7 +1111,7 @@ impl App {
                         }
                         continue;
                     }
-                    to_format.push(path.clone());
+                    to_format.push((e.buffer_id, path.clone()));
                 }
             };
             collect(&self.editor.editors, keep_focused);
@@ -1103,7 +1132,10 @@ impl App {
                 .filter(|(i, e)| Some(*i) != skip && due(e))
             {
                 let _ = i;
-                if e.path.as_ref().is_some_and(|p| to_format.contains(p)) {
+                if to_format.iter().any(|(id, p)| {
+                    *id == e.buffer_id
+                        || (mirrored.contains(p) && e.path.as_deref() == Some(p.as_path()))
+                }) {
                     continue;
                 }
                 if e.path.as_ref().is_some_and(|p| {
@@ -1200,11 +1232,15 @@ impl App {
         }
         let mut started_format = false;
         if !to_format.is_empty() {
-            for path in to_format {
-                if self.save_after_format.as_deref() != Some(path.as_path())
-                    && !self.auto_format_save_queue.contains(&path)
+            for (buf_id, path) in to_format {
+                let in_flight = self.pending_format_save_matches(&path, Some(buf_id));
+                if !in_flight
+                    && !self
+                        .auto_format_save_queue
+                        .iter()
+                        .any(|(id, _)| *id == buf_id)
                 {
-                    self.auto_format_save_queue.push_back(path);
+                    self.auto_format_save_queue.push_back((buf_id, path));
                 }
             }
             if self.save_after_format.is_none() {
@@ -1491,7 +1527,12 @@ impl App {
         }
         // Saved again while the formatter has still not answered: write now
         // rather than wait on it a second time (#1491).
-        if self.save_after_format.is_some() && self.save_after_format == self.editor.path {
+        if self
+            .editor
+            .path
+            .as_deref()
+            .is_some_and(|p| self.pending_format_save_matches(p, Some(self.editor.buffer_id)))
+        {
             self.save_after_format_auto = false;
             self.save_without_formatting("saved again before the formatter answered");
             return;
@@ -1533,22 +1574,34 @@ impl App {
         }
     }
 
-    /// Save the open tab for `path` wherever it lives — background tab of the
-    /// focused group, or any inactive split — without disturbing the focus.
-    /// Used by the deferred format-on-save write when the user has moved on.
-    pub(super) fn write_tab_to_disk(&mut self, path: &std::path::Path) {
-        self.write_tab_to_disk_for(path, false);
-    }
-
-    /// Save the open tab for `path` using explicit or auto-save semantics
-    /// (#1089, #1455).
-    pub(super) fn write_tab_to_disk_for(&mut self, path: &std::path::Path, automatic: bool) {
+    /// Save the open tab for `(path, buffer_id)` using explicit or auto-save
+    /// semantics (#1089, #1455). When `buffer_id` is `Some`, matches only that
+    /// exact tab instance so another split's clean copy cannot shadow a dirty
+    /// split.
+    pub(super) fn write_tab_to_disk_for(
+        &mut self,
+        path: &std::path::Path,
+        buffer_id: Option<u64>,
+        automatic: bool,
+    ) {
         use crate::widgets::editor::SaveOutcome;
         let found = self
             .editor_layout
             .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
-            .find(|e| e.path.as_deref() == Some(path));
+            .find(|e| match buffer_id {
+                Some(id) => {
+                    e.buffer_id == id
+                        && e.diff.is_none()
+                        && e.path.as_deref().is_some_and(|p| {
+                            p == path
+                                || p.canonicalize().ok().is_some_and(|cp| {
+                                    path.canonicalize().ok().as_deref() == Some(cp.as_path())
+                                })
+                        })
+                }
+                None => e.path.as_deref() == Some(path),
+            });
         let Some(editor) = found else {
             // The tab was closed while the formatter was thinking; there is no
             // buffer left to write and the disk file is untouched.
@@ -1608,7 +1661,9 @@ impl App {
             Ok(SaveOutcome::Saved) => {
                 self.status = self.editor.status.clone();
                 if let Some(path) = self.editor.path.clone() {
-                    self.auto_format_save_queue.retain(|q| q != &path);
+                    let active_buf = self.editor.buffer_id;
+                    self.auto_format_save_queue
+                        .retain(|(id, _)| *id != active_buf);
                     let seats = self.editor.provenance_to_record();
                     let described = self.editor.bytes_for_disk();
                     self.record_history_snapshot_of(&path, seats, described);

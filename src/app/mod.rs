@@ -1651,16 +1651,25 @@ pub struct App {
     /// Latch set while a save is waiting on a format reply. `drain_lsp_format`
     /// consumes it to write the (now formatted) buffer to disk.
     save_after_format: Option<PathBuf>,
+    /// Specific tab instance (`Editor::buffer_id`) that `save_after_format`
+    /// targets, so formatting a dirty inactive split never reads or writes a
+    /// clean copy of the same file in another split (#1089). `None` falls back
+    /// to path lookup.
+    save_after_format_buffer: Option<u64>,
     /// True when `save_after_format` was armed by focus-change auto-save rather
     /// than an explicit Cmd+S, so completing it uses auto-save semantics
     /// (#1089, #1455).
     save_after_format_auto: bool,
-    /// Additional dirty files queued for format-then-save by focus-change
-    /// auto-save when multiple eligible files lose focus together (#1089).
-    auto_format_save_queue: std::collections::VecDeque<PathBuf>,
-    /// The project's Prettier formatting the active file (#1255), whose
+    /// Additional dirty tabs `(buffer_id, path)` queued for format-then-save
+    /// by focus-change auto-save when multiple eligible tabs lose focus
+    /// together (#1089).
+    auto_format_save_queue: std::collections::VecDeque<(u64, PathBuf)>,
+    /// The project's Prettier formatting the target tab (#1255), whose
     /// reply completes a deferred save like an LSP format reply does.
     prettier_job: Option<crate::prettier::Job>,
+    /// Specific tab instance (`Editor::buffer_id`) that `prettier_job` was
+    /// started for (#1089).
+    prettier_job_buffer: Option<u64>,
 
     /// When a format-on-save stops waiting on its formatter and writes the
     /// file unformatted (#1491). Set with `save_after_format`.
@@ -2721,6 +2730,9 @@ pub struct App {
     /// The `edit_seq` of the tab the in-flight format request was computed
     /// against (#1127): a reply for a buffer typed into since is dropped.
     format_request_seq: Option<u64>,
+    /// Specific tab instance (`Editor::buffer_id`) that the in-flight LSP
+    /// format request targets (#1089).
+    format_request_buffer: Option<u64>,
     /// VS Code's `editor.formatOnType` (#254): typing a server trigger
     /// character runs onTypeFormatting at the spot. Off by default.
     format_on_type: bool,
@@ -3811,9 +3823,11 @@ impl App {
             auto_save_on_focus_change: built.auto_save_on_focus_change,
             last_focus_signature: None,
             save_after_format: None,
+            save_after_format_buffer: None,
             save_after_format_auto: false,
             auto_format_save_queue: std::collections::VecDeque::new(),
             prettier_job: None,
+            prettier_job_buffer: None,
 
             format_save_deadline: None,
             outline,
@@ -4345,6 +4359,7 @@ impl App {
             prepare_rename_request: None,
             format_request_id: None,
             format_request_seq: None,
+            format_request_buffer: None,
             format_request_selection: false,
             format_on_type: built.format_on_type,
             column_select_mode: built.column_select_mode,

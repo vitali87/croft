@@ -5257,6 +5257,161 @@ fn after_delay_skips_format_and_failing_focus_formatter_still_saves() {
     );
 }
 
+/// #1089: when the same file is open in two splits — dirty in an inactive
+/// split and clean in the focused split — focus-change auto-save must format
+/// and save the dirty split instead of being shadowed by the clean copy.
+#[cfg(unix)]
+#[test]
+fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_split() {
+    let tmp = prettier_project(true, PRETTIER_STUB);
+    let file = tmp.path().join("app.ts");
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save_on_focus_change = true;
+    app.format_on_save = true;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    // Prime focus before editing.
+    assert!(!app.tick_auto_save());
+
+    // Edit the first split, then split the editor: the new focused split reads
+    // the clean on-disk copy while the dirty copy moves to the inactive split.
+    app.editor.lines[1] = String::from("export const b = \"dirty\";");
+    app.editor.mark_dirty();
+    let dirty_buf_id = app.editor.buffer_id;
+    app.split_editor();
+    assert!(!app.editor.dirty, "focused split holds clean disk copy");
+    assert_ne!(
+        app.editor.buffer_id, dirty_buf_id,
+        "split must create a distinct buffer_id"
+    );
+    assert!(
+        app.editor_layout
+            .inactive_groups()
+            .flat_map(|g| g.editors.iter())
+            .any(|e| e.buffer_id == dirty_buf_id && e.dirty),
+        "inactive split still holds the dirty buffer"
+    );
+
+    // Leaving the focused split triggers focus-change auto-save on the dirty
+    // inactive split without the clean focused copy shadowing it.
+    app.focus_pane(Pane::Terminal);
+    assert!(app.tick_auto_save());
+    assert_eq!(app.save_after_format.as_deref(), Some(file.as_path()));
+    assert_eq!(app.save_after_format_buffer, Some(dirty_buf_id));
+    wait_for_prettier(&mut app);
+
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from './a'\nexport const b = 'dirty'\n",
+        "dirty inactive split must be formatted and saved; status {:?}",
+        app.status
+    );
+    assert!(
+        app.editor_layout
+            .inactive_groups()
+            .flat_map(|g| g.editors.iter())
+            .find(|e| e.buffer_id == dirty_buf_id)
+            .is_some_and(|e| !e.dirty),
+        "dirty inactive split must be marked clean after save"
+    );
+}
+
+/// #1089: timing out a slow Prettier job during queued focus-change auto-save
+/// must drop that job so it cannot prematurely complete the next queued file,
+/// and a mismatched Prettier completion never completes another file's save.
+#[cfg(unix)]
+#[test]
+fn timed_out_prettier_job_cannot_complete_later_queued_focus_save() {
+    // Slow for app.ts, instant for other.ts.
+    let script = r#"
+case "$2" in
+  *app.ts) sleep 0.4 ;;
+esac
+sed -e "s/\"/'/g" -e 's/;$//'
+"#;
+    let tmp = prettier_project(true, script);
+    let a = tmp.path().join("app.ts");
+    let b = tmp.path().join("other.ts");
+    std::fs::write(&b, "export const c = \"c\";\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save_on_focus_change = true;
+    app.format_on_save = true;
+    app.editor.open_pinned(&a).unwrap();
+    app.editor.lines[1] = String::from("export const b = \"slow\";");
+    app.editor.mark_dirty();
+    app.editor.open_pinned(&b).unwrap();
+    app.editor.lines[0] = String::from("export const c = \"queued\";");
+    app.editor.mark_dirty();
+    // Put a.ts active so sweep collects a.ts first (first in tab list) and
+    // queues b.ts behind it on window focus loss.
+    app.editor.select(0);
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+
+    assert!(app.on_window_focus_lost());
+    assert_eq!(app.save_after_format.as_deref(), Some(a.as_path()));
+    assert_eq!(
+        app.prettier_job.as_ref().map(|j| j.path.as_path()),
+        Some(a.as_path())
+    );
+
+    // Force a.ts's format-on-save to time out before its slow Prettier exits.
+    let overdue =
+        std::time::Instant::now() + FORMAT_ON_SAVE_TIMEOUT + std::time::Duration::from_millis(50);
+    assert!(app.drain_lsp_format_at(overdue));
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "import { a } from \"./a\";\nexport const b = \"slow\";\n",
+        "timed-out a.ts writes unformatted"
+    );
+    assert_eq!(
+        app.save_after_format.as_deref(),
+        Some(b.as_path()),
+        "timeout must advance the queue to b.ts"
+    );
+    assert_eq!(
+        app.prettier_job.as_ref().map(|j| j.path.as_path()),
+        Some(b.as_path()),
+        "stale Prettier job for a.ts must be replaced by b.ts"
+    );
+
+    // Now b.ts formats and saves cleanly.
+    wait_for_prettier(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "export const c = 'queued'\n",
+        "queued b.ts must format and save cleanly"
+    );
+    assert!(app.save_after_format.is_none());
+
+    // Direct guard: a Prettier job finishing for a.ts while b.ts is armed must
+    // never complete b.ts's deferred save.
+    app.editor.open_pinned(&b).unwrap();
+    app.editor.lines[0] = String::from("export const c = \"guard\";");
+    app.editor.mark_dirty();
+    app.arm_deferred_save();
+    let bin = crate::prettier::for_file(&a).unwrap();
+    app.prettier_job = Some(crate::prettier::Job::spawn(
+        bin,
+        a.clone(),
+        String::from("import { a } from \"./a\";\n"),
+    ));
+    app.prettier_job_buffer = None;
+    wait_for_prettier(&mut app);
+    assert_eq!(
+        app.save_after_format.as_deref(),
+        Some(b.as_path()),
+        "unrelated Prettier completion must not consume b.ts's pending save"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "export const c = 'queued'\n",
+        "b.ts must remain unwritten until its own formatter answers"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn without_a_prettier_config_the_language_server_still_formats() {
