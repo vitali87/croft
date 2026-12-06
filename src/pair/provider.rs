@@ -64,7 +64,17 @@ pub(super) const LOCAL_MODEL_PROMPT_SUFFIX: &str = r#"Local-model addendum:
 #[derive(Clone, Debug, PartialEq)]
 pub enum Provider {
     Claude,
-    Local { base_url: String },
+    Local {
+        base_url: String,
+        /// Context window in tokens, when the user declared one.
+        context: Option<usize>,
+    },
+}
+
+/// Whether a pair record's provider names a local endpoint: `local`, or the
+/// older `ollama` spelling.
+pub fn is_local(provider: Option<&str>) -> bool {
+    matches!(provider, Some("local" | "ollama"))
 }
 
 impl Provider {
@@ -72,11 +82,20 @@ impl Provider {
     /// Absent or unrecognized = Claude (every 0.1.635 record is claude).
     pub fn from_record(provider: Option<&str>, base_url: Option<&str>) -> Self {
         match provider {
-            Some("ollama") => Provider::Local {
+            Some("local" | "ollama") => Provider::Local {
                 base_url: base_url.unwrap_or("http://localhost:11434").to_string(),
+                context: None,
             },
             _ => Provider::Claude,
         }
+    }
+
+    /// The declared context window (local providers only).
+    pub fn with_context(mut self, tokens: Option<usize>) -> Self {
+        if let Provider::Local { context, .. } = &mut self {
+            *context = tokens;
+        }
+        self
     }
 }
 

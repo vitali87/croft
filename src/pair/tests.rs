@@ -25,7 +25,7 @@ fn ollama_live_smoke_drives_seat_local_end_to_end() {
         std::env::var("CROFT_SPIKE_OLLAMA_MODEL").unwrap_or_else(|_| "qwen3-coder:30b".into());
 
     let harness = OwnerHarness::start("def greet(name):\n    return \"hi \" + name\n");
-    let pilot = seat_local(&harness.socket, "pilot", &url, &model, None).unwrap();
+    let pilot = seat_local(&harness.socket, None, "pilot", &url, None, &model, None).unwrap();
     send_turn(
         &pilot.state,
         &pilot.sink,
@@ -87,6 +87,7 @@ fn turn_sink_claude_writes_stream_json_to_stdin() {
 fn local_provider_appends_line_range_guidance() {
     let prompt = system_prompt(&Provider::Local {
         base_url: String::from("http://localhost:11434"),
+        context: None,
     });
     assert!(prompt.starts_with(PAIR_SYSTEM_PROMPT));
     assert!(
@@ -291,6 +292,77 @@ fn serve_http_once(resp: String) -> (String, std::thread::JoinHandle<()>) {
     (base_url, server)
 }
 
+/// A multi-request HTTP stub for a server that speaks only the OpenAI wire:
+/// `/v1/messages` is a route-level 404, `/v1/chat/completions` streams
+/// `deltas` in OpenAI SSE and ends with `[DONE]`. Serves `connections`
+/// requests, recording each request line's path.
+fn serve_openai_only(
+    deltas: Vec<&'static str>,
+    connections: usize,
+) -> (
+    String,
+    std::sync::Arc<Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let paths = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen = paths.clone();
+    let mut sse = String::new();
+    for d in deltas {
+        let ev = json!({ "choices": [{ "index": 0, "delta": { "content": d } }] });
+        sse.push_str(&format!("data: {ev}\n\n"));
+    }
+    let fin = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
+    sse.push_str(&format!("data: {fin}\n\ndata: [DONE]\n\n"));
+    let server = std::thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let len = text[..head_end]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if req.len() >= head_end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&req).into_owned();
+            let path = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            seen.lock().unwrap().push(path.clone());
+            let resp = if path == "/v1/chat/completions" {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     connection: close\r\n\r\n{sse}"
+                )
+            } else {
+                String::from(
+                    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+                     connection: close\r\n\r\n{\"error\":\"Not Found\"}",
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes());
+        }
+    });
+    (base_url, paths, server)
+}
+
 /// A guest PairState over the harness relay plus the same pump thread
 /// the seated pilot runs (bootstraps only land when someone polls).
 fn pumped_state(
@@ -335,6 +407,7 @@ fn ui_reads_answer_instantly_while_the_pilot_mutex_is_held() {
         task: None,
         provider: Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     })
     .unwrap();
@@ -1120,6 +1193,55 @@ fn a_token_limit_truncation_is_a_failed_turn() {
     pump.join().unwrap();
 }
 
+/// A base that already carries an API version keeps it (Gemini's
+/// `/v1beta/openai`, OpenAI-style `/v1`); a bare host or prefix gets `/v1`.
+#[test]
+fn the_endpoint_url_does_not_double_an_api_version() {
+    use local::endpoint_url as u;
+    let chat = "/v1/chat/completions";
+    assert_eq!(
+        u(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            chat
+        ),
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    );
+    assert_eq!(
+        u("https://opencode.ai/inference/go/v1/", chat),
+        "https://opencode.ai/inference/go/v1/chat/completions"
+    );
+    assert_eq!(
+        u("https://opencode.ai/inference/go", chat),
+        "https://opencode.ai/inference/go/v1/chat/completions"
+    );
+    assert_eq!(
+        u("http://localhost:11434", "/v1/messages"),
+        "http://localhost:11434/v1/messages"
+    );
+    assert_eq!(
+        u("https://api.example.com/v2", chat),
+        "https://api.example.com/v2/chat/completions"
+    );
+    // Not a version: names that merely start with a v.
+    assert_eq!(
+        u("https://host/vllm", chat),
+        "https://host/vllm/v1/chat/completions"
+    );
+}
+
+/// An OpenCode gateway wants a session header; no other host gets one, and a
+/// look-alike domain does not count.
+#[test]
+fn only_opencode_gateways_get_the_session_header() {
+    use local::wants_session_header as w;
+    assert!(w("https://opencode.ai/inference/go"));
+    assert!(w("https://api.opencode.ai/x"));
+    assert!(!w("http://localhost:11434"));
+    assert!(!w("https://notopencode.ai/x"));
+    assert!(!w("https://opencode.ai.evil.example/x"));
+    assert!(!w("https://evil.example/opencode.ai"));
+}
+
 /// The environment credential only ever travels to https or loopback
 /// destinations; a cleartext remote hop gets the harmless placeholder.
 #[test]
@@ -1216,6 +1338,74 @@ fn a_trickling_stream_is_cut_at_the_deadline() {
         "the ceiling must interrupt the trickle promptly, took {elapsed:?}"
     );
     assert!(messages.is_empty(), "the conversation stays balanced");
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A busy endpoint (503) is asked again after a pause instead of failing the
+/// turn; the second attempt's stream is the answer.
+#[test]
+fn a_busy_endpoint_is_retried_before_the_turn_fails() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let ok_body = format!(
+        "event: content_block_delta\ndata: {}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"fine"}})
+    );
+    let server = std::thread::spawn(move || {
+        let mut served = 0;
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let cl = text[..h]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if req.len() >= h + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            served += 1;
+            let resp = if attempt == 0 {
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{ok_body}"
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes());
+        }
+        served
+    });
+    let (turn_tx, turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "hi" })];
+    state.lock().unwrap().turn_active = true;
+    local::stream_turn_until(
+        &base_url,
+        "test-model",
+        PAIR_SYSTEM_PROMPT,
+        &mut messages,
+        &state,
+        &turn_tx,
+        Instant::now() + Duration::from_secs(30),
+    );
+    assert_eq!(server.join().unwrap(), 2, "asked twice");
+    let end = turn_rx.try_recv().expect("turn ended");
+    assert!(!end.is_error, "the retry answered: {}", end.text);
     stop.store(true, Ordering::Relaxed);
     pump.join().unwrap();
 }
@@ -1398,7 +1588,16 @@ fn seat_local_drives_a_turn_end_to_end() {
         " edit",
         "\n<<<END>>>\nDone.\n",
     ]);
-    let pilot = seat_local(&harness.socket, "pilot", &base_url, "test-model", None).unwrap();
+    let pilot = seat_local(
+        &harness.socket,
+        None,
+        "pilot",
+        &base_url,
+        None,
+        "test-model",
+        None,
+    )
+    .unwrap();
     assert!(!pilot.reader_finished(), "a local seat never loses a child");
 
     send_turn(&pilot.state, &pilot.sink, "fix demo.txt").unwrap();
@@ -1439,6 +1638,7 @@ fn pair_host_spawns_local_backend_without_a_child() {
         task: None,
         provider: Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     };
     let err = match crate::pair_host::PairHost::spawn(no_model) {
@@ -1461,7 +1661,10 @@ fn pair_host_spawns_local_backend_without_a_child() {
         name: String::from("claude"),
         model: Some(String::from("test-model")),
         task: None,
-        provider: Provider::Local { base_url },
+        provider: Provider::Local {
+            base_url,
+            context: None,
+        },
     })
     .unwrap();
     assert!(!host.is_busy());
@@ -1498,6 +1701,7 @@ fn local_navigator_badge_names_the_model() {
         task: None,
         provider: Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     })
     .unwrap();
@@ -2563,6 +2767,7 @@ fn turns_name_the_gutter_line_beside_the_row() {
 fn system_prompt_numbers_lines_only_by_the_gutter() {
     let prompt = system_prompt(&Provider::Local {
         base_url: String::new(),
+        context: None,
     });
     for text in prompt.lines() {
         for (at, _) in text.match_indices("line") {
@@ -2884,4 +3089,247 @@ fn compose_turn_always_names_target_file() {
     let noted = with_pending_note(Some("stream was cancelled".into()), "task".into());
     assert!(noted.starts_with("stream was cancelled"));
     assert!(noted.contains("task"));
+}
+
+/// An endpoint with no `/v1/messages` route (FastFlowLM) is switched to the
+/// OpenAI wire on the spot: the 404 is probed once, the fenced edit streams
+/// through `/v1/chat/completions`, and the next turn skips the probe.
+#[test]
+fn an_openai_only_endpoint_is_reached_through_chat_completions() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let (base_url, paths, server) = serve_openai_only(
+        vec![
+            "<<<EDIT demo.txt:0:6-0:11>",
+            ">>\n",
+            "openai",
+            "\n<<<END>>>\n",
+        ],
+        3,
+    );
+    let (turn_tx, turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "fix demo.txt" })];
+    local::stream_turn(
+        &base_url,
+        "test-model",
+        PAIR_SYSTEM_PROMPT,
+        &mut messages,
+        &state,
+        &turn_tx,
+    );
+    harness.wait_until("the OpenAI-wire edit to converge", |h| {
+        h.doc().as_deref() == Some("hello openai")
+    });
+    let end = turn_rx.try_recv().expect("turn ended");
+    assert!(!end.is_error, "{}", end.text);
+    assert_eq!(messages.len(), 2, "assistant reply appended");
+    // A second turn goes straight to the OpenAI route.
+    messages.push(json!({ "role": "user", "content": "again" }));
+    local::stream_turn(
+        &base_url,
+        "test-model",
+        PAIR_SYSTEM_PROMPT,
+        &mut messages,
+        &state,
+        &turn_tx,
+    );
+    server.join().unwrap();
+    assert_eq!(
+        *paths.lock().unwrap(),
+        vec![
+            "/v1/messages",
+            "/v1/chat/completions",
+            "/v1/chat/completions"
+        ]
+    );
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// `local` and the older `ollama` both seat a local endpoint; anything else
+/// is the claude CLI.
+#[test]
+fn local_and_ollama_both_name_a_local_endpoint() {
+    for name in ["local", "ollama"] {
+        assert_eq!(
+            Provider::from_record(Some(name), Some("http://h:1")),
+            Provider::Local {
+                base_url: "http://h:1".into(),
+                context: None,
+            },
+            "{name}"
+        );
+        assert!(crate::pair::is_local(Some(name)));
+    }
+    assert_eq!(
+        Provider::from_record(Some("claude"), None),
+        Provider::Claude
+    );
+    assert!(!crate::pair::is_local(None));
+}
+
+/// History: trimming keeps the tail starting on a user message; saved local
+/// messages round-trip; the claude flags are `--session-id` first and
+/// `--resume` once the CLI has the transcript.
+#[test]
+fn pair_history_trims_roundtrips_and_picks_claude_flags() {
+    use super::history::*;
+    use serde_json::json;
+    let msgs: Vec<_> = (0..10)
+        .map(|i| json!({ "role": if i % 2 == 0 { "user" } else { "assistant" }, "content": i }))
+        .collect();
+    let t = trim(msgs.clone());
+    assert!(t.len() <= KEEP_MESSAGES);
+    assert_eq!(t[0]["role"], "user");
+    assert_eq!(t.last().unwrap()["content"], 9);
+
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("pair/x.json");
+    history::save_local(&f, &msgs);
+    assert_eq!(load_local(&f), t);
+
+    let sess = dir.path().join("s/x.session");
+    let cfg = dir.path().join("claude");
+    let first = claude_args_in(&sess, &cfg, Mode::On);
+    assert_eq!(first[0], "--session-id");
+    let id = first[1].clone();
+    // The CLI has not written a transcript yet: still a new session, new id.
+    assert_eq!(claude_args_in(&sess, &cfg, Mode::On)[0], "--session-id");
+    let id2 = std::fs::read_to_string(&sess).unwrap();
+    std::fs::create_dir_all(cfg.join("projects/p")).unwrap();
+    std::fs::write(cfg.join(format!("projects/p/{id2}.jsonl")), "{}").unwrap();
+    assert_eq!(
+        claude_args_in(&sess, &cfg, Mode::On),
+        vec!["--resume".to_string(), id2.clone()]
+    );
+    assert_ne!(id, id2);
+    // fresh discards; off adds nothing.
+    assert_eq!(claude_args_in(&sess, &cfg, Mode::Fresh)[0], "--session-id");
+    assert!(claude_args_in(&sess, &cfg, Mode::Off).is_empty());
+}
+
+/// Context accounting: nothing happens under the limit; over it the oldest
+/// exchanges go first, whole, keeping the newest turn; a turn that cannot fit
+/// alone is reported, not sent.
+#[test]
+fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
+    use super::context::*;
+    use serde_json::json;
+    let big = "x".repeat(30_000); // ~10k tokens
+    let mk = |role: &str, text: &str| json!({ "role": role, "content": text });
+    let mut m = vec![
+        mk("user", &big),
+        mk("assistant", "ok"),
+        mk("user", &big),
+        mk("assistant", "ok"),
+        mk("user", "now"),
+    ];
+    assert!(matches!(
+        fit("sys", &mut m.clone(), 100_000),
+        Fit::Ok { .. }
+    ));
+    // 24k window: reserve is a quarter (6k) -> 18k budget: one big turn fits.
+    let r = fit("sys", &mut m, 24_000);
+    assert!(matches!(r, Fit::Trimmed { .. }), "{r:?}");
+    assert_eq!(m.last().unwrap()["content"], "now");
+    assert_eq!(m[0]["role"], "user");
+    assert!(estimate("sys", &m) <= 18_000);
+    // A single turn bigger than the whole window is refused, and kept.
+    let mut one = vec![mk("user", &"y".repeat(300_000))];
+    assert!(matches!(fit("sys", &mut one, 24_000), Fit::TooBig { .. }));
+    assert_eq!(one.len(), 1);
+    assert!(too_big_message(100_000, 24_000).contains("--context"));
+}
+
+/// A window too small for the usual reserve leaves the answer a quarter of
+/// it, and that is what the request may ask for.
+#[test]
+fn a_small_context_window_caps_the_reply_it_asks_for() {
+    assert_eq!(context::reserve(4096), 1024);
+    assert_eq!(context::reserve(131_072), 8192);
+}
+
+/// History holds whole buffers: nobody else on the machine may read it.
+#[cfg(unix)]
+#[test]
+fn saved_history_is_private_to_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("pair/x.messages.json");
+    let msgs = vec![serde_json::json!({ "role": "user", "content": "secret" })];
+    history::save_local(&f, &msgs);
+    history::save_local(&f, &msgs); // a replacement keeps the mode
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&f), 0o600);
+    assert_eq!(mode(f.parent().unwrap()), 0o700);
+    let leftovers = std::fs::read_dir(f.parent().unwrap()).unwrap().count();
+    assert_eq!(leftovers, 1, "no temp file is left behind");
+}
+
+const MODEL_LIST: &str = r#"{"object":"list","data":[
+ {"id":"deepseek-v4.1-flash","type":"chat","recommended_api":"chat-completions",
+  "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
+  "limit":{"context":1000000,"output":384000},
+  "cost":{"text":{"input":{"price":0.15},"output":{"price":0.6}}},"go":{"training":false}},
+ {"id":"qwen3.8-flash","type":"chat","recommended_api":"messages",
+  "api":{"messages":{"base_url":"https://x.ai/go/anthropic/v1"}},
+  "limit":{"context":1000000,"output":131072},"go":{"training":false}},
+ {"id":"grok-4.7","type":"chat","recommended_api":"responses",
+  "api":{"responses":{"base_url":"https://x.ai/go/openai/v1"}},"limit":{"context":500000,"output":500000}},
+ {"id":"iceman-contributor-free","type":"chat","recommended_api":"chat-completions",
+  "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
+  "limit":{"context":262144,"output":131072},
+  "cost":{"text":{"input":{"price":0},"output":{"price":0}}},"go":{"training":true}},
+ {"id":"text-embedding-3-small","type":"embedding","recommended_api":"embeddings"},
+ {"id":"plain-model"}
+]}"#;
+
+/// The endpoint's list is read for wire, base, limits and the training flag;
+/// a plain OpenAI-style entry (id only) stays unclassified.
+#[test]
+fn the_model_list_is_parsed_for_wire_limits_and_flags() {
+    use super::models::{Wire, parse};
+    let models = parse(MODEL_LIST);
+    assert_eq!(models.len(), 6);
+    let ds = &models[0];
+    assert_eq!(ds.wire, Some(Wire::OpenAi));
+    assert_eq!(ds.wire_base.as_deref(), Some("https://x.ai/go/openai/v1"));
+    assert_eq!((ds.context, ds.output), (Some(1_000_000), Some(384_000)));
+    assert!(!ds.free && !ds.training && ds.usable());
+    assert_eq!(models[1].wire, Some(Wire::Anthropic));
+    assert!(!models[2].usable(), "the responses wire is not spoken");
+    assert!(models[3].free && models[3].training);
+    assert!(models[3].label().contains("trains on your data"));
+    assert!(
+        !models[4].usable(),
+        "an embedding model is not a chat model"
+    );
+    assert!(models[5].usable() && models[5].wire.is_none());
+    // Not a model list at all.
+    assert!(parse("<html>").is_empty() && parse("{\"error\":1}").is_empty());
+}
+
+/// The model's list entry picks the wire, its base and a reply cap; a pinned
+/// wire or an explicit cap wins.
+#[test]
+fn the_model_entry_configures_the_turn_unless_pinned() {
+    let models = super::models::parse(MODEL_LIST);
+    let given = "https://x.ai/go";
+    let p = local::plan_for_test(Some(&models[0]), given, None, None);
+    assert_eq!(p.0, "https://x.ai/go/openai/v1");
+    assert!(p.1 == Some("openai") && p.2 == 65_536 && p.3.is_none());
+    let p = local::plan_for_test(Some(&models[1]), given, None, None);
+    assert_eq!(
+        (p.0.as_str(), p.1),
+        ("https://x.ai/go/anthropic/v1", Some("anthropic"))
+    );
+    assert_eq!(p.2, 65_536);
+    let p = local::plan_for_test(Some(&models[2]), given, None, None);
+    assert_eq!(p.3.as_deref(), Some("responses"));
+    // Pinned wire: the base stays, the list's wire is not applied.
+    let p = local::plan_for_test(Some(&models[1]), given, Some("openai"), Some(1000));
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 1000));
+    // No list: today's behaviour.
+    let p = local::plan_for_test(None, given, None, None);
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 8192));
 }

@@ -386,8 +386,10 @@ fn tick_debugger_and_tests(app: &mut App) -> bool {
 /// MCP servers and the pair navigator.
 fn tick_ai_tools(app: &mut App) -> bool {
     let mcp_changed = app.poll_mcp();
-    let pair_changed =
-        app.maybe_seat_navigator() | app.poll_pair() | app.tick_proactive_navigator();
+    let pair_changed = app.maybe_seat_navigator()
+        | app.poll_pair()
+        | app.tick_proactive_navigator()
+        | app.poll_navigator_models();
     crate::startup_trace::mark("AI tools polled");
     mcp_changed || pair_changed
 }

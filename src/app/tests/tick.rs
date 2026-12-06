@@ -182,6 +182,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.maybe_seat_navigator",
     "app.poll_pair",
     "app.tick_proactive_navigator",
+    "app.poll_navigator_models",
     "crate::startup_trace::mark",
     "app.drain_voice",
     "app.expire_zen_hint",
