@@ -305,6 +305,9 @@ pub struct LogView {
     /// The body rect the last frame painted, for mouse hit-testing. Frame
     /// truth: the renderer writes it, the mouse path reads it.
     pub last_body: ratatui::layout::Rect,
+    /// When set, explains why the file opened read-only in this windowed log
+    /// view (e.g. plain-text files larger than 50 MB, #935).
+    pub read_only_reason: Option<String>,
     /// The file this view reads when it exists only for this view, such as
     /// the decompressed copy of a `.gz` (#2675): it goes with the view.
     owned_copy: Option<OwnedCopy>,
@@ -423,6 +426,7 @@ impl LogView {
             selection: None,
             dragging: false,
             last_body: ratatui::layout::Rect::default(),
+            read_only_reason: None,
             owned_copy: None,
         };
         // The head pass: synchronous, so the first screens never paint off
@@ -487,6 +491,30 @@ impl LogView {
     /// [`Self::len`] is a lower bound rather than the file's line count.
     pub fn indexing(&self) -> bool {
         self.index_rx.is_some()
+    }
+
+    /// Header bar text for the log viewer (#394, #935).
+    pub fn header_label(&self, name: &str) -> String {
+        let total = self.len();
+        let reason = self.read_only_reason.as_deref();
+        match (self.truncated, self.indexing(), reason) {
+            (true, _, Some(r)) => format!(
+                " {name} — rendered log, {total} lines shown (file truncated at the index cap; {r}) "
+            ),
+            (true, _, None) => {
+                format!(
+                    " {name} — rendered log, {total} lines shown (file truncated at the index cap) "
+                )
+            }
+            (false, true, Some(r)) => {
+                format!(" {name} — rendered log, {total} lines so far, indexing… ({r}) ")
+            }
+            (false, true, None) => {
+                format!(" {name} — rendered log, {total} lines so far, indexing… ")
+            }
+            (false, false, Some(r)) => format!(" {name} — rendered log, {total} lines ({r}) "),
+            (false, false, None) => format!(" {name} — rendered log, {total} lines "),
+        }
     }
 
     /// Fold in whatever the background pass has produced since the last

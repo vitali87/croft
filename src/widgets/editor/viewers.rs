@@ -449,17 +449,9 @@ pub(super) fn render_log(
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| String::from("log"));
-    let truncated = view.truncated;
-    let total = view.len();
     // While the background pass runs the count is a lower bound (#394); the
     // header says so rather than presenting a moving number as a total.
-    let header = if truncated {
-        format!(" {name} — rendered log, {total} lines shown (file truncated at the index cap) ")
-    } else if view.indexing() {
-        format!(" {name} — rendered log, {total} lines so far, indexing… ")
-    } else {
-        format!(" {name} — rendered log, {total} lines ")
-    };
+    let header = view.header_label(&name);
     let head_style = Style::default()
         .fg(Color::White)
         .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)));
@@ -1705,6 +1697,22 @@ impl Editor {
         self.log = Some(view);
         self.log_reload_top = None;
         self.status = format!("Opened {} as a rendered log", path.display());
+        Ok(())
+    }
+
+    /// Open a plain-text file exceeding `MAX_FILE_BYTES` in the windowed
+    /// read-only log viewer with an explicit size notice (#935).
+    pub(super) fn open_large_text_log(&mut self, path: &Path) -> Result<()> {
+        let mut view = crate::log_view::LogView::open(path)
+            .map_err(|e| anyhow::anyhow!("Log open failed: {e}"))?;
+        view.read_only_reason = Some(String::from("read-only: larger than 50 MB"));
+        self.become_viewer(path, Self::disk_stamp_of(path));
+        self.log = Some(view);
+        self.log_reload_top = None;
+        self.status = format!(
+            "Opened {} read-only in windowed log view (larger than 50 MB)",
+            path.display()
+        );
         Ok(())
     }
 
