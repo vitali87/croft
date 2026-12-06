@@ -1456,7 +1456,7 @@ impl Editor {
         }
         if self.final_newline != final_newline {
             self.final_newline = final_newline;
-            self.mark_dirty();
+            self.mark_buffer_changed();
         }
     }
 

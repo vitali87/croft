@@ -1792,7 +1792,16 @@ impl App {
                         {
                             if !ed.has_non_text_view() && ed.path.as_deref() == Some(path.as_path())
                             {
+                                let was_synced = ed.edit_seq == ed.collab_synced_seq;
                                 ed.set_final_newline(final_newline);
+                                if was_synced {
+                                    // Echo suppression: `set_final_newline` bumps
+                                    // `edit_seq` (and `last_edit_at`) for delayed
+                                    // autosave; keep `collab_synced_seq` aligned
+                                    // when no unextracted local edit was pending.
+                                    ed.collab_synced_seq = ed.edit_seq;
+                                }
+                                changed = true;
                             }
                         }
                     }

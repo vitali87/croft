@@ -869,6 +869,9 @@ enum DocState {
         /// see [`SNAPSHOT_RESEND`] and [`SNAPSHOT_RESEND_CAP`]).
         resend_every: std::time::Duration,
         buffered: Vec<Envelope>,
+        /// Any `DocMeta` update that arrived while bootstrapping (#1098) so
+        /// an older in-flight `SnapshotReply` cannot overwrite it.
+        buffered_final_newline: Option<bool>,
     },
     // Boxed: CollabDoc is an order of magnitude larger than the bootstrap
     // variant, and per-file states live in a map for the session's life.
@@ -1132,6 +1135,7 @@ impl CollabSession {
                 resend_at: now + SNAPSHOT_RESEND,
                 resend_every: SNAPSHOT_RESEND,
                 buffered: Vec::new(),
+                buffered_final_newline: None,
             },
         );
     }
@@ -1302,6 +1306,7 @@ impl CollabSession {
                     let Some(DocState::Bootstrapping {
                         nonce: want,
                         buffered,
+                        buffered_final_newline,
                         ..
                     }) = self.docs.get_mut(&file)
                     else {
@@ -1314,6 +1319,7 @@ impl CollabSession {
                         continue;
                     }
                     let buffered = std::mem::take(buffered);
+                    let buffered_fnl = buffered_final_newline.take();
                     let Ok(mut doc) = CollabDoc::from_snapshot(assigned_site, &text, &replica)
                     else {
                         // Corrupt snapshot: give up as if nobody answered.
@@ -1328,7 +1334,9 @@ impl CollabSession {
                         let _ = doc.apply_remote(&env.op);
                     }
                     let final_text = doc.text().to_string();
-                    self.doc_final_newline.insert(file.clone(), final_newline);
+                    let resolved_final_newline = buffered_fnl.unwrap_or(final_newline);
+                    self.doc_final_newline
+                        .insert(file.clone(), resolved_final_newline);
                     self.docs
                         .insert(file.clone(), DocState::Live(Box::new(doc)));
                     events.push(CollabEvent::Bootstrapped {
@@ -1340,6 +1348,14 @@ impl CollabSession {
                     file,
                     final_newline,
                 } => {
+                    if let Some(DocState::Bootstrapping {
+                        buffered_final_newline,
+                        ..
+                    }) = self.docs.get_mut(&file)
+                    {
+                        *buffered_final_newline = Some(final_newline);
+                        continue;
+                    }
                     if self.doc_final_newline.insert(file.clone(), final_newline)
                         != Some(final_newline)
                     {
@@ -2771,5 +2787,89 @@ mod tests {
         assert_eq!(got.file, "f.rs");
         assert_eq!(b.text(), a.text());
         assert_eq!(b.text(), "YabcZ");
+    }
+
+    /// #1098: a `DocMeta(false)` racing ahead of an older owner `SnapshotReply`
+    /// while a guest is bootstrapping must survive snapshot adoption instead of
+    /// being overwritten by the snapshot's stale `final_newline: true`.
+    #[test]
+    fn bootstrap_reconciles_racing_doc_meta_over_stale_snapshot_flag() {
+        use crate::session_host::{Frame, FrameReader};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("r.sock");
+        let s = sock.clone();
+        std::thread::spawn(move || {
+            let _ = relay_serve(&s);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline, "relay never bound");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut guest = CollabSession::new(
+            CollabChannel::connect(&sock, CollabRole::Guest).expect("guest connects"),
+            String::from("guest"),
+        );
+        let mut peer = UnixStream::connect(&sock).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        // Wait until relay registers both ends, then request bootstrap.
+        guest.request_file("f.txt");
+        let mut reader = FrameReader::new();
+        let mut buf = [0u8; 4096];
+        let nonce = loop {
+            let n = peer.read(&mut buf).unwrap();
+            let mut found = None;
+            for frame in reader.push(&buf[..n]) {
+                if let Frame::Bytes(payload) = frame
+                    && let Ok(CollabMsg::SnapshotRequest { file, nonce }) =
+                        serde_json::from_slice(&payload)
+                    && file == "f.txt"
+                {
+                    found = Some(nonce);
+                }
+            }
+            if let Some(nonce) = found {
+                break nonce;
+            }
+        };
+
+        // Simulate a racing `DocMeta(false)` arriving BEFORE the stale
+        // `SnapshotReply(final_newline: true)`.
+        let snap_doc = CollabDoc::new(1, "\n");
+        let doc_meta = CollabMsg::DocMeta {
+            file: String::from("f.txt"),
+            final_newline: false,
+        };
+        let snap_reply = CollabMsg::SnapshotReply {
+            file: String::from("f.txt"),
+            nonce,
+            assigned_site: 2,
+            text: snap_doc.text().to_string(),
+            replica: snap_doc.encode(),
+            final_newline: true,
+        };
+        peer.write_all(&doc_meta.encode()).unwrap();
+        peer.write_all(&snap_reply.encode()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut bootstrapped = false;
+        while !bootstrapped {
+            assert!(Instant::now() < deadline, "guest never bootstrapped");
+            for ev in guest.poll(|_| None) {
+                if matches!(ev, CollabEvent::Bootstrapped { ref file, .. } if file == "f.txt") {
+                    bootstrapped = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !guest.doc_final_newline("f.txt"),
+            "racing DocMeta(false) during bootstrap must not be overwritten by stale snapshot flag"
+        );
     }
 }

@@ -1317,3 +1317,43 @@ fn splitting_after_peer_doc_meta_inherits_final_newline_without_rebroadcast() {
         "split sibling pane must not rebroadcast stale final_newline == true"
     );
 }
+
+/// #1098: a metadata-only `DocMeta` change (e.g. replacing `"\n\n"` with `"\n"`,
+/// where replicated lines stay `["", ""]` and only `final_newline` flips from
+/// `true` to `false`) must set `last_edit_at` and bump `edit_seq` so delayed
+/// autosave writes the updated single-newline file to disk.
+#[test]
+fn metadata_only_doc_meta_change_schedules_delayed_autosave() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, "\n\n");
+    assert!(owner.editor.has_final_newline());
+    assert!(
+        owner.editor.last_edit_at.is_none(),
+        "freshly opened file has no pending autosave timestamp"
+    );
+
+    // Metadata-only flip: replicated body is already `"\n"`, only final_newline changes.
+    let seq_before = owner.editor.edit_seq;
+    pilot.set_doc_final_newline("f.txt", false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.editor.has_final_newline() {
+        assert!(Instant::now() < deadline, "owner never received DocMeta");
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(owner.editor.dirty);
+    assert!(
+        owner.editor.last_edit_at.is_some(),
+        "metadata-only DocMeta change must arm delayed autosave timestamp"
+    );
+    assert_ne!(
+        owner.editor.edit_seq, seq_before,
+        "metadata-only DocMeta change must advance edit_seq"
+    );
+    assert_eq!(
+        owner.editor.collab_synced_seq, owner.editor.edit_seq,
+        "remote DocMeta must stay echo-suppressed"
+    );
+}
