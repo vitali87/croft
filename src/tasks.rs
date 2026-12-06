@@ -788,16 +788,20 @@ fn makefile_tasks(root: &Path) -> Vec<Task> {
     let mut seen = BTreeSet::new();
     let mut define_depth: usize = 0;
     for line in text.lines() {
-        let trimmed = line.trim_start();
+        // In GNU Make a tab-prefixed line is literal recipe/body text, never
+        // a `define` / `endef` directive (leading spaces are still allowed).
+        let trimmed = (!line.starts_with('\t')).then(|| line.trim_start());
         if define_depth > 0 {
-            if opens_make_define(trimmed) {
-                define_depth += 1;
-            } else if closes_make_define(trimmed) {
-                define_depth -= 1;
+            if let Some(trimmed) = trimmed {
+                if opens_make_define(trimmed) {
+                    define_depth += 1;
+                } else if closes_make_define(trimmed) {
+                    define_depth -= 1;
+                }
             }
             continue;
         }
-        if opens_make_define(trimmed) {
+        if trimmed.is_some_and(opens_make_define) {
             define_depth = 1;
             continue;
         }
@@ -3205,10 +3209,12 @@ alias h := helper
 
     /// #1081 edge cases: ordinary `define = value` / `define += value`
     /// assignments do not swallow later rules, nested `define` blocks stay
-    /// hidden until the outer `endef`, grouped rules (`a b &:`) do not emit a
-    /// bogus `make &` task, computed target heads (`$(addprefix ...)`) are
-    /// skipped whole, and targets literally named `include:` / `vpath:` still
-    /// resolve as tasks while multi-token directives (`vpath %.c a:b`) do not.
+    /// hidden until the outer `endef` while tab-prefixed `define`/`endef`
+    /// lines in a body or recipe stay literal text, grouped rules (`a b &:`)
+    /// do not emit a bogus `make &` task, computed target heads
+    /// (`$(addprefix ...)`) are skipped whole, and targets literally named
+    /// `include:` / `vpath:` still resolve as tasks while multi-token
+    /// directives (`vpath %.c a:b`) do not.
     #[test]
     fn makefile_parser_handles_define_assignments_nesting_grouped_rules_and_directive_targets() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3224,6 +3230,15 @@ nested_fake:
 endef
 outer_fake:
 endef
+define SCRIPT_TAB_DEFINE
+\tdefine helper
+endef
+define SCRIPT_TAB_ENDEF
+\tendef
+script_fake:
+endef
+recipe_define:
+\tdefine not_a_block
 $(addprefix app-, build fake):
 \t@true
 vpath %.c src:lib
@@ -3240,6 +3255,7 @@ real_build:
         .unwrap();
         let labels: Vec<String> = discover_tasks(p).into_iter().map(|t| t.label).collect();
         for want in [
+            "make recipe_define",
             "make include",
             "make vpath",
             "make foo",
@@ -3258,6 +3274,7 @@ real_build:
             "make app-,",
             "make nested_fake",
             "make outer_fake",
+            "make script_fake",
         ] {
             assert!(
                 !labels.contains(&bogus.to_string()),
