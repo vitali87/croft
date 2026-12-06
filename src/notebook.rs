@@ -100,79 +100,109 @@ fn budget_exhausted_notice(dim: Style) -> Line<'static> {
     ))
 }
 
-/// Parse SGR-colored output text into styled spans (#199 review): the
-/// 16 basic/bright foregrounds map through the theme's ANSI palette,
-/// bold is honored, reset returns to `base`; every other escape
-/// (unsupported CSI, OSC) is stripped. One Line per text line.
-fn ansi_lines(text: &str, base: Style, theme: Theme, indent: &str) -> Vec<Line<'static>> {
+/// Parse one SGR-colored output line into styled spans (#199 review, #1167):
+/// preserves empty lines (unlike re-running `.lines()` on `""`), maps the 16
+/// basic/bright foregrounds through the theme's ANSI palette, honors bold,
+/// resets to `base`, and strips unsupported CSI/OSC escapes.
+fn ansi_line(raw: &str, base: Style, theme: Theme, indent: &str) -> Line<'static> {
     let ansi = theme.ansi();
-    let mut out = Vec::new();
-    for raw in text.lines() {
-        let raw = cap_line_chars(raw);
-        let mut spans: Vec<Span<'static>> = vec![Span::raw(indent.to_string())];
-        let mut cur = String::new();
-        let mut style = base;
-        let mut chars = raw.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c != '\u{1b}' {
-                cur.push(c);
-                continue;
-            }
-            match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    let mut params = String::new();
-                    let mut fin = ' ';
-                    for t in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&t) {
-                            fin = t;
-                            break;
-                        }
-                        params.push(t);
+    let raw = cap_line_chars(raw);
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(indent.to_string())];
+    let mut cur = String::new();
+    let mut style = base;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            cur.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                let mut params = String::new();
+                let mut fin = ' ';
+                for t in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&t) {
+                        fin = t;
+                        break;
                     }
-                    if fin == 'm' {
-                        if !cur.is_empty() {
-                            spans.push(Span::styled(std::mem::take(&mut cur), style));
-                        }
-                        for p in params.split(';') {
-                            match p.parse::<u8>().unwrap_or(0) {
-                                0 => style = base,
-                                1 => style = style.add_modifier(Modifier::BOLD),
-                                n @ 30..=37 => {
-                                    let (r, g, b) = ansi[(n - 30) as usize];
-                                    style = style.fg(Color::Rgb(r, g, b));
-                                }
-                                n @ 90..=97 => {
-                                    let (r, g, b) = ansi[(n - 90 + 8) as usize];
-                                    style = style.fg(Color::Rgb(r, g, b));
-                                }
-                                39 => style = style.fg(base.fg.unwrap_or(Color::Reset)),
-                                _ => {}
+                    params.push(t);
+                }
+                if fin == 'm' {
+                    if !cur.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut cur), style));
+                    }
+                    for p in params.split(';') {
+                        match p.parse::<u8>().unwrap_or(0) {
+                            0 => style = base,
+                            1 => style = style.add_modifier(Modifier::BOLD),
+                            n @ 30..=37 => {
+                                let (r, g, b) = ansi[(n - 30) as usize];
+                                style = style.fg(Color::Rgb(r, g, b));
                             }
+                            n @ 90..=97 => {
+                                let (r, g, b) = ansi[(n - 90 + 8) as usize];
+                                style = style.fg(Color::Rgb(r, g, b));
+                            }
+                            39 => style = style.fg(base.fg.unwrap_or(Color::Reset)),
+                            _ => {}
                         }
                     }
                 }
-                Some(']') => {
-                    chars.next();
-                    while let Some(t) = chars.next() {
-                        if t == '\u{7}' {
-                            break;
-                        }
-                        if t == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
             }
+            Some(']') => {
+                chars.next();
+                while let Some(t) = chars.next() {
+                    if t == '\u{7}' {
+                        break;
+                    }
+                    if t == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
-        if !cur.is_empty() {
-            spans.push(Span::styled(cur, style));
-        }
-        out.push(Line::from(spans));
     }
-    out
+    if !cur.is_empty() {
+        spans.push(Span::styled(cur, style));
+    }
+    Line::from(spans)
+}
+
+/// Cap the total character count across all spans of a rendered rich-output
+/// `Line` to [`MAX_OUTPUT_LINE_CHARS`] (#1167) so a giant single-line Markdown
+/// paragraph or HTML `<pre>` block cannot keep tens of megabytes in the layout
+/// cache.
+fn cap_rendered_line(line: Line<'static>, dim: Style) -> Line<'static> {
+    let total_chars: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    if total_chars <= MAX_OUTPUT_LINE_CHARS {
+        return line;
+    }
+    let mut remaining = MAX_OUTPUT_LINE_CHARS;
+    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+    for span in line.spans {
+        if remaining == 0 {
+            break;
+        }
+        let count = span.content.chars().count();
+        if count <= remaining {
+            remaining -= count;
+            spans.push(span);
+        } else {
+            let cut = span
+                .content
+                .char_indices()
+                .nth(remaining)
+                .map(|(i, _)| i)
+                .unwrap_or(span.content.len());
+            spans.push(Span::styled(span.content[..cut].to_string(), span.style));
+            remaining = 0;
+        }
+    }
+    spans.push(Span::styled(" \u{2026} (line truncated)", dim));
+    Line { spans, ..line }
 }
 
 /// Strip ANSI escape sequences (CSI and OSC) from output text.
@@ -279,6 +309,7 @@ pub fn render(
     let mut images: Vec<MdImage> = Vec::new();
     let mut runnables: Vec<MdRunnable> = Vec::new();
     let mut output_budget = MAX_OUTPUT_LINES_PER_NOTEBOOK;
+    let mut budget_notice_emitted = false;
     let frame = Style::default()
         .fg(theme.ui(FRAME))
         .add_modifier(Modifier::BOLD);
@@ -347,6 +378,7 @@ pub fn render(
                         lines: &mut lines,
                         images: &mut images,
                         output_budget: &mut output_budget,
+                        budget_notice_emitted: &mut budget_notice_emitted,
                     };
                     render_output(output, out, dim, theme);
                 }
@@ -473,6 +505,7 @@ struct OutputSink<'a> {
     lines: &'a mut Vec<Line<'static>>,
     images: &'a mut Vec<MdImage>,
     output_budget: &'a mut usize,
+    budget_notice_emitted: &'a mut bool,
 }
 
 impl OutputSink<'_> {
@@ -484,6 +517,16 @@ impl OutputSink<'_> {
 
     fn charge_lines(&mut self, count: usize) {
         *self.output_budget = self.output_budget.saturating_sub(count);
+    }
+
+    /// Emit the notebook-wide budget-exhausted notice at most once per
+    /// notebook (#1167) so thousands of tiny stream chunks cannot bypass the
+    /// total rendered line cap with thousands of notices.
+    fn note_budget_exhausted(&mut self, dim: Style) {
+        if !*self.budget_notice_emitted {
+            *self.budget_notice_emitted = true;
+            self.lines.push(budget_exhausted_notice(dim));
+        }
     }
 
     /// Write a decoded picture to scratch and reserve rows for it. False
@@ -521,7 +564,7 @@ impl OutputSink<'_> {
     fn markdown(&mut self, md: &str, theme: Theme, dim: Style, input_truncated: bool) {
         let cap = self.allowed_lines();
         if cap == 0 {
-            self.lines.push(budget_exhausted_notice(dim));
+            self.note_budget_exhausted(dim);
             return;
         }
         let (mut md_lines, md_images) =
@@ -532,13 +575,20 @@ impl OutputSink<'_> {
         }
         let kept = md_lines.len();
         let base = self.lines.len();
+        // Only register images whose full reserved row block survived
+        // truncation so an overlay never paints over the truncation notice or
+        // following cells (#1167).
         for mut img in md_images {
-            if img.first_line < kept {
+            if img.first_line.saturating_add(usize::from(img.rows)) <= kept {
                 img.first_line += base;
                 self.images.push(img);
             }
         }
-        self.lines.append(&mut md_lines);
+        self.lines.extend(
+            md_lines
+                .into_iter()
+                .map(|line| cap_rendered_line(line, dim)),
+        );
         self.charge_lines(kept);
         if omitted > 0 {
             self.lines.push(truncated_output_notice(omitted, dim));
@@ -577,7 +627,7 @@ fn push_capped_ansi_lines(
     let cap = out.allowed_lines();
     if cap == 0 {
         if !text.is_empty() {
-            out.lines.push(budget_exhausted_notice(dim));
+            out.note_budget_exhausted(dim);
         }
         return;
     }
@@ -585,7 +635,7 @@ fn push_capped_ansi_lines(
     let mut omitted = 0usize;
     for raw in text.lines() {
         if kept < cap {
-            out.lines.extend(ansi_lines(raw, base, theme, "  "));
+            out.lines.push(ansi_line(raw, base, theme, "  "));
             kept += 1;
         } else {
             omitted += 1;
@@ -615,7 +665,7 @@ fn render_output(output: &serde_json::Value, mut out: OutputSink<'_>, dim: Style
             };
             if cap == 0 {
                 if !tb.is_empty() {
-                    out.lines.push(budget_exhausted_notice(dim));
+                    out.note_budget_exhausted(dim);
                 }
                 return;
             }
@@ -624,7 +674,7 @@ fn render_output(output: &serde_json::Value, mut out: OutputSink<'_>, dim: Style
             for tl in tb {
                 for raw in tl.as_str().unwrap_or("").lines() {
                     if kept < cap {
-                        out.lines.extend(ansi_lines(raw, err, theme, "  "));
+                        out.lines.push(ansi_line(raw, err, theme, "  "));
                         kept += 1;
                     } else {
                         omitted += 1;
@@ -680,7 +730,7 @@ fn render_output(output: &serde_json::Value, mut out: OutputSink<'_>, dim: Style
             let cap = out.allowed_lines();
             if cap == 0 {
                 if !text.is_empty() {
-                    out.lines.push(budget_exhausted_notice(dim));
+                    out.note_budget_exhausted(dim);
                 }
                 return;
             }
@@ -1720,6 +1770,80 @@ mod tests {
         assert!(
             text.contains("(line truncated)"),
             "oversized single line should be truncated"
+        );
+
+        // Blank lines in ordinary stream output survive (#3039 review),
+        // rich Markdown lines obey MAX_OUTPUT_LINE_CHARS, and thousands of
+        // tiny stream outputs emit only ONE budget-exhausted notice.
+        let mut many_outputs = Vec::with_capacity(MAX_OUTPUT_LINES_PER_NOTEBOOK + 200);
+        many_outputs.push(serde_json::json!({
+            "output_type": "stream",
+            "name": "stdout",
+            "text": "first\n\nsecond\n"
+        }));
+        many_outputs.push(serde_json::json!({
+            "output_type": "display_data",
+            "data": { "text/markdown": format!("`{}`", "m".repeat(MAX_OUTPUT_LINE_CHARS + 500)) }
+        }));
+        for i in 0..(MAX_OUTPUT_LINES_PER_NOTEBOOK + 150) {
+            many_outputs.push(serde_json::json!({
+                "output_type": "stream",
+                "name": "stdout",
+                "text": format!("tiny-{i}\n")
+            }));
+        }
+        let nb2 = serde_json::json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": { "kernelspec": { "language": "python" } },
+            "cells": [{
+                "cell_type": "code",
+                "execution_count": 1,
+                "source": ["pass"],
+                "outputs": many_outputs,
+            }]
+        });
+        let (lines2, _, _) = render(
+            &nb2.to_string(),
+            Theme::default(),
+            &mut reg,
+            None,
+            tmp.path(),
+            &[],
+        )
+        .expect("notebook 2 renders");
+        let rendered2: Vec<String> = lines2
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let first_idx = rendered2
+            .iter()
+            .position(|l| l.trim() == "first")
+            .expect("first line rendered");
+        assert_eq!(
+            rendered2[first_idx + 1].trim(),
+            "",
+            "blank line between first and second must be preserved"
+        );
+        assert_eq!(rendered2[first_idx + 2].trim(), "second");
+        assert!(
+            rendered2
+                .iter()
+                .all(|l| l.chars().count() <= MAX_OUTPUT_LINE_CHARS + 32),
+            "every rendered Markdown/stream line must stay within char cap"
+        );
+        let notice_count = rendered2
+            .iter()
+            .filter(|l| l.contains("notebook output limit reached"))
+            .count();
+        assert_eq!(
+            notice_count, 1,
+            "exhausted notebook budget must emit exactly one shared notice, got {notice_count}"
         );
     }
 }
