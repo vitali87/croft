@@ -27,6 +27,73 @@ pub(super) fn config_watch_paths(settings_chain: &[PathBuf]) -> Vec<PathBuf> {
     paths
 }
 
+/// Read an existing override layer file safely before updating it: a missing
+/// file returns empty text, while symlinks (when `reject_symlink` is true),
+/// non-regular files (such as FIFOs or directories), and files over 1 MiB are
+/// refused without blocking the UI thread.
+fn read_override_layer_file(
+    path: &std::path::Path,
+    reject_symlink: bool,
+) -> std::io::Result<String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 1024 * 1024;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if reject_symlink && m.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "is a symlink — refusing to write through it",
+            ));
+        }
+        Ok(m) if !m.file_type().is_symlink() && !m.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file — refusing to read",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_NONBLOCK;
+        if reject_symlink {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file — refusing to read",
+        ));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("larger than {MAX_BYTES} bytes — refusing to read"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("larger than {MAX_BYTES} bytes — refusing to read"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 impl App {
     /// Replace the gear menu with the Color Theme picker: one row per theme,
     /// a check on the active one. Selecting a row switches + persists it.
@@ -535,6 +602,11 @@ impl App {
     /// write error without mutating runtime state).
     pub(super) fn try_toggle_higher_layer_setting(&mut self, row_id: &str) -> bool {
         use crate::config_layers::LayerKind;
+        // Preserve the disabled-extension guard in `toggle_vim_mode()` rather
+        // than saving `vim_mode: true` when the Vim extension is disabled.
+        if row_id == "toggle:vim_mode" && !self.is_extension_enabled("vim") {
+            return false;
+        }
         let Some((key, name, next_val, val_label)) = self.settings_hub_toggle_spec(row_id) else {
             return false;
         };
@@ -542,7 +614,7 @@ impl App {
         if deciding <= LayerKind::User {
             return false;
         }
-        let (path, target_label, already_there) = match deciding {
+        let (path, target_label, already_there, workspace_local) = match deciding {
             LayerKind::VsCodeWorkspace | LayerKind::Workspace | LayerKind::WorkspaceLocal => {
                 let root = self.roots.primary().to_path_buf();
                 if let Err(e) = crate::config_layers::ensure_workspace_local_ignored(&root) {
@@ -553,6 +625,7 @@ impl App {
                     crate::config_layers::workspace_local_config_path(&root),
                     ".croft/config.local.json",
                     deciding == LayerKind::WorkspaceLocal,
+                    true,
                 )
             }
             LayerKind::Synced | LayerKind::UserLocal => {
@@ -567,13 +640,13 @@ impl App {
                     self.config_dir.join("config.local.json"),
                     "config.local.json",
                     deciding == LayerKind::UserLocal,
+                    false,
                 )
             }
             LayerKind::Default | LayerKind::User => return false,
         };
-        let text = match std::fs::read_to_string(&path) {
+        let text = match read_override_layer_file(&path, workspace_local) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => {
                 self.status = format!("{target_label}: {e}");
                 return true;
@@ -591,10 +664,15 @@ impl App {
                 return true;
             }
         };
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| crate::config_sync::write_own(&path, new));
+        let written = if workspace_local {
+            // `.croft/` was already created and verified non-symlink by
+            // `ensure_workspace_local_ignored`; write without following links.
+            crate::config_sync::write_own_no_follow(&path, new)
+        } else {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| crate::config_sync::write_own(&path, new))
+        };
         if let Err(e) = written {
             self.status = format!("{target_label}: {e}");
             return true;

@@ -3229,4 +3229,90 @@ fn settings_hub_toggle_overrides_synced_and_user_local_layers() {
         !after.prefs.vim_mode,
         "user-local toggle persists on remerge"
     );
+
+    // When the Vim extension is disabled, toggling Vim Mode in the hub even
+    // when decided by config.local.json must report disabled and leave the file alone.
+    app.disabled_extensions.insert(String::from("vim"));
+    app.open_settings_view();
+    for ch in "vim mode".chars() {
+        app.handle_list_picker_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.vim.enabled);
+    assert_eq!(app.status, "Vim extension is disabled");
+    let after_disabled = app.merged_settings_here();
+    assert!(
+        !after_disabled.prefs.vim_mode,
+        "disabled Vim extension must not write vim_mode: true"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_hub_toggle_refuses_workspace_local_symlink_and_fifo() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlink `.croft/config.local.json` pointing outside the workspace.
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.json");
+    std::fs::write(&victim, r#"{"format_on_save": true}"#).unwrap();
+
+    let croft_dir = tmp.path().join(".croft");
+    std::fs::create_dir_all(&croft_dir).unwrap();
+    std::fs::write(croft_dir.join("config.json"), r#"{"format_on_save": true}"#).unwrap();
+    symlink(&victim, croft_dir.join("config.local.json")).unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.format_on_save);
+    app.open_settings_view();
+    for ch in "format on save".chars() {
+        app.handle_list_picker_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.format_on_save,
+        "symlink refusal must not flip runtime state"
+    );
+    assert!(
+        app.status.contains("symlink"),
+        "status should report symlink refusal: {}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        r#"{"format_on_save": true}"#,
+        "external symlink target must remain untouched"
+    );
+
+    // 2. Non-regular FIFO `.croft/config.local.json` must be refused without blocking.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let croft_dir2 = tmp2.path().join(".croft");
+    std::fs::create_dir_all(&croft_dir2).unwrap();
+    std::fs::write(
+        croft_dir2.join("config.json"),
+        r#"{"format_on_save": true}"#,
+    )
+    .unwrap();
+    let fifo = croft_dir2.join("config.local.json");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed");
+
+    let mut app2 = App::new(tmp2.path().to_path_buf()).unwrap();
+    assert!(app2.format_on_save);
+    app2.open_settings_view();
+    for ch in "format on save".chars() {
+        app2.handle_list_picker_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app2.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app2.format_on_save,
+        "FIFO refusal must not flip runtime state"
+    );
+    assert!(
+        app2.status.contains("not a regular file"),
+        "status should report non-regular file refusal: {}",
+        app2.status
+    );
 }
