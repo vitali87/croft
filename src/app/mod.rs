@@ -1522,9 +1522,9 @@ pub struct App {
     pub timeline: TimelinePanel,
     /// The Explorer's AGENT LANE section (#345).
     pub agent_lane_panel: crate::widgets::agent_lane::AgentLanePanel,
-    /// Per lane file, the `+n −m` its row shows and what it was counted
-    /// from: (reviewed snapshot, last agent write, disk mtime).
-    lane_change_counts: std::collections::HashMap<PathBuf, (LaneCountKey, Option<(usize, usize)>)>,
+    /// Per `(agent, path)` lane file, the `+n −m` its row shows and the
+    /// baseline/disk state it was counted from.
+    lane_change_counts: std::collections::HashMap<(String, PathBuf), LaneChangeEntry>,
     /// The Explorer's DEPENDENCIES section: the workspace's packages, resolved
     /// off-thread per detected ecosystem. See [`DependenciesPanel`].
     pub dependencies: DependenciesPanel,

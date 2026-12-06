@@ -747,6 +747,35 @@ impl Editor {
         (!had_errors).then_some(encoded)
     }
 
+    /// The bytes this buffer last matched on disk (#1051): its current disk
+    /// representation when clean, or the newest clean undo/redo snapshot from
+    /// the current save generation when dirty. `None` for non-text views or
+    /// when the clean snapshot was trimmed past the undo limit.
+    pub fn last_saved_bytes(&self) -> Option<Vec<u8>> {
+        if self.has_non_text_view() {
+            return None;
+        }
+        if !self.dirty {
+            return self.bytes_for_disk();
+        }
+        let snap = self
+            .undo_stack
+            .iter()
+            .rev()
+            .chain(self.redo_stack.iter().rev())
+            .find(|s| !s.dirty && s.save_seq == self.save_seq)?;
+        let mut content = snap
+            .lines
+            .iter()
+            .collect::<Vec<_>>()
+            .join(self.eol.sequence());
+        if snap.final_newline && !content.is_empty() {
+            content.push_str(self.eol.sequence());
+        }
+        let (encoded, had_errors) = self.encode_for_disk(&content);
+        (!had_errors).then_some(encoded)
+    }
+
     /// The map a save of this tab records beside its history snapshot
     /// (#349): the buffer's own for text, empty for a viewer, whose
     /// placeholder line no seat wrote. Read off the tab that was saved, never

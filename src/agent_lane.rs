@@ -49,6 +49,20 @@ pub struct LaneFile {
     /// Another agent was also working when this landed, so the attribution
     /// is ambiguous and is shown as such rather than guessed.
     pub shared: bool,
+    /// Epoch milliseconds when this agent first wrote the file (before it has
+    /// been reviewed), used to select the newest local-history snapshot older
+    /// than the agent's first write as an implicit baseline (#1051).
+    #[serde(default)]
+    pub first_write_millis: Option<u64>,
+    /// Local-history snapshot millis captured from an open buffer's pre-agent
+    /// text before external reload overwrote it (#1051).
+    #[serde(default)]
+    pub pre_write_millis: Option<u64>,
+    /// True when the file watcher reported the file as newly created by the
+    /// agent's first write (#1051), so even outside a git repo an empty
+    /// baseline is known to be exact.
+    #[serde(default)]
+    pub created_by_agent: bool,
 }
 
 impl LaneFile {
@@ -213,13 +227,42 @@ impl AgentLedger {
         self.may_be_incomplete
     }
 
+    /// Whether `agent`'s lane already tracks `path` (reviewed or unreviewed).
+    pub fn has_entry(&self, agent: &str, path: &Path) -> bool {
+        self.lanes
+            .get(agent)
+            .is_some_and(|lane| lane.contains_key(path))
+    }
+
     /// Attribute one write of `path` (already hashed) to every agent in
     /// `working`. With no working agent the write belongs to the user and
     /// is dropped: attributing it would put your own edits in an agent's
     /// review queue.
     ///
     /// Returns whether any lane changed, so the caller can skip a repaint.
+    #[cfg(test)]
     pub fn record_write(&mut self, path: &Path, hash: u64, working: &[String]) -> bool {
+        let now_millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.record_write_with_baseline(path, hash, working, now_millis, None, false)
+    }
+
+    /// [`Self::record_write`] with the implicit pre-agent baseline metadata
+    /// captured when an agent first touches `path` (#1051). Subsequent writes
+    /// to an already-tracked row preserve the original first-write anchor so
+    /// the diff keeps showing everything the agent changed since before it
+    /// started.
+    pub fn record_write_with_baseline(
+        &mut self,
+        path: &Path,
+        hash: u64,
+        working: &[String],
+        first_write_millis: u64,
+        pre_write_millis: Option<u64>,
+        created_by_agent: bool,
+    ) -> bool {
         if working.is_empty() {
             return false;
         }
@@ -255,6 +298,9 @@ impl AgentLedger {
                             writes_since_review: 1,
                             last_write_seq: seq,
                             shared,
+                            first_write_millis: Some(first_write_millis),
+                            pre_write_millis,
+                            created_by_agent,
                         },
                     );
                     changed = true;

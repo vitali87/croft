@@ -4441,3 +4441,231 @@ fn completing_an_approval_merge_approves_it_and_stages_nothing() {
         assert_eq!(input["content"], "one\ntheirs\nthree\n");
     });
 }
+
+/// #1051: a never-reviewed file in an agent lane must diff against its
+/// implicit pre-agent baseline (git index / HEAD for tracked files, empty for
+/// newly created files) and display `+n −m` counts in the picker, rather than
+/// refusing with "has not been reviewed yet". Marking it reviewed moves the
+/// baseline forward to `(reviewed)`.
+#[test]
+fn first_agent_change_diffs_against_git_head_index_and_empty_for_new_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init_with_identity(&repo);
+
+    let web = repo.join("web.py");
+    let staged = repo.join("staged.py");
+    std::fs::write(&web, "def hi():\n    return 1\n").unwrap();
+    std::fs::write(&staged, "x = 1\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    // Stage a user edit to staged.py before the agent runs so index != HEAD.
+    std::fs::write(&staged, "x = 1\ny = 2\n").unwrap();
+    git_ok(&repo, &["add", "staged.py"]);
+
+    let mut app = App::new(repo.clone()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    let root = app.tree.root.clone();
+    let web = root.join("web.py");
+    let staged = root.join("staged.py");
+    let created = root.join("new_mod.py");
+
+    // Agent modifies web.py (+2 -1 vs HEAD), modifies staged.py (+1 -0 vs index),
+    // and creates new_mod.py (+2 -0 vs empty).
+    std::fs::write(&web, "def hi():\n    msg = 'ok'\n    return msg\n").unwrap();
+    std::fs::write(&staged, "x = 1\ny = 2\nz = 3\n").unwrap();
+    std::fs::write(&created, "a = 1\nb = 2\n").unwrap();
+
+    let working = vec![String::from("aider")];
+    app.agent_ledger.record_write(
+        &web,
+        crate::agent_lane::content_hash(b"def hi():\n    msg = 'ok'\n    return msg\n"),
+        &working,
+    );
+    app.agent_ledger.record_write(
+        &staged,
+        crate::agent_lane::content_hash(b"x = 1\ny = 2\nz = 3\n"),
+        &working,
+    );
+    app.agent_ledger.record_write(
+        &created,
+        crate::agent_lane::content_hash(b"a = 1\nb = 2\n"),
+        &working,
+    );
+
+    // Picker rows show +n −m counts for never-reviewed files.
+    app.pick_agent_lane_file();
+    let labels: Vec<String> = app
+        .list_picker
+        .as_ref()
+        .expect("picker opened")
+        .rows
+        .iter()
+        .map(|r| r.label.clone())
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("web.py") && l.contains("+2 \u{2212}1")),
+        "web.py should show +2 −1 against HEAD: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("staged.py") && l.contains("+1 \u{2212}0")),
+        "staged.py should show +1 −0 against staged index (not HEAD): {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("new_mod.py") && l.contains("+2 \u{2212}0")),
+        "new_mod.py should show +2 −0 against empty baseline: {labels:?}"
+    );
+    app.list_picker = None;
+
+    // Opening web.py diffs against HEAD with honest `(before aider)` label.
+    app.diff_agent_lane_row("aider", &web);
+    let diff = app.editor.diff.as_ref().expect("diff opened for web.py");
+    assert_eq!(
+        diff.left_path,
+        std::path::PathBuf::from("web.py (before aider)")
+    );
+    assert_eq!(diff.left_lines, vec!["def hi():", "    return 1"]);
+    assert!(
+        app.status.contains("before aider"),
+        "unexpected status: {}",
+        app.status
+    );
+
+    // Opening staged.py diffs against the index snapshot (not older HEAD).
+    app.diff_agent_lane_row("aider", &staged);
+    let diff = app.editor.diff.as_ref().expect("diff opened for staged.py");
+    assert_eq!(
+        diff.left_path,
+        std::path::PathBuf::from("staged.py (before aider)")
+    );
+    assert_eq!(diff.left_lines, vec!["x = 1", "y = 2"]);
+
+    // Opening new_mod.py diffs against an empty baseline.
+    app.diff_agent_lane_row("aider", &created);
+    let diff = app
+        .editor
+        .diff
+        .as_ref()
+        .expect("diff opened for new_mod.py");
+    assert_eq!(
+        diff.left_path,
+        std::path::PathBuf::from("new_mod.py (before aider)")
+    );
+    assert!(
+        diff.left_lines.is_empty() || diff.left_lines == vec![""],
+        "expected empty left side: {:?}",
+        diff.left_lines
+    );
+
+    // Marking web.py reviewed moves the baseline forward to `(reviewed)`.
+    assert!(app.mark_agent_file_reviewed("aider", &web));
+    std::fs::write(&web, "def hi():\n    return 'done'\n").unwrap();
+    app.agent_ledger.record_write(
+        &web,
+        crate::agent_lane::content_hash(b"def hi():\n    return 'done'\n"),
+        &working,
+    );
+    app.diff_agent_lane_row("aider", &web);
+    let diff = app.editor.diff.as_ref().expect("reviewed diff opened");
+    assert_eq!(
+        diff.left_path,
+        std::path::PathBuf::from("web.py (reviewed)")
+    );
+    assert!(
+        app.status.contains("since you last reviewed"),
+        "unexpected status: {}",
+        app.status
+    );
+}
+
+/// #1051: implicit baseline priority order — pre-agent open buffer text
+/// (surviving external reload) outranks local history, local history strictly
+/// older than the first write outranks git (and ignores newer snapshots), and
+/// newly created files outside git diff against empty.
+#[test]
+fn first_agent_change_prefers_open_buffer_and_older_local_history_over_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let open_f = tmp.path().join("open.py");
+    let hist_f = tmp.path().join("hist.py");
+    let new_f = tmp.path().join("fresh.py");
+    std::fs::write(&open_f, "before_agent = 1\n").unwrap();
+    std::fs::write(&hist_f, "agent_edit = 2\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.terminals[0].set_agent(Some(crate::agents::AgentLane {
+        name: String::from("claude"),
+        status: crate::agents::AgentStatus::Working,
+    }));
+
+    // 1) File open and clean in croft before the agent rewrites and triggers reload.
+    app.editor.open(&open_f).unwrap();
+    let mut changed = std::collections::BTreeSet::new();
+    changed.insert(open_f.clone());
+    let pre_agent = app.snapshot_open_buffers_before_agent_reload(&changed);
+    std::fs::write(&open_f, "after_agent = 1\nextra = 2\n").unwrap();
+    app.reload_open_file_after_external_change();
+    assert!(app.attribute_writes_to_working_agents_with(
+        &changed,
+        &std::collections::BTreeSet::new(),
+        &pre_agent,
+    ));
+
+    app.diff_agent_lane_row("claude", &open_f);
+    let diff = app.editor.diff.as_ref().expect("open buffer diff opened");
+    assert_eq!(
+        diff.left_path,
+        std::path::PathBuf::from("open.py (before claude)")
+    );
+    assert_eq!(diff.left_lines, vec!["before_agent = 1"]);
+
+    // 2) File with an older local-history snapshot AND a newer snapshot after
+    // the agent's first write (well outside history's merge window): must
+    // choose the older one, never the newer one.
+    crate::history::record_in(&app.history_root, &hist_f, b"old_save = 1\n", 100_000).unwrap();
+    crate::history::record_in(&app.history_root, &hist_f, b"later_save = 9\n", 900_000).unwrap();
+    app.agent_ledger.record_write_with_baseline(
+        &hist_f,
+        crate::agent_lane::content_hash(b"agent_edit = 2\n"),
+        &[String::from("claude")],
+        500_000,
+        None,
+        false,
+    );
+    app.diff_agent_lane_row("claude", &hist_f);
+    let diff = app.editor.diff.as_ref().expect("history diff opened");
+    assert_eq!(
+        diff.left_path,
+        std::path::PathBuf::from("hist.py (before claude)")
+    );
+    assert_eq!(diff.left_lines, vec!["old_save = 1"]);
+
+    // 3) Newly created file outside a git repo diffs against empty.
+    std::fs::write(&new_f, "line1\nline2\n").unwrap();
+    let mut created = std::collections::BTreeSet::new();
+    created.insert(new_f.clone());
+    assert!(app.attribute_writes_to_working_agents_with(
+        &created,
+        &created,
+        &std::collections::BTreeMap::new(),
+    ));
+    let rows = app.agent_lane_panel_rows();
+    assert!(
+        rows.iter().any(|r| matches!(
+            r,
+            crate::widgets::agent_lane::LaneRow::File { path, changes: Some((2, 0)), .. }
+                if path == &new_f
+        )),
+        "expected +2 −0 for newly created non-git file: {rows:?}"
+    );
+}

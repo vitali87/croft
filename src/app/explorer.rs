@@ -1147,18 +1147,12 @@ impl App {
                 .agent_ledger
                 .lane(&agent)
                 .into_iter()
-                .map(|f| {
-                    (
-                        f.path.clone(),
-                        f.reviewed_millis,
-                        f.current_hash,
-                        f.unreviewed(),
-                    )
-                })
+                .cloned()
                 .collect();
-            for (path, reviewed_millis, current_hash, unreviewed) in files {
-                let changes = reviewed_millis
-                    .and_then(|millis| self.lane_changes(&path, millis, current_hash));
+            for row in files {
+                let changes = self.lane_changes_for_row(&agent, &row);
+                let unreviewed = row.unreviewed();
+                let path = row.path;
                 let label = self
                     .roots
                     .owning_root(&path)
@@ -1178,34 +1172,51 @@ impl App {
         rows
     }
 
-    /// Lines added and removed in `path` since the snapshot it was reviewed
-    /// against (#345), for its lane row. Rows render every frame, so the
-    /// count is kept until the snapshot, the agent's last write or the file
-    /// on disk changes. `None` when the snapshot or the file can't be read.
-    pub(super) fn lane_changes(
+    /// Lines added and removed in `row.path` since its reviewed snapshot (#345)
+    /// or implicit pre-agent baseline (#1051), for its lane row and picker.
+    /// Rows render every frame, so the count is cached until the baseline
+    /// inputs, the open buffer, the agent's last write, or the file on disk
+    /// changes. `None` when no baseline exists or the file can't be read.
+    pub(super) fn lane_changes_for_row(
         &mut self,
-        path: &Path,
-        millis: u64,
-        current_hash: u64,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
     ) -> Option<(usize, usize)> {
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        let key = (millis, current_hash, mtime);
-        if let Some((k, counts)) = self.lane_change_counts.get(path)
+        let path = &row.path;
+        let meta = std::fs::metadata(path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let open_buf = if row.reviewed_hash.is_none() && row.pre_write_millis.is_none() {
+            self.open_buffer_cache_stamp(path)
+        } else {
+            None
+        };
+        let key = LaneCountKey {
+            reviewed_millis: row.reviewed_millis,
+            reviewed_hash: row.reviewed_hash,
+            pre_write_millis: row.pre_write_millis,
+            first_write_millis: row.first_write_millis,
+            created_by_agent: row.created_by_agent,
+            current_hash: row.current_hash,
+            open_buf,
+            mtime,
+        };
+        let cache_key = (agent.to_string(), path.clone());
+        if let Some((k, counts)) = self.lane_change_counts.get(&cache_key)
             && *k == key
         {
             return *counts;
         }
         let counts = (|| {
-            let snap = crate::history::snapshot_file_in(&self.history_root, path, millis)?;
-            let decode = |bytes: Vec<u8>| {
-                let enc = encoding_rs::Encoding::for_bom(&bytes)
-                    .map(|(e, _)| e)
-                    .unwrap_or(encoding_rs::UTF_8);
-                enc.decode(&bytes).0.into_owned()
-            };
-            let before = decode(std::fs::read(snap).ok()?);
-            let after = decode(std::fs::read(path).ok()?);
-            let diff = similar::TextDiff::from_lines(&before, &after);
+            if meta
+                .as_ref()
+                .is_some_and(|m| m.len() > crate::agent_lane::MAX_HASH_BYTES)
+            {
+                return None;
+            }
+            let baseline = self.resolve_agent_lane_baseline(row).ok()?;
+            let after_bytes = std::fs::read(path).ok()?;
+            let after = decode_agent_baseline_bytes(&after_bytes);
+            let diff = similar::TextDiff::from_lines(&baseline.text, &after);
             let (mut added, mut removed) = (0, 0);
             for change in diff.iter_all_changes() {
                 match change.tag() {
@@ -1216,8 +1227,7 @@ impl App {
             }
             Some((added, removed))
         })();
-        self.lane_change_counts
-            .insert(path.to_path_buf(), (key, counts));
+        self.lane_change_counts.insert(cache_key, (key, counts));
         counts
     }
 
@@ -1402,6 +1412,13 @@ impl App {
                 self.kick_file_finder_index_rebuild();
             }
         }
+        // Capture any open buffer's pre-agent text BEFORE external reload
+        // replaces it with the agent's new content (#1051).
+        let pre_agent = if drain.got_any {
+            self.snapshot_open_buffers_before_agent_reload(&drain.changed_files)
+        } else {
+            std::collections::BTreeMap::new()
+        };
         // `touched_open_file` only tracks the ACTIVE tab; a background tab's
         // file change still arrives as a watcher event (got_any), so sweep
         // every tab whenever any event lands. The sweep is stamp-based, so
@@ -1419,7 +1436,11 @@ impl App {
         // landed (#345). Done after the reload so an agent's write to the
         // ACTIVE tab is hashed from the content the user is about to see.
         if !drain.changed_files.is_empty()
-            && self.attribute_writes_to_working_agents(&drain.changed_files)
+            && self.attribute_writes_to_working_agents_with(
+                &drain.changed_files,
+                &drain.created_files,
+                &pre_agent,
+            )
         {
             // Only when the ledger actually moved: the Explorer's dots must
             // match it, and a decoration that lags is worse than none.

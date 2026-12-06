@@ -1,0 +1,1 @@
+- The agent review queue now diffs a never-reviewed file against its implicit pre-agent baseline (open buffer, local history before the first write, git index/`HEAD`, or empty for newly created files) labelled `(before <agent>)`, and shows `+n −m` line counts before the first review.

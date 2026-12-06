@@ -350,6 +350,9 @@ impl App {
         // `git diff` on every arrival (#471). This is the debounced cadence,
         // so a burst of writes costs one re-run, and a rebuilt view owes a
         // redraw even when the status itself was unchanged.
+        if changed || status_arrived {
+            self.lane_change_counts.clear();
+        }
         let diffs_refreshed = (changed || status_arrived)
             && self.refresh_open_diff_views(true, &heads_moved, &std::collections::BTreeSet::new());
         changed || diffs_refreshed || test_rebound

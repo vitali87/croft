@@ -282,9 +282,46 @@ pub(super) fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// What an Agent Lane row's `+n −m` was counted from (#345): the reviewed
-/// snapshot, the agent's last write, and the file's mtime on disk.
-pub(super) type LaneCountKey = (u64, u64, Option<std::time::SystemTime>);
+/// What an Agent Lane row's `+n −m` was counted from (#345, #1051): the
+/// reviewed or implicit baseline inputs, the agent's last write, the open
+/// buffer's state, and the file's mtime on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LaneCountKey {
+    pub reviewed_millis: Option<u64>,
+    pub reviewed_hash: Option<u64>,
+    pub pre_write_millis: Option<u64>,
+    pub first_write_millis: Option<u64>,
+    pub created_by_agent: bool,
+    pub current_hash: u64,
+    pub open_buf: Option<(u64, bool)>,
+    pub mtime: Option<std::time::SystemTime>,
+}
+
+/// Cached `(count_key, line_counts)` stored per `(agent, path)` in
+/// `App::lane_change_counts` (#345, #1051).
+pub(super) type LaneChangeEntry = (LaneCountKey, Option<(usize, usize)>);
+
+/// Baseline resolved for an agent-lane diff or `+n −m` count (#345, #1051).
+pub(super) struct ResolvedAgentBaseline {
+    /// Decoded baseline text (left side of the diff).
+    pub text: String,
+    /// True when anchored to a user review (`(reviewed)`), false when derived
+    /// from the implicit pre-agent baseline (`(before <agent>)`).
+    pub reviewed: bool,
+    /// Backing local-history snapshot `(millis, raw_bytes)` when one exists,
+    /// so "Restore Snapshot" can be armed to it.
+    pub restore_snapshot: Option<(u64, Vec<u8>)>,
+}
+
+/// Decode raw baseline bytes (snapshot, open buffer, or git blob) the same way
+/// the local-history diff does, so UTF-16 files diff as text rather than
+/// mojibake.
+pub(super) fn decode_agent_baseline_bytes(bytes: &[u8]) -> String {
+    let enc = encoding_rs::Encoding::for_bom(bytes)
+        .map(|(e, _)| e)
+        .unwrap_or(encoding_rs::UTF_8);
+    enc.decode(bytes).0.into_owned()
+}
 
 impl App {
     /// Keep the language server's check in step with the proposal at the
@@ -2714,6 +2751,41 @@ impl App {
         names
     }
 
+    /// Snapshot open buffers' last-saved bytes BEFORE external reload replaces
+    /// them (#1051), for any changed path that at least one working agent does
+    /// not yet track in `agent_ledger`. Cheap no-op when no agent is working.
+    pub(super) fn snapshot_open_buffers_before_agent_reload(
+        &self,
+        changed: &std::collections::BTreeSet<PathBuf>,
+    ) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        if changed.is_empty() {
+            return out;
+        }
+        let working = self.working_agents();
+        if working.is_empty() {
+            return out;
+        }
+        let root_canons = self.root_canons();
+        for orig in changed {
+            let Some(under_root) = self.path_under_roots(&root_canons, orig) else {
+                continue;
+            };
+            if working
+                .iter()
+                .all(|agent| self.agent_ledger.has_entry(agent, &under_root))
+            {
+                continue;
+            }
+            if let Some(bytes) = self.open_buffer_last_saved_bytes(&under_root)
+                && bytes.len() as u64 <= crate::agent_lane::MAX_HASH_BYTES
+            {
+                out.insert(under_root, bytes);
+            }
+        }
+        out
+    }
+
     /// Record each changed file against every working agent, hashing its
     /// current content. A file that cannot be read right now is skipped
     /// rather than recorded at a stale hash.
@@ -2723,9 +2795,24 @@ impl App {
     /// otherwise sit in the queue forever pointing at a file that is not
     /// there (its lane staying visible with it). Only attribution — adding
     /// or updating a row — needs a working agent to attribute to.
+    #[cfg(test)]
     pub(super) fn attribute_writes_to_working_agents(
         &mut self,
         changed: &std::collections::BTreeSet<PathBuf>,
+    ) -> bool {
+        let empty_created = std::collections::BTreeSet::new();
+        let empty_pre = std::collections::BTreeMap::new();
+        self.attribute_writes_to_working_agents_with(changed, &empty_created, &empty_pre)
+    }
+
+    /// [`Self::attribute_writes_to_working_agents`] carrying creation events
+    /// and any pre-reload open-buffer bytes captured before external reload
+    /// (#1051).
+    pub(super) fn attribute_writes_to_working_agents_with(
+        &mut self,
+        changed: &std::collections::BTreeSet<PathBuf>,
+        created: &std::collections::BTreeSet<PathBuf>,
+        pre_agent: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
     ) -> bool {
         let working = self.working_agents();
         let mut any = false;
@@ -2733,7 +2820,8 @@ impl App {
         // symlinked root the direct check never hits, so leaving it inside
         // would pay `files x roots` canonicalisations on every drain.
         let root_canons = self.root_canons();
-        for path in changed {
+        let write_millis = now_millis();
+        for orig in changed {
             // Only workspace files: an agent editing its own config under
             // $HOME is not part of this workspace's review queue. ANY root
             // counts, not just the primary — a secondary folder's files are
@@ -2748,7 +2836,7 @@ impl App {
             // The path is recorded in the form the ROOT uses, so the ledger's
             // keys match what the Explorer's rows are keyed on and a later
             // "mark reviewed" finds the row instead of adding a second.
-            let Some(under_root) = self.path_under_roots(&root_canons, path) else {
+            let Some(under_root) = self.path_under_roots(&root_canons, orig) else {
                 continue;
             };
             let path = &under_root;
@@ -2757,7 +2845,31 @@ impl App {
                 // agent's pane is no reason to blame it for the user's
                 // own save.
                 crate::agent_lane::Baseline::Hash(hash) if !working.is_empty() => {
-                    any |= self.agent_ledger.record_write(path, hash, &working);
+                    let needs_anchor = working
+                        .iter()
+                        .any(|agent| !self.agent_ledger.has_entry(agent, path));
+                    let pre_write_millis = if needs_anchor {
+                        let pre_bytes = pre_agent.get(path).cloned().or_else(|| {
+                            self.open_buffer_last_saved_bytes(path).filter(|bytes| {
+                                bytes.len() as u64 <= crate::agent_lane::MAX_HASH_BYTES
+                                    && crate::agent_lane::content_hash(bytes) != hash
+                            })
+                        });
+                        pre_bytes.and_then(|bytes| {
+                            Self::record_review_baseline(&self.history_root, path, &bytes)
+                        })
+                    } else {
+                        None
+                    };
+                    let created_by_agent = created.contains(orig) || created.contains(path);
+                    any |= self.agent_ledger.record_write_with_baseline(
+                        path,
+                        hash,
+                        &working,
+                        write_millis,
+                        pre_write_millis,
+                        created_by_agent,
+                    );
                 }
                 crate::agent_lane::Baseline::Hash(_) => {}
                 // The agent deleted it: the row goes, rather than sitting in
@@ -2770,6 +2882,188 @@ impl App {
             }
         }
         any
+    }
+
+    /// Last-saved bytes of an open text buffer holding `path` (matching across
+    /// symlinks), if any group has it open.
+    pub(super) fn open_buffer_last_saved_bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        let canon = path.canonicalize().ok();
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .find(|ed| {
+                !ed.has_non_text_view()
+                    && ed.path.as_deref().is_some_and(|p| {
+                        p == path || (canon.is_some() && p.canonicalize().ok() == canon)
+                    })
+            })
+            .and_then(|ed| ed.last_saved_bytes())
+    }
+
+    /// `(edit_seq, dirty)` of the open text tab holding `path`, if any, for
+    /// invalidating cached implicit-baseline `+n −m` counts.
+    pub(super) fn open_buffer_cache_stamp(&self, path: &Path) -> Option<(u64, bool)> {
+        let canon = path.canonicalize().ok();
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .find(|ed| {
+                !ed.has_non_text_view()
+                    && ed.path.as_deref().is_some_and(|p| {
+                        p == path || (canon.is_some() && p.canonicalize().ok() == canon)
+                    })
+            })
+            .map(|ed| (ed.edit_seq, ed.dirty))
+    }
+
+    /// The git repository toplevel owning `path` and `path`'s forward-slash
+    /// path relative to it, if `path` lives inside a git repository.
+    fn git_repo_and_rel_for_path(&self, path: &Path) -> Option<(PathBuf, String)> {
+        let repo = self
+            .roots
+            .owning_root(path)
+            .and_then(|ws| self.git_worker_for_root(ws).status().repo_root.clone())
+            .or_else(|| path.parent().and_then(crate::git::repo_toplevel))?;
+        let rel = path
+            .strip_prefix(&repo)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let canon_path = path.canonicalize().ok()?;
+                let canon_repo = repo.canonicalize().ok().unwrap_or_else(|| repo.clone());
+                canon_path
+                    .strip_prefix(&canon_repo)
+                    .ok()
+                    .map(Path::to_path_buf)
+            })?;
+        let rel_str = rel.to_str()?;
+        if rel_str.is_empty() {
+            return None;
+        }
+        Some((repo, rel_str.replace('\\', "/")))
+    }
+
+    /// Resolve the baseline for one agent-lane row (#345, #1051).
+    ///
+    /// Reviewed rows always diff against their exact recorded review snapshot
+    /// (refusing if that snapshot is missing or was pruned). Never-reviewed
+    /// rows resolve an implicit pre-agent baseline in order:
+    /// 1. the open buffer's last-saved text (captured before external reload,
+    ///    or read from a still-unreloaded open buffer);
+    /// 2. the newest local-history snapshot older than the agent's first
+    ///    attributed write;
+    /// 3. git index / `HEAD` for tracked files, or empty for a file the agent
+    ///    created.
+    pub(super) fn resolve_agent_lane_baseline(
+        &self,
+        row: &crate::agent_lane::LaneFile,
+    ) -> Result<ResolvedAgentBaseline, String> {
+        let path = &row.path;
+        if row.reviewed_hash.is_some() {
+            let Some(millis) = row.reviewed_millis else {
+                return Err(format!(
+                    "{} was reviewed before a snapshot existed - nothing to diff against",
+                    path.display()
+                ));
+            };
+            let Some(snap_file) =
+                crate::history::snapshot_file_in(&self.history_root, path, millis)
+            else {
+                return Err(format!(
+                    "The snapshot {} was reviewed against is no longer available",
+                    path.display()
+                ));
+            };
+            let Ok(content) = std::fs::read(&snap_file) else {
+                return Err(format!(
+                    "Could not read the reviewed snapshot of {}",
+                    path.display()
+                ));
+            };
+            return Ok(ResolvedAgentBaseline {
+                text: decode_agent_baseline_bytes(&content),
+                reviewed: true,
+                restore_snapshot: Some((millis, content)),
+            });
+        }
+
+        // Source 1a: open buffer text captured before external reload on the
+        // agent's first attributed write.
+        if let Some(millis) = row.pre_write_millis
+            && let Some(snap_file) =
+                crate::history::snapshot_file_in(&self.history_root, path, millis)
+            && let Ok(content) = std::fs::read(&snap_file)
+        {
+            return Ok(ResolvedAgentBaseline {
+                text: decode_agent_baseline_bytes(&content),
+                reviewed: false,
+                restore_snapshot: Some((millis, content)),
+            });
+        }
+
+        // Source 1b: an open buffer's last-saved text that has not yet been
+        // overwritten by external reload (guarded by hash mismatch so opening
+        // the file *after* the agent wrote never diffs the file against itself).
+        if let Some(bytes) = self.open_buffer_last_saved_bytes(path)
+            && bytes.len() as u64 <= crate::agent_lane::MAX_HASH_BYTES
+            && crate::agent_lane::content_hash(&bytes) != row.current_hash
+        {
+            return Ok(ResolvedAgentBaseline {
+                text: decode_agent_baseline_bytes(&bytes),
+                reviewed: false,
+                restore_snapshot: None,
+            });
+        }
+
+        // Source 2: newest local-history snapshot strictly older than the
+        // agent's first attributed write.
+        if let Some(cutoff) = row.first_write_millis
+            && let Some(snap) = crate::history::entries_in(&self.history_root, path)
+                .into_iter()
+                .find(|s| s.millis < cutoff)
+            && let Ok(content) = std::fs::read(&snap.file)
+        {
+            return Ok(ResolvedAgentBaseline {
+                text: decode_agent_baseline_bytes(&content),
+                reviewed: false,
+                restore_snapshot: Some((snap.millis, content)),
+            });
+        }
+
+        // Source 3: git index (matching HEAD for clean tracked files while
+        // respecting user-staged edits) → HEAD → empty for untracked files in
+        // a git repo or newly created files outside git.
+        if let Some((repo, rel)) = self.git_repo_and_rel_for_path(path) {
+            let blob = crate::git::read_bytes_at_index(&repo, &rel)
+                .or_else(|_| crate::git::read_bytes_at_head(&repo, &rel));
+            let text = match blob {
+                Ok(bytes) => {
+                    if bytes.len() as u64 > crate::agent_lane::MAX_HASH_BYTES {
+                        return Err(format!(
+                            "{} is too large to diff against its git baseline",
+                            path.display()
+                        ));
+                    }
+                    decode_agent_baseline_bytes(&bytes)
+                }
+                Err(_) => String::new(),
+            };
+            return Ok(ResolvedAgentBaseline {
+                text,
+                reviewed: false,
+                restore_snapshot: None,
+            });
+        }
+
+        if row.created_by_agent {
+            return Ok(ResolvedAgentBaseline {
+                text: String::new(),
+                reviewed: false,
+                restore_snapshot: None,
+            });
+        }
+
+        Err(format!("{} has not been reviewed yet", path.display()))
     }
 
     /// `path` expressed under whichever workspace root owns it, or `None`
@@ -2939,17 +3233,13 @@ impl App {
         ));
     }
 
-    /// Diff one agent-lane row against the snapshot that was its baseline
-    /// when the user last marked it reviewed (#345), rather than against
-    /// HEAD.
+    /// Diff one agent-lane row against its reviewed snapshot (#345) or, for a
+    /// never-reviewed row, its implicit pre-agent baseline (#1051), labelled
+    /// honestly as `(reviewed)` or `(before <agent>)`.
     ///
-    /// Refuses rather than falling back to a different baseline. A row with
-    /// no recorded snapshot (never reviewed, or reviewed before the store
-    /// had one) and a row whose snapshot has since been PRUNED — the store
-    /// keeps 50 per file against a 1s autosave, so this is a live case, not
-    /// only a legacy one — both say so. A diff against a baseline other than
-    /// the one claimed is worse than no diff, because the user cannot see
-    /// which one they got.
+    /// Refuses rather than guessing when a reviewed row's snapshot was pruned
+    /// or never recorded, or when a never-reviewed file outside git has no
+    /// open-buffer or local-history baseline and was not created by the agent.
     pub(crate) fn diff_agent_lane_row(&mut self, agent: &str, path: &Path) {
         // "Restore Snapshot" writes to the path recorded here, and only
         // `open_timeline_diff` cleared it. Browsing a.txt's timeline and then
@@ -2964,58 +3254,55 @@ impl App {
             .lane(agent)
             .into_iter()
             .find(|f| f.path == path)
+            .cloned()
         else {
             self.status = format!("{} is not in {agent}'s lane", path.display());
             return;
         };
-        let Some(millis) = row.reviewed_millis else {
-            self.status = if row.reviewed_hash.is_some() {
-                format!(
-                    "{} was reviewed before a snapshot existed - nothing to diff against",
-                    path.display()
-                )
-            } else {
-                format!("{} has not been reviewed yet", path.display())
-            };
-            return;
+        let resolved = match self.resolve_agent_lane_baseline(&row) {
+            Ok(resolved) => resolved,
+            Err(msg) => {
+                self.status = msg;
+                return;
+            }
         };
-        let Some(snap_file) = crate::history::snapshot_file_in(&self.history_root, path, millis)
-        else {
-            self.status = format!(
-                "The snapshot {} was reviewed against is no longer available",
-                path.display()
-            );
-            return;
-        };
-        let Ok(content) = std::fs::read(&snap_file) else {
-            self.status = format!("Could not read the reviewed snapshot of {}", path.display());
-            return;
-        };
-        // Snapshots hold raw bytes; decode like the local-history diff above
-        // so a UTF-16 file diffs as text rather than mojibake.
-        let enc = encoding_rs::Encoding::for_bom(&content)
-            .map(|(e, _)| e)
-            .unwrap_or(encoding_rs::UTF_8);
-        let text = enc.decode(&content).0.into_owned();
-        let rel = match path.strip_prefix(&self.tree.root) {
-            Ok(r) => r.to_string_lossy().into_owned(),
-            Err(_) => path.display().to_string(),
-        };
-        let label = std::path::PathBuf::from(format!("{rel} (reviewed)"));
+        let rel = self
+            .roots
+            .owning_root(path)
+            .and_then(|root| path.strip_prefix(root).ok())
+            .or_else(|| path.strip_prefix(&self.tree.root).ok())
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let label = std::path::PathBuf::from(if resolved.reviewed {
+            format!("{rel} (reviewed)")
+        } else {
+            format!("{rel} (before {agent})")
+        });
         let unsaved = self.unsaved_text_in_any_group(path);
-        if let Err(e) = self
-            .editor
-            .open_head_diff_with_text_resolved(label, &text, path, false, unsaved)
-        {
+        if let Err(e) = self.editor.open_head_diff_with_text_resolved(
+            label,
+            &resolved.text,
+            path,
+            false,
+            unsaved,
+        ) {
             self.status = format!("Could not open the reviewed diff: {e}");
             return;
         }
-        self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft { left_text: text });
-        // Armed to the snapshot now on screen, matching `open_timeline_diff`:
-        // "Restore Snapshot" puts back the version the user reviewed.
-        self.history_restore = Some((path.to_path_buf(), millis, content));
+        self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft {
+            left_text: resolved.text,
+        });
+        // Arm "Restore Snapshot" when the baseline on screen comes from a
+        // local-history snapshot, matching `open_timeline_diff`.
+        self.history_restore = resolved
+            .restore_snapshot
+            .map(|(millis, content)| (path.to_path_buf(), millis, content));
         self.focus_pane(Pane::Editor);
-        self.status = format!("{rel}: changes since you last reviewed it");
+        self.status = if resolved.reviewed {
+            format!("{rel}: changes since you last reviewed it")
+        } else {
+            format!("{rel}: changes since before {agent} wrote")
+        };
     }
 
     /// Mark one file reviewed in one agent's lane (#345): the content on
