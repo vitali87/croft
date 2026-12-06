@@ -1304,12 +1304,49 @@ impl App {
         }
     }
 
-    /// Consume the waiting pane entry for `path`, if any (#1039).
-    pub(super) fn take_edit_wait_return_pane(&mut self, path: &Path) -> Option<Option<u64>> {
-        let key = Self::edit_wait_key(path);
-        self.edit_wait_return_pane
-            .remove(&key)
-            .or_else(|| self.edit_wait_return_pane.remove(path))
+    /// Consume every `edit --wait` return-pane entry whose file no longer has
+    /// any open tab across any editor group, and if at least one finished,
+    /// reveal the waiting terminal pane, switch the bottom panel back to
+    /// Terminal, and return focus there (#1039).
+    ///
+    /// Shared by single-tab close (`close_tab_now`) and every bulk-close path
+    /// (`close_all_tabs`, `close_saved_tabs`, `close_other_tabs`,
+    /// `close_tabs_to_right`) so bulk closes both restore terminal focus and
+    /// never leave stale entries behind for later ordinary edits.
+    pub(super) fn return_focus_for_closed_edit_waits(&mut self) {
+        if self.edit_wait_return_pane.is_empty() {
+            return;
+        }
+        let closed_keys: Vec<PathBuf> = self
+            .edit_wait_return_pane
+            .keys()
+            .filter(|path| !self.is_view_path_open(path))
+            .cloned()
+            .collect();
+        if closed_keys.is_empty() {
+            return;
+        }
+        let mut target_uid: Option<Option<u64>> = None;
+        for key in closed_keys {
+            if let Some(uid) = self.edit_wait_return_pane.remove(&key)
+                && (target_uid.is_none() || (uid.is_some() && target_uid == Some(None)))
+            {
+                target_uid = Some(uid);
+            }
+        }
+        let Some(target_uid) = target_uid else {
+            return;
+        };
+        let pane_idx = match target_uid {
+            Some(uid) => self.terminals.iter().position(|t| t.uid() == uid),
+            None => (!self.terminals.is_empty()).then_some(self.active_terminal),
+        };
+        if let Some(pane_idx) = pane_idx {
+            self.show_terminal = true;
+            self.reveal_terminal_pane(pane_idx);
+            self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+            self.focus_pane(Pane::Terminal);
+        }
     }
 
     /// Whether `path` is currently open in any tab of any editor group.

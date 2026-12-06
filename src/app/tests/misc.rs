@@ -718,19 +718,55 @@ fn closing_edit_wait_tab_returns_focus_to_waiting_terminal_pane() {
     assert!(app.focus == Pane::Editor);
 
     // Opening via `croft edit --wait` records the waiting pane; closing it
-    // shows and focuses that terminal pane.
+    // switches the bottom panel back to Terminal (even if Problems was active)
+    // and focuses that terminal pane.
     let reply = app.apply_view_request(&plan);
     assert_eq!(reply, crate::view_ipc::ViewReply::Ok);
     app.record_edit_wait_return_pane(&plan, Some(pane_uid));
-    assert!(app.focus == Pane::Editor);
+    app.set_bottom_panel_tab(BottomPanelTab::Problems);
+    app.focus_pane(Pane::Editor);
 
     app.close_tab_now(app.editor.active_index());
     assert!(app.show_terminal, "waiting terminal should be visible");
+    assert_eq!(
+        app.bottom_panel_tab,
+        BottomPanelTab::Terminal,
+        "closing edit --wait tab must switch the bottom panel back to Terminal"
+    );
     assert!(
         app.focus == Pane::Terminal,
         "closing edit --wait tab must return focus to the waiting terminal pane"
     );
     assert_eq!(app.terminals[app.active_terminal].uid(), pane_uid);
+
+    // Bulk closes (Close All Editors) must also return focus to the waiting
+    // terminal and consume the tracking entry so a later ordinary edit does
+    // not jump back to the terminal.
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    assert!(app.focus == Pane::Editor);
+    app.close_all_tabs();
+    assert!(app.show_terminal);
+    assert!(
+        app.focus == Pane::Terminal,
+        "Close All Editors must return focus to the waiting terminal pane"
+    );
+    assert!(
+        app.edit_wait_return_pane.is_empty(),
+        "Close All Editors must consume the edit --wait tracking entry"
+    );
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+    app.editor.open_pinned(&plan).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(
+        app.focus == Pane::Editor,
+        "ordinary reopen+close after bulk close must not focus the terminal"
+    );
 }
 
 /// The stopped member's position once members that ended in the same poll
