@@ -130,6 +130,37 @@ pub(super) fn run_one_case_seen(root: &Path, tx: &EpochTx, runner: Runner, name:
     })
 }
 
+/// Recognise a rustdoc doctest identifier (e.g. `src/lib.rs - add (line 3)` or
+/// `src/lib.rs - Foo::bar (line 12) - compile fail`) and return the substring
+/// filter up through `(line N)` that `cargo test --doc` matches (#1383).
+/// Regular Rust unit/integration test names are module paths (`a::b::c`) and
+/// return `None`.
+pub(super) fn cargo_doctest_filter(name: &str) -> Option<&str> {
+    let dash = name.find(" - ")?;
+    let after_dash = &name[dash + 3..];
+    let rel_line = after_dash.rfind(" (line ")?;
+    let after_line = &after_dash[rel_line + 7..];
+    let rel_close = after_line.find(')')?;
+    let digits = &after_line[..rel_close];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let end = dash + 3 + rel_line + 7 + rel_close + 1;
+    Some(&name[..end])
+}
+
+/// `cargo` arguments for running a single test by `name` (#1383): doctests
+/// require `--doc` and a substring filter (without `--exact`, which rustdoc
+/// does not match against `<file> - <item> (line N)`), while unit/integration
+/// tests keep `-- --exact`.
+pub(super) fn cargo_one_args(name: &str) -> Vec<&str> {
+    if let Some(filter) = cargo_doctest_filter(name) {
+        vec!["test", "--doc", "--color=never", filter]
+    } else {
+        vec!["test", name, "--color=never", "--", "--exact"]
+    }
+}
+
 /// One test by its exact name under `runner`, its result streamed; true
 /// when the runner exited cleanly.
 pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str) -> bool {
@@ -149,7 +180,8 @@ pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str
             run_streaming(tx, cmd, |line| parse_jest_json(root, line))
         }
         Runner::Cargo => {
-            let cmd = cargo_cmd(root, &["test", name, "--color=never", "--", "--exact"]);
+            let args = cargo_one_args(name);
+            let cmd = cargo_cmd(root, &args);
             run_streaming(tx, cmd, one(parse_test_line))
         }
         Runner::Go => run_go(tx, root, &crate::testing::gotest::one_args(name)),

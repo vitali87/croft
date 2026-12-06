@@ -2661,3 +2661,45 @@ fn a_run_of_one_file_uses_the_venv_nearest_it() {
     assert_ne!(pytest_launch_for(&root, None, Some(&empty)).0, python);
     assert_eq!(pytest_node_file(&root, "test_ok"), None);
 }
+
+/// #1383: running a single Rust doctest passes `cargo test --doc` without
+/// `--exact`, while regular unit tests still run with `-- --exact`.
+#[test]
+fn cargo_one_args_routes_doctests_through_doc_without_exact() {
+    assert_eq!(
+        cargo_one_args("src/lib.rs - add (line 3)"),
+        vec![
+            "test",
+            "--doc",
+            "--color=never",
+            "src/lib.rs - add (line 3)"
+        ]
+    );
+    assert_eq!(
+        cargo_one_args("src/lib.rs - Foo::bar (line 12) - compile fail"),
+        vec![
+            "test",
+            "--doc",
+            "--color=never",
+            "src/lib.rs - Foo::bar (line 12)"
+        ]
+    );
+    assert_eq!(
+        cargo_one_args("tests::adds"),
+        vec!["test", "tests::adds", "--color=never", "--", "--exact"]
+    );
+    assert_eq!(
+        coverage_scope_args(
+            Runner::Cargo,
+            &CoverageScope {
+                name: String::from("src/lib.rs - add (line 3)"),
+                exact: true,
+                suite: false,
+            },
+        ),
+        vec![
+            String::from("--doc"),
+            String::from("src/lib.rs - add (line 3)")
+        ]
+    );
+}
