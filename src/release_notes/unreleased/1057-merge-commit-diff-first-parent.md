@@ -1,0 +1,1 @@
+- Clicking a merge commit in the Source Control COMMITS graph shows its full first-parent diff patches matching its diffstat instead of an empty combined diff.
