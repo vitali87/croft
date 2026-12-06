@@ -552,12 +552,82 @@ impl CollabMsg {
     }
 }
 
+/// How long an empty collab relay waits before unlinking its socket and
+/// exiting (#1099). Long enough that a quick reattach or reconnect reuses the
+/// relay without a respawn round-trip, short enough that finished workspaces
+/// do not accumulate lingering relay processes.
+const RELAY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often the relay checks whether its executable on disk has been replaced
+/// (#1099). Once replaced, an idle relay exits promptly and a busy relay exits
+/// as soon as its last participant disconnects.
+const RELAY_BINARY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Grace period when a zero-byte liveness probe hits an already-stale relay
+/// while it has no other peers, so a caller that `ensure_relay` just told
+/// "alive" can still connect instead of racing into an unlinked socket.
+const RELAY_STALE_PROBE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a zero-byte connection may last and still count as a liveness
+/// probe rather than an idle participant.
+const RELAY_PROBE_MAX_LIFE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `(dev, ino)` identity of the file currently at `path`, matching
+/// `session_host::swap::image_identity`. An updated install replaces the
+/// binary via rename, moving the inode.
+fn path_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+struct RelayConfig {
+    idle_timeout: std::time::Duration,
+    binary_check_interval: std::time::Duration,
+    stale_probe_grace: std::time::Duration,
+    binary_watch: Option<(std::path::PathBuf, (u64, u64))>,
+}
+
+struct RelayState {
+    clients: Vec<Peer>,
+    /// When the relay last became empty (`Some` at startup and whenever the
+    /// last peer disconnects; `None` while at least one peer is connected).
+    empty_since: Option<std::time::Instant>,
+    /// True once the relay's binary on disk has been replaced.
+    binary_stale: bool,
+    /// Grace duration to honour once `binary_stale` is true (zero after a real
+    /// client disconnects or when going stale while already idle; short grace
+    /// only if a liveness probe raced in while already stale).
+    stale_grace: std::time::Duration,
+}
+
 /// Fan each participant's [`Envelope`] frames out to the *other* participants.
 /// A dumb multiplexer, exactly like the PTY broadcast: `cola` makes ordering
-/// the client's job, so the relay never inspects an op. Runs until the socket
-/// closes; one thread per client. Distinct socket from the PTY mux
-/// (`<hash>.collab.sock`), so it never carries terminal bytes.
+/// the client's job, so the relay never inspects an op. Exits and unlinks its
+/// socket once idle for [`RELAY_IDLE_TIMEOUT`] with no connected peers, or as
+/// soon as it is empty after its binary on disk is replaced (#1099). One
+/// thread per client. Distinct socket from the PTY mux (`<hash>.collab.sock`),
+/// so it never carries terminal bytes.
 pub fn relay_serve(socket: &std::path::Path) -> anyhow::Result<()> {
+    let binary_watch = std::env::current_exe()
+        .ok()
+        .and_then(|exe| path_identity(&exe).map(|id| (exe, id)));
+    relay_serve_with(
+        socket,
+        RelayConfig {
+            idle_timeout: RELAY_IDLE_TIMEOUT,
+            binary_check_interval: RELAY_BINARY_CHECK_INTERVAL,
+            stale_probe_grace: RELAY_STALE_PROBE_GRACE,
+            binary_watch,
+        },
+    )
+}
+
+/// Core accept/idle loop for [`relay_serve`], parameterized so unit tests can
+/// exercise short idle timeouts and synthetic binary replacements without
+/// sleeping for a minute.
+fn relay_serve_with(socket: &std::path::Path, config: RelayConfig) -> anyhow::Result<()> {
+    use std::os::unix::io::AsRawFd;
     // Attach-or-create: a live relay already owns the socket; binding over
     // it would strand that relay's connected clients mid-session. The
     // liveness check here is only a fast path - creation itself (stale-file
@@ -570,15 +640,154 @@ pub fn relay_serve(socket: &std::path::Path) -> anyhow::Result<()> {
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let listener = match crate::session::bind_socket_0600(socket) {
-        Ok(l) => l,
+    let mut listener = match crate::session::bind_socket_0600(socket) {
+        Ok(l) => Some(l),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Ok(()),
         Err(e) => return Err(e.into()),
     };
+    let socket_id = path_identity(socket);
+    listener
+        .as_ref()
+        .expect("bound above")
+        .set_nonblocking(true)?;
 
-    let clients: std::sync::Arc<std::sync::Mutex<Vec<Peer>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    for stream in listener.incoming().flatten() {
+    let (mut wake_rx, wake_tx) = std::os::unix::net::UnixStream::pair()?;
+    wake_rx.set_nonblocking(true)?;
+    wake_tx.set_nonblocking(true)?;
+    let wake_tx = std::sync::Arc::new(wake_tx);
+
+    let state = std::sync::Arc::new(std::sync::Mutex::new(RelayState {
+        clients: Vec::new(),
+        empty_since: Some(std::time::Instant::now()),
+        binary_stale: false,
+        stale_grace: std::time::Duration::ZERO,
+    }));
+
+    let mut last_check = std::time::Instant::now();
+    let mut woke = false;
+    let mut drain_buf = [0u8; 64];
+
+    loop {
+        // Admit every ready connection before considering shutdown so a peer
+        // already in the accept queue is never dropped on an idle boundary.
+        let mut accepted_any = false;
+        while let Some(l) = listener.as_ref() {
+            match l.accept() {
+                Ok((stream, _)) => {
+                    accepted_any = true;
+                    admit_relay_peer(stream, &state, &wake_tx, config.stale_probe_grace);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Ok(()),
+            }
+        }
+        if accepted_any {
+            continue;
+        }
+
+        // Check whether our executable was replaced or our socket file vanished
+        // periodically and whenever the last peer just disconnected.
+        let mut socket_gone = false;
+        if woke || last_check.elapsed() >= config.binary_check_interval {
+            woke = false;
+            last_check = std::time::Instant::now();
+            if let Some((ref exe, start_id)) = config.binary_watch
+                && path_identity(exe).is_some_and(|now| now != start_id)
+            {
+                state.lock().unwrap().binary_stale = true;
+            }
+            if let Some(id) = socket_id
+                && path_identity(socket) != Some(id)
+            {
+                socket_gone = true;
+            }
+        }
+
+        let (should_exit, wait_for) = {
+            let st = state.lock().unwrap();
+            if st.clients.is_empty() {
+                if socket_gone {
+                    (true, std::time::Duration::ZERO)
+                } else {
+                    let grace = if st.binary_stale {
+                        st.stale_grace
+                    } else {
+                        config.idle_timeout
+                    };
+                    let elapsed = st
+                        .empty_since
+                        .map(|t| t.elapsed())
+                        .unwrap_or(std::time::Duration::ZERO);
+                    if elapsed >= grace {
+                        (true, std::time::Duration::ZERO)
+                    } else {
+                        let until_idle = grace.saturating_sub(elapsed);
+                        let until_check = config
+                            .binary_check_interval
+                            .saturating_sub(last_check.elapsed());
+                        (false, until_idle.min(until_check))
+                    }
+                }
+            } else {
+                let until_check = config
+                    .binary_check_interval
+                    .saturating_sub(last_check.elapsed());
+                (false, until_check)
+            }
+        };
+
+        if should_exit
+            && try_shutdown_relay(
+                socket,
+                socket_id,
+                &mut listener,
+                &state,
+                &wake_tx,
+                config.stale_probe_grace,
+            )
+        {
+            return Ok(());
+        }
+
+        let Some(l) = listener.as_ref() else {
+            return Ok(());
+        };
+        let timeout_ms = wait_for.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut fds = [
+            libc::pollfd {
+                fd: l.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` points to 2 valid initialized `pollfd` structs.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Ok(());
+        }
+        while matches!(wake_rx.read(&mut drain_buf), Ok(n) if n > 0) {
+            woke = true;
+        }
+    }
+}
+
+/// Register one accepted stream with `state` and spawn its forwarding thread.
+fn admit_relay_peer(
+    stream: std::os::unix::net::UnixStream,
+    state: &std::sync::Arc<std::sync::Mutex<RelayState>>,
+    wake_tx: &std::sync::Arc<std::os::unix::net::UnixStream>,
+    stale_probe_grace: std::time::Duration,
+) {
+    // On BSD/macOS an accepted stream inherits `O_NONBLOCK` from a non-blocking
+    // listener; reset it to blocking so `relay_client` reads block cleanly and
+    // respects `RELAY_WRITE_TIMEOUT`.
+    let cloned = stream.set_nonblocking(false).ok().and_then(|()| {
         // Bounded writes: forwarding holds the global client mutex, so one
         // peer that stops draining (SIGSTOPped, wedged mid-write) used to
         // block its writer forever — starving every other peer AND their
@@ -590,12 +799,83 @@ pub fn relay_serve(socket: &std::path::Path) -> anyhow::Result<()> {
         // a socket cannot block a write, so serve it rather than let one
         // dead accept kill the loop for every later peer.
         let _ = stream.set_write_timeout(Some(RELAY_WRITE_TIMEOUT));
-        let tx = std::sync::Arc::new(std::sync::Mutex::new(stream.try_clone()?));
-        clients.lock().unwrap().push(std::sync::Arc::clone(&tx));
-        let clients = std::sync::Arc::clone(&clients);
-        std::thread::spawn(move || relay_client(stream, &tx, &clients));
+        stream.try_clone().ok()
+    });
+    let Some(cloned) = cloned else {
+        // Even if the peer vanished before we could spawn its thread (e.g. a
+        // fleeting `is_alive` probe), refresh the idle grace when empty so a
+        // caller that just observed "alive" still has time to connect.
+        let mut st = state.lock().unwrap();
+        if st.clients.is_empty() {
+            st.empty_since = Some(std::time::Instant::now());
+            if st.binary_stale {
+                st.stale_grace = stale_probe_grace;
+            }
+        }
+        return;
+    };
+    let tx = std::sync::Arc::new(std::sync::Mutex::new(cloned));
+    {
+        let mut st = state.lock().unwrap();
+        st.clients.push(std::sync::Arc::clone(&tx));
+        st.empty_since = None;
     }
-    Ok(())
+    let state = std::sync::Arc::clone(state);
+    let wake_tx = std::sync::Arc::clone(wake_tx);
+    std::thread::spawn(move || relay_client(stream, &tx, &state, &wake_tx, stale_probe_grace));
+}
+
+/// Atomically unlink `socket` and close `listener` under the same `bind.lock`
+/// that `session::bind_socket_0600` uses, aborting if a peer arrived in the
+/// accept backlog while we were entering shutdown (#1099).
+fn try_shutdown_relay(
+    socket: &std::path::Path,
+    socket_id: Option<(u64, u64)>,
+    listener: &mut Option<std::os::unix::net::UnixListener>,
+    state: &std::sync::Arc<std::sync::Mutex<RelayState>>,
+    wake_tx: &std::sync::Arc<std::os::unix::net::UnixStream>,
+    stale_probe_grace: std::time::Duration,
+) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    // Acquire the binder lock if the socket directory still exists, so we
+    // never race a competing `bind_socket_0600` and unlink a successor's
+    // freshly published socket.
+    let _lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(socket.with_extension("bind.lock"))
+        .ok()
+        .and_then(|file| {
+            // SAFETY: `file` is a valid open descriptor owned by this scope.
+            (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0).then_some(file)
+        });
+
+    if let Some(l) = listener.as_ref() {
+        loop {
+            match l.accept() {
+                Ok((stream, _)) => {
+                    admit_relay_peer(stream, state, wake_tx, stale_probe_grace);
+                    return false;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    if !state.lock().unwrap().clients.is_empty() {
+        return false;
+    }
+    if socket_id.is_some_and(|id| path_identity(socket) == Some(id)) {
+        let _ = std::fs::remove_file(socket);
+    }
+    // Drop the listener while still holding `bind.lock` so the socket is both
+    // unlinked and closed before any successor probes or binds.
+    let _ = listener.take();
+    true
 }
 
 /// The argv (after the croft binary itself) that serves a relay on `socket`.
@@ -1419,9 +1699,13 @@ type Peer = std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>;
 fn relay_client(
     mut rx: std::os::unix::net::UnixStream,
     me: &Peer,
-    clients: &std::sync::Arc<std::sync::Mutex<Vec<Peer>>>,
+    state: &std::sync::Arc<std::sync::Mutex<RelayState>>,
+    wake_tx: &std::sync::Arc<std::os::unix::net::UnixStream>,
+    stale_probe_grace: std::time::Duration,
 ) {
     use crate::session_host::{Frame, FrameReader, encode_bytes_frame};
+    let connected_at = std::time::Instant::now();
+    let mut received_any = false;
     let mut reader = FrameReader::new();
     let mut buf = [0u8; 16384];
     loop {
@@ -1429,13 +1713,14 @@ fn relay_client(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+        received_any = true;
         for frame in reader.push(&buf[..n]) {
             let Frame::Bytes(payload) = frame else {
                 continue;
             };
             let out = encode_bytes_frame(&payload);
-            let mut peers = clients.lock().unwrap();
-            peers.retain(|c| {
+            let mut st = state.lock().unwrap();
+            st.clients.retain(|c| {
                 if std::sync::Arc::ptr_eq(c, me) {
                     return true;
                 }
@@ -1451,10 +1736,25 @@ fn relay_client(
             });
         }
     }
-    clients
-        .lock()
-        .unwrap()
-        .retain(|c| !std::sync::Arc::ptr_eq(c, me));
+    let became_empty = {
+        let mut st = state.lock().unwrap();
+        st.clients.retain(|c| !std::sync::Arc::ptr_eq(c, me));
+        if st.clients.is_empty() {
+            st.empty_since = Some(std::time::Instant::now());
+            let is_probe = !received_any && connected_at.elapsed() < RELAY_PROBE_MAX_LIFE;
+            st.stale_grace = if is_probe && st.binary_stale {
+                stale_probe_grace
+            } else {
+                std::time::Duration::ZERO
+            };
+            true
+        } else {
+            false
+        }
+    };
+    if became_empty {
+        let _ = (&**wake_tx).write(&[1]);
+    }
 }
 
 #[cfg(test)]
@@ -2693,5 +2993,200 @@ mod tests {
         assert_eq!(got.file, "f.rs");
         assert_eq!(b.text(), a.text());
         assert_eq!(b.text(), "YabcZ");
+    }
+
+    /// A collab relay must stay alive while any client is connected, survive a
+    /// brief disconnect inside its idle grace period, and then unlink its
+    /// socket and exit once idle past the grace period (#1099).
+    #[test]
+    fn relay_exits_and_unlinks_socket_after_idle_grace() {
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("idle.collab.sock");
+        let s = socket.clone();
+        let handle = std::thread::spawn(move || {
+            relay_serve_with(
+                &s,
+                RelayConfig {
+                    idle_timeout: Duration::from_millis(200),
+                    binary_check_interval: Duration::from_millis(25),
+                    stale_probe_grace: Duration::from_millis(50),
+                    binary_watch: None,
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client_a = loop {
+            if let Ok(stream) = UnixStream::connect(&socket) {
+                break stream;
+            }
+            assert!(Instant::now() < deadline, "relay never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // Stay connected well past `idle_timeout`: the relay must stay up.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !handle.is_finished(),
+            "relay must not exit while a participant is still connected"
+        );
+        drop(client_a);
+
+        // Reconnect inside the grace period: resets the idle countdown.
+        std::thread::sleep(Duration::from_millis(60));
+        let client_b = UnixStream::connect(&socket)
+            .expect("relay should still accept a reconnect inside its grace period");
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !handle.is_finished(),
+            "reconnected participant must keep the relay alive"
+        );
+        drop(client_b);
+
+        // Once the last participant leaves and the grace elapses, the relay
+        // exits and cleans up its socket file.
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < exit_deadline,
+                "relay did not exit after becoming idle"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        handle.join().unwrap().expect("relay exited cleanly");
+        assert!(
+            !socket.exists(),
+            "relay must unlink its socket before exiting"
+        );
+    }
+
+    /// When the croft binary on disk is replaced while a relay is idle, the
+    /// relay exits promptly without waiting out the full idle grace; while a
+    /// participant is connected it stays up and exits as soon as that
+    /// participant leaves (#1099).
+    #[test]
+    fn relay_exits_promptly_when_binary_is_replaced() {
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("croft-bin");
+        std::fs::write(&fake_bin, b"v1").unwrap();
+        let start_id = path_identity(&fake_bin).unwrap();
+        let socket = dir.path().join("stale.collab.sock");
+
+        let s = socket.clone();
+        let bin = fake_bin.clone();
+        let handle = std::thread::spawn(move || {
+            relay_serve_with(
+                &s,
+                RelayConfig {
+                    // Long enough that normal idle timeout cannot mask stale exit.
+                    idle_timeout: Duration::from_secs(30),
+                    binary_check_interval: Duration::from_millis(20),
+                    stale_probe_grace: Duration::from_millis(50),
+                    binary_watch: Some((bin, start_id)),
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut client = loop {
+            if let Ok(stream) = UnixStream::connect(&socket) {
+                break stream;
+            }
+            assert!(Instant::now() < deadline, "relay never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Send a framed payload so this peer is unambiguously a real client.
+        client
+            .write_all(&CollabMsg::OwnerHere {}.encode())
+            .expect("write frame");
+
+        // Replace the binary atomically via rename (new inode, same path).
+        let replacement = dir.path().join("croft-bin.new");
+        std::fs::write(&replacement, b"v2").unwrap();
+        std::fs::rename(&replacement, &fake_bin).unwrap();
+
+        // Active participant must not be kicked mid-session.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !handle.is_finished(),
+            "stale relay must keep serving active participants until they leave"
+        );
+
+        // As soon as the last participant leaves, exit immediately instead of
+        // waiting out the 30s idle grace.
+        drop(client);
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < exit_deadline,
+                "stale relay should exit immediately once its last client disconnects"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        handle.join().unwrap().expect("stale relay exited cleanly");
+        assert!(
+            !socket.exists(),
+            "stale relay must unlink its socket before exiting"
+        );
+    }
+
+    /// An idle relay whose binary is replaced exits promptly even if no
+    /// participant ever reconnects (#1099).
+    #[test]
+    fn idle_relay_exits_promptly_when_binary_is_replaced() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("croft-bin");
+        std::fs::write(&fake_bin, b"v1").unwrap();
+        let start_id = path_identity(&fake_bin).unwrap();
+        let socket = dir.path().join("idle-stale.collab.sock");
+
+        let s = socket.clone();
+        let bin = fake_bin.clone();
+        let handle = std::thread::spawn(move || {
+            relay_serve_with(
+                &s,
+                RelayConfig {
+                    idle_timeout: Duration::from_secs(30),
+                    binary_check_interval: Duration::from_millis(20),
+                    stale_probe_grace: Duration::from_millis(50),
+                    binary_watch: Some((bin, start_id)),
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "relay never bound");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let replacement = dir.path().join("croft-bin.new");
+        std::fs::write(&replacement, b"v2").unwrap();
+        std::fs::rename(&replacement, &fake_bin).unwrap();
+
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < exit_deadline,
+                "idle relay did not exit promptly after binary replacement"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        handle
+            .join()
+            .unwrap()
+            .expect("idle stale relay exited cleanly");
+        assert!(
+            !socket.exists(),
+            "idle stale relay must unlink its socket before exiting"
+        );
     }
 }
