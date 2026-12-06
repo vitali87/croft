@@ -1,0 +1,227 @@
+//! The endpoint's own model list (`GET <base>/v1/models`): what the "Choose
+//! Model" picker offers and what lets a turn configure itself. OpenCode's list
+//! carries, per model, the wire it speaks (`recommended_api`), that wire's base
+//! URL, the output and context limits, and whether the provider trains on the
+//! requests; a plain OpenAI-style list carries only the `id`, and every other
+//! field then stays unknown (nothing is assumed from it).
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::Value;
+
+/// The wire a model is served on, per the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Wire {
+    /// `chat-completions`: croft's OpenAI wire.
+    OpenAi,
+    /// `messages`: croft's Anthropic wire.
+    Anthropic,
+    /// `responses`, `interactions`, ...: croft does not speak it (yet).
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ModelInfo {
+    pub id: String,
+    /// A chat model (`type` absent or `chat`); embeddings and the like are not.
+    pub chat: bool,
+    /// None when the list does not say (a plain OpenAI-style list).
+    pub wire: Option<Wire>,
+    /// The base URL the list gives for that wire.
+    pub wire_base: Option<String>,
+    pub context: Option<u64>,
+    pub output: Option<u64>,
+    /// The provider trains on requests sent to this model.
+    pub training: bool,
+    pub free: bool,
+}
+
+impl ModelInfo {
+    /// Offered by the picker: a chat model on a wire croft speaks (or one the
+    /// list does not classify, which is tried as usual).
+    pub(crate) fn usable(&self) -> bool {
+        self.chat && !matches!(self.wire, Some(Wire::Unsupported(_)))
+    }
+
+    /// The row's columns: id, wire, context, output room, flags.
+    pub(crate) fn cells(&self) -> [String; 5] {
+        let wire = match &self.wire {
+            Some(Wire::OpenAi) => "openai",
+            Some(Wire::Anthropic) => "anthropic",
+            _ => "",
+        };
+        let mut flags = Vec::new();
+        if self.free {
+            flags.push("free");
+        }
+        if self.training {
+            flags.push("trains on your data");
+        }
+        [
+            self.id.clone(),
+            wire.to_string(),
+            self.context.map(short).unwrap_or_default(),
+            self.output.map(short).unwrap_or_default(),
+            flags.join(", "),
+        ]
+    }
+
+    /// One picker row's text, columns joined by two spaces and a bar.
+    #[cfg(test)]
+    pub(crate) fn label(&self) -> String {
+        self.cells()
+            .iter()
+            .filter(|c| !c.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    }
+}
+
+/// The rows' text aligned in columns: ids and flags left-aligned, the numbers
+/// right-aligned, a header-less table sized to its widest cell.
+pub(crate) fn aligned_labels(models: &[&ModelInfo]) -> Vec<String> {
+    let rows: Vec<[String; 5]> = models.iter().map(|m| m.cells()).collect();
+    let mut width = [0usize; 5];
+    for r in &rows {
+        for (w, c) in width.iter_mut().zip(r) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    let pad = |c: &str, w: usize, right: bool| {
+        let fill = " ".repeat(w.saturating_sub(c.chars().count()));
+        if right {
+            format!("{fill}{c}")
+        } else {
+            format!("{c}{fill}")
+        }
+    };
+    rows.iter()
+        .map(|r| {
+            format!(
+                "{}  {}  {}  {}  {}",
+                pad(&r[0], width[0], false),
+                pad(&r[1], width[1], false),
+                pad(&r[2], width[2], true),
+                pad(&r[3], width[3], true),
+                r[4]
+            )
+            .trim_end()
+            .to_string()
+        })
+        .collect()
+}
+
+fn short(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{}M", n / 1_000_000)
+    } else if n >= 1_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+/// The models in an endpoint's `/models` answer; `[]` for anything else.
+pub(crate) fn parse(body: &str) -> Vec<ModelInfo> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let list = v.get("data").unwrap_or(&v);
+    let Some(list) = list.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|m| {
+            let id = m["id"].as_str()?.to_string();
+            let recommended = m["recommended_api"].as_str();
+            let wire = recommended.map(|r| match r {
+                "chat-completions" => Wire::OpenAi,
+                "messages" => Wire::Anthropic,
+                other => Wire::Unsupported(other.to_string()),
+            });
+            let wire_base = recommended
+                .and_then(|r| m["api"][r]["base_url"].as_str())
+                .map(str::to_string);
+            let price = |side: &str| m["cost"]["text"][side]["price"].as_f64();
+            Some(ModelInfo {
+                id,
+                chat: m["type"].as_str().is_none_or(|t| t == "chat"),
+                wire,
+                wire_base,
+                context: m["limit"]["context"].as_u64(),
+                output: m["limit"]["output"].as_u64(),
+                training: m["go"]["training"].as_bool().unwrap_or(false),
+                free: price("input") == Some(0.0) && price("output") == Some(0.0),
+            })
+        })
+        .collect()
+}
+
+/// `GET <base>/v1/models`, with the turn's credentials and session header.
+pub(crate) fn fetch(base_url: &str) -> Result<Vec<ModelInfo>, String> {
+    use super::local::{auth_for, endpoint_url, session_id, wants_session_header};
+    let agent = ureq3::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(10)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let token = super::providers::token_for(base_url);
+    let (_, bearer) = auth_for(base_url, token.as_deref());
+    let mut get = agent.get(endpoint_url(base_url, "/v1/models"));
+    if let Some(bearer) = &bearer {
+        get = get.header("authorization", bearer);
+    }
+    if wants_session_header(base_url) {
+        get = get.header("x-opencode-session", session_id());
+    }
+    let mut resp = get.call().map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    if status != 200 {
+        let brief: String = body.chars().take(200).collect();
+        return Err(format!("status {status}: {brief}"));
+    }
+    let models = parse(&body);
+    if models.is_empty() {
+        return Err(String::from("the endpoint listed no models"));
+    }
+    Ok(models)
+}
+
+/// One list per endpoint per run (a failed fetch is remembered too, so a
+/// server without `/models` is asked once, not every turn).
+static LISTS: Mutex<Vec<(String, Option<Vec<ModelInfo>>)>> = Mutex::new(Vec::new());
+
+/// What the endpoint's list says about `model`, fetched once per endpoint.
+/// None when the endpoint has no list, does not know the model, or (under
+/// test) always: the stream tests' one-shot stubs must not see an extra request.
+pub(crate) fn lookup(base_url: &str, model: &str) -> Option<ModelInfo> {
+    if cfg!(test) || std::env::var_os("CROFT_PAIR_MODELS").is_some_and(|v| v == "off") {
+        return None;
+    }
+    let cached = LISTS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(b, _)| b == base_url)
+        .map(|(_, l)| l.clone());
+    let list = match cached {
+        Some(list) => list,
+        None => {
+            let list = fetch(base_url).ok();
+            LISTS
+                .lock()
+                .ok()?
+                .push((base_url.to_string(), list.clone()));
+            list
+        }
+    };
+    list?.into_iter().find(|m| m.id == model)
+}

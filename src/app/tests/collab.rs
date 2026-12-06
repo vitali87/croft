@@ -979,6 +979,8 @@ fn solo_guest_never_hosts_the_navigator() {
             task: None,
             provider: None,
             base_url: None,
+            context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();

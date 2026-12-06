@@ -250,7 +250,8 @@ pub enum CliCommand {
         /// e.g. qwen3-coder:30b).
         #[arg(long)]
         model: Option<String>,
-        /// The name this collaborator's caret wears on peers' screens.
+        /// The name this collaborator's caret wears on peers' screens
+        /// (default: "claude", or "local" for a local endpoint).
         #[arg(long)]
         name: Option<String>,
         /// A first task for the --repl driver to send once seated.
@@ -260,14 +261,47 @@ pub enum CliCommand {
         #[arg(requires = "repl", hide = true)]
         task: Option<String>,
         /// Backend that seats the pilot: "claude" (default, the claude CLI)
-        /// or "ollama" (a direct Anthropic-compatible local endpoint —
-        /// Ollama, LM Studio, llama.cpp, vLLM; requires --model).
-        #[arg(long, value_parser = ["claude", "ollama"])]
+        /// or "local" (a direct local endpoint, Anthropic- or OpenAI-style:
+        /// Ollama, LM Studio, llama.cpp, vLLM, FastFlowLM; requires --model;
+        /// "ollama" is the older spelling).
+        #[arg(long, value_parser = ["claude", "local", "ollama"])]
         provider: Option<String>,
+        /// A server from `providers.toml` in croft's config directory (implies
+        /// --provider local): its address, wire, key variable and limits.
+        /// Flags given alongside still win.
+        #[arg(long, value_name = "NAME")]
+        endpoint: Option<String>,
         /// The local endpoint for --provider ollama (implies it); defaults
         /// to http://localhost:11434.
         #[arg(long)]
         base_url: Option<String>,
+        /// The local model's context window in tokens (what the server was
+        /// started with, e.g. 131072). croft trims the oldest part of the
+        /// conversation to stay inside it and refuses a turn that cannot fit.
+        #[arg(long, value_name = "TOKENS")]
+        context: Option<usize>,
+        /// Pin the local endpoint's wire: "openai" (`/chat/completions`) or
+        /// "anthropic" (`/messages`). Without it croft tries `/messages` and
+        /// switches on a route-level 404. Recorded with the workspace.
+        #[arg(long, value_parser = ["openai", "anthropic"])]
+        api: Option<String>,
+        /// The reply cap in tokens for the local endpoint (default 8192).
+        /// Reasoning models spend it on hidden thinking; raise it when a turn
+        /// ends "reply truncated". Recorded with the workspace.
+        #[arg(long, value_name = "TOKENS")]
+        max_tokens: Option<u64>,
+        /// How hard a reasoning model thinks (`reasoning_effort` on the
+        /// OpenAI wire): "low" answers faster and leaves more of the reply cap
+        /// for the answer. Without it the model's own default applies.
+        /// Recorded with the workspace.
+        #[arg(long, value_parser = ["none", "minimal", "low", "medium", "high", "xhigh", "max"])]
+        reasoning: Option<String>,
+        /// Total seconds one turn may take before croft gives up (default
+        /// 600). Raise it for a slow local model; lower it for a cloud
+        /// endpoint to cut a dead connection short. Recorded with the
+        /// workspace.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
         /// Deactivate the navigator for the workspace instead.
         #[arg(long, default_value_t = false)]
         off: bool,

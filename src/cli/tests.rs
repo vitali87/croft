@@ -852,7 +852,13 @@ fn parses_pair_subcommand() {
             name,
             task,
             provider: None,
+            endpoint: None,
             base_url: None,
+            context: None,
+            api: None,
+            max_tokens: None,
+            reasoning: None,
+            timeout: None,
             off: false,
             repl: true,
         }) => {
@@ -873,11 +879,24 @@ fn parses_pair_subcommand() {
             name: None,
             task: None,
             provider: None,
+            endpoint: None,
             base_url: None,
+            context: None,
+            api: None,
+            max_tokens: None,
+            reasoning: None,
+            timeout: None,
             off: false,
             repl: false,
         })
     ));
+    // The wire and reply cap ride along with the endpoint.
+    let cli = Cli::parse_from(["croft", "pair", "--api", "openai", "--max-tokens", "16000"]);
+    assert!(matches!(
+        cli.command,
+        Some(CliCommand::Pair { api: Some(ref a), max_tokens: Some(16000), .. }) if a == "openai"
+    ));
+    assert!(Cli::try_parse_from(["croft", "pair", "--api", "grpc"]).is_err());
     // --off deactivates; --repl keeps the debug terminal driver.
     let cli = Cli::parse_from(["croft", "pair", "--off"]);
     assert!(matches!(
@@ -948,18 +967,41 @@ fn parse_pair_provider_ollama_with_base_url() {
     assert!(Cli::try_parse_from(["croft", "pair", "--provider", "openai"]).is_err());
 }
 
+/// The default caret name follows the backend; a chosen name is kept.
+#[test]
+fn the_default_seat_name_follows_the_backend() {
+    assert_eq!(pair_seat_name(None, None, None), "claude");
+    assert_eq!(pair_seat_name(None, None, Some("ollama")), "local");
+    // A claude record switched to a local endpoint, and back.
+    assert_eq!(
+        pair_seat_name(None, Some("claude"), Some("ollama")),
+        "local"
+    );
+    assert_eq!(pair_seat_name(None, Some("local"), None), "claude");
+    // Names the user chose survive a provider switch, and --name wins.
+    assert_eq!(pair_seat_name(None, Some("ada"), Some("ollama")), "ada");
+    assert_eq!(
+        pair_seat_name(Some("claude".into()), Some("local"), Some("ollama")),
+        "claude"
+    );
+}
+
 /// `--base-url` alone implies the ollama provider, and ollama without an
 /// explicit endpoint defaults to the standard local port. Plain claude
 /// activations record neither.
 #[test]
 fn base_url_implies_ollama() {
     let (p, b) = resolve_pair_provider(None, Some(String::from("http://x:1234"))).unwrap();
-    assert_eq!(p.as_deref(), Some("ollama"));
+    assert_eq!(p.as_deref(), Some("local"));
     assert_eq!(b.as_deref(), Some("http://x:1234"));
 
-    let (p, b) = resolve_pair_provider(Some(String::from("ollama")), None).unwrap();
-    assert_eq!(p.as_deref(), Some("ollama"));
-    assert_eq!(b.as_deref(), Some("http://localhost:11434"));
+    // `local` and the older `ollama` are the same provider, recorded as
+    // `local`.
+    for spelling in ["local", "ollama"] {
+        let (p, b) = resolve_pair_provider(Some(String::from(spelling)), None).unwrap();
+        assert_eq!(p.as_deref(), Some("local"), "{spelling}");
+        assert_eq!(b.as_deref(), Some("http://localhost:11434"));
+    }
 
     let (p, b) = resolve_pair_provider(None, None).unwrap();
     assert_eq!(p, None);
@@ -1043,5 +1085,29 @@ fn parses_remote_command() {
             assert_eq!(path, Some(String::from("/work")));
         }
         _ => panic!("expected Remote"),
+    }
+}
+
+#[test]
+fn endpoint_names_a_server_from_the_list() {
+    let cli = Cli::parse_from([
+        "croft",
+        "pair",
+        "--endpoint",
+        "opencode",
+        "--model",
+        "glm-5.3-flash",
+    ]);
+    match cli.command {
+        Some(CliCommand::Pair {
+            endpoint,
+            provider,
+            base_url,
+            ..
+        }) => {
+            assert_eq!(endpoint.as_deref(), Some("opencode"));
+            assert!(provider.is_none() && base_url.is_none());
+        }
+        _ => panic!("expected Pair"),
     }
 }

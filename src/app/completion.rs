@@ -1033,9 +1033,11 @@ impl App {
             self.status = String::from("Inline suggestions: off");
             return;
         }
-        let local =
-            crate::session::read_pair_record(&crate::session::pair_record_path(&self.tree.root))
-                .filter(|r| r.provider.as_deref() == Some("ollama"))
+        let local = crate::session::read_pair_record(&crate::session::pair_record_path(&self.tree.root))
+                .filter(|r| crate::pair::is_local(r.provider.as_deref()))
+                // The inline worker only speaks /v1/messages: an OpenAI-wire
+                // record would 404 every request and shadow a working key.
+                .filter(|r| !crate::pair::local::pins_openai(&r.tuning))
                 .map(|r| {
                     (
                         r.base_url
