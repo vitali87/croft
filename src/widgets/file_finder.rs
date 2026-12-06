@@ -1033,16 +1033,15 @@ pub fn score_entry(
         return Some((MatchTier::PathSubstring, 1_000));
     }
     // Space-separated terms (#979): every term must match independently in any
-    // order, keeping the strongest tier achieved and averaging term scores so
-    // literal-space matches still outrank split matches within the same tier.
-    let mut best_tier = MatchTier::Subsequence;
+    // order. Keep split-term matches in `MatchTier::Subsequence` so literal
+    // whole-query matches (ExactFilename / FilenamePrefix / FilenameSubstring /
+    // PathSubstring) ALWAYS outrank split-term matches even when one split term
+    // equals a file's basename (`my notes.md` beats `my/notes`), while ordering
+    // split-term matches among themselves by their combined per-term score.
     let mut total_score: i64 = 0;
     let mut count: i64 = 0;
     for term in needle.split_whitespace() {
-        let (tier, score) = score_single_term(term, hay_lower, filename_start)?;
-        if tier > best_tier {
-            best_tier = tier;
-        }
+        let (_tier, score) = score_single_term(term, hay_lower, filename_start)?;
         total_score += i64::from(score);
         count += 1;
     }
@@ -1050,7 +1049,7 @@ pub fn score_entry(
         return Some((MatchTier::Subsequence, 0));
     }
     Some((
-        best_tier,
+        MatchTier::Subsequence,
         (total_score / count).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
     ))
 }
@@ -2718,6 +2717,9 @@ mod tests {
             entry("src/widgets/editor.rs"),
             entry("my notes.md"),
             entry("my_notes.md"),
+            entry("my/notes"),
+            entry("docs/test config.json.example"),
+            entry("test/a/config.json"),
         ]);
         let mut finder = FileFinder::new(entries);
 
@@ -2729,6 +2731,7 @@ mod tests {
             ("widgets editor", "src/widgets/editor.rs"),
             ("vscode launch:12", ".vscode/launch.json"),
             ("my notes", "my notes.md"),
+            ("test config.json", "docs/test config.json.example"),
         ] {
             finder.query = String::from(query);
             finder.refresh_results();
