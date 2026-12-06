@@ -493,7 +493,7 @@ impl App {
         if let Some(ok) = finished
             && self.testing.watch.finished(ok) == WatchNotice::NewlyRed
         {
-            self.status = match self.testing.first_failed() {
+            self.status = match self.testing.first_failed_in_watch() {
                 Some(name) => {
                     format!("Watched tests failed: {name} (Testing: Go to First Failure)")
                 }
