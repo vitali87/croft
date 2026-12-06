@@ -753,22 +753,47 @@ fn a_quiet_discovery_with_no_runner_ends_silently() {
     discover(tmp.path(), &etx, true);
     let msgs: Vec<TestResponse> = rx.try_iter().map(|(_, r)| r).collect();
     assert!(
-        matches!(msgs.as_slice(), [TestResponse::QuietDiscovery]),
-        "a quiet discovery with no runner says it was reached and nothing else"
+        matches!(
+            msgs.as_slice(),
+            [TestResponse::QuietDiscovery { has_runner: false }]
+        ),
+        "a quiet discovery with no runner says it was reached with no runner and nothing else"
     );
 
     let (mut w, tx) = TestWorker::for_test();
     let mut panel = TestingPanel::new();
     w.discover_quietly();
     assert!(w.discover_queued());
-    tx.send((0, TestResponse::QuietDiscovery)).unwrap();
+    tx.send((0, TestResponse::QuietDiscovery { has_runner: false }))
+        .unwrap();
     assert!(
-        !w.drain(&mut panel),
-        "the marker changes nothing on screen, so nothing needs redrawing"
+        w.drain(&mut panel),
+        "recording the empty no-runner explanation requests one redraw"
     );
     assert!(!w.discover_queued(), "the marker ends the queued discovery");
     assert!(!panel.take_refusal(), "a quiet discovery never says why");
     assert!(!panel.is_busy());
+    // A second quiet no-runner marker changes nothing.
+    tx.send((0, TestResponse::QuietDiscovery { has_runner: false }))
+        .unwrap();
+    assert!(!w.drain(&mut panel));
+
+    // When rendered, the empty panel explains that no test runner matched.
+    let area = ratatui::layout::Rect::new(0, 0, 90, 8);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    panel.draw(&crate::widgets::view_cx::ViewCx::default(), area, &mut buf);
+    let lines: Vec<String> = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(
+        lines.iter().any(|l| l.contains("No test runner detected")),
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|l| l.contains("conftest.py")), "{lines:?}");
 }
 
 /// #1841: only the quiet discovery's own marker clears the queued flag:
@@ -791,7 +816,8 @@ fn only_the_quiet_discovery_itself_clears_the_queued_flag() {
         w.discover_queued(),
         "the earlier discovery's answers are not the quiet one starting"
     );
-    tx.send((0, TestResponse::QuietDiscovery)).unwrap();
+    tx.send((0, TestResponse::QuietDiscovery { has_runner: true }))
+        .unwrap();
     tx.send((0, TestResponse::Started(Activity::Discovering)))
         .unwrap();
     assert!(w.drain(&mut panel));

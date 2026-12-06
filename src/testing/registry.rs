@@ -53,6 +53,61 @@ fn package_declares(root: &Path, deps: &[String]) -> bool {
     })
 }
 
+/// Whether `name` matches pytest's default test-file or fixture conventions
+/// (`conftest.py`, `test_*.py`, `*_test.py`) (#955).
+fn is_pytest_file_name(name: &str) -> bool {
+    name == "conftest.py"
+        || (name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py")))
+}
+
+/// Bounded scan for pytest files in `dir`: at the workspace root (`at_root`),
+/// checks direct files and recurses only into `tests/` or `test/`; inside
+/// those folders, scans up to `depth` nested directories while skipping
+/// hidden/build folders and symlinks (#955).
+fn dir_has_pytest_file(dir: &Path, at_root: bool, depth: usize, budget: &mut usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if (ft.is_file() || (ft.is_symlink() && entry.path().is_file()))
+            && is_pytest_file_name(name)
+        {
+            return true;
+        }
+        if depth > 0 && ft.is_dir() {
+            let enter = if at_root {
+                matches!(name, "tests" | "test")
+            } else {
+                !name.starts_with('.')
+                    && !matches!(name, "__pycache__" | "node_modules" | "venv" | "target")
+            };
+            if enter && dir_has_pytest_file(&entry.path(), false, depth - 1, budget) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `root` holds pytest test files (`test_*.py`, `*_test.py`) directly
+/// or under `tests/` / `test/`, even without `pyproject.toml` or `pytest.ini`
+/// (#955).
+fn has_pytest_files(root: &Path) -> bool {
+    let mut budget = 512;
+    dir_has_pytest_file(root, true, 2, &mut budget)
+}
+
 /// Whether the workspace at `root` matches one runner declaration: any marker
 /// file exists, or package.json names one of its dependency markers. CodeQL's
 /// markers are pack files, and every CodeQL repo has those: only one that
@@ -61,8 +116,12 @@ fn decl_matches(decl: &TestRunnerDecl, root: &Path) -> bool {
     if decl.kind == RunnerKindDecl::Codeql {
         return !super::codeqltest::test_packs(root, &decl.markers).is_empty();
     }
-    decl.markers.iter().any(|m| root.join(m).is_file())
+    if decl.markers.iter().any(|m| root.join(m).is_file())
         || package_declares(root, &decl.package_deps)
+    {
+        return true;
+    }
+    decl.kind == RunnerKindDecl::Pytest && decl.id == "test-pytest" && has_pytest_files(root)
 }
 
 /// The runner for `root` from `sources`, skipping any whose extension id is in
@@ -311,6 +370,61 @@ mod tests {
         let py = tempfile::tempdir().unwrap();
         std::fs::write(py.path().join("pytest.ini"), "[pytest]\n").unwrap();
         assert_eq!(resolve(&s, &none(), py.path()), Some(Runner::Pytest));
+    }
+
+    /// #955: pytest runs without pyproject.toml / pytest.ini when the folder
+    /// has `conftest.py`, `test_*.py`, `*_test.py`, or a `tests/` folder with
+    /// them; plain Python scripts without test files still detect no runner.
+    #[test]
+    fn pytest_is_detected_from_conftest_and_pytest_file_patterns() {
+        let s = bundled();
+
+        // Plain Python module without test files: still no runner.
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::write(plain.path().join("orders.py"), "x = 1\n").unwrap();
+        assert_eq!(resolve(&s, &none(), plain.path()), None);
+
+        // `conftest.py` alone is a pytest marker.
+        let with_conftest = tempfile::tempdir().unwrap();
+        std::fs::write(with_conftest.path().join("conftest.py"), "").unwrap();
+        assert_eq!(
+            resolve(&s, &none(), with_conftest.path()),
+            Some(Runner::Pytest)
+        );
+
+        // Root `test_*.py` and `*_test.py`.
+        let root_test = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root_test.path().join("test_orders.py"),
+            "def test_a(): pass\n",
+        )
+        .unwrap();
+        assert_eq!(resolve(&s, &none(), root_test.path()), Some(Runner::Pytest));
+
+        let suffix_test = tempfile::tempdir().unwrap();
+        std::fs::write(
+            suffix_test.path().join("orders_test.py"),
+            "def test_a(): pass\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(&s, &none(), suffix_test.path()),
+            Some(Runner::Pytest)
+        );
+
+        // `tests/unit/test_orders.py` without root manifests.
+        let nested = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nested.path().join("tests/unit")).unwrap();
+        std::fs::write(
+            nested.path().join("tests/unit/test_orders.py"),
+            "def test_a(): pass\n",
+        )
+        .unwrap();
+        assert_eq!(resolve(&s, &none(), nested.path()), Some(Runner::Pytest));
+
+        // Disabling `test-pytest` still disables pattern detection.
+        let off = BTreeSet::from([String::from("test-pytest")]);
+        assert_eq!(resolve(&s, &off, nested.path()), None);
     }
 
     #[test]
