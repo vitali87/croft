@@ -157,7 +157,12 @@ impl App {
             return true;
         }
         if let Some(prompt) = self.input_prompt.as_mut() {
-            text.chars().for_each(|c| prompt.push_char(c));
+            // Line breaks become spaces: dropping them glued the last word
+            // of one line to the first of the next.
+            s.chars()
+                .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+                .filter(|c| !c.is_control())
+                .for_each(|c| prompt.push_char(c));
             return true;
         }
         if let Some(palette) = self.command_palette.as_mut() {
@@ -2488,6 +2493,13 @@ impl App {
         // "open + paste a filename" path that the VS Code Quick Open is meant
         // to support unusable.
         if self.paste_into_popup(s) {
+            return false;
+        }
+        // A focused comment-box reply field owns the paste while the editor
+        // is focused: it is an input line, and the text must not reach the
+        // buffer behind it.
+        if self.focus == Pane::Editor && self.editor.comment_focus.is_some() {
+            self.comment_reply_insert(s);
             return false;
         }
         // The in-file find bar is a pane-scoped widget, not a modal: it only

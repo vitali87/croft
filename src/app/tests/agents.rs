@@ -1023,6 +1023,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         navigator_notes,
         commentary_buf,
         turn_origin,
+        reply_note,
         notes_this_turn,
         last_noted_file,
         noted_files,
@@ -1045,6 +1046,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
     assert!(navigator_notes.is_empty());
     assert!(commentary_buf.is_empty());
     assert!(turn_origin.is_none());
+    assert!(reply_note.is_none());
     assert_eq!(*notes_this_turn, 0);
     assert!(last_noted_file.is_none());
     assert!(noted_files.is_empty());
@@ -4440,4 +4442,100 @@ fn completing_an_approval_merge_approves_it_and_stages_nothing() {
         };
         assert_eq!(input["content"], "one\ntheirs\nthree\n");
     });
+}
+
+/// A paste (bracketed or the clipboard chord) into a focused comment-box
+/// reply lands in the reply at the caret, never in the buffer behind it.
+#[test]
+fn paste_goes_into_the_focused_comment_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "line\n").unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.focus = Pane::Editor;
+    app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
+        id: 1,
+        reply: String::from("ab"),
+        cursor: 1,
+    });
+    let before = app.editor.lines.clone();
+    app.handle_paste("X\nY");
+    let f = app.editor.comment_focus.as_ref().unwrap();
+    assert_eq!(f.reply, "aX Yb");
+    assert_eq!(f.cursor, 4);
+    assert_eq!(app.editor.lines, before, "the buffer is untouched");
+}
+
+/// Leaving the reply field (arrow keys, Esc, a click elsewhere) keeps the
+/// draft; focusing the box again brings it back.
+#[test]
+fn leaving_a_comment_reply_keeps_the_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "l0\nl1\nl2\n").unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.focus = Pane::Editor;
+    app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
+        id: 4,
+        reply: String::from("half-typed"),
+        cursor: 10,
+    });
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.comment_focus.is_none());
+    assert_eq!(
+        app.editor.reply_drafts.get(&4).map(String::as_str),
+        Some("half-typed")
+    );
+    let f = app.editor.focus_for_comment(4);
+    assert_eq!(f.reply, "half-typed");
+    assert_eq!(f.cursor, 10);
+    assert!(app.editor.reply_drafts.is_empty());
+}
+
+/// Pasting into the Ask Navigator prompt (and any input prompt) fills the
+/// field; line breaks become spaces rather than gluing words together.
+#[test]
+fn paste_into_the_ask_prompt_keeps_words_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "l0\n").unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
+        crate::widgets::input_prompt::InputPurpose::AskNavigator {
+            file: "a.txt".into(),
+            range: (0, 0),
+            selection: String::new(),
+        },
+        "Ask",
+        "What?",
+    ));
+    app.handle_paste("first line\nsecond");
+    assert_eq!(
+        app.input_prompt.as_ref().unwrap().value,
+        "first line second"
+    );
+}
+
+/// Delete, Home and End work in the comment-box reply field.
+#[test]
+fn comment_reply_field_handles_delete_home_end() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "l0\n").unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.focus = Pane::Editor;
+    app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
+        id: 1,
+        reply: String::from("abcd"),
+        cursor: 2,
+    });
+    let key = |app: &mut App, c| {
+        app.handle_key(KeyEvent::new(c, KeyModifiers::NONE))
+            .unwrap()
+    };
+    key(&mut app, KeyCode::Delete);
+    assert_eq!(app.editor.comment_focus.as_ref().unwrap().reply, "abd");
+    key(&mut app, KeyCode::Home);
+    assert_eq!(app.editor.comment_focus.as_ref().unwrap().cursor, 0);
+    key(&mut app, KeyCode::End);
+    assert_eq!(app.editor.comment_focus.as_ref().unwrap().cursor, 3);
+    key(&mut app, KeyCode::Delete);
+    assert_eq!(app.editor.comment_focus.as_ref().unwrap().reply, "abd");
 }

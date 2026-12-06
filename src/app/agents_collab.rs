@@ -143,6 +143,9 @@ pub(super) struct PairState {
     /// Where the current turn was invoked: (collab file key, 0-based row).
     /// Anchors the turn's commentary box.
     pub(super) turn_origin: Option<(String, usize)>,
+    /// The comment box a reply turn answers: the navigator's prose is
+    /// appended to it (one thread) rather than opening a second box.
+    pub(super) reply_note: Option<u64>,
     /// Notes the navigator left since its turn started, so the TurnDone
     /// status can surface them instead of overwriting the NoteAdded status.
     pub(super) notes_this_turn: usize,
@@ -210,6 +213,7 @@ impl PairState {
             navigator_notes: std::collections::HashMap::new(),
             commentary_buf: String::new(),
             turn_origin: None,
+            reply_note: None,
             notes_this_turn: 0,
             last_noted_file: None,
             noted_files: std::collections::BTreeSet::new(),
@@ -1231,6 +1235,8 @@ impl App {
                     let file = self.pair.last_noted_file.take();
                     let prose = std::mem::take(&mut self.pair.commentary_buf);
                     let origin = self.pair.turn_origin.take();
+                    let reply_note = self.pair.reply_note.take();
+                    self.reply_waiting = None;
                     // Whatever the outcome, the fix turn is over: the row's
                     // spinner stops, and the LSP's next publish decides
                     // whether the row itself goes (#374).
@@ -1261,13 +1267,30 @@ impl App {
                                 (f, row)
                             })
                         });
-                        let landed = anchor.as_ref().and_then(|(f, row)| {
-                            self.pair
-                                .host
-                                .as_ref()
-                                .and_then(|h| h.add_note_now(f, *row, prose.trim()))
-                        });
+                        // A reply's answer continues the thread it answers.
+                        // When the append fails (the shared lock stayed busy, or
+                        // the box was ignored meanwhile) the answer is not lost:
+                        // it falls through to OUTPUT below.
+                        let mut appended = false;
+                        let landed_id = match (reply_note, &self.pair.host) {
+                            (Some(id), Some(h)) if h.append_to_note(id, prose.trim()) => {
+                                appended = true;
+                                Some(id)
+                            }
+                            _ => anchor.as_ref().and_then(|(f, row)| {
+                                self.pair.host
+                                    .as_ref()
+                                    .and_then(|h| h.add_note_now(f, *row, prose.trim()))
+                            }),
+                        };
+                        // Scroll the answer into view: it lands below the
+                        // caret and sat off screen until the caret moved.
+                        if landed_id.is_some() {
+                            self.reveal_box = landed_id;
+                        }
+                        let landed = landed_id;
                         match (landed, anchor) {
+                            (Some(_), None) if appended => {}
                             (Some(_), Some((f, _))) => {
                                 notes += 1;
                                 files.insert(f);
@@ -1315,6 +1338,8 @@ impl App {
             self.pair.navigator_notes.clear();
             self.pair.commentary_buf.clear();
             self.pair.turn_origin = None;
+            self.pair.reply_note = None;
+            self.reply_waiting = None;
             self.clear_problem_fix();
             // The turn counters die with the seat (see the unseat twin).
             self.pair.notes_this_turn = 0;
