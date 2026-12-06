@@ -306,9 +306,22 @@ fn call_tool(state: &Mutex<AgentState>, tool: &str, args: &Value) -> Option<Valu
             if !st.session.is_live(&file) {
                 not_live()
             } else {
-                let has_nl = st.session.doc_final_newline(&file);
-                st.session
-                    .local_change(&file, from_agent_text(text, has_nl));
+                let mut has_nl = st.session.doc_final_newline(&file);
+                if has_nl && (text == "\n" || text == "\r\n") {
+                    // `Editor::content_for_disk` suppresses its implicit final
+                    // newline on an empty buffer, so stripping a sole newline
+                    // would save 0 bytes. Clear `final_newline` via DocMeta and
+                    // replicate `"\n"` directly so the owner saves one blank
+                    // line (#1098).
+                    st.session.set_doc_final_newline(&file, false);
+                    has_nl = false;
+                }
+                let body = if !has_nl && text == "\r\n" {
+                    "\n"
+                } else {
+                    from_agent_text(text, has_nl)
+                };
+                st.session.local_change(&file, body);
                 text_result(
                     st.session
                         .doc_text(&file)
@@ -842,6 +855,60 @@ mod tests {
         }
         let read = call(&state, 4, "collab_read", json!({ "file": "no_nl.txt" }));
         assert_eq!(text_of(&read), "a\n\n");
+
+        // Live metadata broadcast: when the owner flips `final_newline` to true
+        // after the agent already joined, the agent picks it up immediately.
+        owner
+            .lock()
+            .unwrap()
+            .set_doc_final_newline("no_nl.txt", true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.lock().unwrap().session.doc_final_newline("no_nl.txt") {
+            assert!(
+                Instant::now() < deadline,
+                "agent must receive live DocMeta final_newline flip from owner"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let replaced3 = call(
+            &state,
+            5,
+            "collab_replace",
+            json!({ "file": "no_nl.txt", "text": "x\n" }),
+        );
+        assert_eq!(text_of(&replaced3), "x\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while owner.lock().unwrap().doc_text("no_nl.txt") != Some("x") {
+            assert!(
+                Instant::now() < deadline,
+                "after DocMeta flip to true, trailing newline is stripped to avoid double EOF"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Single-newline replacement (`"\n"`) on a `final_newline == true` file
+        // clears `final_newline` via DocMeta and replicates `"\n"` instead of
+        // collapsing to an empty 0-byte document.
+        let replaced4 = call(
+            &state,
+            6,
+            "collab_replace",
+            json!({ "file": "no_nl.txt", "text": "\n" }),
+        );
+        assert_eq!(text_of(&replaced4), "\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let o = owner.lock().unwrap();
+            if o.doc_text("no_nl.txt") == Some("\n") && !o.doc_final_newline("no_nl.txt") {
+                break;
+            }
+            drop(o);
+            assert!(
+                Instant::now() < deadline,
+                "single-newline replace must preserve \\n and clear owner final_newline"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         stop.store(true, Ordering::Relaxed);
         let _ = (owner_pump.join(), agent_pump.join());

@@ -1613,6 +1613,7 @@ impl App {
         // (guests never write shared files). Diffing it against the doc
         // would broadcast a delete-everything/reinsert-the-old-file op set
         // and revert every peer; the attach pass below seeds it instead.
+        let is_owner = !self.is_collab_guest();
         let mut extract = |editors: &mut [crate::widgets::editor::Editor]| {
             for ed in editors.iter_mut() {
                 if ed.has_non_text_view() {
@@ -1624,7 +1625,9 @@ impl App {
                 if ed.collab_doc_gen == 0 || !session.is_live(&file) {
                     continue;
                 }
-                session.set_doc_final_newline(&file, ed.has_final_newline());
+                if is_owner {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
+                }
                 if ed.edit_seq == ed.collab_synced_seq {
                     continue;
                 }
@@ -1775,6 +1778,26 @@ impl App {
                 CollabEvent::NotesRequested => {
                     for note in self.notes.all().to_vec() {
                         session.send_note(&note);
+                    }
+                }
+                CollabEvent::DocMeta {
+                    file,
+                    final_newline,
+                } => {
+                    if let Some(path) = crate::collab::contained_path(&root, &file) {
+                        for ed in self
+                            .editor_layout
+                            .all_groups_mut(&mut self.editor)
+                            .flat_map(|g| g.editors.iter_mut())
+                        {
+                            if !ed.has_non_text_view() && ed.path.as_deref() == Some(path.as_path())
+                            {
+                                ed.set_final_newline(final_newline);
+                                if ed.collab_doc_gen != 0 {
+                                    ed.collab_synced_seq = ed.edit_seq;
+                                }
+                            }
+                        }
                     }
                 }
             }

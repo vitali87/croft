@@ -508,6 +508,13 @@ pub enum CollabMsg {
         #[serde(default = "default_true")]
         final_newline: bool,
     },
+    /// A participant's `final_newline` flag for `file` changed while live
+    /// (owner reload/undo/formatter, or an agent replacing with a single
+    /// newline, #1098). Older peers drop this variant in `drain`.
+    DocMeta {
+        file: String,
+        final_newline: bool,
+    },
     /// A participant's caret moved: peers with the file open paint it as a
     /// ghost caret in that participant's color, with a name tag while it
     /// moves. `name` defaults empty so a 0.1.632 peer's carets still parse
@@ -893,6 +900,8 @@ pub enum CollabEvent {
     /// No owner answered within the deadline: lift the input gate and treat
     /// the file as local-only.
     BootstrapTimedOut { file: String },
+    /// A peer's `final_newline` metadata for `file` changed (#1098).
+    DocMeta { file: String, final_newline: bool },
     /// A peer's caret moved in `file`.
     Caret {
         file: String,
@@ -1043,10 +1052,19 @@ impl CollabSession {
     }
 
     /// Record whether the owner's buffer for `file` tracks an implicit final
-    /// newline outside its line-joined CRDT text (#1098).
+    /// newline outside its line-joined CRDT text, broadcasting a
+    /// [`CollabMsg::DocMeta`] update to live peers when the value changes
+    /// (#1098).
     pub fn set_doc_final_newline(&mut self, file: &str, final_newline: bool) {
-        self.doc_final_newline
+        let prev = self
+            .doc_final_newline
             .insert(file.to_string(), final_newline);
+        if prev != Some(final_newline) && self.is_live(file) && !self.channel.is_dead() {
+            self.channel.send(&CollabMsg::DocMeta {
+                file: file.to_string(),
+                final_newline,
+            });
+        }
     }
 
     /// Whether `file`'s owner buffer tracks an implicit final newline outside
@@ -1311,6 +1329,19 @@ impl CollabSession {
                         file,
                         text: final_text,
                     });
+                }
+                CollabMsg::DocMeta {
+                    file,
+                    final_newline,
+                } => {
+                    if self.doc_final_newline.insert(file.clone(), final_newline)
+                        != Some(final_newline)
+                    {
+                        events.push(CollabEvent::DocMeta {
+                            file,
+                            final_newline,
+                        });
+                    }
                 }
                 CollabMsg::Caret {
                     file,
