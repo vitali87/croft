@@ -253,6 +253,7 @@ impl App {
         // A change left open in Insert mode ends with the mode (#934).
         self.end_vim_undo_groups();
         if self.vim.enabled {
+            self.vim_clamp_normal_col();
             self.status = String::from("vim mode on");
         } else {
             self.editor
@@ -283,7 +284,9 @@ impl App {
         if on != self.vim.enabled {
             self.vim.toggle();
             self.end_vim_undo_groups();
-            if !on {
+            if on {
+                self.vim_clamp_normal_col();
+            } else {
                 self.editor
                     .set_search_highlight(None, crate::search::SearchOpts::default());
             }
@@ -1430,6 +1433,7 @@ impl App {
                 // The step an operator opened holds the selection it acted
                 // on; Normal mode shows none, and `x` must not delete it.
                 self.editor.clear_selection();
+                self.vim_clamp_normal_col();
             }
             VimAction::Redo => {
                 self.status = if self.editor.redo() {
@@ -1438,6 +1442,7 @@ impl App {
                     String::from("Nothing to redo")
                 };
                 self.editor.clear_selection();
+                self.vim_clamp_normal_col();
             }
             VimAction::EnterVisual { line } => {
                 self.editor.break_undo_coalescing();
@@ -1461,6 +1466,7 @@ impl App {
                 if self.editor.cursor_col > 0 {
                     self.editor.cursor_col -= 1;
                 }
+                self.vim_clamp_normal_col();
                 self.status.clear();
             }
             VimAction::RunEx(cmd) => self.vim_run_ex(&cmd),
@@ -1502,6 +1508,19 @@ impl App {
             .unwrap_or(0)
     }
 
+    /// Maximum column the cursor may occupy in Normal/Visual mode on `row`:
+    /// the last character (`len - 1`), or `0` on an empty line (#1041).
+    pub(super) fn vim_max_normal_col(&self, row: usize) -> usize {
+        self.vim_line_len(row).saturating_sub(1)
+    }
+
+    /// Clamp the cursor column to the Normal/Visual-mode end of line while
+    /// preserving any carried vertical goal (`curswant`) (#1041).
+    pub(super) fn vim_clamp_normal_col(&mut self) {
+        let max_col = self.vim_max_normal_col(self.editor.cursor_row);
+        self.editor.clamp_cursor_col_keeping_goal(max_col);
+    }
+
     pub(super) fn vim_first_non_blank(&self, row: usize) -> usize {
         self.editor
             .lines
@@ -1511,6 +1530,15 @@ impl App {
     }
 
     pub(super) fn vim_apply_motion(&mut self, motion: crate::vim::Motion, count: usize) {
+        self.vim_apply_motion_inner(motion, count, false);
+    }
+
+    fn vim_apply_motion_inner(
+        &mut self,
+        motion: crate::vim::Motion,
+        count: usize,
+        for_operator: bool,
+    ) {
         use crate::vim::Motion;
         let n = count.max(1);
         match motion {
@@ -1518,8 +1546,16 @@ impl App {
                 self.editor.cursor_col = self.editor.cursor_col.saturating_sub(n);
             }
             Motion::Right => {
-                let len = self.vim_line_len(self.editor.cursor_row);
-                self.editor.cursor_col = (self.editor.cursor_col + n).min(len);
+                // In Normal/Visual mode `l` stops on the last character
+                // (`len - 1`), never past it (#1041). Under an operator (`dl`,
+                // `d50l`), the exclusive range must reach `len` so the last
+                // character can be deleted.
+                let limit = if for_operator {
+                    self.vim_line_len(self.editor.cursor_row)
+                } else {
+                    self.vim_max_normal_col(self.editor.cursor_row)
+                };
+                self.editor.cursor_col = self.editor.cursor_col.saturating_add(n).min(limit);
             }
             Motion::Up => {
                 for _ in 0..n {
@@ -1551,7 +1587,16 @@ impl App {
                 self.editor.cursor_col = self.vim_first_non_blank(self.editor.cursor_row);
             }
             Motion::LineEnd => {
-                self.editor.cursor_col = self.vim_line_len(self.editor.cursor_row);
+                for _ in 1..n {
+                    self.editor.move_down();
+                }
+                self.editor.cursor_col = self.vim_max_normal_col(self.editor.cursor_row);
+                // `$` sets a sticky end-of-line column (`curswant = MAX`) so
+                // subsequent `j`/`k` motions land on each line's last
+                // character (#1041).
+                if !for_operator {
+                    self.editor.set_vertical_goal(usize::MAX);
+                }
             }
             Motion::FileStart => self.editor.goto_top(),
             Motion::FileEnd => self.editor.goto_bottom(),
@@ -1570,6 +1615,9 @@ impl App {
                     self.vim_find_char(reverse_find(kind), ch, n);
                 }
             }
+        }
+        if !for_operator {
+            self.vim_clamp_normal_col();
         }
         self.editor.ensure_cursor_col_visible();
     }
@@ -1799,7 +1847,7 @@ impl App {
         if change_word {
             self.vim_change_word_end(count);
         } else {
-            self.vim_apply_motion(motion, count);
+            self.vim_apply_motion_inner(motion, count, true);
         }
         let end = (self.editor.cursor_row, self.editor.cursor_col);
         let (lo, hi) = if start <= end {
@@ -1867,9 +1915,11 @@ impl App {
                 self.editor.clear_selection();
                 self.editor.cursor_row = start.0;
                 self.editor.cursor_col = start.1;
+                self.vim_clamp_normal_col();
             }
             Op::Delete => {
                 self.editor.delete_selection();
+                self.vim_clamp_normal_col();
             }
             Op::Change => {
                 self.editor.delete_selection();
@@ -1931,6 +1981,7 @@ impl App {
                 self.editor.delete_forward();
             }
         }
+        self.vim_clamp_normal_col();
     }
 
     pub(super) fn vim_enter_insert(&mut self, at: crate::vim::InsertAt) {
@@ -1987,6 +2038,7 @@ impl App {
             }
             self.editor.insert_str(&block);
         }
+        self.vim_clamp_normal_col();
         self.status = String::from("Pasted");
     }
 
@@ -3222,13 +3274,14 @@ pub(super) fn vim_motion_is_linewise(motion: crate::vim::Motion) -> bool {
     )
 }
 
-/// `f`/`t`/`e` land on a char that the operator should include, so the
-/// deletion range needs to extend one past the landing column.
+/// `f`/`t`/`e`/`$` land on a char that the operator should include, so the
+/// deletion range needs to extend one past the landing column (#1041).
 pub(super) fn vim_motion_is_forward_inclusive(motion: crate::vim::Motion) -> bool {
     use crate::vim::{FindKind, Motion};
     matches!(
         motion,
         Motion::WordEnd
+            | Motion::LineEnd
             | Motion::Find(FindKind::CharForward, _)
             | Motion::Find(FindKind::TillForward, _)
     )
