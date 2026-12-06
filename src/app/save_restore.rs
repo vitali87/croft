@@ -2560,18 +2560,27 @@ impl App {
             self.status = String::from("Save As works on text tabs; this one is a preview");
             return;
         }
+        let target_dir = self.tree.root.clone();
+        // Relative to `target_dir`, not `status_path`: in a multi-root
+        // workspace `status_path` prepends the root folder name (`api/main.rs`),
+        // which Save As would then join onto `/work/api` as `api/api/main.rs`
+        // (#1075 review).
         let buffer = self
             .editor
             .path
             .as_deref()
-            .map(|p| self.status_path(p))
+            .map(|p| {
+                p.strip_prefix(&target_dir)
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+            })
             .unwrap_or_default();
         self.prompt = Some(Prompt {
             label: String::from("Save As"),
             buffer,
             caret: usize::MAX,
             kind: PromptKind::SaveAs,
-            target_dir: self.tree.root.clone(),
+            target_dir,
             error: None,
         });
     }

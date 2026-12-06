@@ -4962,17 +4962,33 @@ impl App {
     /// their absolute form.
     fn status_path(&self, path: &Path) -> String {
         // Folder-relative via the OWNING root (#143): identical to a plain
-        // primary-root strip while the set holds one entry, and already the
-        // multi-root label rule once it holds more.
-        let rel = self
-            .roots
-            .owning_root(path)
-            .and_then(|r| path.strip_prefix(r).ok())
-            .unwrap_or(path);
-        if rel.as_os_str().is_empty() {
+        // primary-root strip while the set holds one entry, and prefixed with
+        // the root's display label once it holds more (#1075).
+        let Some(owner) = self.roots.owning_root(path) else {
+            return path.display().to_string();
+        };
+        let rel = path.strip_prefix(owner).unwrap_or(path);
+        let rel_str = if rel.as_os_str().is_empty() {
             String::from(".")
         } else {
             rel.display().to_string()
+        };
+        if self.roots.is_multi()
+            && let Some(idx) = self
+                .roots
+                .as_slice()
+                .iter()
+                .position(|r| r.as_path() == owner)
+        {
+            let label =
+                crate::workspace::root_display_labels(self.roots.as_slice()).swap_remove(idx);
+            if rel_str == "." {
+                label
+            } else {
+                format!("{label}/{rel_str}")
+            }
+        } else {
+            rel_str
         }
     }
 }
