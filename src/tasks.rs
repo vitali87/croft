@@ -22,7 +22,7 @@
 //! and env resolve exactly as if the user typed it.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One runnable task. `label` names it in the picker, `command` is the
 /// line written to the pane, `source` says which manifest declared it,
@@ -166,6 +166,37 @@ impl Task {
             }
         }
         out
+    }
+
+    /// The working directory this task runs in (`options.cwd` expanded against
+    /// `ctx`, resolved relative to `ctx.workspace_folder` when relative, or
+    /// `ctx.workspace_folder` itself when omitted) (#1065).
+    pub fn resolved_cwd(&self, ctx: &crate::dap::configs::SubstCtx) -> PathBuf {
+        let Some(v) = &self.vscode else {
+            return ctx.workspace_folder.clone();
+        };
+        let Some(raw_cwd) = &v.cwd else {
+            return ctx.workspace_folder.clone();
+        };
+        let mut answered;
+        let ctx = if v.answers.is_empty() {
+            ctx
+        } else {
+            answered = ctx.clone();
+            answered
+                .inputs
+                .extend(v.answers.iter().map(|(k, a)| (k.clone(), a.clone())));
+            &answered
+        };
+        let Ok(expanded) = expand_task_value(raw_cwd, ctx) else {
+            return ctx.workspace_folder.clone();
+        };
+        let p = PathBuf::from(&expanded);
+        if p.is_absolute() {
+            p
+        } else {
+            ctx.workspace_folder.join(p)
+        }
     }
 
     /// The line to type into the task's shell. A tasks.json entry gets its
