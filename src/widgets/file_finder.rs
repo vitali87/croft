@@ -986,6 +986,27 @@ fn entries_have_filename(entries: &[FileEntry], name: &str) -> bool {
         .any(|e| &e.rel_lower[e.filename_start_lower..] == name)
 }
 
+fn score_single_term(
+    term: &str,
+    hay_lower: &str,
+    filename_start: usize,
+) -> Option<(MatchTier, i32)> {
+    let filename = &hay_lower[filename_start..];
+    if filename == term {
+        return Some((MatchTier::ExactFilename, 10_000));
+    }
+    if filename.starts_with(term) {
+        return Some((MatchTier::FilenamePrefix, 5_000));
+    }
+    if filename.contains(term) {
+        return Some((MatchTier::FilenameSubstring, 2_500));
+    }
+    if hay_lower.contains(term) {
+        return Some((MatchTier::PathSubstring, 1_000));
+    }
+    fuzzy_score_single(term, hay_lower, filename_start).map(|s| (MatchTier::Subsequence, s))
+}
+
 pub fn score_entry(
     needle: &str,
     hay_lower: &str,
@@ -994,6 +1015,10 @@ pub fn score_entry(
     if needle.is_empty() {
         return Some((MatchTier::Subsequence, 0));
     }
+    if !needle.chars().any(char::is_whitespace) {
+        return score_single_term(needle, hay_lower, filename_start);
+    }
+    // Preserve literal-space match priority for files whose names contain spaces.
     let filename = &hay_lower[filename_start..];
     if filename == needle {
         return Some((MatchTier::ExactFilename, 10_000));
@@ -1007,10 +1032,32 @@ pub fn score_entry(
     if hay_lower.contains(needle) {
         return Some((MatchTier::PathSubstring, 1_000));
     }
-    fuzzy_score(needle, hay_lower, filename_start).map(|s| (MatchTier::Subsequence, s))
+    // Space-separated terms (#979): every term must match independently in any
+    // order, keeping the strongest tier achieved and averaging term scores so
+    // literal-space matches still outrank split matches within the same tier.
+    let mut best_tier = MatchTier::Subsequence;
+    let mut total_score: i64 = 0;
+    let mut count: i64 = 0;
+    for term in needle.split_whitespace() {
+        let (tier, score) = score_single_term(term, hay_lower, filename_start)?;
+        if tier > best_tier {
+            best_tier = tier;
+        }
+        total_score += i64::from(score);
+        count += 1;
+    }
+    if count == 0 {
+        return Some((MatchTier::Subsequence, 0));
+    }
+    Some((
+        best_tier,
+        (total_score / count).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    ))
 }
 
-pub fn fuzzy_score(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
+/// Raw subsequence score for one whitespace-free term, before subtracting the
+/// haystack-length penalty.
+fn fuzzy_score_raw(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -1048,17 +1095,45 @@ pub fn fuzzy_score(needle: &str, hay_lower: &str, filename_start: usize) -> Opti
                 }
                 consecutive = 0;
             }
-            score += bonus;
+            score = score.saturating_add(bonus);
             prev_match = Some(i);
             needle_chars.next();
         }
         prev = Some((i, c));
     }
     if needle_chars.peek().is_none() {
-        Some(score - (hay_lower.len() as i32 / 4))
+        Some(score)
     } else {
         None
     }
+}
+
+fn fuzzy_score_single(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    fuzzy_score_raw(needle, hay_lower, filename_start)
+        .map(|score| score.saturating_sub(hay_lower.len() as i32 / 4))
+}
+
+pub fn fuzzy_score(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if !needle.chars().any(char::is_whitespace) {
+        return fuzzy_score_single(needle, hay_lower, filename_start);
+    }
+    let mut total: i32 = 0;
+    let mut any_term = false;
+    for term in needle.split_whitespace() {
+        let s = fuzzy_score_raw(term, hay_lower, filename_start)?;
+        total = total.saturating_add(s);
+        any_term = true;
+    }
+    if !any_term {
+        return Some(0);
+    }
+    Some(total.saturating_sub(hay_lower.len() as i32 / 4))
 }
 
 /// Draw Go to File over `area`. `center` is Quick Input Position: Center;
@@ -2630,5 +2705,55 @@ mod tests {
         let filename_start = rel.rfind('/').map(|i| i + 1).unwrap_or(0);
         let score = fuzzy_score("beta", &rel_lower, filename_start);
         assert!(score.is_some());
+    }
+
+    /// #979: whitespace separates independent search terms in Go to File (and
+    /// in `fuzzy_score` for Command Palette / Symbol Picker), matching in any
+    /// order while keeping `:line` hints and literal-space filenames working.
+    #[test]
+    fn space_separated_terms_match_paths_and_commands_in_any_order() {
+        let entries = Arc::new(vec![
+            entry("test_orders.py"),
+            entry(".vscode/launch.json"),
+            entry("src/widgets/editor.rs"),
+            entry("my notes.md"),
+            entry("my_notes.md"),
+        ]);
+        let mut finder = FileFinder::new(entries);
+
+        for (query, expected) in [
+            ("test orders", "test_orders.py"),
+            ("orders test", "test_orders.py"),
+            ("vscode launch", ".vscode/launch.json"),
+            ("launch vscode", ".vscode/launch.json"),
+            ("widgets editor", "src/widgets/editor.rs"),
+            ("vscode launch:12", ".vscode/launch.json"),
+            ("my notes", "my notes.md"),
+        ] {
+            finder.query = String::from(query);
+            finder.refresh_results();
+            let top = finder.selected_entry().map(|e| e.rel.as_str());
+            assert_eq!(top, Some(expected), "query {query:?}");
+        }
+
+        // Line hint is preserved on a multi-word query.
+        finder.query = String::from("vscode launch:12");
+        assert_eq!(
+            finder.line_hint(),
+            Some(LineHint {
+                line: 12,
+                end: None,
+                col: None
+            })
+        );
+
+        // Missing term rejects the entry.
+        finder.query = String::from("test nonexistent");
+        finder.refresh_results();
+        assert!(finder.visible_results().is_empty());
+
+        // Command Palette out-of-order words (`wrap toggle`) also match.
+        assert!(fuzzy_score("wrap toggle", "view: toggle word wrap", 0).is_some());
+        assert!(fuzzy_score("wrap banana", "view: toggle word wrap", 0).is_none());
     }
 }
