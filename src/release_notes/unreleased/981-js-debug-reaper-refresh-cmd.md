@@ -1,0 +1,1 @@
+fix: The orphaned js-debug process reaper now requests process command lines (`with_cmd`) in its `sysinfo` refresh so `Process::cmd()` is populated and orphaned js-debug servers and watchdogs are actually reaped (#981).
