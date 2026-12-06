@@ -1,0 +1,1 @@
+- Closing a tab opened by `croft edit --wait` (such as a `git rebase -i` plan) now returns focus to the originating terminal pane so subsequent interactive input lands in the terminal instead of an untitled buffer (#1039).

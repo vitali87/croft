@@ -1860,6 +1860,11 @@ impl App {
             if self.hot_exit_written.is_some() && self.unsaved_stamp() != self.hot_exit_written {
                 self.write_hot_exit();
             }
+            // Closing a `croft edit --wait` tab (such as a `git rebase -i`
+            // plan) returns focus to the waiting terminal pane so subsequent
+            // input lands in git/editor there instead of an untitled buffer
+            // (#1039).
+            self.return_focus_for_closed_edit_waits();
         }
     }
 

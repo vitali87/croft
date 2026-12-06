@@ -127,6 +127,11 @@ impl PtyTerminal {
         Self::spawn_with_preamble(cmd, run_label, &[])
     }
 
+    fn next_pane_uid() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// As [`Self::spawn_with`], but paints `preamble` into the grid before the
     /// reader thread starts, so restored output cannot interleave with the new
     /// shell's first prompt.
@@ -135,10 +140,13 @@ impl PtyTerminal {
         run_label: Option<String>,
         preamble: &[u8],
     ) -> Result<Self> {
-        apply_pane_env(
-            &mut cmd,
-            crate::view_ipc::SOCK_PATH.get().map(|p| p.as_path()),
-        );
+        let uid = Self::next_pane_uid();
+        let view_sock = crate::view_ipc::SOCK_PATH.get().map(|p| p.as_path());
+        apply_pane_env(&mut cmd, view_sock);
+        match view_sock {
+            Some(_) => cmd.env(crate::view_ipc::PANE_UID_ENV, uid.to_string()),
+            None => cmd.env_remove(crate::view_ipc::PANE_UID_ENV),
+        }
         // Not under test: the running binary there is the test harness, and
         // its link would land in the developer's real cache dir.
         if !cfg!(test) {
@@ -147,19 +155,21 @@ impl PtyTerminal {
         // An interactive shell may live in a pane host (#694); a task or
         // run pane is croft's own.
         let hosted = run_label.is_none() && persistent_panes_enabled();
-        Self::spawn_from(PaneSource::Spawn { cmd, hosted }, run_label, preamble)
+        Self::spawn_from(PaneSource::Spawn { cmd, hosted }, run_label, preamble, uid)
     }
 
     /// Reattach to the pane host at `socket` (#694): a pane whose shell
     /// outlived the croft that opened it. The host redraws the screen.
     pub fn attach_hosted(socket: &std::path::Path) -> Result<Self> {
-        Self::spawn_from(PaneSource::Attach(socket.to_path_buf()), None, &[])
+        let uid = Self::next_pane_uid();
+        Self::spawn_from(PaneSource::Attach(socket.to_path_buf()), None, &[], uid)
     }
 
     pub(super) fn spawn_from(
         source: PaneSource,
         run_label: Option<String>,
         preamble: &[u8],
+        uid: u64,
     ) -> Result<Self> {
         let cols = 80u16;
         let rows = 24u16;
@@ -786,10 +796,7 @@ impl PtyTerminal {
             shell_pid,
             exit: None,
             reaped_at: None,
-            uid: {
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            },
+            uid,
             input_seen: false,
             last_input_ms: 0,
             run_pane: script_mode,
