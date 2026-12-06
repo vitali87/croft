@@ -3062,6 +3062,104 @@ fn a_failed_inline_suggestion_is_not_asked_again_until_the_caret_moves() {
     assert_eq!(app.inline_next_id - first, 1, "one request for one caret");
 }
 
+/// #1045: after `croft pair --off` flips `enabled: false`, inline suggestions
+/// ignore the stale Ollama record and fall through to `ANTHROPIC_API_KEY`;
+/// connection-refused failures name the endpoint and back off until toggled.
+#[test]
+fn inline_suggestions_ignore_deactivated_pair_and_back_off_on_refused_endpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.rs", "let x = \n");
+    app.pair.record_path = tmp.path().join("pair.json");
+
+    // A deactivated Ollama pair record must not hijack inline suggestions.
+    let disabled = crate::session::PairRecord {
+        model: Some(String::from("qwen3-coder:30b")),
+        name: String::from("nav"),
+        enabled: false,
+        task: None,
+        provider: Some(String::from("ollama")),
+        base_url: Some(String::from("http://localhost:11434")),
+    };
+    crate::session::write_pair_record(&app.pair.record_path, &disabled).unwrap();
+
+    let with_key = app
+        .resolve_inline_model(|k| (k == "ANTHROPIC_API_KEY").then(|| String::from("sk-test")))
+        .expect("falls back to ANTHROPIC_API_KEY when pair is disabled");
+    assert!(matches!(
+        with_key.backend,
+        crate::inline_complete::Backend::Claude { .. }
+    ));
+
+    let without_key = app
+        .resolve_inline_model(|_| None)
+        .expect_err("without API key and disabled pair, no backend resolves");
+    assert!(without_key.contains("ANTHROPIC_API_KEY"), "{without_key}");
+
+    // When re-enabled, the local Ollama seat takes precedence again.
+    let mut active = disabled;
+    active.enabled = true;
+    crate::session::write_pair_record(&app.pair.record_path, &active).unwrap();
+    let local = app
+        .resolve_inline_model(|k| (k == "ANTHROPIC_API_KEY").then(|| String::from("sk-test")))
+        .expect("enabled local pair seat resolves");
+    assert_eq!(local.model, "qwen3-coder:30b");
+    assert!(matches!(
+        local.backend,
+        crate::inline_complete::Backend::Local { .. }
+    ));
+
+    // A connection-refused error names the endpoint and backs off on later pauses.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let url = format!("http://127.0.0.1:{port}");
+    app.inline_config = Some(crate::inline_complete::Config {
+        backend: crate::inline_complete::Backend::Local {
+            base_url: url.clone(),
+        },
+        model: String::from("qwen3-coder:30b"),
+    });
+    app.inline_worker = Some(crate::inline_complete::Worker::spawn());
+    app.inline_enabled = true;
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 8;
+    app.editor.last_edit_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+
+    let before = app.inline_next_id;
+    tick_inline_until(&mut app, "connection-refused failure to land", |app| {
+        app.inline_job.is_none() && app.inline_next_id > before && !app.status.is_empty()
+    });
+    assert!(
+        app.status.contains(&format!("request to {url} failed:")),
+        "error must name endpoint {url}: {}",
+        app.status
+    );
+    assert!(
+        app.inline_backoff_until.is_some(),
+        "connection refused must arm backoff"
+    );
+
+    // Subsequent typing pauses do not retry while backed off.
+    let after_first = app.inline_next_id;
+    type_and_pause(&mut app, "1");
+    app.tick_inline_complete();
+    assert_eq!(
+        app.inline_next_id, after_first,
+        "backoff must suppress retries on later pauses"
+    );
+
+    // Toggling off and back on clears the backoff so the next pause retries.
+    let cfg = app.inline_config.clone().unwrap();
+    app.turn_inline_model_on(cfg);
+    assert!(app.inline_backoff_until.is_none());
+    app.tick_inline_complete();
+    assert_eq!(
+        app.inline_next_id,
+        after_first + 1,
+        "re-enabling clears backoff and retries"
+    );
+}
+
 /// An app with `a.rs` open at the end of `let x = `, typing paused, and
 /// inline suggestions on from a model whose worker is `worker`.
 fn app_paused_for_inline(tmp: &Path, worker: crate::inline_complete::Worker) -> App {
