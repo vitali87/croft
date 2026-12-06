@@ -167,6 +167,12 @@ impl Editor {
         if self.linked_ranges.len() < 2 || self.edit_seq == self.linked_seq {
             return false;
         }
+        // Multi-cursor edits (such as pressing Ctrl+D twice to select both
+        // tags) already edit every occurrence themselves.
+        if !self.carets.is_empty() {
+            self.clear_linked_ranges();
+            return false;
+        }
         // A single edit advances the seq exactly once; a missed frame
         // (paste burst, undo, reload) is not safely replayable.
         if self.edit_seq != self.linked_seq.wrapping_add(1) {
@@ -201,6 +207,16 @@ impl Editor {
             self.clear_linked_ranges();
             return false;
         };
+        // A selection replacement or selection delete is only safe to mirror
+        // when the entire replaced selection lay inside that same linked range
+        // (#1077): selecting `<div` or `div ` crossed a delimiter boundary.
+        if let Some(((sr, sc), (er, ec))) = self.last_edit_selection {
+            let r = self.linked_ranges[i];
+            if sr != r.row || er != r.row || sc < r.start || ec > r.start + r.len {
+                self.clear_linked_ranges();
+                return false;
+            }
+        }
         let new_len = self.linked_ranges[i].len as isize + delta;
         if new_len < 0 {
             self.clear_linked_ranges();
@@ -242,7 +258,7 @@ impl Editor {
         for j in order {
             let r = self.linked_ranges[j];
             // Siblings after the edit on the edited row already shifted.
-            let start = if r.row == erow && r.start > ecol {
+            let start = if r.row == erow && r.start > src.start {
                 (r.start as isize + delta).max(0) as usize
             } else {
                 r.start
@@ -655,6 +671,17 @@ impl Editor {
     /// recompute highlights — used by other public mutators that have
     /// already snapshotted state and will recompute themselves.
     pub(super) fn delete_selection_inner(&mut self) -> bool {
+        if !self.delete_selection_raw() {
+            return false;
+        }
+        self.mark_buffer_changed();
+        true
+    }
+
+    /// Delete the active selection without bumping `edit_seq` — used by
+    /// `insert_char`, which immediately inserts a character and marks the
+    /// combined replacement as a single logical edit (#1077).
+    pub(super) fn delete_selection_raw(&mut self) -> bool {
         let Some(sel) = self.selection else {
             return false;
         };
@@ -682,7 +709,6 @@ impl Editor {
         self.cursor_row = sr;
         self.cursor_col = sc;
         self.selection = None;
-        self.mark_buffer_changed();
         true
     }
 

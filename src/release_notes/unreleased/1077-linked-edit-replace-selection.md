@@ -1,0 +1,1 @@
+- Linked editing keeps paired HTML/XML tags in sync when replacing a selected tag name (double-click or Ctrl+D then typing).
