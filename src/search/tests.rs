@@ -1863,10 +1863,21 @@ fn search_regex_replace_supports_case_modifiers_whole_match_and_escapes() {
         replace_in_text("foo\n", "(foo)", r"\\u$1", re),
         Some((String::from("\\ufoo\n"), 1))
     );
+    // `\E` terminates `\U`/`\L` runs without leaving literal `\E`; `\\E` emits literal `\E`.
+    assert_eq!(
+        replace_in_text("foo\n", "(foo)", r"\U$1\E|\L$1\E|\\E", re),
+        Some((String::from("FOO|foo|\\E\n"), 1))
+    );
     assert_eq!(
         replace_in_text("foo\n", "(foo)", r"C:\Users\\$1", re),
         Some((String::from("C:\\Users\\foo\n"), 1))
     );
+    // Single backslash immediately before `$1` keeps `\` literal and still expands `$1`.
+    assert_eq!(
+        replace_in_text("foo\n", "(foo)", r"C:\$1", re),
+        Some((String::from("C:\\foo\n"), 1))
+    );
+    assert_eq!(expand_replacement("foo", "(foo)", r"C:\$1", re), "C:\\foo");
     assert_eq!(
         replace_in_text("foo\n", "foo", r"\u$1$&", SearchOpts::default()),
         Some((String::from("\\u$1$&\n"), 1))

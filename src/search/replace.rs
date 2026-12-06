@@ -202,6 +202,12 @@ pub(super) fn expand_regex_replacement<'a>(
                     case_ops.push(op);
                     rest = it.as_str();
                 }
+                // `\E` terminates a `\U`/`\L` case-modification run (consumed
+                // rather than emitted literally; `\\E` produces literal `\E`).
+                Some('E') => {
+                    case_ops.clear();
+                    rest = it.as_str();
+                }
                 Some('n') => {
                     flush_case_ops(&mut out, &mut case_ops);
                     out.push('\n');
@@ -221,6 +227,13 @@ pub(super) fn expand_regex_replacement<'a>(
                     flush_case_ops(&mut out, &mut case_ops);
                     out.push('\\');
                     rest = it.as_str();
+                }
+                // Keep a backslash before `$` literal without swallowing `$`,
+                // so replacements like `C:\$1` still expand the capture group.
+                Some('$') => {
+                    flush_case_ops(&mut out, &mut case_ops);
+                    out.push('\\');
+                    rest = after;
                 }
                 Some(other) => {
                     flush_case_ops(&mut out, &mut case_ops);
