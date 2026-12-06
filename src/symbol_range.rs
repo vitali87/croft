@@ -556,11 +556,15 @@ impl SymbolView {
                         inside
                     }
                 };
+                let old_head_line = line_at(&self.text, self.head_at);
                 let old_first = carry(old_first, edit_first);
                 let old_last = carry(old_last, new_edit_last);
-                let found = kind.zip(self.syntax_name.as_deref()).and_then(|(k, want)| {
-                    crate::outline_syntax::symbols_for(k, text.as_bytes())
-                        .into_iter()
+                let symbols = kind
+                    .map(|k| crate::outline_syntax::symbols_for(k, text.as_bytes()))
+                    .unwrap_or_default();
+                let found = self.syntax_name.as_deref().and_then(|want| {
+                    symbols
+                        .iter()
                         .filter(|s| {
                             s.name == want
                                 && Some((s.kind, s.depth)) == self.syntax_shape
@@ -568,18 +572,65 @@ impl SymbolView {
                                 && (s.range_end_line as usize) >= old_first
                         })
                         .min_by_key(|s| (s.range_start_line as usize).abs_diff(old_first))
+                        .cloned()
                 });
-                match found {
-                    Some(sym) => {
-                        self.range = range_for_lines(
-                            &text,
-                            sym.range_start_line as usize,
-                            sym.range_end_line as usize,
-                        );
-                        (self.first, self.last) = lines_of(&text, self.range);
-                        self.head_at = self.range.start;
+                if let Some(sym) = found {
+                    self.range = range_for_lines(
+                        &text,
+                        sym.range_start_line as usize,
+                        sym.range_end_line as usize,
+                    );
+                    (self.first, self.last) = lines_of(&text, self.range);
+                    self.head_at = self.range.start;
+                } else if let (Some(k), Some(old_name), Some(shape)) =
+                    (kind, self.syntax_name.as_deref(), self.syntax_shape)
+                {
+                    // A multi-site rename (F2 Rename Symbol, Replace All) turns
+                    // into one spanning edit that straddles the symbol's range
+                    // end and lands here. Re-anchor to the same-shape symbol
+                    // sitting on the carried head line unless its name already
+                    // belonged to another symbol (which would mean this symbol
+                    // was deleted and a neighbour slid into its place, #1047).
+                    let want_head = if old_edit_last == new_edit_last {
+                        Some(old_head_line)
+                    } else if old_head_line == edit_first {
+                        Some(edit_first)
+                    } else {
+                        None
+                    };
+                    let renamed_sym = want_head.and_then(|head_line| {
+                        let candidate = symbols
+                            .iter()
+                            .filter(|s| {
+                                (s.kind, s.depth) == shape
+                                    && s.range_start_line as usize == head_line
+                                    && s.name != old_name
+                            })
+                            .min_by_key(|s| s.range_end_line.saturating_sub(s.range_start_line))?;
+                        let old_symbols =
+                            crate::outline_syntax::symbols_for(k, self.text.as_bytes());
+                        let preexisted = old_symbols
+                            .iter()
+                            .any(|o| o.name == candidate.name && (o.kind, o.depth) == shape);
+                        (!preexisted).then(|| candidate.clone())
+                    });
+                    match renamed_sym {
+                        Some(sym) => {
+                            self.range = range_for_lines(
+                                &text,
+                                sym.range_start_line as usize,
+                                sym.range_end_line as usize,
+                            );
+                            (self.first, self.last) = lines_of(&text, self.range);
+                            self.head_at = self.range.start;
+                            self.syntax_name = Some(sym.name.clone());
+                            update =
+                                ViewUpdate::Renamed(std::mem::replace(&mut self.name, sym.name));
+                        }
+                        None => update = ViewUpdate::Gone,
                     }
-                    None => update = ViewUpdate::Gone,
+                } else {
+                    update = ViewUpdate::Gone;
                 }
             }
         }
@@ -1091,5 +1142,96 @@ mod tests {
         assert_eq!(settle_on_caret(old, new, span, 6), span, "does not fit");
         assert_eq!(caret_offset("ab\nçd", 1, 1), 5, "char col, byte offset");
         assert_eq!(caret_offset("ab", 5, 0), 2, "past the end clamps");
+    }
+
+    /// #1047: Rename Symbol (F2) or Replace All renames both the definition
+    /// and call sites outside the symbol's range in one step; the spanning
+    /// edit must re-anchor and report `Renamed` instead of closing the tab.
+    #[test]
+    fn multi_site_rename_keeps_and_retitles_symbol_tab() {
+        let py = || Some(crate::highlight::LangKind::Python);
+        let src = "\
+def subtotal(lines):
+    return sum(q * p for q, p in lines)
+
+
+def grand_total(lines, discount=0.0):
+    base = subtotal(lines)
+    return round(base - discount, 2)
+
+
+def format_invoice(lines):
+    return f\"Total: {grand_total(lines):.2f}\"
+";
+        // Call site below the definition (the issue repro).
+        let mut v = SymbolView::new(
+            String::from("grand_total"),
+            String::from(src),
+            4,
+            6,
+            1,
+            py(),
+        );
+        let renamed = src.replace("grand_total", "invoice_total");
+        assert_eq!(
+            v.follow(renamed, 2, py(), None),
+            ViewUpdate::Renamed(String::from("grand_total"))
+        );
+        assert_eq!(v.name, "invoice_total");
+        assert_eq!((v.first, v.last), (4, 6));
+
+        // Call sites both above AND below the definition.
+        let src_both = "\
+def header(lines):
+    return grand_total(lines)
+
+
+def grand_total(lines):
+    return sum(lines)
+
+
+def footer(lines):
+    return grand_total(lines)
+";
+        let mut v2 = SymbolView::new(
+            String::from("grand_total"),
+            String::from(src_both),
+            4,
+            5,
+            1,
+            py(),
+        );
+        let renamed2 = src_both.replace("grand_total", "invoice_total");
+        assert_eq!(
+            v2.follow(renamed2, 2, py(), None),
+            ViewUpdate::Renamed(String::from("grand_total"))
+        );
+        assert_eq!(v2.name, "invoice_total");
+        assert_eq!((v2.first, v2.last), (4, 5));
+
+        // Negative: deleting `beta` so `gamma` slides onto `beta`'s line must
+        // still report `Gone`, not pretend `beta` was renamed to `gamma`.
+        let src_del = "\
+def alpha():
+    return 1
+
+def beta():
+    return 2
+
+def gamma():
+    return 3
+";
+        let mut v3 = SymbolView::new(String::from("beta"), String::from(src_del), 3, 4, 1, py());
+        let deleted = "\
+def alpha():
+    return 1
+
+def gamma():
+    return 3
+";
+        assert_eq!(
+            v3.follow(String::from(deleted), 2, py(), None),
+            ViewUpdate::Gone
+        );
     }
 }
