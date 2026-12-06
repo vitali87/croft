@@ -1796,3 +1796,97 @@ fn a_click_after_a_wheel_step_meets_the_drawn_rows() {
     assert!(panel.scroll > before, "the wheel scrolled the rows");
     assert_eq!(panel.hit_at_y(y), drawn, "the row drawn there");
 }
+
+/// #1075: search results disambiguate same-named files with their shortest
+/// unique parent directory suffix, and prefix hits with the owning root name
+/// in multi-root workspaces (disambiguating collisions inside a root too).
+#[test]
+fn search_results_disambiguate_same_named_files_and_multi_root_paths() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Single-root colliding basenames (`src/lsp/mod.rs`, `src/dap/mod.rs`) plus
+    // a unique basename (`src/main.rs`) and deeper shared parent (`a/sub/lib.rs`
+    // vs `b/sub/lib.rs`).
+    let mut panel = SearchPanel::new(root.to_path_buf());
+    panel.query = String::from("mod");
+    panel.hits = vec![
+        SearchHit {
+            path: root.join("src/lsp/mod.rs"),
+            line_no: 10,
+            line_text: String::from("pub mod registry;"),
+            matches: 1,
+        },
+        SearchHit {
+            path: root.join("src/dap/mod.rs"),
+            line_no: 20,
+            line_text: String::from("pub mod registry;"),
+            matches: 1,
+        },
+        SearchHit {
+            path: root.join("src/main.rs"),
+            line_no: 1,
+            line_text: String::from("mod app;"),
+            matches: 1,
+        },
+        SearchHit {
+            path: root.join("a/sub/lib.rs"),
+            line_no: 2,
+            line_text: String::from("mod x;"),
+            matches: 1,
+        },
+        SearchHit {
+            path: root.join("b/sub/lib.rs"),
+            line_no: 3,
+            line_text: String::from("mod y;"),
+            matches: 1,
+        },
+    ];
+    let buf = render_panel(&mut panel, &ViewCx::default(), 60);
+    let rendered = buffer_to_string(&buf);
+    assert!(rendered.contains("lsp/mod.rs:10:"), "{rendered}");
+    assert!(rendered.contains("dap/mod.rs:20:"), "{rendered}");
+    assert!(rendered.contains(" main.rs:1:"), "{rendered}");
+    assert!(rendered.contains("a/sub/lib.rs:2:"), "{rendered}");
+    assert!(rendered.contains("b/sub/lib.rs:3:"), "{rendered}");
+
+    // Multi-root workspace (`api` and `web`, both containing `config.py`, plus
+    // two `mod.rs` inside `api`).
+    let api = root.join("api");
+    let web = root.join("web");
+    let mut multi = SearchPanel::new(api.clone());
+    multi.roots = vec![api.clone(), web.clone()];
+    multi.query = String::from("PORT");
+    multi.hits = vec![
+        SearchHit {
+            path: api.join("config.py"),
+            line_no: 1,
+            line_text: String::from("PORT = 8000"),
+            matches: 1,
+        },
+        SearchHit {
+            path: web.join("config.py"),
+            line_no: 1,
+            line_text: String::from("PORT = 3000"),
+            matches: 1,
+        },
+        SearchHit {
+            path: api.join("src/v1/mod.rs"),
+            line_no: 5,
+            line_text: String::from("const PORT: u16 = 8001;"),
+            matches: 1,
+        },
+        SearchHit {
+            path: api.join("src/v2/mod.rs"),
+            line_no: 6,
+            line_text: String::from("const PORT: u16 = 8002;"),
+            matches: 1,
+        },
+    ];
+    let buf = render_panel(&mut multi, &ViewCx::default(), 60);
+    let rendered = buffer_to_string(&buf);
+    assert!(rendered.contains("api/config.py:1:"), "{rendered}");
+    assert!(rendered.contains("web/config.py:1:"), "{rendered}");
+    assert!(rendered.contains("api/v1/mod.rs:5:"), "{rendered}");
+    assert!(rendered.contains("api/v2/mod.rs:6:"), "{rendered}");
+}

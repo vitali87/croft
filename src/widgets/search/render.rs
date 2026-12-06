@@ -247,6 +247,139 @@ pub(super) fn render_field(
     }
 }
 
+/// Compute compact, unambiguous display labels for every distinct file in
+/// `hits` (#1075):
+/// - In a multi-root workspace (`roots.len() > 1`), prefix each owned file
+///   with its root's display label (`api/config.py`, `web/config.py`).
+/// - Whenever two or more distinct files share the same base label (such as
+///   `src/lsp/mod.rs` and `src/dap/mod.rs`, or two `mod.rs` files inside the
+///   same root), include the shortest distinguishing trailing parent directory
+///   segments (`lsp/mod.rs`, `dap/mod.rs`).
+/// - Unique basenames in a single-root workspace stay compact (`a.rs`).
+pub(super) fn hit_display_labels<'a>(
+    hits: &'a [SearchHit],
+    roots: &[PathBuf],
+) -> std::collections::HashMap<&'a Path, String> {
+    let mut unique: Vec<&'a Path> = Vec::new();
+    let mut seen: std::collections::HashSet<&'a Path> = std::collections::HashSet::new();
+    for hit in hits {
+        if seen.insert(hit.path.as_path()) {
+            unique.push(hit.path.as_path());
+        }
+    }
+    let root_labels = if roots.len() > 1 {
+        crate::workspace::root_display_labels(roots)
+    } else {
+        Vec::new()
+    };
+
+    struct Entry<'a> {
+        path: &'a Path,
+        root_prefix: Option<String>,
+        /// Parent directory components relative to the owning root (or path),
+        /// outermost first.
+        parents: Vec<String>,
+        basename: String,
+        base_label: String,
+    }
+
+    let entries: Vec<Entry<'a>> = unique
+        .into_iter()
+        .map(|path| {
+            let owner_idx = roots
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| path.starts_with(r))
+                .max_by_key(|(_, r)| r.components().count())
+                .map(|(i, _)| i);
+            let root_prefix = owner_idx.and_then(|i| root_labels.get(i).cloned());
+            let rel = owner_idx
+                .and_then(|i| path.strip_prefix(&roots[i]).ok())
+                .unwrap_or(path);
+            let basename = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel.display().to_string());
+            let parents: Vec<String> = rel
+                .parent()
+                .into_iter()
+                .flat_map(|p| p.components())
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            let base_label = match &root_prefix {
+                Some(rp) => format!("{rp}/{basename}"),
+                None => basename.clone(),
+            };
+            Entry {
+                path,
+                root_prefix,
+                parents,
+                basename,
+                base_label,
+            }
+        })
+        .collect();
+
+    let mut groups: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, e) in entries.iter().enumerate() {
+        groups.entry(e.base_label.clone()).or_default().push(idx);
+    }
+
+    let mut out: std::collections::HashMap<&'a Path, String> =
+        std::collections::HashMap::with_capacity(entries.len());
+    for idxs in groups.into_values() {
+        if idxs.len() == 1 {
+            let e = &entries[idxs[0]];
+            out.insert(e.path, e.base_label.clone());
+            continue;
+        }
+        let max_depth = idxs
+            .iter()
+            .map(|&i| entries[i].parents.len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let mut assigned = false;
+        for depth in 1..=max_depth {
+            let candidates: Vec<String> = idxs
+                .iter()
+                .map(|&i| {
+                    let e = &entries[i];
+                    let take = depth.min(e.parents.len());
+                    let tail = &e.parents[e.parents.len() - take..];
+                    let rel_part = if tail.is_empty() {
+                        e.basename.clone()
+                    } else {
+                        format!("{}/{}", tail.join("/"), e.basename)
+                    };
+                    match &e.root_prefix {
+                        Some(rp) => format!("{rp}/{rel_part}"),
+                        None => rel_part,
+                    }
+                })
+                .collect();
+            let mut uniq = std::collections::HashSet::with_capacity(candidates.len());
+            if candidates.iter().all(|c| uniq.insert(c.as_str())) {
+                for (&i, label) in idxs.iter().zip(candidates) {
+                    out.insert(entries[i].path, label);
+                }
+                assigned = true;
+                break;
+            }
+        }
+        if !assigned {
+            for &i in &idxs {
+                out.insert(entries[i].path, entries[i].path.display().to_string());
+            }
+        }
+    }
+    out
+}
+
 impl SearchPanel {
     /// Draw the view into `area` with this frame's [`ViewCx`].
     pub fn draw(&mut self, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
@@ -791,6 +924,7 @@ impl SearchPanel {
         let row_width = inner
             .width
             .saturating_sub(u16::from(scrollbar_metrics.is_some()));
+        let path_labels = hit_display_labels(&self.hits, &self.roots);
         let end = (self.scroll + visible).min(self.hits.len());
         for (row_idx, hit_idx) in (self.scroll..end).enumerate() {
             let y = results_start_y + row_idx as u16;
@@ -841,42 +975,10 @@ impl SearchPanel {
                     crate::widgets::surface::selected_row_fill(t, t.chrome, cx.focused),
                 ));
             }
-            // Show just the basename so the matched line itself has room
-            // to render inside a narrow side panel — without this, deep
-            // monorepo paths consumed the whole row and the highlight fell
-            // off the right edge.
-            let path_display = hit
-                .path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| {
-                    let owner = self
-                        .roots
-                        .iter()
-                        .filter(|r| hit.path.starts_with(r))
-                        .max_by_key(|r| r.components().count());
-                    match owner {
-                        Some(r) if self.roots.len() > 1 => {
-                            let idx = self.roots.iter().position(|x| x == r).unwrap_or(0);
-                            let name =
-                                crate::workspace::root_display_labels(&self.roots).swap_remove(idx);
-                            format!(
-                                "{name}/{}",
-                                hit.path
-                                    .strip_prefix(r)
-                                    .unwrap_or(hit.path.as_path())
-                                    .display()
-                            )
-                        }
-                        Some(r) => hit
-                            .path
-                            .strip_prefix(r)
-                            .unwrap_or(hit.path.as_path())
-                            .display()
-                            .to_string(),
-                        None => hit.path.display().to_string(),
-                    }
-                });
+            let path_display = path_labels
+                .get(hit.path.as_path())
+                .map(String::as_str)
+                .unwrap_or("");
             // Black theme: selected result row matches the Explorer's
             // white-on-dark-teal selection; Croft Dark keeps black-on-blue.
             let header_style = if let Some(t) = tones {
