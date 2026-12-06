@@ -33,24 +33,32 @@ pub fn extension_is_media(ext: &str) -> bool {
 
 /// Parse what the head declares. `None` when nothing recognisable.
 pub fn probe(path: &Path) -> Option<MediaInfo> {
+    probe_deferred(path, false).map(|(info, _)| info)
+}
+
+/// Like [`probe`], optionally deferring any extra seek/read beyond `HEAD_BYTES`
+/// (such as an MP3 whose embedded ID3v2 cover art pushes the first MPEG frame
+/// past 512 KiB) so launch-path opens never add blocking disk I/O before
+/// croft's first frame (#1111). Returns `(info, needs_full_probe)`.
+pub fn probe_deferred(path: &Path, defer_extra_io: bool) -> Option<(MediaInfo, bool)> {
     let len = std::fs::metadata(path).ok()?.len();
     let mut head = vec![0u8; HEAD_BYTES.min(len as usize)];
     let mut f = std::fs::File::open(path).ok()?;
     f.read_exact(&mut head).ok()?;
     if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
-        return parse_wav(&head, len);
+        return parse_wav(&head, len).map(|info| (info, false));
     }
     if head.starts_with(b"fLaC") {
-        return parse_flac(&head);
+        return parse_flac(&head).map(|info| (info, false));
     }
     if head.starts_with(b"ID3") || parse_mpeg_frame_header(&head, 0).is_some() {
-        return parse_mp3(&head, &mut f, len);
+        return parse_mp3(&head, &mut f, len, defer_extra_io);
     }
     if head.get(4..8) == Some(b"ftyp") {
         let brand = head
             .get(8..12)
             .map(|b| String::from_utf8_lossy(b).trim().to_string());
-        return parse_mp4(&head, brand);
+        return parse_mp4(&head, brand).map(|info| (info, false));
     }
     None
 }
@@ -285,7 +293,12 @@ fn synchsafe32(b: &[u8], i: usize) -> Option<u32> {
     )
 }
 
-fn parse_mp3(head: &[u8], file: &mut std::fs::File, file_len: u64) -> Option<MediaInfo> {
+fn parse_mp3(
+    head: &[u8],
+    file: &mut std::fs::File,
+    file_len: u64,
+    defer_extra_io: bool,
+) -> Option<(MediaInfo, bool)> {
     let mut info = MediaInfo {
         format: String::from("MP3 (MPEG audio)"),
         codec: Some(String::from("MPEG Layer III")),
@@ -350,18 +363,27 @@ fn parse_mp3(head: &[u8], file: &mut std::fs::File, file_len: u64) -> Option<Med
 
     // When embedded cover art pushes the first MPEG frame past `HEAD_BYTES`
     // (512 KB), seek past the ID3v2 tag to read a bounded frame-scan window
-    // instead of giving up (#1111).
+    // instead of giving up (#1111). Before the first frame, defer that extra
+    // seek/read to a background job so launch never blocks on extra disk I/O.
     const AUDIO_WINDOW: usize = 64 * 1024;
     let mut sought_buf = Vec::new();
+    let mut deferred = false;
     let (scan_buf, scan_base): (&[u8], u64) = if (id3_end as usize) < head.len() {
         (&head[id3_end as usize..], id3_end)
     } else if id3_end < file_len {
-        let want = AUDIO_WINDOW.min((file_len - id3_end) as usize);
-        sought_buf.resize(want, 0);
-        if file.seek(SeekFrom::Start(id3_end)).is_ok() && file.read_exact(&mut sought_buf).is_ok() {
-            (&sought_buf, id3_end)
-        } else {
+        if defer_extra_io {
+            deferred = true;
             (&[], id3_end)
+        } else {
+            let want = AUDIO_WINDOW.min((file_len - id3_end) as usize);
+            sought_buf.resize(want, 0);
+            if file.seek(SeekFrom::Start(id3_end)).is_ok()
+                && file.read_exact(&mut sought_buf).is_ok()
+            {
+                (&sought_buf, id3_end)
+            } else {
+                (&[], id3_end)
+            }
         }
     } else {
         (&[], id3_end)
@@ -432,7 +454,7 @@ fn parse_mp3(head: &[u8], file: &mut std::fs::File, file_len: u64) -> Option<Med
             );
         }
     }
-    Some(info)
+    Some((info, deferred))
 }
 
 fn parse_mp4(head: &[u8], brand: Option<String>) -> Option<MediaInfo> {
@@ -905,7 +927,17 @@ mod tests {
         b.extend_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
         b.resize(10 + tag_size + 32_000, 0);
         std::fs::write(&p, &b).unwrap();
-        let info = probe(&p).unwrap();
+        let (partial, deferred) = probe_deferred(&p, true).unwrap();
+        assert!(
+            deferred,
+            "large ID3v2 tag must defer extra seek/read when defer_extra_io is true"
+        );
+        assert!(
+            partial.sample_rate.is_none() && partial.duration_s.is_none(),
+            "deferred probe returns the partial card without blocking on extra disk I/O"
+        );
+        let (info, deferred) = probe_deferred(&p, false).unwrap();
+        assert!(!deferred);
         assert_eq!(info.sample_rate, Some(44100));
         assert_eq!(info.bitrate_kbps, Some(128));
         assert!(

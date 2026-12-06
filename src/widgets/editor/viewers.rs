@@ -1176,6 +1176,7 @@ impl Editor {
         self.sarif = None;
         // A page or links landing after the tab moved on are not its.
         self.pdf_jobs = PdfJobs::default();
+        self.media_probe = None;
     }
 
     /// Turn this tab into a viewer of `path`, whose text side is an empty
@@ -1290,10 +1291,14 @@ impl Editor {
     }
 
     /// Media info view (#183): header-probed properties rendered as a
-    /// markdown card, with an ffmpeg poster frame when available.
+    /// markdown card, with an ffmpeg poster frame when available. On the
+    /// launch path before the first frame, extra seeks past the 512 KiB head
+    /// window are deferred to a background job so startup stays non-blocking
+    /// (#1111).
     pub(super) fn open_media_preview(&mut self, path: &Path) -> Result<()> {
-        let info = crate::media::probe(path)
-            .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        let (info, needs_full_probe) =
+            crate::media::probe_deferred(path, crate::startup_gate::first_frame_pending())
+                .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
         let scratch = std::env::temp_dir().join(format!("croft-media-{}", std::process::id()));
         let md_text = crate::media::to_markdown(path, &info, &scratch);
         let (lines, images) = crate::markdown::render_markdown_with_images(
@@ -1325,8 +1330,58 @@ impl Editor {
             links: crate::markdown::MdLinks::default(),
             follows: None,
         });
+        if needs_full_probe {
+            let owned = path.to_path_buf();
+            self.media_probe = crate::jobs::Job::spawn(
+                "media-probe",
+                crate::jobs::Start::AfterFirstFrame,
+                move || {
+                    let info = crate::media::probe(&owned);
+                    (owned, info)
+                },
+            )
+            .ok();
+        }
         self.status = format!("Opened media info {}", path.display());
         Ok(())
+    }
+
+    /// Apply a completed deferred media probe once it lands after the first
+    /// frame (#1111).
+    pub(super) fn poll_media_probe(&mut self) -> bool {
+        let Some(job) = &self.media_probe else {
+            return false;
+        };
+        match job.poll() {
+            crate::jobs::Poll::Pending => false,
+            crate::jobs::Poll::Done((probe_path, Some(info))) => {
+                self.media_probe = None;
+                if self.path.as_deref() != Some(probe_path.as_path())
+                    || !self.markdown_preview.as_ref().is_some_and(|m| m.media)
+                {
+                    return false;
+                }
+                let scratch =
+                    std::env::temp_dir().join(format!("croft-media-{}", std::process::id()));
+                let md_text = crate::media::to_markdown(&probe_path, &info, &scratch);
+                let (lines, images) = crate::markdown::render_markdown_with_images(
+                    &md_text,
+                    self.theme,
+                    &mut self.registry,
+                    Some(&scratch),
+                );
+                if let Some(md) = self.markdown_preview.as_mut() {
+                    md.lines = lines;
+                    md.images = images;
+                    md.wrap_key = (0, 0);
+                }
+                true
+            }
+            crate::jobs::Poll::Done((_, None)) | crate::jobs::Poll::Died => {
+                self.media_probe = None;
+                false
+            }
+        }
     }
 
     /// Read-only SQLite browser (#182): tables as sheet-grid
@@ -2191,7 +2246,7 @@ impl Editor {
     /// the page count is kept, a page's links are kept for the click that
     /// waits on them. Whether anything on screen changed.
     pub fn poll_pdf_jobs(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_media_probe();
         if let Some((page, job)) = &self.pdf_jobs.render {
             let page = *page;
             match job.poll() {
@@ -2968,6 +3023,7 @@ impl Editor {
     /// the side shows its source pane's text, which the app hands it
     /// (`App::sync_markdown_side_previews`, #1605).
     pub(super) fn render_markdown_preview(&mut self, inner: Rect, buf: &mut Buffer) {
+        self.poll_media_probe();
         let stale = self
             .markdown_preview
             .as_ref()

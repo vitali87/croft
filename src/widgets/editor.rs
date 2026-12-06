@@ -1044,6 +1044,10 @@ pub struct Editor {
     /// The PDF preview's work running off the UI thread (#2824): a page
     /// being rendered, the page count, a page's links for a waiting click.
     pub pdf_jobs: PdfJobs,
+    /// Deferred media header probe spawned after the first frame when launch
+    /// opened a file whose audio metadata sits past the initial 512 KiB head
+    /// window (#1111).
+    pub(super) media_probe: Option<crate::jobs::Job<(PathBuf, Option<crate::media::MediaInfo>)>>,
     /// Read-only spreadsheet preview for `.csv` / `.tsv` / `.xlsx` / etc.
     /// Mutually exclusive with `image` and the text path; none of the
     /// editor's text fields are populated when this is `Some`.
@@ -1341,6 +1345,7 @@ impl Editor {
             image: None,
             pdf_restore_page: None,
             pdf_jobs: PdfJobs::default(),
+            media_probe: None,
             sheet: None,
             diff: None,
             hex: None,
