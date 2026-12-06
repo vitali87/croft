@@ -1738,6 +1738,30 @@ impl App {
         // since the popup opened; keep the unavailable message current.
         jump.install_state = crate::zoxide::install_state();
         jump.install_note = crate::zoxide::install_outcome();
+        if crate::widgets::zoxide_jump::looks_like_path(&needle) {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let mut paths = crate::widgets::zoxide_jump::complete_directory_paths(
+                &needle,
+                &self.tree.root,
+                home.as_deref(),
+            );
+            if jump.available
+                && let Some(zoxide_paths) = crate::zoxide::query(&needle)
+            {
+                let mut seen: std::collections::HashSet<PathBuf> = paths
+                    .iter()
+                    .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+                    .collect();
+                for zp in zoxide_paths {
+                    let key = zp.canonicalize().unwrap_or_else(|_| zp.clone());
+                    if seen.insert(key) {
+                        paths.push(zp);
+                    }
+                }
+            }
+            jump.set_path_results(paths);
+            return;
+        }
         match crate::zoxide::query(&needle) {
             Some(paths) if paths.is_empty() && !needle.trim().is_empty() => {
                 let ranked = crate::zoxide::fuzzy_rank(&needle, &jump.all_dirs);
@@ -1760,6 +1784,17 @@ impl App {
                 self.close_zoxide_jump();
             }
             (KeyCode::Enter, _) => self.apply_zoxide_jump_selection(),
+            (KeyCode::Tab, _) => {
+                if let Some(selected) = jump.selected_path().map(Path::to_path_buf) {
+                    let mut text = crate::widgets::zoxide_jump::display_path(&selected);
+                    if !text.ends_with('/') {
+                        text.push('/');
+                    }
+                    jump.query = text;
+                    jump.move_cursor_end();
+                    self.refresh_zoxide_results();
+                }
+            }
             (KeyCode::Up, _) => jump.select_prev(),
             (KeyCode::Down, _) => jump.select_next(),
             (KeyCode::PageUp, _) => {
@@ -1876,7 +1911,15 @@ impl App {
         let Some(jump) = self.zoxide_jump.as_ref() else {
             return;
         };
-        let path = jump.selected_path().map(|p| p.to_path_buf());
+        let query = jump.query.clone();
+        let path = jump.selected_path().map(|p| p.to_path_buf()).or_else(|| {
+            if !crate::widgets::zoxide_jump::looks_like_path(&query) {
+                return None;
+            }
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            crate::widgets::zoxide_jump::expand_path_query(&query, &self.tree.root, home.as_deref())
+                .filter(|p| p.is_dir())
+        });
         if let Some(path) = path {
             let add = self.zoxide_add_folder;
             self.close_zoxide_jump();
@@ -1895,6 +1938,13 @@ impl App {
             } else {
                 self.change_workspace_root(path);
             }
+        } else if crate::widgets::zoxide_jump::looks_like_path(&query) {
+            let verb = if self.zoxide_add_folder {
+                "Add Folder"
+            } else {
+                "Jump"
+            };
+            self.status = format!("{verb}: not a directory — '{}'", query.trim());
         }
     }
 
@@ -2152,9 +2202,11 @@ impl App {
     pub(super) fn open_add_folder_picker(&mut self) {
         self.zoxide_add_folder = true;
         self.open_zoxide_jump();
-        if self.zoxide_jump.is_some() {
-            self.status =
-                String::from("Add Folder to Workspace: pick a directory — Enter adds, Esc cancels");
+        if let Some(jump) = self.zoxide_jump.as_mut() {
+            jump.add_folder = true;
+            self.status = String::from(
+                "Add Folder to Workspace: type a path or pick a directory — Enter adds, Esc cancels",
+            );
         }
     }
 

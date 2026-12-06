@@ -2089,6 +2089,70 @@ fn the_jump_popup_offers_the_hook_alone_when_zoxide_is_installed() {
     assert_eq!(app.zoxide_jump.as_ref().unwrap().query, "py");
 }
 
+/// #949: Workspaces: Add Folder to Workspace works without zoxide by completing
+/// and accepting typed filesystem paths (including paths containing `y` / `n`,
+/// relative `../` paths, and Tab completion).
+#[test]
+fn add_folder_to_workspace_accepts_typed_paths_without_zoxide() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let new_py_proj = tmp.path().join("new_py_proj");
+    let extra = tmp.path().join("extra_repo");
+    std::fs::create_dir_all(&webproj).unwrap();
+    std::fs::create_dir_all(&new_py_proj).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+
+    let mut app = App::new(webproj.clone()).unwrap();
+    app.open_add_folder_picker();
+    {
+        let jump = app.zoxide_jump.as_mut().expect("add-folder popup opens");
+        assert!(jump.add_folder);
+        // Simulate a host with no zoxide installed.
+        jump.set_results(None);
+        jump.install_state = crate::zoxide::InstallState::Failed;
+    }
+
+    // Type an absolute path containing both 'n' and 'y' — neither may close
+    // the popup or trigger zoxide installation once the path query starts.
+    let typed = new_py_proj.display().to_string();
+    for c in typed.chars() {
+        app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let jump = app
+        .zoxide_jump
+        .as_ref()
+        .expect("typing 'n' in path must not close the popup");
+    assert_eq!(jump.query, typed);
+    assert_eq!(
+        jump.selected_path(),
+        Some(new_py_proj.as_path()),
+        "filesystem completion must surface the typed directory"
+    );
+
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_none(), "Enter closes and adds");
+    let canon_py = new_py_proj.canonicalize().unwrap();
+    assert!(
+        app.roots.iter().any(|r| r == canon_py.as_path()),
+        "workspace roots should include added folder: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+
+    // Relative `../` path also works without zoxide.
+    app.open_add_folder_picker();
+    app.zoxide_jump.as_mut().unwrap().set_results(None);
+    for c in "../extra".chars() {
+        app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let canon_extra = extra.canonicalize().unwrap();
+    assert!(
+        app.roots.iter().any(|r| r == canon_extra.as_path()),
+        "relative ../ path should complete and add: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+}
+
 /// #1345: the Explorer hides a `files.exclude` folder, and only that:
 /// `search.exclude` leaves the fixtures listed, as in VS Code.
 #[test]
