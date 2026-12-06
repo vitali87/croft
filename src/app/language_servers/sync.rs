@@ -47,11 +47,14 @@ impl App {
             };
             let first = current.insert(path.clone());
             // The server holds a proposal's text for this file while it is
-            // checked (#347); the buffer goes back when the check ends.
+            // checked (#347), or a non-primary split's text while a format
+            // request for that split is in flight (#1089); the primary buffer
+            // goes back once the check or format finishes.
             let held = self
                 .approval_check
                 .as_ref()
-                .is_some_and(|c| &c.path == path);
+                .is_some_and(|c| &c.path == path)
+                || self.format_request_held_path.as_deref() == Some(path.as_path());
             docs.push((path.clone(), tab.edit_seq, first && !held));
             if !first || held {
                 continue;
@@ -191,6 +194,10 @@ impl App {
                 let seen = self.lsp.last_seen.get(&c.path).copied();
                 (c.path.clone(), seen)
             }),
+            format_held: self.format_request_held_path.as_ref().map(|p| {
+                let seen = self.lsp.last_seen.get(p).copied();
+                (p.clone(), seen)
+            }),
             seen: self.lsp.last_seen.len(),
             buffers: self.buffer_paths().map(Path::to_path_buf).collect(),
         });
@@ -209,7 +216,9 @@ impl App {
     /// group's tabs count, the active group's first: a file held only in
     /// another group stays open with its unsaved text, so a rename computed
     /// for it fits the buffer it lands in, not the disk (#915).
-    fn lsp_doc_tabs(&self) -> impl Iterator<Item = &crate::widgets::editor::Editor> + '_ {
+    pub(super) fn lsp_doc_tabs(
+        &self,
+    ) -> impl Iterator<Item = &crate::widgets::editor::Editor> + '_ {
         self.editor_layout
             .all_groups(&self.editor)
             .flat_map(|group| {
@@ -249,6 +258,14 @@ impl App {
             }
             _ => false,
         };
+        let format_held = self.format_request_held_path.as_deref();
+        let format_held_same = match (&synced.format_held, format_held) {
+            (None, None) => true,
+            (Some((was, seen)), Some(now)) => {
+                was == now && self.lsp.last_seen.get(now).copied() == *seen
+            }
+            _ => false,
+        };
         let docs_same = self
             .lsp_doc_tabs()
             .map(|tab| (tab.path.as_deref(), tab.edit_seq))
@@ -268,7 +285,7 @@ impl App {
         let buffers_same = self
             .buffer_paths()
             .eq(synced.buffers.iter().map(PathBuf::as_path));
-        !(held_same && docs_same && seen_same && buffers_same)
+        !(held_same && format_held_same && docs_same && seen_same && buffers_same)
     }
 
     /// Re-pull whole-project diagnostics when a server asked us to via

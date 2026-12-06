@@ -108,6 +108,9 @@ pub(super) struct LspSynced {
     /// The file a proposal check held back (#347), and its `last_seen`
     /// entry then.
     pub(super) held: Option<(PathBuf, Option<u64>)>,
+    /// The file an in-flight non-primary split format held back (#1089), and
+    /// its `last_seen` entry then.
+    pub(super) format_held: Option<(PathBuf, Option<u64>)>,
     /// How many files `last_seen` held: with the entries above, it was
     /// exactly those.
     pub(super) seen: usize,

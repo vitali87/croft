@@ -4,7 +4,110 @@
 
 use super::*;
 
+/// Compare two paths for identity, falling back to canonical paths when one
+/// side went through a symlink (such as macOS `/var` vs `/private/var`).
+fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || a.canonicalize()
+            .ok()
+            .is_some_and(|ca| b.canonicalize().ok().as_deref() == Some(ca.as_path()))
+}
+
 impl App {
+    /// Locate the buffer tab holding `path` across the active group and all
+    /// inactive split groups (#1089). When `buffer_id` is `Some`, matches only
+    /// that specific tab instance so a clean copy in another split cannot
+    /// shadow a dirty one.
+    pub(in crate::app) fn find_open_tab_for_format(
+        &self,
+        path: &std::path::Path,
+        buffer_id: Option<u64>,
+    ) -> Option<&crate::widgets::editor::Editor> {
+        if let Some(id) = buffer_id {
+            for group in self.editor_layout.all_groups(&self.editor) {
+                if let Some(ed) = group.editors.iter().find(|e| {
+                    e.buffer_id == id
+                        && e.diff.is_none()
+                        && e.path.as_deref().is_some_and(|p| paths_match(p, path))
+                }) {
+                    return Some(ed);
+                }
+            }
+            return None;
+        }
+        if let Some(idx) = self.editor.find_buffer_tab(path) {
+            return Some(&self.editor.editors[idx]);
+        }
+        for group in self.editor_layout.inactive_groups() {
+            if let Some(idx) = group.find_buffer_tab(path) {
+                return Some(&group.editors[idx]);
+            }
+        }
+        None
+    }
+
+    /// Apply format edits to the buffer tab holding `path` in either the
+    /// active group or an inactive split group (#1089). When `buffer_id` is
+    /// `Some`, applies only to that exact tab instance.
+    pub(in crate::app) fn apply_format_edits_to_open_tab(
+        &mut self,
+        path: &std::path::Path,
+        buffer_id: Option<u64>,
+        edits: &[crate::widgets::editor::TextSpanEdit],
+    ) -> Option<usize> {
+        if let Some(id) = buffer_id {
+            if let Some(ed) = self.editor.editors.iter_mut().find(|e| {
+                e.buffer_id == id
+                    && e.diff.is_none()
+                    && e.path.as_deref().is_some_and(|p| paths_match(p, path))
+            }) {
+                let applied = ed.apply_span_edits(edits);
+                self.editor.clamp_cursor();
+                return Some(applied);
+            }
+            for group in self.editor_layout.inactive_groups_mut() {
+                if let Some(ed) = group.editors.iter_mut().find(|e| {
+                    e.buffer_id == id
+                        && e.diff.is_none()
+                        && e.path.as_deref().is_some_and(|p| paths_match(p, path))
+                }) {
+                    let applied = ed.apply_span_edits(edits);
+                    group.clamp_cursor();
+                    return Some(applied);
+                }
+            }
+            return None;
+        }
+        if let Some(applied) = self.editor.apply_rename_to_open_tab(path, edits) {
+            self.editor.clamp_cursor();
+            return Some(applied);
+        }
+        for group in self.editor_layout.inactive_groups_mut() {
+            if let Some(applied) = group.apply_rename_to_open_tab(path, edits) {
+                group.clamp_cursor();
+                return Some(applied);
+            }
+        }
+        None
+    }
+
+    /// Whether an arriving format reply for `(path, buffer_id)` belongs to the
+    /// currently armed deferred save (#1089). Prevents a stale or unrelated
+    /// format job from completing a later queued file's save.
+    pub(in crate::app) fn pending_format_save_matches(
+        &self,
+        path: &std::path::Path,
+        buffer_id: Option<u64>,
+    ) -> bool {
+        self.save_after_format
+            .as_deref()
+            .is_some_and(|pending| paths_match(pending, path))
+            && match (self.save_after_format_buffer, buffer_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+
     /// VS Code "Format Document" (Cmd+Opt+Shift+F): ask the language server to
     /// reformat the active buffer. No-op on read-only diff / sheet / image
     /// tabs. The reply is applied in [`drain_lsp_format`].
@@ -16,39 +119,102 @@ impl App {
             self.status = String::from("No file open");
             return;
         };
+        let buffer_id = self.editor.buffer_id;
+        self.start_format_document_for(path, Some(buffer_id));
+    }
+
+    /// Request formatting (Prettier or LSP) for an open buffer tab at `path`
+    /// (and optional `buffer_id`), whether it is active, a background tab, or
+    /// in an inactive split (#1089). Returns true if a format job/request was
+    /// started.
+    pub(in crate::app) fn start_format_document_for(
+        &mut self,
+        path: PathBuf,
+        buffer_id: Option<u64>,
+    ) -> bool {
+        let Some((has_non_text, sent, indent, seq)) =
+            self.find_open_tab_for_format(&path, buffer_id).map(|tab| {
+                (
+                    tab.has_non_text_view(),
+                    tab.document_text(),
+                    tab.indent_preference(),
+                    tab.edit_seq,
+                )
+            })
+        else {
+            return false;
+        };
+        if has_non_text {
+            return false;
+        }
         // A Prettier project formats with its own Prettier and config, as
         // VS Code's Prettier extension does; tsserver's formatter knows
         // neither (#1255).
         if let Some(bin) = crate::prettier::for_file(&path) {
-            let sent = self.editor.document_text();
             self.prettier_job = Some(crate::prettier::Job::spawn(bin, path, sent));
+            self.prettier_job_buffer = buffer_id;
             self.status = String::from("Formatting document with Prettier");
-            return;
+            return true;
         }
         if self.lsp.manager.is_none() {
             self.status = String::from("No language server for this file");
-            return;
+            return false;
         }
+        // Flush any unsent didOpen/didChange before requesting formatting so
+        // focus-change auto-save (which runs earlier in the tick than
+        // `sync_lsp`) never asks the server to format stale text (#1089).
+        self.sync_lsp();
+        // `sync_lsp` only syncs the first open tab for each path; if formatting
+        // targets a different split copy of the same file (e.g. a dirty
+        // inactive split behind a clean focused split), push its text now and
+        // mark `last_seen` stale so the next `sync_lsp` resyncs afterwards.
+        let primary_buf_id = self
+            .lsp_doc_tabs()
+            .find(|t| t.path.as_deref() == Some(path.as_path()))
+            .map(|t| t.buffer_id);
+        let needs_target_sync = buffer_id.is_some() && primary_buf_id != buffer_id;
         // Mirror the editor's indentation preference; servers that carry their
         // own config (rustfmt, ruff) ignore these but the fields are
         // required by the LSP request.
-        let (tab_size, insert_spaces) = self.editor.indent_preference();
-        let seq = self.format_target_seq(&path);
+        let (tab_size, insert_spaces) = indent;
         let Some(lsp) = self.lsp.manager.as_mut() else {
-            return;
+            return false;
         };
+        if needs_target_sync {
+            if self.lsp.last_seen.contains_key(&path) {
+                lsp.change_doc(path.clone(), sent);
+            } else {
+                lsp.open_doc(path.clone(), sent);
+            }
+            self.lsp.last_seen.insert(path.clone(), u64::MAX);
+        }
+        let held_path = needs_target_sync.then(|| path.clone());
         let id = lsp.request_formatting(path, tab_size, insert_spaces);
         self.format_request_id = Some(id);
-        self.format_request_seq = seq;
+        self.format_request_seq = Some(seq);
+        self.format_request_buffer = buffer_id;
+        self.format_request_held_path = held_path;
         self.format_request_selection = false;
         self.status = String::from("Formatting document");
+        true
     }
 
-    /// The `edit_seq` of the tab a format reply for `path` lands in (the
-    /// one `apply_rename_to_open_tab` picks), or `None` when no tab holds it.
+    /// The `edit_seq` of the tab a format reply for `path` lands in (active
+    /// group or inactive split), or `None` when no tab holds it.
+    #[cfg(test)]
     pub(in crate::app) fn format_target_seq(&self, path: &std::path::Path) -> Option<u64> {
-        let idx = self.editor.find_buffer_tab(path)?;
-        Some(self.editor.editors[idx].edit_seq)
+        self.format_target_seq_for(path, None)
+    }
+
+    /// The `edit_seq` of the tab `(path, buffer_id)` identifies, or `None`
+    /// when no matching tab holds it.
+    pub(in crate::app) fn format_target_seq_for(
+        &self,
+        path: &std::path::Path,
+        buffer_id: Option<u64>,
+    ) -> Option<u64> {
+        self.find_open_tab_for_format(path, buffer_id)
+            .map(|e| e.edit_seq)
     }
 
     /// "Format Selection" (#254): `textDocument/rangeFormatting` over the
@@ -70,7 +236,8 @@ impl App {
         let start = self.editor.pos_to_utf16(sr, sc);
         let end = self.editor.pos_to_utf16(er, ec);
         let (tab_size, insert_spaces) = self.editor.indent_preference();
-        let seq = self.format_target_seq(&path);
+        let buffer_id = self.editor.buffer_id;
+        let seq = self.format_target_seq_for(&path, Some(buffer_id));
         let Some(lsp) = self.lsp.manager.as_mut() else {
             self.status = String::from("No language server for this file");
             return;
@@ -78,6 +245,8 @@ impl App {
         let id = lsp.request_range_formatting(path, start, end, tab_size, insert_spaces);
         self.format_request_id = Some(id);
         self.format_request_seq = seq;
+        self.format_request_buffer = Some(buffer_id);
+        self.format_request_held_path = None;
         self.format_request_selection = true;
         self.status = String::from("Formatting selection");
     }
@@ -96,23 +265,25 @@ impl App {
         let Some(job) = self.prettier_job.take() else {
             return false;
         };
+        let job_buf = self.prettier_job_buffer.take();
+        let matches_pending = self.pending_format_save_matches(&job.path, job_buf);
         let formatted = match reply {
             Ok(formatted) => formatted,
             Err(e) => {
                 // Said after the save, which would otherwise cover it with
                 // "Saved".
-                let saving = self.save_after_format.is_some();
-                self.complete_pending_save();
-                self.status = match saving {
+                if matches_pending {
+                    self.complete_pending_save();
+                }
+                self.status = match matches_pending {
                     true => format!("Prettier failed: {e}; saved without formatting"),
                     false => format!("Prettier failed: {e}"),
                 };
                 return true;
             }
         };
-        let tab = self.editor.find_buffer_tab(&job.path);
-        let buffer = tab
-            .map(|i| &self.editor.editors[i])
+        let buffer = self
+            .find_open_tab_for_format(&job.path, job_buf)
             .map(|e| (e.document_text(), e.lines.clone(), e.has_final_newline()));
         self.status = match buffer {
             Some((text, lines, final_newline)) if text == job.sent => {
@@ -127,15 +298,16 @@ impl App {
                         false => &formatted,
                     };
                     let edits = crate::prettier::edits_for(&lines, body);
-                    self.editor.apply_rename_to_open_tab(&job.path, &edits);
-                    self.editor.clamp_cursor();
+                    self.apply_format_edits_to_open_tab(&job.path, job_buf, &edits);
                     String::from("Formatted document with Prettier")
                 }
             }
             Some(_) => String::from("Prettier result dropped: the file changed while it ran"),
             None => String::from("Format failed: document not open"),
         };
-        self.complete_pending_save();
+        if matches_pending {
+            self.complete_pending_save();
+        }
         true
     }
 
@@ -182,17 +354,33 @@ impl App {
         let Some(path) = self.save_after_format.clone() else {
             return;
         };
+        let buffer_id = self.save_after_format_buffer;
         self.format_request_id = None;
         self.format_request_seq = None;
+        self.format_request_buffer = None;
+        self.format_request_held_path = None;
         self.format_request_selection = false;
+        self.prettier_job = None;
+        self.prettier_job_buffer = None;
         self.complete_pending_save();
         // A refused write (a disk conflict, a lossy encoding) or a skipped
         // one (the tab was closed meanwhile) keeps the status it set.
-        if self.path_is_saved(&path) {
+        if self.tab_is_saved(&path, buffer_id) {
             self.status = format!(
                 "Saved {} without formatting: {reason}",
                 self.status_path(&path)
             );
+        }
+    }
+
+    /// Whether the specific tab `(path, buffer_id)` (or all tabs for `path`
+    /// when `buffer_id` is `None`) is open and clean.
+    fn tab_is_saved(&self, path: &Path, buffer_id: Option<u64>) -> bool {
+        match buffer_id {
+            Some(id) => self
+                .find_open_tab_for_format(path, Some(id))
+                .is_some_and(|e| !e.dirty),
+            None => self.path_is_saved(path),
         }
     }
 
@@ -221,6 +409,12 @@ impl App {
     ) {
         let selection = std::mem::take(&mut self.format_request_selection);
         let requested_at = self.format_request_seq.take();
+        let req_buf = self.format_request_buffer.take();
+        self.format_request_held_path = None;
+        let matches_pending = match path.as_deref() {
+            Some(p) => self.pending_format_save_matches(p, req_buf),
+            None => self.save_after_format.is_some(),
+        };
         // bash-language-server formats only through shfmt; without it, it
         // answers every request with no edits (#1511), which is not "already
         // formatted". Another formatter's empty reply is its own answer.
@@ -233,7 +427,9 @@ impl App {
             } else {
                 String::from("No formatter available for this file")
             };
-            self.complete_pending_save();
+            if matches_pending {
+                self.complete_pending_save();
+            }
             return;
         }
         match (edits, path) {
@@ -241,12 +437,14 @@ impl App {
             // into since, they land on the wrong lines (#1127). Drop them, as
             // VS Code does, and let a format-on-save write what is there.
             (Some(edits), Some(path))
-                if !edits.is_empty() && self.format_target_seq(&path) != requested_at =>
+                if !edits.is_empty()
+                    && self.format_target_seq_for(&path, req_buf) != requested_at =>
             {
                 let file = self.status_path(&path);
-                let saving = self.save_after_format.is_some();
-                self.complete_pending_save();
-                self.status = if saving {
+                if matches_pending {
+                    self.complete_pending_save();
+                }
+                self.status = if matches_pending {
                     format!(
                         "Saved {file} without formatting: it changed while the formatter was running"
                     )
@@ -258,9 +456,8 @@ impl App {
                 return;
             }
             (Some(edits), Some(path)) if !edits.is_empty() => {
-                match self.editor.apply_rename_to_open_tab(&path, &edits) {
+                match self.apply_format_edits_to_open_tab(&path, req_buf, &edits) {
                     Some(_) => {
-                        self.editor.clamp_cursor();
                         self.status = if selection {
                             String::from("Formatted selection")
                         } else {
@@ -281,6 +478,8 @@ impl App {
         }
         // A format-on-save write is deferred until now so the disk file gets the
         // formatted text in one go.
-        self.complete_pending_save();
+        if matches_pending {
+            self.complete_pending_save();
+        }
     }
 }
