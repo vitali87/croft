@@ -3027,9 +3027,11 @@ impl App {
                 tr("Files are rewritten on disk"),
             ];
             if skipped > 0 {
-                parts.push(format!(
-                    "{skipped} open file(s) with unsaved changes will be skipped"
-                ));
+                parts.push(
+                    self.replace_all_skip_notice(skipped)
+                        .trim_end_matches('.')
+                        .to_string(),
+                );
             }
             return Some(said(
                 "Replace all?",

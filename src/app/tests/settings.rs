@@ -543,6 +543,97 @@ fn the_settings_picker_has_a_multi_cursor_persist_row() {
     assert!(app.multi_cursor_persist, "{}", app.status);
 }
 
+/// #1054: toggling a row in the Settings hub keeps the filter query, caret,
+/// scroll, and selection on the toggled row instead of resetting to row 0
+/// (Auto Closing Pairs).
+#[test]
+fn settings_hub_toggle_preserves_filter_and_selected_row() {
+    let (mut app, _t) = vim_app("abc");
+    app.auto_close_pairs = false;
+    app.inline_blame_enabled = true;
+    app.open_settings_view();
+
+    // Filtered flow from #1054: type "blame", press Enter twice.
+    let picker = app.list_picker.as_mut().expect("settings open");
+    for ch in "blame".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(
+        picker.selected_row().map(|r| r.id.as_str()),
+        Some("toggle:inline_blame")
+    );
+    app.confirm_list_picker();
+    assert!(
+        !app.inline_blame_enabled,
+        "first Enter flips Inline Blame off"
+    );
+    assert!(
+        !app.auto_close_pairs,
+        "Auto Closing Pairs must stay untouched"
+    );
+    {
+        let picker = app.list_picker.as_ref().expect("settings stays open");
+        assert_eq!(picker.query, "blame");
+        assert_eq!(picker.cursor, 5);
+        assert_eq!(
+            picker.selected_row().map(|r| r.id.as_str()),
+            Some("toggle:inline_blame")
+        );
+        assert!(
+            picker
+                .selected_row()
+                .is_some_and(|r| r.label.contains("Git: Inline Blame: off"))
+        );
+    }
+    // Second Enter flips the same row back on instead of toggling row 0.
+    app.confirm_list_picker();
+    assert!(
+        app.inline_blame_enabled,
+        "second Enter flips Inline Blame back on"
+    );
+    assert!(
+        !app.auto_close_pairs,
+        "Auto Closing Pairs must still be untouched"
+    );
+
+    // Unfiltered flow: navigate down to Auto Save on Focus Change and toggle.
+    app.open_settings_view();
+    let initial_focus_save = app.auto_save_on_focus_change;
+    {
+        let picker = app.list_picker.as_mut().expect("settings open");
+        let row = picker
+            .rows
+            .iter()
+            .position(|r| r.id == "toggle:auto_save_on_focus_change")
+            .expect("Auto Save on Focus Change row");
+        picker.selected = row;
+        picker.scroll = 1;
+    }
+    app.confirm_list_picker();
+    assert_eq!(app.auto_save_on_focus_change, !initial_focus_save);
+    let picker = app.list_picker.as_ref().expect("settings stays open");
+    assert_eq!(
+        picker.selected_row().map(|r| r.id.as_str()),
+        Some("toggle:auto_save_on_focus_change")
+    );
+    assert_eq!(picker.scroll, 1);
+
+    // Filter matching only the old value ("blame: on"): toggling hides that
+    // row without panicking or losing the query.
+    app.inline_blame_enabled = true;
+    app.open_settings_view();
+    let picker = app.list_picker.as_mut().expect("settings open");
+    for ch in "blame: on".chars() {
+        picker.push_char(ch);
+    }
+    app.confirm_list_picker();
+    assert!(!app.inline_blame_enabled);
+    let picker = app.list_picker.as_ref().expect("settings stays open");
+    assert_eq!(picker.query, "blame: on");
+    assert_eq!(picker.visible_count(), 0);
+    assert_eq!(picker.selected, 0);
+}
+
 /// #1286 negative: a settings reload that leaves `vim_mode` as it was
 /// (a theme change, say) does not reset the mode the user is in.
 #[test]

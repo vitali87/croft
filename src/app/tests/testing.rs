@@ -2101,3 +2101,96 @@ class TestNet:
         ))
     );
 }
+
+/// #1073: when a watched test turns red while an unrelated test earlier in the
+/// tree is already red, the watch notice and Go to First Failure must name the
+/// watched failure that just ran rather than the stale failure.
+#[test]
+fn watch_mode_newly_red_names_watched_failure_over_stale_tree_failure() {
+    use crate::testing::model::{TestCase, TestStatus};
+    use crate::testing::watch::WatchScope;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Initial full run: `a_stale` fails, `z_watched` passes.
+    app.testing.apply_case(TestCase {
+        name: String::from("tests/test_pricing.py::test_a_stale"),
+        status: TestStatus::Failed,
+    });
+    app.testing.apply_case(TestCase {
+        name: String::from("tests/test_pricing.py::test_z_watched"),
+        status: TestStatus::Passed,
+    });
+    app.testing.on_finished(Some(false));
+    app.testing.take_finished();
+
+    // Watch `test_z_watched`, trigger its rerun, and let it fail.
+    let watched = String::from("tests/test_pricing.py::test_z_watched");
+    app.testing.watch.toggle(WatchScope::Test(watched.clone()));
+    let now = std::time::Instant::now();
+    app.testing
+        .watch
+        .on_saved(&tmp.path().join("x.py"), tmp.path(), now);
+    assert_eq!(
+        app.testing
+            .watch
+            .take_due(now + crate::testing::watch::DEBOUNCE, false),
+        Some(WatchScope::Test(watched.clone()))
+    );
+    app.testing.start_single(&watched);
+    app.testing.apply_case(TestCase {
+        name: watched.clone(),
+        status: TestStatus::Failed,
+    });
+    app.testing.on_finished(Some(false));
+
+    assert!(app.tick_test_watch());
+    assert_eq!(
+        app.status,
+        format!("Watched tests failed: {watched} (Testing: Go to First Failure)")
+    );
+    assert_eq!(app.testing.first_failed(), Some(watched.clone()));
+
+    // Once the watched test passes again, Go to First Failure falls back to
+    // the remaining red test in the tree.
+    let now_pass = std::time::Instant::now();
+    app.testing
+        .watch
+        .on_saved(&tmp.path().join("x.py"), tmp.path(), now_pass);
+    app.testing
+        .watch
+        .take_due(now_pass + crate::testing::watch::DEBOUNCE, false);
+    app.testing.start_single(&watched);
+    app.testing.apply_case(TestCase {
+        name: watched.clone(),
+        status: TestStatus::Passed,
+    });
+    app.testing.on_finished(Some(true));
+    app.tick_test_watch();
+    assert_eq!(
+        app.testing.first_failed(),
+        Some(String::from("tests/test_pricing.py::test_a_stale"))
+    );
+
+    // If a watched single-test rerun fails without producing a case result
+    // (e.g. syntax/import error), it must NOT blame the unrelated stale test.
+    let now2 = std::time::Instant::now();
+    app.testing
+        .watch
+        .on_saved(&tmp.path().join("x.py"), tmp.path(), now2);
+    app.testing
+        .watch
+        .take_due(now2 + crate::testing::watch::DEBOUNCE, false);
+    app.testing.start_single(&watched);
+    app.testing.on_finished(Some(false));
+    assert!(app.tick_test_watch());
+    // Mirror the production tick (`tick_debugger_and_tests`), which consumes
+    // the one-shot `failed_run` notification latch right after `tick_test_watch`.
+    assert!(app.testing.take_failed_run());
+    assert_eq!(app.status, "Watched tests failed");
+    assert_eq!(
+        app.testing.first_failed(),
+        None,
+        "Go to First Failure must not open an unrelated stale failure when the watched run failed without case results"
+    );
+}

@@ -5954,6 +5954,55 @@ fn a_preview_rebuilt_from_another_pane_refreshes_its_row_caches() {
     assert_eq!(md.run_rows.len(), 1, "the new block's play glyph has a row");
 }
 
+/// #1056: resizing a Markdown preview with a wide table refits the table to
+/// the new pane width so rows stay aligned inside their columns instead of
+/// soft-wrapping under column 0.
+#[test]
+fn markdown_preview_refits_wide_tables_on_resize() {
+    let md = "\
+| Requirement | Why |
+| --- | --- |
+| A fairly long first column cell that sets the column width | A second column with enough words to run past the right edge of the preview pane |
+";
+    let mut e = editor_with(md);
+    e.lang = Some(LangKind::Markdown);
+    assert!(e.toggle_markdown_preview());
+
+    // Render at width 85 (inner ~83, text_area ~80) then resize narrower to 60.
+    for pane_w in [85u16, 60u16] {
+        let _ = first_row_screen(&mut e, pane_w, 20);
+        let preview = e.markdown_preview.as_ref().unwrap();
+        let text_w = preview.last_area.width as usize;
+        assert_eq!(preview.built_width, Some(preview.last_area.width));
+        let table_rows: Vec<String> = preview
+            .rows
+            .iter()
+            .map(|r| r.concat())
+            .filter(|r| r.contains('\u{2502}') || r.contains('\u{253c}'))
+            .collect();
+        assert!(
+            table_rows.len() > 3,
+            "table wrapped at width {text_w}: {table_rows:#?}"
+        );
+        let seams: Vec<usize> = table_rows
+            .iter()
+            .map(|r| {
+                let at = r.find(['\u{2502}', '\u{253c}']).unwrap();
+                r[..at].chars().count()
+            })
+            .collect();
+        assert!(
+            seams.iter().all(|&c| c == seams[0]),
+            "every table seam must align at pane width {pane_w}: {table_rows:#?}"
+        );
+        let rule_count = table_rows.iter().filter(|r| r.contains('\u{253c}')).count();
+        assert_eq!(
+            rule_count, 1,
+            "header rule must not wrap into two: {table_rows:#?}"
+        );
+    }
+}
+
 /// Render into a fresh buffer and return the whole screen as one string.
 fn first_row_screen(e: &mut Editor, width: u16, height: u16) -> String {
     let area = Rect {

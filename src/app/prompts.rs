@@ -827,6 +827,9 @@ impl App {
         };
         let purpose = picker.purpose;
         let selected = picker.selected;
+        let query = picker.query.clone();
+        let cursor = picker.cursor;
+        let scroll = picker.scroll;
         let question = self.lsp.question.take();
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
@@ -1305,8 +1308,13 @@ impl App {
                     _ => return,
                 }
                 // A toggle stays in the hub: reopen so the new value shows and
-                // the user can flip more without reinvoking the palette.
+                // the user can flip more without reinvoking the palette,
+                // keeping the filter query, caret, scroll, and toggled row
+                // selected (#1054).
                 self.open_settings_view();
+                if let Some(picker) = self.list_picker.as_mut() {
+                    picker.restore_view(query, cursor, &row.id, selected, scroll);
+                }
             }
         }
     }

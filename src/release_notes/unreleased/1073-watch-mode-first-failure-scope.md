@@ -1,0 +1,1 @@
+- Test watch mode notices and Testing: Go to First Failure prefer failures from the run that just finished (and within the watched scope) instead of pointing at an unrelated stale failure earlier in the tree.
