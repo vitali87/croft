@@ -48,7 +48,8 @@ impl HoverState {
 impl App {
     /// [`Self::ui_tooltip_at`], plus the hints whose text is what sits under
     /// the pointer rather than a control's name: a Search result row shows
-    /// its file's full path (#2008).
+    /// its file's full path (#2008), and a PROBLEMS row shows its full message
+    /// and location so long truncated diagnostics stay readable (#1104).
     pub(super) fn ui_tooltip_text_at(
         &self,
         col: u16,
@@ -56,7 +57,31 @@ impl App {
     ) -> Option<std::borrow::Cow<'static, str>> {
         self.search_result_hint_at(col, row)
             .map(Into::into)
+            .or_else(|| self.problem_row_hint_at(col, row).map(Into::into))
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into))
+    }
+
+    /// Full message, source/code, and location for the PROBLEMS diagnostic row
+    /// under `(col, row)` (#1104).
+    pub(super) fn problem_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.bottom_panel_tab == BottomPanelTab::Problems
+            && rect_contains(self.problems.last_area, col, row)
+            && !rect_contains(self.problems.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        let (path, item) = self.problems.diagnostic_at(row)?;
+        let file = self.status_path(&path);
+        let source = match &item.code {
+            Some(code) => code.label(&item.source),
+            None => item.source.clone(),
+        };
+        let meta = if source.is_empty() {
+            format!("{file}:{}:{}", item.line + 1, item.col + 1)
+        } else {
+            format!("{file}:{}:{} ({source})", item.line + 1, item.col + 1)
+        };
+        Some(format!("{}\n{meta}", item.message))
     }
 
     /// The full path of the Search result row under `(col, row)` (#2008):

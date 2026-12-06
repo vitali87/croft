@@ -2052,3 +2052,97 @@ fn a_workspace_switch_empties_problems_of_the_old_workspace() {
     );
     assert_eq!(app.problems_badge_count, 0, "and its badge counts nothing");
 }
+
+/// #1104: hovering a PROBLEMS row returns its full message/source/location as a
+/// tooltip, and right-clicking offers Copy and Copy Message alongside Fix with
+/// Navigator.
+#[test]
+fn problems_row_hover_tooltip_and_copy_context_menu_expose_full_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("src/main.ts");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "const admin = { mail: 'a@b' };\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let msg = "Object literal may only specify known properties, but 'mail' does not exist in type 'User'. Did you mean to write 'email'?";
+    let mut by_server = std::collections::HashMap::new();
+    by_server.insert(
+        String::from("tsc"),
+        vec![crate::lsp::manager::Diagnostic {
+            start_line: 0,
+            start_char: 16,
+            end_line: 0,
+            end_char: 20,
+            severity: crate::lsp::manager::DiagnosticSeverity::Error,
+            message: msg.to_string(),
+            tags: Default::default(),
+            code: Some(crate::lsp::manager::DiagnosticCode {
+                value: String::from("TS2561"),
+                source: Some(String::from("tsc")),
+                href: None,
+            }),
+            origin: None,
+        }],
+    );
+    app.lsp.diagnostics.insert(file.clone(), by_server);
+    app.rebuild_problems();
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    let area = app.problems.last_area;
+    let diag_row = (area.y..area.y + area.height)
+        .find(|&r| app.problems.diagnostic_at(r).is_some())
+        .expect("a diagnostic row painted in PROBLEMS");
+
+    // Hovering the diagnostic row exposes the full message, source/code, and location.
+    let tip = app
+        .ui_tooltip_text_at(area.x + 2, diag_row)
+        .expect("hovering a PROBLEMS row yields a tooltip");
+    assert!(tip.contains(msg), "full message in tooltip: {tip}");
+    assert!(tip.contains("TS2561"), "code in tooltip: {tip}");
+    assert!(
+        tip.contains("src/main.ts:1:17"),
+        "location in tooltip: {tip}"
+    );
+
+    // Right-click menu offers Copy, Copy Message, and Fix with Navigator.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: area.x + 2,
+        row: diag_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    let labels: Vec<String> = app
+        .context_menu
+        .as_ref()
+        .expect("menu open")
+        .items
+        .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item { label, .. } => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, vec!["Copy", "Copy Message", "Fix with Navigator"]);
+
+    // Executing Copy copies `file:line:col: severity: message [source]`.
+    let copy_action = app.context_menu.as_ref().unwrap().items[0]
+        .action()
+        .expect("Copy action")
+        .clone();
+    let copy_msg_action = app.context_menu.as_ref().unwrap().items[1]
+        .action()
+        .expect("Copy Message action")
+        .clone();
+    app.dispatch_menu_action(copy_action, tmp.path().to_path_buf());
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(
+            "src/main.ts:1:17: error: Object literal may only specify known properties, but 'mail' does not exist in type 'User'. Did you mean to write 'email'? [tsc(TS2561)]"
+        )
+    );
+    app.dispatch_menu_action(copy_msg_action, tmp.path().to_path_buf());
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some(msg));
+}

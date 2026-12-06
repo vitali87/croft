@@ -794,15 +794,15 @@ impl ProblemsPanel {
             if let Some(bg) = crate::widgets::hover::row_hover_bg(row_rect, cx.pointer, cx.theme) {
                 buf.set_style(row_rect, Style::default().bg(bg));
             }
-            let spans = match render_row {
-                RenderRow::Header(g) => self.header_spans(cx, g),
-                RenderRow::Diag(g, i) => self.diag_spans(cx, g, i),
-                RenderRow::Related(g, i, r) => self.related_spans(cx, g, i, r),
-            };
             let text_rect = Rect {
                 x: row_rect.x + gutter.min(row_rect.width),
                 width: row_rect.width.saturating_sub(gutter),
                 ..row_rect
+            };
+            let spans = match render_row {
+                RenderRow::Header(g) => self.header_spans(cx, g),
+                RenderRow::Diag(g, i) => self.diag_spans(cx, g, i, text_rect.width as usize),
+                RenderRow::Related(g, i, r) => self.related_spans(cx, g, i, r),
             };
             Paragraph::new(Line::from(spans)).render(text_rect, buf);
         }
@@ -947,7 +947,8 @@ impl ProblemsPanel {
         spans
     }
 
-    fn diag_spans(&self, cx: &ViewCx, g: usize, i: usize) -> Vec<Span<'static>> {
+    fn diag_spans(&self, cx: &ViewCx, g: usize, i: usize, avail_w: usize) -> Vec<Span<'static>> {
+        use unicode_width::UnicodeWidthStr as _;
         let item = &self.groups[g].items[i];
         let (glyph, color) = severity_glyph(item.severity, cx.theme);
         // The message can span several lines on the wire; collapse to one row.
@@ -959,39 +960,67 @@ impl ProblemsPanel {
             .fixing
             .as_ref()
             .is_some_and(|(path, line)| *path == self.groups[g].path && *line == item.line);
-        let lead = if fixing && !self.fix_glyph.is_empty() {
-            Span::styled(
-                format!("   {} ", self.fix_glyph),
-                Style::default().fg(cx.theme.ui(COLOR_INFO)),
-            )
+        let lead_str = if fixing && !self.fix_glyph.is_empty() {
+            format!("   {} ", self.fix_glyph)
         } else {
-            Span::styled(format!("   {glyph} "), Style::default().fg(color))
+            format!("   {glyph} ")
         };
-        let mut spans = vec![
-            lead,
-            Span::styled(message, Style::default().fg(cx.theme.ui(COLOR_MSG))),
-        ];
+        let lead_w = lead_str.width();
+        let lead = if fixing && !self.fix_glyph.is_empty() {
+            Span::styled(lead_str, Style::default().fg(cx.theme.ui(COLOR_INFO)))
+        } else {
+            Span::styled(lead_str, Style::default().fg(color))
+        };
         let source = match &item.code {
             Some(code) => code.label(&item.source),
             None => item.source.clone(),
         };
-        if !source.is_empty() {
+        let source_part = if source.is_empty() {
+            String::new()
+        } else {
+            format!(" {source}")
+        };
+        // Flat list has no file header, so keep the file name with the location.
+        let loc_part = if self.group_by_file {
+            format!(" [Ln {}, Col {}]", item.line + 1, item.col + 1)
+        } else {
+            format!(
+                " [Ln {}, Col {}] {}",
+                item.line + 1,
+                item.col + 1,
+                self.groups[g].name
+            )
+        };
+        let msg_w = message.width();
+        let source_w = source_part.width();
+        let loc_w = loc_part.width();
+        // Reserve the right end of the row for the location (and file name in
+        // Flat mode) so long messages truncate with `…` instead of pushing the
+        // identifying location off screen (#1104).
+        let (shown_msg, keep_source) = if avail_w == 0
+            || lead_w + msg_w + source_w + loc_w <= avail_w
+        {
+            (message, !source_part.is_empty())
+        } else {
+            let keep_source = !source_part.is_empty() && avail_w >= lead_w + source_w + loc_w + 12;
+            let tail_w = loc_w + if keep_source { source_w } else { 0 };
+            let max_msg_w = avail_w.saturating_sub(lead_w + tail_w);
+            (truncate_with_ellipsis(&message, max_msg_w), keep_source)
+        };
+        let mut spans = vec![
+            lead,
+            Span::styled(shown_msg, Style::default().fg(cx.theme.ui(COLOR_MSG))),
+        ];
+        if keep_source {
             spans.push(Span::styled(
-                format!(" {source} "),
+                source_part,
                 Style::default().fg(cx.theme.ui(COLOR_DIM)),
             ));
         }
         spans.push(Span::styled(
-            format!("[Ln {}, Col {}]", item.line + 1, item.col + 1),
+            loc_part,
             Style::default().fg(cx.theme.ui(COLOR_DIM)),
         ));
-        // Flat list has no file header, so name the file on the row itself.
-        if !self.group_by_file {
-            spans.push(Span::styled(
-                format!(" {}", self.groups[g].name),
-                Style::default().fg(cx.theme.ui(COLOR_DIM)),
-            ));
-        }
         spans
     }
 
@@ -1014,6 +1043,67 @@ impl ProblemsPanel {
                 Style::default().fg(cx.theme.ui(COLOR_MSG)),
             ),
         ]
+    }
+}
+
+/// Truncate `s` to fit within `max_w` terminal display cells, ending in `…`
+/// when shortened (#1104).
+fn truncate_with_ellipsis(s: &str, max_w: usize) -> String {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+    if max_w == 0 {
+        return String::new();
+    }
+    if s.width() <= max_w {
+        return s.to_string();
+    }
+    if max_w == 1 {
+        return String::from("\u{2026}");
+    }
+    let budget = max_w - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('\u{2026}');
+    out
+}
+
+/// Format a PROBLEMS diagnostic for the "Copy" context-menu entry:
+/// `file:line:col: severity: message [source]` (#1104).
+pub fn format_problem_copy(rel_path: &str, item: &ProblemItem) -> String {
+    let sev = match item.severity {
+        DiagnosticSeverity::Error => "error",
+        DiagnosticSeverity::Warning => "warning",
+        DiagnosticSeverity::Information => "info",
+        DiagnosticSeverity::Hint => "hint",
+    };
+    let source = match &item.code {
+        Some(code) => code.label(&item.source),
+        None => item.source.clone(),
+    };
+    if source.is_empty() {
+        format!(
+            "{rel_path}:{}:{}: {sev}: {}",
+            item.line + 1,
+            item.col + 1,
+            item.message
+        )
+    } else {
+        format!(
+            "{rel_path}:{}:{}: {sev}: {} [{source}]",
+            item.line + 1,
+            item.col + 1,
+            item.message
+        )
     }
 }
 
@@ -1836,6 +1926,42 @@ mod tests {
             p.diagnostic_at(2).map(|(pth, item)| (pth, item.line)),
             Some((path, 3)),
             "the row under the pointer resolves to its whole diagnostic"
+        );
+    }
+
+    /// #1104: long PROBLEMS messages truncate with `…` so the `[Ln, Col]`
+    /// location (and file name in Flat mode) stay visible at narrow widths.
+    #[test]
+    fn long_messages_truncate_with_ellipsis_and_keep_location_and_flat_filename() {
+        let mut p = ProblemsPanel::new();
+        let long_msg = "Object literal may only specify known properties, but 'mail' does not exist in type 'User'. Did you mean to write 'email'?";
+        let mut item = diag(2, DiagnosticSeverity::Error, long_msg);
+        item.col = 42;
+        item.source = String::from("tsc");
+        p.set_groups(vec![ProblemGroup {
+            path: PathBuf::from("/w/src/main.ts"),
+            name: String::from("main.ts"),
+            rel_dir: String::from("src"),
+            items: vec![item],
+        }]);
+
+        // Grouped mode at 60 cols: truncated with `…`, `[Ln 3, Col 43]` stays visible.
+        let grouped = render(&mut p, 60, 5);
+        let grouped_row = grouped.lines().nth(2).unwrap_or("");
+        assert!(
+            grouped_row.contains('\u{2026}') && grouped_row.contains("[Ln 3, Col 43]"),
+            "grouped row must keep ellipsis and location at 60 cols: {grouped_row:?}"
+        );
+
+        // Flat mode at 60 cols: truncated with `…`, both location and `main.ts` stay visible.
+        p.toggle_group_by_file();
+        let flat = render(&mut p, 60, 5);
+        let flat_row = flat.lines().nth(1).unwrap_or("");
+        assert!(
+            flat_row.contains('\u{2026}')
+                && flat_row.contains("[Ln 3, Col 43]")
+                && flat_row.contains("main.ts"),
+            "flat row must keep ellipsis, location, and file name at 60 cols: {flat_row:?}"
         );
     }
 }

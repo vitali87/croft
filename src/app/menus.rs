@@ -71,7 +71,9 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::AskNavigatorAt { .. } => Some("⌘K Q"),
         MenuAction::AskNavigatorSelection { .. } => Some("⌘K Q"),
         MenuAction::AskNavigatorAboutCapture => Some("n"),
-        MenuAction::FixProblemWithNavigator { .. } => None,
+        MenuAction::CopyProblem { .. }
+        | MenuAction::CopyProblemMessage(_)
+        | MenuAction::FixProblemWithNavigator { .. } => None,
         MenuAction::CopyDebugValue { .. }
         | MenuAction::CopyDebugExpression(_)
         | MenuAction::AddDebugWatch(_)
@@ -1476,6 +1478,14 @@ impl App {
                 self.refresh_debug_panel();
             }
             MenuAction::CopyCallStack => self.copy_call_stack(),
+            MenuAction::CopyProblem { path, item } => {
+                let rel = self.status_path(&path);
+                let text = crate::widgets::problems::format_problem_copy(&rel, &item);
+                self.status = self.copy_where_pasted(&text).status("problem");
+            }
+            MenuAction::CopyProblemMessage(msg) => {
+                self.status = self.copy_where_pasted(&msg).status("message");
+            }
             MenuAction::FixProblemWithNavigator { path, item } => {
                 self.fix_problem_with_navigator(path, item, Vec::new());
             }

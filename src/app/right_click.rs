@@ -197,10 +197,23 @@ impl App {
             MenuTarget::Problem { path, item } => {
                 self.context_menu = Some(ContextMenu::flat(
                     at,
-                    vec![(
-                        String::from("Fix with Navigator"),
-                        MenuAction::FixProblemWithNavigator { path, item },
-                    )],
+                    vec![
+                        (
+                            String::from("Copy"),
+                            MenuAction::CopyProblem {
+                                path: path.clone(),
+                                item: item.clone(),
+                            },
+                        ),
+                        (
+                            String::from("Copy Message"),
+                            MenuAction::CopyProblemMessage(item.message.clone()),
+                        ),
+                        (
+                            String::from("Fix with Navigator"),
+                            MenuAction::FixProblemWithNavigator { path, item },
+                        ),
+                    ],
                     self.tree.root.clone(),
                 ));
             }
