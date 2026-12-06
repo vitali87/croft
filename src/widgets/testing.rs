@@ -756,71 +756,60 @@ impl TestingPanel {
     }
 
     /// Resolve a pytest test function `leaf` inside `rel_file` (with enclosing
-    /// `classes`, outermost first) against discovered cases (#1071). Returns
-    /// `(node_id, exact)`: `exact` is true for a single unparametrized case,
-    /// false when parametrized cases matched (stripping `[...]` so pytest runs
-    /// every parameter set of that function and nothing else). Returns `None`
-    /// when no discovered case matches so the caller can construct the node ID
-    /// directly from `rel_file` + `classes` + `leaf`.
+    /// `classes`, outermost first) against discovered cases (#1071). Matches
+    /// strictly by file identity (`case_file == rel_file`, or verified same
+    /// physical file when `file_identity` is supplied) so a newly added file
+    /// with a suffix-matching name never runs a different discovered file.
+    /// Returns `(node_id, exact)`: `exact` is true for a single unparametrized
+    /// case, false when parametrized cases matched (stripping `[...]` so pytest
+    /// runs every parameter set of that function and nothing else). Returns
+    /// `None` when no discovered case matches so the caller constructs the node
+    /// ID directly from `rel_file` + `classes` + `leaf`.
     pub fn pytest_node_for_file_test(
         &self,
         rel_file: &str,
         classes: &[String],
         leaf: &str,
+        file_identity: Option<(&std::path::Path, &std::path::Path)>,
     ) -> Option<(String, bool)> {
-        let match_cases = |exact_file: bool| -> Vec<(&str, &str)> {
-            self.cases
-                .iter()
-                .filter_map(|c| {
-                    let (file_prefix, _) = c.name.split_once(".py::")?;
-                    let case_file = format!("{file_prefix}.py");
-                    let file_ok = if exact_file {
-                        case_file == rel_file
-                    } else {
-                        rel_file
-                            .strip_suffix(&case_file)
-                            .is_some_and(|p| p.ends_with('/'))
-                            || case_file
-                                .strip_suffix(rel_file)
-                                .is_some_and(|p| p.ends_with('/'))
+        let active_canon = file_identity.and_then(|(_, active)| active.canonicalize().ok());
+        let test_root = file_identity.map(|(root, _)| root);
+        let matched: Vec<(&str, &str)> = self
+            .cases
+            .iter()
+            .filter_map(|c| {
+                let (file_prefix, _) = c.name.split_once(".py::")?;
+                let case_file = format!("{file_prefix}.py");
+                let file_ok = case_file == rel_file
+                    || match (test_root, active_canon.as_ref()) {
+                        (Some(root), Some(canon)) => {
+                            root.join(&case_file).canonicalize().ok().as_ref() == Some(canon)
+                        }
+                        _ => false,
                     };
-                    if !file_ok {
-                        return None;
-                    }
-                    let (suite, case_leaf) = c.suite_and_leaf();
-                    let leaf_ok = case_leaf == leaf
-                        || case_leaf
-                            .strip_prefix(leaf)
-                            .is_some_and(|tail| tail.starts_with('['));
-                    if !leaf_ok {
-                        return None;
-                    }
-                    let case_classes: Vec<&str> = suite
-                        .and_then(|s| s.split_once(".py::").map(|(_, cls)| cls))
-                        .map(|cls| cls.split("::").collect())
-                        .unwrap_or_default();
-                    let classes_ok = case_classes.len() == classes.len()
-                        && case_classes
-                            .iter()
-                            .zip(classes.iter())
-                            .all(|(a, b)| *a == b.as_str());
-                    classes_ok.then_some((c.name.as_str(), case_leaf))
-                })
-                .collect()
-        };
-        let mut matched = match_cases(true);
-        if matched.is_empty() {
-            matched = match_cases(false);
-            // Only accept suffix-matched paths when unambiguous (one file).
-            let mut files = matched
-                .iter()
-                .filter_map(|(n, _)| n.split_once(".py::").map(|(f, _)| f));
-            if let Some(first_f) = files.next()
-                && files.any(|f| f != first_f)
-            {
-                return None;
-            }
-        }
+                if !file_ok {
+                    return None;
+                }
+                let (suite, case_leaf) = c.suite_and_leaf();
+                let leaf_ok = case_leaf == leaf
+                    || case_leaf
+                        .strip_prefix(leaf)
+                        .is_some_and(|tail| tail.starts_with('['));
+                if !leaf_ok {
+                    return None;
+                }
+                let case_classes: Vec<&str> = suite
+                    .and_then(|s| s.split_once(".py::").map(|(_, cls)| cls))
+                    .map(|cls| cls.split("::").collect())
+                    .unwrap_or_default();
+                let classes_ok = case_classes.len() == classes.len()
+                    && case_classes
+                        .iter()
+                        .zip(classes.iter())
+                        .all(|(a, b)| *a == b.as_str());
+                classes_ok.then_some((c.name.as_str(), case_leaf))
+            })
+            .collect();
         let &(first_name, first_leaf) = matched.first()?;
         if matched.len() == 1 && first_leaf == leaf {
             return Some((first_name.to_string(), true));

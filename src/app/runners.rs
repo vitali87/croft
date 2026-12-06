@@ -675,7 +675,12 @@ impl App {
         let classes = row
             .map(|r| crate::testing::locate::enclosing_py_classes(&self.editor.lines, r))
             .unwrap_or_default();
-        if let Some(found) = self.testing.pytest_node_for_file_test(&rel, &classes, name) {
+        if let Some(found) = self.testing.pytest_node_for_file_test(
+            &rel,
+            &classes,
+            name,
+            Some((&self.active_test_root, path)),
+        ) {
             return Some(found);
         }
         let node = if classes.is_empty() {

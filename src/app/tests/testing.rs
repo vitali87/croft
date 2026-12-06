@@ -2061,4 +2061,43 @@ class TestNet:
             Some(pricing.clone()),
         ))
     );
+
+    // 4. Newly added file whose path shares a suffix with an already-discovered
+    // file must run its own relative path, never the older discovered file.
+    std::fs::create_dir_all(root.join("other/tests")).unwrap();
+    let nested_smoke = root.join("other/tests/test_smoke.py");
+    std::fs::write(&nested_smoke, "def test_net_default():\n    assert True\n").unwrap();
+    seed(&mut app);
+    app.editor.open_pinned(&nested_smoke).unwrap();
+    app.editor.cursor_row = 0;
+    app.run_test_at_cursor();
+    assert_eq!(
+        app.last_test_run,
+        Some(LastTestRun::Filter(
+            String::from("other/tests/test_smoke.py::test_net_default"),
+            Some(nested_smoke.clone()),
+        )),
+        "suffix-matching tests/test_smoke.py must not hijack other/tests/test_smoke.py"
+    );
+
+    // 5. Multiline class header (`class TestNet(\n    object,\n):`) retains
+    // its enclosing class name in the constructed node ID.
+    let multiline = root.join("tests/test_multiline.py");
+    std::fs::write(
+        &multiline,
+        "class TestNet(\n    object,\n):\n    def test_zero(self):\n        assert True\n",
+    )
+    .unwrap();
+    app.testing.reset();
+    app.testing.on_finished(Some(true));
+    app.editor.open_pinned(&multiline).unwrap();
+    app.editor.cursor_row = 3;
+    app.run_test_at_cursor();
+    assert_eq!(
+        app.last_test_run,
+        Some(LastTestRun::Filter(
+            String::from("tests/test_multiline.py::TestNet::test_zero"),
+            Some(multiline),
+        ))
+    );
 }
