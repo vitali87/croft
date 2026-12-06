@@ -2288,11 +2288,12 @@ fn binary_file_opens_in_the_hex_viewer_instead_of_erroring() {
 }
 
 #[test]
-fn oversized_binary_opens_in_hex_but_oversized_text_still_errors() {
-    // Only the head is sniffed, so the hex route must not read the
-    // whole file — an over-limit BINARY opens fine (windowed IO),
-    // while an over-limit TEXT file keeps the too-large error (the
-    // text editor genuinely would have to load it whole).
+fn oversized_binary_opens_in_hex_and_oversized_plain_text_opens_in_windowed_log() {
+    // Only the head is sniffed, so neither viewer loads the whole file:
+    // - an over-limit BINARY opens in the windowed hex viewer (#172);
+    // - an over-limit plain-TEXT file opens read-only in the windowed log
+    //   viewer (#935) instead of dead-ending with "File too large";
+    // - explicitly forcing text mode (`force_text`) still refuses past the cap.
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("huge.bin");
     let f = std::fs::File::create(&bin).unwrap();
@@ -2315,10 +2316,28 @@ fn oversized_binary_opens_in_hex_but_oversized_text_still_errors() {
         .set_len(MAX_FILE_BYTES + 5)
         .unwrap();
     let mut e2 = Editor::new();
+    e2.open(&txt).unwrap();
+    let log = e2
+        .log
+        .as_ref()
+        .expect("an over-limit plain-text log opens in windowed log view");
+    assert_eq!(
+        log.read_only_reason.as_deref(),
+        Some("read-only: larger than 50 MB")
+    );
+    assert!(
+        log.header_label("huge.log")
+            .contains("read-only: larger than 50 MB")
+    );
+    assert!(e2.status.contains("larger than 50 MB"), "{}", e2.status);
+
+    // Negative: explicit Reopen as Text (`force_text`) still refuses to load
+    // >50 MB into the editable in-memory text buffer.
+    e2.force_text = true;
     let err = e2.open(&txt).unwrap_err().to_string();
     assert!(
         err.contains("too large"),
-        "text keeps the size guard: {err}"
+        "forced text mode keeps the size guard: {err}"
     );
 }
 

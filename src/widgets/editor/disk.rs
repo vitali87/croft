@@ -390,6 +390,12 @@ impl Editor {
             if !head_bom_text && is_binary(&head) {
                 return self.open_hex(path);
             }
+            // Over-limit plain-text files (#935) open in the windowed read-only
+            // log viewer instead of hitting a "File too large" dead end; an
+            // explicit Reopen as Text (`force_text`) keeps the in-memory cap.
+            if !self.force_text {
+                return self.open_large_text_log(path);
+            }
             anyhow::bail!("File too large ({} bytes)", meta.len());
         }
         let bytes = std::fs::read(path)?;
