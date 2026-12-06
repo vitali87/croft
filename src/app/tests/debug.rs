@@ -7376,11 +7376,41 @@ while True:
     assert_eq!(app.editor.path.as_deref(), Some(helper_py.as_path()));
     assert_eq!(app.editor.tab_count(), 2, "reuses existing helper.py tab");
     assert_eq!(app.editor.stop_line.as_ref().map(|(_, l)| *l), Some(2));
+    // Seed a stale inline value on helper.py and verify switching frames to
+    // main2.py clears it so previous-frame trailers never linger (#1031).
+    app.editor.inline_values.insert(1, String::from("x = 42"));
+    assert!(!app.editor.inline_values.is_empty());
 
     app.debug_panel_click(main_row);
     assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
     assert_eq!(app.editor.tab_count(), 2, "reuses existing main2.py tab");
     assert_eq!(app.editor.stop_line.as_ref().map(|(_, l)| *l), Some(2));
+    let helper_tab = app
+        .editor
+        .editors
+        .iter()
+        .find(|e| e.path.as_deref() == Some(helper_py.as_path()))
+        .expect("helper tab open");
+    assert!(
+        helper_tab.inline_values.is_empty(),
+        "selecting a frame in another file must clear stale inline values on the previous file"
+    );
+
+    // 5. Revealing a line midway through a brand-new preview file centers it
+    //    using the active group's viewport height rather than falling back to
+    //    5 lines from the top (#1031).
+    let long_py = tmp.path().join("long.py");
+    let body: String = (1..=80).map(|i| format!("x_{i} = {i}\n")).collect();
+    std::fs::write(&long_py, body).unwrap();
+    app.editor.last_inner = ratatui::layout::Rect::new(0, 0, 80, 30);
+    app.reveal_debug_location(&long_py, 50);
+    assert_eq!(app.editor.path.as_deref(), Some(long_py.as_path()));
+    assert_eq!(app.editor.cursor_row, 49);
+    assert!(
+        app.editor.scroll <= 36 && app.editor.scroll >= 32,
+        "new preview tab should center line 50 in 30-row viewport (scroll ~34), got {}",
+        app.editor.scroll
+    );
 
     app.debug_stop();
 }

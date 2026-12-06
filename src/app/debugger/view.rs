@@ -480,6 +480,7 @@ impl App {
                 self.debug.expanded.clear();
                 if let Some((path, line)) = loc {
                     self.debug.revealed_stop = Some((path.clone(), line));
+                    self.clear_inline_values();
                     self.reveal_debug_location(&path, line);
                     self.refresh_inline_values();
                 }
@@ -667,6 +668,20 @@ impl App {
             // keep the active buffer untouched and still record `stop_line`.
             self.editor.stop_line = Some((path.to_path_buf(), line));
             return;
+        }
+        // A freshly opened or not-yet-rendered tab has an empty `last_inner`;
+        // inherit the destination group's rendered viewport before centering
+        // so the stop line lands in the middle instead of five lines from the
+        // top (#1031).
+        if self.editor.last_inner.height == 0
+            && let Some(group_inner) = self
+                .editor
+                .editors
+                .iter()
+                .map(|e| e.last_inner)
+                .find(|r| r.height > 0)
+        {
+            self.editor.last_inner = group_inner;
         }
         self.editor.cursor_col = 0;
         self.editor.goto_line_centered(line.saturating_sub(1));

@@ -38,6 +38,8 @@ impl App {
                 };
             if matches {
                 ed.set_inline_values_from_locals(line, &locals);
+            } else {
+                ed.inline_values.clear();
             }
         }
     }
