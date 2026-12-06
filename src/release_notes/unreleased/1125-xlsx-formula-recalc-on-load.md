@@ -1,0 +1,1 @@
+- Saving `.xlsx` cell edits now clears stale cached formula results across the workbook, sets `fullCalcOnLoad="1"` in `xl/workbook.xml`, writes the workbook atomically, and displays `=<formula>` instead of stale totals in the grid until recalculated.

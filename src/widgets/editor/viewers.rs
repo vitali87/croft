@@ -1946,6 +1946,33 @@ impl Editor {
                         report.formula_skipped.join(", ")
                     );
                 }
+                // Replace invalidated cached formula results in the open grid
+                // with `=<formula>` so the tab never keeps displaying stale
+                // totals after a save (#1125). Pending formula overwrites in
+                // `cell_edits` keep the user's typed value.
+                for (sheet_name, row_1based, col_1based, formula) in &report.cleared_formulas {
+                    let Some(si) = view.sheets.iter().position(|s| s.name == *sheet_name) else {
+                        continue;
+                    };
+                    let origin = view.sheets[si].origin;
+                    let Some(r) = row_1based.checked_sub(origin.0 + 2).map(|v| v as usize) else {
+                        continue;
+                    };
+                    let Some(c) = col_1based.checked_sub(origin.1 + 1).map(|v| v as usize) else {
+                        continue;
+                    };
+                    if view.cell_edits.contains(&(si, r, c)) {
+                        continue;
+                    }
+                    if r < view.sheets[si].rows.len() {
+                        let display = if formula.starts_with('=') {
+                            formula.clone()
+                        } else {
+                            format!("={formula}")
+                        };
+                        view.sheets[si].set_cell(r, c, display);
+                    }
+                }
             }
         }
         let still_dirty = self.sheet.as_ref().is_some_and(|v| v.dirty);

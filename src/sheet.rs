@@ -737,18 +737,26 @@ fn quoted_fields(raw: &[u8], delim: u8) -> Vec<bool> {
     }
 }
 
-/// Outcome of an xlsx edit save (#178).
+/// Outcome of an xlsx edit save (#178, #1125).
 pub struct XlsxSaveReport {
     pub written: usize,
     /// A1-style coordinates of formula cells left untouched because the
     /// caller did not consent to overwriting formulas.
     pub formula_skipped: Vec<String>,
+    /// Formula cells whose stale cached `<v>` results were cleared on save
+    /// (`(sheet_name, row_1based, col_1based, formula)`), so the open grid
+    /// replaces stale cached numbers with the formula instead of continuing
+    /// to show outdated totals (#1125).
+    pub cleared_formulas: Vec<(String, u32, u32, String)>,
 }
 
-/// Write grid cell edits back into the workbook through umya (#178):
+/// Write grid cell edits back into the workbook through umya (#178, #1125):
 /// the file is re-read (styles, widths, and untouched cells preserved),
 /// each edited cell's grid value is applied (numbers as numbers, all
-/// else as strings), and the workbook is written in place. A cell that
+/// else as strings), any formula cells across the workbook have their stale
+/// cached `<v>` results cleared, `xl/workbook.xml` is marked
+/// `fullCalcOnLoad="1"` so Excel/LibreOffice recalculate on open, and the
+/// result is written atomically via temp-file + rename (#1124). A cell that
 /// holds a FORMULA is skipped unless `overwrite_formulas`, since the
 /// grid shows calamine's cached value and writing it back would destroy
 /// the formula silently.
@@ -793,11 +801,128 @@ pub fn save_xlsx_edits(
         }
         written += 1;
     }
-    umya_spreadsheet::writer::xlsx::write(&book, path).map_err(|e| e.to_string())?;
+    let mut cleared_formulas = Vec::new();
+    if written > 0 {
+        // Load every sheet so cross-sheet formulas also lose stale cached
+        // values once any cell in the workbook changes (#1125).
+        book.read_sheet_collection();
+        for ws in book.sheet_collection_mut() {
+            let sheet_name = ws.name().to_string();
+            for cell in ws.cells_mut() {
+                if cell.is_formula() {
+                    let row = cell.coordinate().row_num();
+                    let col = cell.coordinate().col_num();
+                    let formula = cell.formula().to_string();
+                    cell.set_formula_result_blank();
+                    cleared_formulas.push((sheet_name.clone(), row, col, formula));
+                }
+            }
+        }
+        let mut raw_zip = Vec::new();
+        umya_spreadsheet::writer::xlsx::write_writer(&book, &mut raw_zip)
+            .map_err(|e| e.to_string())?;
+        let patched = patch_xlsx_full_calc_on_load(&raw_zip)?;
+        crate::prefs::replace_file_contents(path, &patched).map_err(|e| e.error.to_string())?;
+    }
     Ok(XlsxSaveReport {
         written,
         formula_skipped,
+        cleared_formulas,
     })
+}
+
+/// Ensure `<calcPr … fullCalcOnLoad="1"/>` is set in `xl/workbook.xml` (#1125):
+/// umya writes `<calcPr calcId="122211"/>` without `fullCalcOnLoad`, which
+/// leaves spreadsheet readers displaying stale cached formula values.
+fn ensure_workbook_full_calc_on_load(xml: &str) -> Result<String, String> {
+    use quick_xml::events::{BytesStart, Event};
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut writer = quick_xml::Writer::new(Vec::with_capacity(xml.len() + 32));
+    let mut saw_calc_pr = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Empty(e)) if e.local_name().as_ref() == b"calcPr" => {
+                saw_calc_pr = true;
+                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let mut rebuilt = BytesStart::new(tag);
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() != b"fullCalcOnLoad" {
+                        rebuilt.push_attribute(attr);
+                    }
+                }
+                rebuilt.push_attribute(("fullCalcOnLoad", "1"));
+                writer
+                    .write_event(Event::Empty(rebuilt))
+                    .map_err(|err| format!("writing xl/workbook.xml: {err}"))?;
+            }
+            Ok(Event::Start(e)) if e.local_name().as_ref() == b"calcPr" => {
+                saw_calc_pr = true;
+                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let mut rebuilt = BytesStart::new(tag);
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() != b"fullCalcOnLoad" {
+                        rebuilt.push_attribute(attr);
+                    }
+                }
+                rebuilt.push_attribute(("fullCalcOnLoad", "1"));
+                writer
+                    .write_event(Event::Start(rebuilt))
+                    .map_err(|err| format!("writing xl/workbook.xml: {err}"))?;
+            }
+            Ok(Event::End(e)) if e.local_name().as_ref() == b"workbook" && !saw_calc_pr => {
+                let raw_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let calc_name = match raw_name.split_once(':') {
+                    Some((prefix, _)) => format!("{prefix}:calcPr"),
+                    None => String::from("calcPr"),
+                };
+                let mut calc = BytesStart::new(calc_name);
+                calc.push_attribute(("fullCalcOnLoad", "1"));
+                writer
+                    .write_event(Event::Empty(calc))
+                    .map_err(|err| format!("writing xl/workbook.xml: {err}"))?;
+                writer
+                    .write_event(Event::End(e))
+                    .map_err(|err| format!("writing xl/workbook.xml: {err}"))?;
+            }
+            Ok(ev) => {
+                writer
+                    .write_event(ev)
+                    .map_err(|err| format!("writing xl/workbook.xml: {err}"))?;
+            }
+            Err(err) => return Err(format!("parsing xl/workbook.xml: {err}")),
+        }
+    }
+    String::from_utf8(writer.into_inner()).map_err(|err| format!("utf-8 xl/workbook.xml: {err}"))
+}
+
+/// Rewrite only `xl/workbook.xml` inside an `.xlsx` zip buffer to set
+/// `fullCalcOnLoad="1"`, copying every other zip entry verbatim (#1125).
+fn patch_xlsx_full_calc_on_load(xlsx_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Write as _};
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(xlsx_bytes)).map_err(|e| e.to_string())?;
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::with_capacity(
+        xlsx_bytes.len() + 64,
+    )));
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        if entry.name().is_ok_and(|n| n == "xl/workbook.xml") {
+            let mut xml = String::new();
+            entry.read_to_string(&mut xml).map_err(|e| e.to_string())?;
+            let patched = ensure_workbook_full_calc_on_load(&xml)?;
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            out.start_file("xl/workbook.xml", opts)
+                .map_err(|e| e.to_string())?;
+            out.write_all(patched.as_bytes())
+                .map_err(|e| e.to_string())?;
+        } else {
+            out.raw_copy_file(entry).map_err(|e| e.to_string())?;
+        }
+    }
+    let cursor = out.finish().map_err(|e| e.to_string())?;
+    Ok(cursor.into_inner())
 }
 
 /// The number an edited cell's text is stored as, or None to store it as
@@ -1161,6 +1286,35 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
         let mut rows: Vec<Vec<String>> = Vec::with_capacity(range.height());
         for row in range.rows() {
             rows.push(row.iter().map(format_cell).collect());
+        }
+        // A formula cell whose cached `<v>` was invalidated (e.g. after an
+        // edit saved by croft, #1125) reads as empty in `worksheet_range`;
+        // surface its formula text (`=SUM(...)`) so the grid never shows a
+        // silent blank or an outdated total.
+        if let Ok(formulas) = workbook.worksheet_formula(&name) {
+            let f_origin = formulas.start().unwrap_or((0, 0));
+            for (r, c, formula) in formulas.used_cells() {
+                if formula.trim().is_empty() {
+                    continue;
+                }
+                let abs_r = f_origin.0 as usize + r;
+                let abs_c = f_origin.1 as usize + c;
+                let Some(rel_r) = abs_r.checked_sub(origin.0 as usize) else {
+                    continue;
+                };
+                let Some(rel_c) = abs_c.checked_sub(origin.1 as usize) else {
+                    continue;
+                };
+                if let Some(cell) = rows.get_mut(rel_r).and_then(|row| row.get_mut(rel_c))
+                    && cell.is_empty()
+                {
+                    *cell = if formula.starts_with('=') {
+                        formula.clone()
+                    } else {
+                        format!("={formula}")
+                    };
+                }
+            }
         }
         let (headers, body) = split_header(rows);
         let col_widths = compute_col_widths(headers.as_ref(), &body);
@@ -1692,6 +1846,72 @@ pub(crate) mod tests {
         let book3 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
         let ws3 = book3.sheet_by_name("Sheet1").unwrap();
         assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
+    }
+
+    /// #1125: editing an `.xlsx` input cell and saving must clear stale cached
+    /// `<v>` results on formula cells (across all sheets) while keeping their
+    /// `<f>` formulas intact, set `fullCalcOnLoad="1"` on `<calcPr>` in
+    /// `xl/workbook.xml`, and display the formula (`=SUM(...)`) instead of the
+    /// stale total when reopened.
+    #[test]
+    fn xlsx_edit_clears_stale_formula_caches_and_sets_full_calc_on_load() {
+        use std::io::Read as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("budget.xlsx");
+        let mut book = umya_spreadsheet::new_file();
+        let ws = book.sheet_mut(0).unwrap();
+        ws.set_name("Budget");
+        ws.cell_mut((1, 2)).set_value("Item");
+        ws.cell_mut((2, 2)).set_value("Amount");
+        ws.cell_mut((1, 3)).set_value("Laptops");
+        ws.cell_mut((2, 3)).set_value_number(4200.0);
+        ws.cell_mut((1, 4)).set_value("Cloud");
+        ws.cell_mut((2, 4)).set_value_number(1850.5);
+        ws.cell_mut((1, 5)).set_value("Total");
+        ws.cell_mut((2, 5))
+            .set_formula("SUM(B3:B4)")
+            .set_formula_result_number(6050.5);
+        umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+
+        let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        assert_eq!(view.sheets[0].cell(2, 1), "6050.5");
+        view.sheets[0].set_cell(0, 1, String::from("4500"));
+        let report = super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], false).unwrap();
+        assert_eq!(report.written, 1);
+        assert_eq!(report.cleared_formulas.len(), 1);
+        assert_eq!(report.cleared_formulas[0].0, "Budget");
+        assert_eq!(report.cleared_formulas[0].3, "SUM(B3:B4)");
+
+        // 1) xl/workbook.xml has fullCalcOnLoad="1" on <calcPr>.
+        let file = std::fs::File::open(&p).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut wb_xml = String::new();
+        archive
+            .by_name("xl/workbook.xml")
+            .unwrap()
+            .read_to_string(&mut wb_xml)
+            .unwrap();
+        assert!(
+            wb_xml.contains("fullCalcOnLoad=\"1\""),
+            "xl/workbook.xml must carry fullCalcOnLoad=\"1\": {wb_xml}"
+        );
+
+        // 2) Formula stays intact in umya, with its stale cached result cleared.
+        let book2 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+        let ws2 = book2.sheet_by_name("Budget").unwrap();
+        let total = ws2.cell((2u32, 5u32)).unwrap();
+        assert!(total.is_formula(), "formula must be preserved");
+        assert_eq!(total.formula(), "SUM(B3:B4)");
+        assert!(
+            total.value().is_empty(),
+            "stale cached total must be cleared, got {:?}",
+            total.value()
+        );
+
+        // 3) Reopening in croft surfaces the formula rather than stale 6050.5.
+        let reopened = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        assert_eq!(reopened.sheets[0].cell(0, 1), "4500");
+        assert_eq!(reopened.sheets[0].cell(2, 1), "=SUM(B3:B4)");
     }
 
     #[test]
