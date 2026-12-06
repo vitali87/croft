@@ -23,7 +23,9 @@
 mod apply;
 mod caret;
 mod claude_cli;
+mod context;
 mod fence;
+mod history;
 pub(crate) mod local;
 mod notes;
 mod offsets;
@@ -40,6 +42,7 @@ pub(crate) use claude_cli::FAKE_CLAUDE;
 pub(crate) use claude_cli::claude_command;
 use claude_cli::*;
 use fence::*;
+pub(crate) use history::local_path as history_path;
 #[cfg(test)]
 pub(crate) use notes::inject_note;
 pub(crate) use notes::inject_note_now;
@@ -47,6 +50,7 @@ use notes::*;
 use offsets::*;
 pub use provider::PairConfig;
 pub use provider::Provider;
+pub use provider::is_local;
 use provider::*;
 pub use repl::run;
 #[cfg(test)]

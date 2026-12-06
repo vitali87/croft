@@ -1021,6 +1021,11 @@ impl App {
     /// owner answers the pilot's snapshot requests. Solo guests never host:
     /// the owner's croft does.
     pub(super) fn maybe_seat_navigator(&mut self) -> bool {
+        // Seating reads the conversation history and spawns the CLI: none of
+        // it belongs before the first frame.
+        if crate::startup_gate::first_frame_pending() {
+            return false;
+        }
         let due = self
             .pair
             .last_check
@@ -1160,7 +1165,8 @@ impl App {
             provider: crate::pair::Provider::from_record(
                 record.provider.as_deref(),
                 record.base_url.as_deref(),
-            ),
+            )
+            .with_context(record.context),
         };
         #[cfg(test)]
         let spawned = match &self.pair.spawn_override {
@@ -1511,6 +1517,9 @@ impl App {
             // CLI - with a model name claude does not even have.
             provider: current.as_ref().and_then(|r| r.provider.clone()),
             base_url: current.as_ref().and_then(|r| r.base_url.clone()),
+            // The declared window survives too: without it a toggled seat
+            // stops trimming and refusing oversized turns.
+            context: current.as_ref().and_then(|r| r.context),
         };
         if let Some(dir) = self.pair.record_path.parent() {
             let _ = std::fs::create_dir_all(dir);
