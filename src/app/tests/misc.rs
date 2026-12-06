@@ -695,6 +695,44 @@ fn a_terminated_request_over_the_cap_is_refused_like_an_unterminated_one() {
     }
 }
 
+/// #1039: closing a tab opened by `croft edit --wait` (such as a `git rebase -i`
+/// plan) returns focus to the terminal pane that launched it, instead of leaving
+/// focus in the empty editor area where typing creates an untitled buffer.
+#[cfg(unix)]
+#[test]
+fn closing_edit_wait_tab_returns_focus_to_waiting_terminal_pane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plan = tmp.path().join("git-rebase-todo");
+    std::fs::write(&plan, "pick 1234567 first\n").unwrap();
+    let other = tmp.path().join("plain.txt");
+    std::fs::write(&other, "hello\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let pane_uid = app.terminals[0].uid();
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+
+    // Non-wait open leaves focus in the editor on close.
+    app.editor.open_pinned(&other).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(app.focus == Pane::Editor);
+
+    // Opening via `croft edit --wait` records the waiting pane; closing it
+    // shows and focuses that terminal pane.
+    let reply = app.apply_view_request(&plan);
+    assert_eq!(reply, crate::view_ipc::ViewReply::Ok);
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    assert!(app.focus == Pane::Editor);
+
+    app.close_tab_now(app.editor.active_index());
+    assert!(app.show_terminal, "waiting terminal should be visible");
+    assert!(
+        app.focus == Pane::Terminal,
+        "closing edit --wait tab must return focus to the waiting terminal pane"
+    );
+    assert_eq!(app.terminals[app.active_terminal].uid(), pane_uid);
+}
+
 /// The stopped member's position once members that ended in the same poll
 /// are removed: shifted past removals below it, untouched by those above,
 /// and gone if it ended itself.

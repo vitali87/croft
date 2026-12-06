@@ -1840,6 +1840,7 @@ impl App {
     /// menu, View: Close Editor, vim `:q`). The tab is recorded for Reopen
     /// Closed Editor first, while it is still in place.
     pub(super) fn close_tab_now(&mut self, idx: usize) {
+        let closed_path = self.editor.editors.get(idx).and_then(|e| e.path.clone());
         self.record_closed_tab_at(idx);
         if self.editor.close_tab(idx) {
             self.sync_open_file_poll_mtime();
@@ -1853,6 +1854,24 @@ impl App {
             // crash in between would bring back what was discarded.
             if self.hot_exit_written.is_some() && self.unsaved_stamp() != self.hot_exit_written {
                 self.write_hot_exit();
+            }
+            // Closing a `croft edit --wait` tab (such as a `git rebase -i`
+            // plan) returns focus to the waiting terminal pane so subsequent
+            // input lands in git/editor there instead of an untitled buffer
+            // (#1039).
+            if let Some(path) = closed_path
+                && !self.is_view_path_open(&path)
+                && let Some(target_uid) = self.take_edit_wait_return_pane(&path)
+            {
+                let pane_idx = match target_uid {
+                    Some(uid) => self.terminals.iter().position(|t| t.uid() == uid),
+                    None => (!self.terminals.is_empty()).then_some(self.active_terminal),
+                };
+                if let Some(pane_idx) = pane_idx {
+                    self.show_terminal = true;
+                    self.reveal_terminal_pane(pane_idx);
+                    self.focus_pane(Pane::Terminal);
+                }
             }
         }
     }

@@ -3226,6 +3226,10 @@ pub struct App {
     pub pending_discard_all: bool,
     /// Drop Stash, picked but not yet confirmed (#1128).
     pending_stash_drop: Option<PendingStashDrop>,
+    /// Tabs opened via `croft edit --wait` (`git rebase -i`, `$EDITOR`): maps
+    /// the canonicalized path to the waiting terminal pane's uid (when known),
+    /// so closing the tab returns focus to that terminal pane (#1039).
+    edit_wait_return_pane: std::collections::HashMap<PathBuf, Option<u64>>,
     /// The Replace All confirmation (#123): `(occurrences, files, dirty
     /// files to be skipped)` counted without writing; the modal shows them,
     /// Enter/Y commits, Esc cancels.
@@ -4319,6 +4323,7 @@ impl App {
             reset_hard_armed: None,
             pending_discard_all: false,
             pending_stash_drop: None,
+            edit_wait_return_pane: std::collections::HashMap::new(),
             pending_replace_all: None,
             file_finder_index: None,
             file_finder_index_job,
