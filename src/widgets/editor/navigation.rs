@@ -97,6 +97,30 @@ impl Editor {
         }
     }
 
+    /// Char column of the start of the last extended grapheme cluster on
+    /// `row`, or `0` if `row` is empty or out of bounds (#1041).
+    pub fn last_grapheme_col(&self, row: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col(line, line.chars().count()))
+    }
+
+    /// Char column of the extended grapheme cluster boundary before `col` on
+    /// `row` (#1041).
+    pub fn prev_grapheme_col_at(&self, row: usize, col: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col(line, col))
+    }
+
+    /// Char column of the extended grapheme cluster boundary after `col` on
+    /// `row`, saturating at the line's end (#1041).
+    pub fn next_grapheme_col_at(&self, row: usize, col: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| next_grapheme_col(line, col))
+    }
+
     /// The Up arrow: [`Self::move_up`], and on the first line (or wrapped
     /// row) the caret goes to the start of the line, as in VS Code, so
     /// Shift+Up selects to the start of the file (#1563). Vim's `k` keeps

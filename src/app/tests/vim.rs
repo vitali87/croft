@@ -791,9 +791,74 @@ fn vim_normal_mode_eol_clamp_and_sticky_dollar() {
         assert_eq!(app.editor.cursor_col, 1);
     }
     {
+        let (mut app, _t) = vim_app("hello");
+        type_keys(&mut app, "0v$");
+        assert_eq!(app.editor.cursor_col, 4, "cursor lands on 'o', not past it");
+        assert_eq!(
+            app.editor.selection_text(),
+            "hello",
+            "0v$ highlights the entire line inclusively"
+        );
+        type_char(&mut app, 'd');
+        assert_eq!(app.editor.lines, vec![""]);
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+    {
+        let (mut app, _t) = vim_app("hello");
+        type_keys(&mut app, "$v0");
+        assert_eq!(app.editor.cursor_col, 0);
+        assert_eq!(
+            app.editor.selection_text(),
+            "hello",
+            "$v0 highlights the entire line inclusively"
+        );
+    }
+    {
         let (mut app, _t) = vim_app("abc");
         type_keys(&mut app, "v$d");
         assert_eq!(app.editor.lines, vec![""]);
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+
+    // Multi-code-point trailing grapheme clusters (`cafe\u{0301}`, emoji with
+    // skin tone) are never split by Normal-mode EOL clamping, `$`, `i`/`a`,
+    // `x`, `d$`, `dl`, or `v$d` (#1041).
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        app.toggle_vim_mode();
+        app.editor.cursor_col = app.editor.lines[0].chars().count();
+        app.toggle_vim_mode();
+        assert_eq!(app.editor.cursor_col, 3);
+        type_keys(&mut app, "iX");
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.lines[0], "cafXe\u{0301}");
+    }
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        type_keys(&mut app, "$aX");
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.lines[0], "cafe\u{0301}X");
+    }
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        type_keys(&mut app, "$x");
+        assert_eq!(app.editor.lines[0], "caf");
+        assert_eq!(app.editor.cursor_col, 2);
+    }
+    {
+        let (mut app, _t) = vim_app("a\u{1f44d}\u{1f3fd}");
+        type_keys(&mut app, "$");
+        assert_eq!(app.editor.cursor_col, 1);
+        type_keys(&mut app, "d$");
+        assert_eq!(app.editor.lines[0], "a");
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        type_keys(&mut app, "v$d");
+        assert_eq!(app.editor.lines[0], "");
         assert_eq!(app.editor.cursor_col, 0);
     }
 }
