@@ -541,6 +541,14 @@ pub enum CollabMsg {
     OwnerHere {},
     /// The owner is quitting (#1147): guests stop deferring saves to it.
     OwnerLeft {},
+    /// The owner renamed or moved a file or folder (`from` -> `to`,
+    /// workspace-relative POSIX keys) (#1382). Peers re-key matching docs and
+    /// retarget open tabs so edits keep flowing without dropping. Older peers
+    /// drop this variant in `drain`.
+    Renamed {
+        from: String,
+        to: String,
+    },
 }
 
 impl CollabMsg {
@@ -773,6 +781,27 @@ impl CollabChannel {
     }
 }
 
+/// Rewrite `key` when it equals `from` or lives under directory `from/` (#1382).
+/// Returns `None` when `key` is unaffected (e.g., sibling `dir2/a.txt` when
+/// moving `dir` -> `pkg`).
+pub fn rekey_path(key: &str, from: &str, to: &str) -> Option<String> {
+    if key == from {
+        Some(to.to_string())
+    } else {
+        key.strip_prefix(from)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(|rest| format!("{to}/{rest}"))
+    }
+}
+
+/// Whether `file` is a valid, non-traversing workspace-relative collab key.
+fn is_plain_collab_key(file: &str) -> bool {
+    !file.is_empty()
+        && std::path::Path::new(file)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 /// Resolve a wire-supplied file key against the workspace root. Keys arrive
 /// from peers (snapshot requests, ops, carets) and the MCP collab agent
 /// forwards caller input verbatim, so containment is enforced here, not by
@@ -914,6 +943,9 @@ pub enum CollabEvent {
     /// and they bootstrap from the new owner, merging the work done
     /// meanwhile.
     OwnerReturned { files: Vec<String> },
+    /// The owner renamed or moved a path (`from` -> `to`) (#1382): guests
+    /// retarget open tabs, carets, review boxes, and LSP state.
+    Renamed { from: String, to: String },
 }
 
 /// One participant's collab state machine: per-file replicated documents
@@ -947,6 +979,10 @@ pub struct CollabSession {
     /// Guest: files that went local-only because the owner left, rejoined
     /// when an owner comes back.
     orphaned: std::collections::HashSet<String>,
+    /// Old key (file or folder prefix) -> current renamed key (#1382), so
+    /// in-flight ops and carets sent before a peer processed `CollabMsg::Renamed`
+    /// land on the renamed document instead of being silently dropped.
+    renamed_aliases: std::collections::HashMap<String, String>,
 }
 
 impl CollabSession {
@@ -971,6 +1007,7 @@ impl CollabSession {
             owner_seen: None,
             owner_gone: false,
             orphaned: std::collections::HashSet::new(),
+            renamed_aliases: std::collections::HashMap::new(),
         }
     }
 
@@ -1068,6 +1105,9 @@ impl CollabSession {
         if self.role != CollabRole::Guest || self.docs.contains_key(file) {
             return;
         }
+        // A new file at a previously-renamed key must not stay aliased to the
+        // old destination.
+        self.renamed_aliases.remove(file);
         let nonce = self.next_nonce;
         self.next_nonce += 1;
         self.channel.send(&CollabMsg::SnapshotRequest {
@@ -1169,6 +1209,97 @@ impl CollabSession {
         self.channel.send(&CollabMsg::NotesRequest {});
     }
 
+    /// Owner: re-key any shared documents at or under `from` to `to` and
+    /// broadcast [`CollabMsg::Renamed`] to guests (#1382). Keeps alias mappings
+    /// so in-flight guest ops keyed by `from` still apply to the renamed doc.
+    pub fn rename_path(&mut self, from: &str, to: &str) {
+        if self.role != CollabRole::Owner
+            || from == to
+            || !is_plain_collab_key(from)
+            || !is_plain_collab_key(to)
+        {
+            return;
+        }
+        self.apply_rename(from, to);
+        self.channel.send(&CollabMsg::Renamed {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+    }
+
+    /// Resolve an old key (exact file or folder prefix) through `renamed_aliases`.
+    fn resolve_alias(&self, file: &str) -> Option<String> {
+        if let Some(target) = self.renamed_aliases.get(file) {
+            return Some(target.clone());
+        }
+        let mut prefix = file;
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            if let Some(target_prefix) = self.renamed_aliases.get(parent) {
+                let rest = &file[parent.len() + 1..];
+                return Some(format!("{target_prefix}/{rest}"));
+            }
+            prefix = parent;
+        }
+        None
+    }
+
+    /// Re-key tracked docs, orphan entries, and rename aliases for `from -> to`
+    /// (#1382). For any guest doc still bootstrapping under `from`, immediately
+    /// sends a fresh `SnapshotRequest` for the new key.
+    fn apply_rename(&mut self, from: &str, to: &str) {
+        // Clear any stale alias whose old key is being reused as the new target
+        // (e.g. a -> b followed by b -> a).
+        self.renamed_aliases
+            .retain(|old, _| rekey_path(old, to, to).is_none());
+        // Advance existing alias targets through the new rename (chained
+        // renames a -> b -> c or moving a folder containing an already-renamed
+        // file). Drop self-aliases if a file moved back to an earlier name.
+        let mut updated_aliases = std::collections::HashMap::new();
+        for (old, target) in std::mem::take(&mut self.renamed_aliases) {
+            let next_target = rekey_path(&target, from, to).unwrap_or(target);
+            if old != next_target {
+                updated_aliases.insert(old, next_target);
+            }
+        }
+        self.renamed_aliases = updated_aliases;
+        self.renamed_aliases
+            .insert(from.to_string(), to.to_string());
+
+        let moved_keys: Vec<(String, String)> = self
+            .docs
+            .keys()
+            .filter_map(|k| rekey_path(k, from, to).map(|next| (k.clone(), next)))
+            .collect();
+        let mut re_request: Vec<(String, u64)> = Vec::new();
+        for (old_k, new_k) in moved_keys {
+            if let Some(mut state) = self.docs.remove(&old_k) {
+                if let DocState::Bootstrapping {
+                    nonce, resend_at, ..
+                } = &mut state
+                {
+                    *resend_at = std::time::Instant::now() + SNAPSHOT_RESEND;
+                    re_request.push((new_k.clone(), *nonce));
+                }
+                self.docs.insert(new_k.clone(), state);
+                self.renamed_aliases.insert(old_k, new_k);
+            }
+        }
+        for (file, nonce) in re_request {
+            self.channel
+                .send(&CollabMsg::SnapshotRequest { file, nonce });
+        }
+
+        let moved_orphans: Vec<(String, String)> = self
+            .orphaned
+            .iter()
+            .filter_map(|k| rekey_path(k, from, to).map(|next| (k.clone(), next)))
+            .collect();
+        for (old_k, new_k) in moved_orphans {
+            self.orphaned.remove(&old_k);
+            self.orphaned.insert(new_k);
+        }
+    }
+
     /// Ask whoever is streaming on this relay to stop and revert.
     pub fn send_stream_cancel(&mut self) {
         self.channel.send(&CollabMsg::StreamCancel {});
@@ -1183,23 +1314,30 @@ impl CollabSession {
         let mut events = Vec::new();
         for msg in self.channel.drain() {
             match msg {
-                CollabMsg::Op(env) => match self.docs.get_mut(&env.file) {
-                    Some(DocState::Live(doc)) => {
-                        let spans = doc.apply_remote(&env.op);
-                        if !spans.is_empty() {
-                            events.push(CollabEvent::RemoteEdit {
-                                file: env.file,
-                                site: env.site,
-                                spans,
-                            });
-                        }
+                CollabMsg::Op(mut env) => {
+                    if !self.docs.contains_key(&env.file)
+                        && let Some(mapped) = self.resolve_alias(&env.file)
+                    {
+                        env.file = mapped;
                     }
-                    Some(DocState::Bootstrapping { buffered, .. }) => buffered.push(env),
-                    // Not open on this peer (or degraded to local-only):
-                    // ignored until opened or rejoined, then the bootstrap
-                    // snapshot carries this edit anyway.
-                    None | Some(DocState::LocalOnly) => {}
-                },
+                    match self.docs.get_mut(&env.file) {
+                        Some(DocState::Live(doc)) => {
+                            let spans = doc.apply_remote(&env.op);
+                            if !spans.is_empty() {
+                                events.push(CollabEvent::RemoteEdit {
+                                    file: env.file,
+                                    site: env.site,
+                                    spans,
+                                });
+                            }
+                        }
+                        Some(DocState::Bootstrapping { buffered, .. }) => buffered.push(env),
+                        // Not open on this peer (or degraded to local-only):
+                        // ignored until opened or rejoined, then the bootstrap
+                        // snapshot carries this edit anyway.
+                        None | Some(DocState::LocalOnly) => {}
+                    }
+                }
                 CollabMsg::SnapshotRequest { file, nonce } => {
                     // Only the owner answers, so a request never draws
                     // competing replies (and site allocation stays single-
@@ -1211,6 +1349,9 @@ impl CollabSession {
                         let Some(text) = owner_text(&file) else {
                             continue;
                         };
+                        // A live file genuinely exists at `file` now; clear any
+                        // stale rename alias pointing away from it.
+                        self.renamed_aliases.remove(&file);
                         self.docs.insert(
                             file.clone(),
                             DocState::Live(Box::new(CollabDoc::new(OWNER_SITE, &text))),
@@ -1273,29 +1414,43 @@ impl CollabSession {
                     });
                 }
                 CollabMsg::Caret {
-                    file,
+                    mut file,
                     site,
                     row,
                     col,
                     name,
-                } => events.push(CollabEvent::Caret {
-                    file,
-                    site,
-                    row,
-                    col,
-                    name,
-                }),
+                } => {
+                    if !self.docs.contains_key(&file)
+                        && let Some(mapped) = self.resolve_alias(&file)
+                    {
+                        file = mapped;
+                    }
+                    events.push(CollabEvent::Caret {
+                        file,
+                        site,
+                        row,
+                        col,
+                        name,
+                    });
+                }
                 CollabMsg::StreamState {
                     site,
                     name,
-                    file,
+                    mut file,
                     active,
-                } => events.push(CollabEvent::StreamState {
-                    file,
-                    site,
-                    name,
-                    active,
-                }),
+                } => {
+                    if !self.docs.contains_key(&file)
+                        && let Some(mapped) = self.resolve_alias(&file)
+                    {
+                        file = mapped;
+                    }
+                    events.push(CollabEvent::StreamState {
+                        file,
+                        site,
+                        name,
+                        active,
+                    });
+                }
                 CollabMsg::StreamCancel {} => events.push(CollabEvent::StreamCancel),
                 CollabMsg::Note { note } => events.push(CollabEvent::Note(note)),
                 CollabMsg::NotesRequest {} => {
@@ -1321,6 +1476,16 @@ impl CollabSession {
                     self.orphan_live_files(&mut events);
                 }
                 CollabMsg::OwnerHere {} | CollabMsg::OwnerLeft {} => {}
+                CollabMsg::Renamed { from, to }
+                    if self.role == CollabRole::Guest
+                        && from != to
+                        && is_plain_collab_key(&from)
+                        && is_plain_collab_key(&to) =>
+                {
+                    self.apply_rename(&from, &to);
+                    events.push(CollabEvent::Renamed { from, to });
+                }
+                CollabMsg::Renamed { .. } => {}
             }
         }
         let now = std::time::Instant::now();
@@ -2693,5 +2858,75 @@ mod tests {
         assert_eq!(got.file, "f.rs");
         assert_eq!(b.text(), a.text());
         assert_eq!(b.text(), "YabcZ");
+    }
+
+    /// #1382: re-keying on rename preserves live docs for single files and
+    /// folder moves, and routes in-flight ops keyed by the old path into the
+    /// renamed document instead of dropping them.
+    #[test]
+    fn collab_rename_rekeys_docs_folders_and_in_flight_ops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("collab.sock");
+        let s = sock.clone();
+        std::thread::spawn(move || {
+            let _ = relay_serve(&s);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !crate::session::is_alive(&sock) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let mut owner = CollabSession::new(
+            CollabChannel::connect(&sock, CollabRole::Owner).unwrap(),
+            "owner".into(),
+        );
+        let mut guest = CollabSession::new(
+            CollabChannel::connect(&sock, CollabRole::Guest).unwrap(),
+            "guest".into(),
+        );
+        guest.request_file("dir/a.txt");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !guest.is_live("dir/a.txt") {
+            assert!(std::time::Instant::now() < deadline);
+            owner.poll(|f| (f == "dir/a.txt").then(|| String::from("hello")));
+            guest.poll(|_| None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Owner renames the containing folder `dir` -> `pkg` before the guest
+        // polls the rename; guest sends an in-flight edit under `dir/a.txt`.
+        owner.rename_path("dir", "pkg");
+        assert!(!owner.is_live("dir/a.txt"));
+        assert!(owner.is_live("pkg/a.txt"));
+
+        assert!(guest.local_change("dir/a.txt", "hello world"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut guest_saw_rename = false;
+        while !(guest_saw_rename && owner.doc_text("pkg/a.txt") == Some("hello world")) {
+            assert!(std::time::Instant::now() < deadline);
+            owner.poll(|_| None);
+            for ev in guest.poll(|_| None) {
+                if matches!(ev, CollabEvent::Renamed { ref from, ref to } if from == "dir" && to == "pkg")
+                {
+                    guest_saw_rename = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(guest.is_live("pkg/a.txt"));
+        assert!(!guest.is_live("dir/a.txt"));
+
+        // Follow-up file rename `pkg/a.txt` -> `pkg/b.txt`: edits flow both ways.
+        owner.rename_path("pkg/a.txt", "pkg/b.txt");
+        assert!(owner.local_change("pkg/b.txt", "owner + hello world"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while guest.doc_text("pkg/b.txt") != Some("owner + hello world") {
+            assert!(std::time::Instant::now() < deadline);
+            owner.poll(|_| None);
+            guest.poll(|_| None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

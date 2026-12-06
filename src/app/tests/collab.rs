@@ -1218,3 +1218,148 @@ fn collab_caret_label_fade_signals_one_redraw_per_transition() {
     assert!(app.collab_labels_dirty(), "expired tag: one redraw");
     assert!(!app.collab_labels_dirty(), "stays hidden: quiet");
 }
+
+/// #1382: when the session owner renames a shared file (or moves a folder
+/// containing one), the guest retargets its tab to the new path, subsequent
+/// edits flow in both directions, in-flight edits keyed by the old name land
+/// on the renamed buffer, and if a shared file disappears on disk without a
+/// rename the guest's Ctrl+S offers Save As instead of claiming edits are live.
+#[test]
+fn collab_owner_rename_and_folder_move_retarget_guest_and_preserve_edits() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("sub");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "v1").unwrap();
+    let socket = root.join("collab.sock");
+    {
+        let s = socket.clone();
+        std::thread::spawn(move || {
+            let _ = crate::collab::relay_serve(&s);
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crate::session::is_alive(&socket) {
+        assert!(Instant::now() < deadline, "relay never came up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut owner = App::new(root.to_path_buf()).unwrap();
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    let mut guest = App::new(root.to_path_buf()).unwrap();
+    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    owner.open_file_at_launch(&a);
+    guest.open_file_at_launch(&a);
+
+    let pump_until =
+        |owner: &mut App, guest: &mut App, what: &str, done: &dyn Fn(&App, &App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(owner, guest) {
+                assert!(Instant::now() < deadline, "never settled: {what}");
+                owner.poll_collab();
+                guest.poll_collab();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+    pump_until(&mut owner, &mut guest, "bootstrap sub/a.txt", &|o, g| {
+        o.collab
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_live("sub/a.txt"))
+            && g.collab
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_live("sub/a.txt"))
+    });
+
+    // 1. Owner renames `sub/a.txt` -> `sub/b.txt`. Before the guest polls the
+    // rename, the guest edits under the old tab path (`in-flight` op).
+    assert!(owner.run_file_move(FileMove::Rename {
+        parent: dir.clone(),
+        old: a.clone(),
+        new_name: String::from("b.txt"),
+    }));
+    let b = dir.join("b.txt");
+    assert_eq!(owner.editor.path.as_deref(), Some(b.as_path()));
+
+    guest.editor.cursor_row = 0;
+    guest.editor.cursor_col = guest.editor.lines[0].len();
+    guest.editor.insert_str(" # in-flight");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "guest tab retargets and in-flight edit lands in owner b.txt",
+        &|o, g| {
+            g.editor.path.as_deref() == Some(b.as_path())
+                && o.editor.lines[0].contains("# in-flight")
+                && g.editor.lines == o.editor.lines
+        },
+    );
+
+    // 2. Subsequent edits from both guest and owner flow under `sub/b.txt`.
+    guest.editor.cursor_row = 0;
+    guest.editor.cursor_col = guest.editor.lines[0].len();
+    guest.editor.insert_str(" # guest");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "post-rename guest edit reaches owner",
+        &|o, g| o.editor.lines[0].contains("# guest") && o.editor.lines == g.editor.lines,
+    );
+
+    owner.editor.cursor_row = 0;
+    owner.editor.cursor_col = owner.editor.lines[0].len();
+    owner.editor.insert_str(" # owner");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "post-rename owner edit reaches guest",
+        &|o, g| g.editor.lines[0].contains("# owner") && o.editor.lines == g.editor.lines,
+    );
+
+    // 3. Moving the containing folder `sub` -> `pkg` re-keys `sub/b.txt` ->
+    // `pkg/b.txt` on both sides and keeps edits flowing.
+    assert!(owner.run_file_move(FileMove::Rename {
+        parent: root.to_path_buf(),
+        old: dir.clone(),
+        new_name: String::from("pkg"),
+    }));
+    let pkg_b = root.join("pkg/b.txt");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "folder rename retargets guest tab",
+        &|_, g| g.editor.path.as_deref() == Some(pkg_b.as_path()),
+    );
+    guest.editor.cursor_row = 0;
+    guest.editor.cursor_col = guest.editor.lines[0].len();
+    guest.editor.insert_str(" # moved");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "edit after folder move reaches owner",
+        &|o, g| o.editor.lines[0].contains("# moved") && o.editor.lines == g.editor.lines,
+    );
+
+    // 4. Backstop: if the shared file vanishes on disk (e.g. external delete
+    // or older owner), guest Ctrl+S opens Save As instead of falsely claiming
+    // "your edits are already live".
+    std::fs::remove_file(&pkg_b).unwrap();
+    guest.save();
+    assert!(
+        guest
+            .prompt
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, PromptKind::SaveAs)),
+        "expected Save As prompt when shared file is missing on disk, status={}",
+        guest.status
+    );
+    assert!(
+        guest.status.contains("no longer exists on disk"),
+        "{}",
+        guest.status
+    );
+}
