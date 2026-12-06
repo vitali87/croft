@@ -35,12 +35,26 @@ pub struct FileRef {
 static PATH_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
-        (?P<path> [~]? [A-Za-z0-9_@+\-./]* [/.] [A-Za-z0-9_@+\-./]* )
+        (?P<path> [~]? [\p{L}\p{N}_@+\-./]* [/.] [\p{L}\p{N}_@+\-./]* )
         : (?P<line> \d{1,7} )
         (?: - (?P<end> \d{1,7} ) | : (?P<col> \d{1,7} ) )?
     ",
     )
     .expect("path:line regex")
+});
+
+/// Pytest node ID form: `tests/test_pricing.py::test_total` or
+/// `tests/test_pricing.py::TestCart::test_total[case-1]` (#991). Requiring a
+/// file extension before `::` keeps Rust paths like `std::fmt::Display` from
+/// matching.
+static PYTEST_NODE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)
+        (?P<path> [~]? [\p{L}\p{N}_@+\-./]* \. [\p{L}\p{N}_]+ )
+        :: (?P<node> [^\s\x22'()<>]+ )
+    ",
+    )
+    .expect("pytest node regex")
 });
 
 /// Python traceback form: `File "src/x.py", line 12`.
@@ -83,7 +97,114 @@ pub fn file_ref_at(text: &str, col: usize) -> Option<FileRef> {
             });
         }
     }
+    if let Some((path, _)) = pytest_node_at(text, col) {
+        return Some(FileRef {
+            path,
+            line: 1,
+            column: None,
+            end_line: None,
+        });
+    }
     None
+}
+
+/// A pytest node ID (`file.py::[Class::]test_fn[params]`) covering character
+/// index `col` in `text`: returns `(path, leaf_test_name)` (#991).
+pub fn pytest_node_at(text: &str, col: usize) -> Option<(String, String)> {
+    for c in PYTEST_NODE_RE.captures_iter(text) {
+        let m = c.get(0).expect("whole match");
+        let start = text[..m.start()].chars().count();
+        let end = start + m.as_str().chars().count();
+        if col >= start && col < end {
+            let path = c["path"].to_string();
+            let node = &c["node"];
+            let leaf = node
+                .rsplit("::")
+                .next()
+                .unwrap_or(node)
+                .split('[')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches([',', ';', ':', '.', ')', ']', '}']);
+            return Some((path, leaf.to_string()));
+        }
+    }
+    None
+}
+
+/// Candidate bare file paths covering character index `col` in `text`, in
+/// priority order, for callers that verify existence on disk (#991). Handles
+/// single/double-quoted paths with spaces (`'my file.py'`), bare filenames
+/// (`Makefile`, `shop/cart.py`, `shop/données.py`), trailing punctuation, and
+/// `git diff` `a/`/`b/` prefixes.
+pub fn bare_path_candidates_at(text: &str, col: usize) -> Vec<String> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if col >= chars.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push_unique = |cand: &str| {
+        let cand = cand.trim();
+        if cand.is_empty() || cand == "." || cand == ".." || cand.contains('\0') {
+            return;
+        }
+        if !out.iter().any(|existing: &String| existing == cand) {
+            out.push(cand.to_string());
+        }
+    };
+
+    // 1. Quoted path covering `col` (e.g. `ls` printing `'my file.py'`).
+    for quote in ['\'', '"'] {
+        let left = (0..col).rev().find(|&i| chars[i].1 == quote);
+        let right = ((col + 1)..chars.len()).find(|&i| chars[i].1 == quote);
+        if let (Some(l), Some(r)) = (left, right) {
+            let start_b = chars[l].0 + quote.len_utf8();
+            let end_b = chars[r].0;
+            let inner = &text[start_b..end_b];
+            if !inner.is_empty() && !inner.chars().any(char::is_control) {
+                push_unique(inner);
+                if let Some((before, _)) = inner.split_once("::") {
+                    push_unique(before);
+                }
+            }
+        }
+    }
+
+    // 2. Whitespace-delimited token covering `col`.
+    if !chars[col].1.is_whitespace() {
+        let mut l = col;
+        while l > 0 && !chars[l - 1].1.is_whitespace() {
+            l -= 1;
+        }
+        let mut r = col + 1;
+        while r < chars.len() && !chars[r].1.is_whitespace() {
+            r += 1;
+        }
+        let start_b = chars[l].0;
+        let end_b = if r < chars.len() {
+            chars[r].0
+        } else {
+            text.len()
+        };
+        let raw = &text[start_b..end_b];
+        let trimmed = raw
+            .trim_start_matches(['(', '[', '{', '<', '"', '\'', '`'])
+            .trim_end_matches([')', ']', '}', '>', '"', '\'', '`', ',', ';', ':']);
+        push_unique(trimmed);
+        if let Some(no_dot) = trimmed.strip_suffix('.') {
+            push_unique(no_dot);
+        }
+        if let Some((before, _)) = trimmed.split_once("::") {
+            push_unique(before);
+        }
+        for prefix in ["a/", "b/"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                push_unique(rest);
+            }
+        }
+    }
+
+    out
 }
 
 /// Editors whose `scheme://file/<path>` deep links open here. A terminal
@@ -364,5 +485,36 @@ mod tests {
         assert!(diff_uri("diff://open?left=%2Fa&middle=%2Fm&right=%2Fb").is_none());
         // Different scheme entirely.
         assert!(diff_uri("vscode://file//a.py:1").is_none());
+    }
+
+    /// #991: Unicode paths with `:line`, pytest `file.py::test` node IDs, and
+    /// bare/quoted path candidates all parse cleanly while keeping non-path
+    /// Rust `::` identifiers out of `file_ref_at`.
+    #[test]
+    fn unicode_paths_pytest_node_ids_and_bare_candidates_match() {
+        let r = at("see shop/données.py:2 and shop/cart.py:16", 12).unwrap();
+        assert_eq!((r.path.as_str(), r.line), ("shop/données.py", 2));
+
+        let node = pytest_node_at(
+            "FAILED tests/test_pricing.py::TestCart::test_total[a] - assert",
+            20,
+        )
+        .unwrap();
+        assert_eq!(node, ("tests/test_pricing.py".into(), "test_total".into()));
+        let r = at("FAILED tests/test_pricing.py::test_total", 20).unwrap();
+        assert_eq!((r.path.as_str(), r.line), ("tests/test_pricing.py", 1));
+        assert!(at("std::fmt::Display", 5).is_none());
+
+        assert!(bare_path_candidates_at(" M Makefile", 5).contains(&String::from("Makefile")));
+        assert!(
+            bare_path_candidates_at(" M shop/cart.py", 8).contains(&String::from("shop/cart.py"))
+        );
+        assert!(
+            bare_path_candidates_at("ls: 'my file.py' ok", 9).contains(&String::from("my file.py"))
+        );
+        assert!(
+            bare_path_candidates_at("diff --git a/shop/cart.py b/shop/cart.py", 16)
+                .contains(&String::from("shop/cart.py"))
+        );
     }
 }
