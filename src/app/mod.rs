@@ -1673,12 +1673,24 @@ pub struct App {
     /// every couple of seconds while that card shows.
     nested_repo_scan: Option<(PathBuf, std::time::Instant)>,
     /// Off-thread per-line git blame for the active editor (GitLens-style
-    /// inline annotation). Fetched once per (file, HEAD) like the gutter.
-    blame_rx: std::sync::mpsc::Receiver<(PathBuf, crate::git::Blame)>,
-    blame_tx: std::sync::mpsc::Sender<(PathBuf, crate::git::Blame)>,
+    /// inline annotation). Tagged with a monotonic generation so an older slow
+    /// fetch cannot overwrite a newer one (#1079).
+    blame_rx: std::sync::mpsc::Receiver<(u64, PathBuf, crate::git::Blame)>,
+    blame_tx: std::sync::mpsc::Sender<(u64, PathBuf, crate::git::Blame)>,
+    /// Monotonic generation for in-flight blame fetches.
+    blame_gen: u64,
+    /// Generation of the single currently running blame thread, if any, so
+    /// slow repos never pile up overlapping `git blame` processes (#1079).
+    blame_in_flight: Option<u64>,
+    /// Set when another blame refresh was requested while `blame_in_flight`
+    /// was running; drained into one fresh fetch once the active job finishes.
+    blame_refetch_queued: bool,
     /// The file blame has been fetched (or is in flight) for; reset to `None`
-    /// on HEAD move so the annotation refreshes after a commit / checkout.
+    /// on HEAD move, save, or external reload so line alignment refreshes.
     blame_fetched: Option<PathBuf>,
+    /// The active editor's `edit_seq` when blame was last fetched for
+    /// `blame_fetched`, so edits trigger a debounced `--contents -` refresh.
+    blame_fetched_seq: Option<u64>,
     /// The commit whose card the pointer, resting on the inline blame, asked
     /// for (#1556), and where `git log` sends it. Kept once the card shows,
     /// so the card stays while the pointer moves along the annotation.
@@ -3845,7 +3857,11 @@ impl App {
             nested_repo_scan: None,
             blame_rx,
             blame_tx,
+            blame_gen: 0,
+            blame_in_flight: None,
+            blame_refetch_queued: false,
             blame_fetched: None,
+            blame_fetched_seq: None,
             blame_hover: None,
             git_net_job: None,
             git_view_job: None,
