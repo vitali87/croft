@@ -1,1 +1,0 @@
-- Go to Symbol in Workspace (`#` in Quick Open) now ranks results against your query (exact match, prefix, word/camelCase boundary, substring, fuzzy subsequence, and `Container.member`) and filters out non-matching rows instead of showing raw server order.
