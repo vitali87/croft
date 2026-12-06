@@ -1558,7 +1558,7 @@ pub(super) const TAB_ACTIVE_FG: Color = Color::White;
 pub(super) fn close_pill_fg(theme: crate::theme::Theme, pill: Color) -> Color {
     match pill {
         Color::Rgb(r, g, b)
-            if theme.high_contrast()
+            if (theme.is_light() || theme.high_contrast())
                 && crate::theme::contrast_ratio((r, g, b), (0, 0, 0))
                     > crate::theme::contrast_ratio((r, g, b), (0xff, 0xff, 0xff)) =>
         {
@@ -1653,7 +1653,7 @@ pub(super) fn paint_surface_tab(buf: &mut Buffer, tab: SurfaceTab<'_>) {
     // The icon in its own colour on the active or hovered tab, eased most
     // of the way into the tab's fill on the others.
     let icon = tab_icon(ed);
-    let icon_fg = match (theme.ui(icon.color), bg) {
+    let icon_fg = match (theme.icon_fg(icon.color), bg) {
         (Color::Rgb(r, g, b), Color::Rgb(br, bgc, bb)) if !(is_active || tab_hovered) => {
             crate::gradient::rgb_color(crate::gradient::lerp_rgb((r, g, b), (br, bgc, bb), 0.45))
         }
@@ -1940,10 +1940,10 @@ impl Widget for &mut EditorTabs {
             } else {
                 TAB_INACTIVE_FG
             };
-            // A high contrast theme resolves the label greys to its pure
-            // foreground (#1548): white on High Contrast Light's pale active
-            // tab would be unreadable.
-            let fg = if theme.high_contrast() {
+            // Light and high-contrast themes resolve the dark-mode label
+            // constants through `theme.ui` (#1024, #1548): raw `Color::White`
+            // on Croft Light's `#ffffff` active tab would be 1:1 invisible.
+            let fg = if theme.is_light() || theme.high_contrast() {
                 theme.ui(fg)
             } else {
                 fg
@@ -2023,7 +2023,7 @@ impl Widget for &mut EditorTabs {
                     && let Some((glyph, color)) = crumb.icon
                     && x + 2 < max_x
                 {
-                    let icon_style = Style::default().fg(theme.ui(color)).bg(bg);
+                    let icon_style = Style::default().fg(theme.icon_fg(color)).bg(bg);
                     buf.set_string(x, crumb_y, glyph.to_string(), icon_style);
                     x += 2;
                 }
