@@ -1827,6 +1827,71 @@ fn replace_all_skips_files_open_with_unsaved_changes() {
     );
 }
 
+/// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
+/// tab (or non-UTF-8 file), the open clean tab reloads immediately as part of
+/// Replace All and a subsequent external-change sweep must NOT overwrite the
+/// Replace All summary with "Reloaded ... (external change)". The confirmation
+/// modal also names the skipped dirty file before confirming.
+#[test]
+fn replace_all_reloads_open_clean_tabs_without_overwriting_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clean = tmp.path().join("crlf.txt");
+    let dirty = tmp.path().join("case.py");
+    let latin1 = tmp.path().join("latin1.txt");
+    std::fs::write(&clean, "beta one\r\n").unwrap();
+    std::fs::write(&dirty, "beta two\n").unwrap();
+    std::fs::write(&latin1, b"caf\xe9 beta three\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&clean).unwrap();
+    app.editor.open_pinned(&dirty).unwrap();
+    app.editor.insert_char('#'); // dirty tab
+    assert!(app.editor.dirty);
+
+    app.search.root = tmp.path().to_path_buf();
+    app.search.query = String::from("beta");
+    app.search.replace = String::from("delta");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+
+    assert_eq!(app.pending_replace_all, Some((1, 1, 1)));
+    assert_eq!(app.pending_replace_all_skipped, vec![dirty.clone()]);
+    assert!(
+        app.replace_all_skip_notice(1).contains("case.py"),
+        "modal skip notice should name the skipped file: {}",
+        app.replace_all_skip_notice(1)
+    );
+
+    app.confirm_pending_replace_all();
+    assert!(
+        app.status.contains("skipped case.py") && app.status.contains("latin1.txt"),
+        "summary should name skipped and unrewritable files; was {:?}",
+        app.status
+    );
+    let summary = app.status.clone();
+
+    // Open clean tab already has the rewritten text in memory.
+    let clean_tab = app
+        .editor
+        .editors
+        .iter()
+        .find(|e| e.path.as_deref() == Some(clean.as_path()))
+        .expect("clean tab still open");
+    assert_eq!(clean_tab.lines, vec![String::from("delta one")]);
+
+    // A subsequent FS watcher sweep must see no external change and leave the
+    // Replace All summary untouched.
+    assert!(
+        !app.reload_open_file_after_external_change(),
+        "rewritten clean tab should already match disk"
+    );
+    assert_eq!(
+        app.status, summary,
+        "watcher sweep must not overwrite the Replace All summary"
+    );
+}
+
 /// #257: Cmd+F in a rendered colour log must search what the user SEES.
 ///
 /// The log view keeps the file windowed, so a log tab's `lines` is a stub
