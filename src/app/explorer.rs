@@ -855,11 +855,11 @@ impl App {
             .deps_refresh_at
             .is_some_and(|at| std::time::Instant::now() >= at)
         {
-            self.deps_refresh_at = None;
-            self.deps_fetched = None;
+            self.invalidate_dependencies();
         }
         if self.deps_fetched.as_ref() != Some(&self.tree.root) {
             self.deps_refresh_at = None;
+            self.deps_refetch_queued = false;
             let root = self.tree.root.clone();
             self.deps_fetched = Some(root.clone());
             self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
@@ -905,6 +905,12 @@ impl App {
                 None => self.dependencies.set_failed(),
             }
             changed = true;
+            // A manifest change arrived while this lookup was still running:
+            // run one fresh lookup now that the previous job finished instead
+            // of spawning overlapping `cargo metadata` processes (#1074).
+            if std::mem::take(&mut self.deps_refetch_queued) {
+                self.deps_fetched = None;
+            }
         }
 
         changed
@@ -1118,10 +1124,7 @@ impl App {
         if now_visible {
             match view {
                 ExplorerView::Timeline => self.timeline_fetched = None,
-                ExplorerView::Dependencies => {
-                    self.deps_fetched = None;
-                    self.deps_refresh_at = None;
-                }
+                ExplorerView::Dependencies => self.invalidate_dependencies(),
                 _ => {}
             }
         }
@@ -1473,12 +1476,23 @@ impl App {
         self.deps_refresh_at = Some(std::time::Instant::now() + DEPS_REFRESH_DEBOUNCE);
     }
 
+    /// Trigger a Dependencies refresh without spawning a concurrent lookup
+    /// while one is already running for the current workspace root (#1074).
+    pub(super) fn invalidate_dependencies(&mut self) {
+        self.deps_refresh_at = None;
+        if self.deps_fetch.is_some() && self.deps_fetched.as_ref() == Some(&self.tree.root) {
+            self.deps_refetch_queued = true;
+        } else {
+            self.deps_fetched = None;
+            self.deps_refetch_queued = false;
+        }
+    }
+
     /// Immediately invalidate the cached Dependencies list when `path` is a
     /// manifest or lockfile saved from croft (#1074).
     pub(super) fn refresh_dependencies_if_manifest(&mut self, path: &Path) {
         if crate::dependencies::is_manifest_or_lockfile(&self.tree.root, path) {
-            self.deps_fetched = None;
-            self.deps_refresh_at = None;
+            self.invalidate_dependencies();
         }
     }
 

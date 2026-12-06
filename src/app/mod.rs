@@ -1812,6 +1812,10 @@ pub struct App {
     /// Debounced deadline to refresh DEPENDENCIES after external manifest or
     /// lockfile writes on disk (#1074).
     deps_refresh_at: Option<std::time::Instant>,
+    /// True when a manifest/lockfile refresh arrived while `deps_fetch` was
+    /// already running for the current root, so one fresh lookup runs after
+    /// the in-flight process finishes instead of stacking concurrent jobs (#1074).
+    deps_refetch_queued: bool,
     /// Push-to-talk voice input (Termux OSK mic): the live session, whose
     /// result `drain_voice` reads and which a second mic tap cancels.
     voice_handle: Option<crate::voice::VoiceHandle>,
@@ -3883,6 +3887,7 @@ impl App {
             deps_fetch: None,
             deps_fetched: None,
             deps_refresh_at: None,
+            deps_refetch_queued: false,
             voice_handle: None,
             voice_canceling: false,
             voice_ready: None,

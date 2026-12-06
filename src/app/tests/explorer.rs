@@ -2390,6 +2390,53 @@ fn dependencies_view_refreshes_on_manifest_save_and_debounced_external_change() 
             dependencies_text(&mut app).contains("httpx")
         },
     );
+
+    // If a manifest save arrives while a lookup is still in flight for the
+    // same root, it queues one follow-up refresh instead of dropping the
+    // running job and stacking another concurrent process.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    app.deps_fetch = Some(
+        crate::jobs::Job::spawn("test-deps-hold", crate::jobs::Start::Now, move || {
+            let _ = gate_rx.recv();
+            vec![crate::dependencies::Dependency {
+                name: String::from("stale"),
+                version: String::from("0.1.0"),
+                ecosystem: crate::dependencies::Ecosystem::Python,
+            }]
+        })
+        .unwrap(),
+    );
+    app.editor.open_pinned(&manifest).unwrap();
+    // Sync the tab's mtime with the external write above so save isn't held
+    // by the external-modification conflict guard.
+    app.editor.revert_to_disk().unwrap();
+    app.editor.lines[3] = String::from(
+        "dependencies = [\"requests>=2.31\", \"rich>=13.7\", \"httpx>=0.27\", \"pydantic>=2.0\"]",
+    );
+    app.editor.mark_dirty();
+    app.save();
+    assert_eq!(
+        app.deps_fetched.as_deref(),
+        Some(root),
+        "in-flight lookup must not be replaced mid-run"
+    );
+    assert!(
+        app.deps_refetch_queued,
+        "refresh must be queued behind the in-flight lookup"
+    );
+    assert!(app.deps_fetch.is_some());
+
+    // Releasing the in-flight job settles it and automatically triggers the
+    // queued refresh for the updated manifest.
+    let _ = gate_tx.send(());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "queued follow-up dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("pydantic")
+        },
+    );
 }
 
 /// An app on a repo whose committed `seed.txt` is open, with the TIMELINE
