@@ -682,6 +682,20 @@ fn relay_serve_with(socket: &std::path::Path, config: RelayConfig) -> anyhow::Re
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    accepted_any = true;
+                    let mut st = state.lock().unwrap();
+                    if st.clients.is_empty() {
+                        st.empty_since = Some(std::time::Instant::now());
+                        st.stale_grace = config.stale_probe_grace;
+                    }
+                    continue;
+                }
                 Err(_) => return Ok(()),
             }
         }
@@ -826,9 +840,7 @@ fn admit_relay_peer(
         let mut st = state.lock().unwrap();
         if st.clients.is_empty() {
             st.empty_since = Some(std::time::Instant::now());
-            if st.binary_stale {
-                st.stale_grace = stale_probe_grace;
-            }
+            st.stale_grace = stale_probe_grace;
         }
         return;
     };
@@ -880,6 +892,19 @@ fn try_shutdown_relay(
                     return false;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    let mut st = state.lock().unwrap();
+                    if st.clients.is_empty() {
+                        st.empty_since = Some(std::time::Instant::now());
+                        st.stale_grace = stale_probe_grace;
+                    }
+                    return false;
+                }
                 Err(_) => break,
             }
         }
@@ -906,13 +931,45 @@ fn detached_relay_argv(socket: &std::path::Path) -> Vec<String> {
     ]
 }
 
+/// Probe whether a relay is alive on `socket`, coordinated with
+/// `try_shutdown_relay` and `session::bind_socket_0600` via a shared lock on
+/// `bind.lock` (#1099). Because shutdown holds an exclusive lock across its
+/// final `accept()` drain, socket unlink, and listener drop, a probe cannot
+/// slip in between the drain and the unlink: either the probe runs first (so
+/// shutdown observes the queued connection and aborts exit) or shutdown runs
+/// first (so the probe sees the socket gone and `ensure_relay` spawns a fresh
+/// relay).
+fn probe_relay_alive(socket: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let _lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(socket.with_extension("bind.lock"))
+            .ok()
+            .and_then(|file| {
+                // SAFETY: `file` is a valid open descriptor owned by this scope.
+                (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } == 0).then_some(file)
+            });
+        crate::session::is_alive(socket)
+    }
+    #[cfg(not(unix))]
+    {
+        crate::session::is_alive(socket)
+    }
+}
+
 /// Ensure a relay is serving `socket`: done if one is alive, otherwise spawn
 /// one detached (same null-stdio + setsid pattern as
 /// `session_host::spawn_detached_server`, so it outlives this participant's
 /// terminal) and wait for it to bind.
 pub fn ensure_relay(socket: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context;
-    if crate::session::is_alive(socket) {
+    if probe_relay_alive(socket) {
         return Ok(());
     }
     let exe = std::env::current_exe().context("resolving croft binary path")?;
@@ -931,7 +988,7 @@ pub fn ensure_relay(socket: &std::path::Path) -> anyhow::Result<()> {
     }
     cmd.spawn().context("spawning collab relay")?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !crate::session::is_alive(socket) {
+    while !probe_relay_alive(socket) {
         if std::time::Instant::now() > deadline {
             anyhow::bail!("collab relay did not start on {}", socket.display());
         }
@@ -3278,5 +3335,89 @@ mod tests {
         }
         handle.join().unwrap().expect("relay exited cleanly");
         assert!(!socket.exists());
+    }
+
+    /// Regression (#1099 review): `probe_relay_alive` acquires a shared
+    /// `bind.lock`, so it cannot probe true in the window between
+    /// `try_shutdown_relay`'s final `accept()` drain and its socket unlink.
+    #[test]
+    fn probe_relay_alive_coordinates_with_shutdown_under_bind_lock() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("lock-race.collab.sock");
+        let raw_listener = crate::session::bind_socket_0600(&socket).unwrap();
+        raw_listener.set_nonblocking(true).unwrap();
+        let socket_id = path_identity(&socket);
+        let mut listener = Some(raw_listener);
+        let (_wake_rx, wake_tx) = UnixStream::pair().unwrap();
+        let wake_tx = std::sync::Arc::new(wake_tx);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(RelayState {
+            clients: Vec::new(),
+            empty_since: Some(std::time::Instant::now()),
+            binary_stale: true,
+            stale_grace: Duration::ZERO,
+        }));
+
+        // 1. A probe that completes before shutdown takes `LOCK_EX` queues a
+        // connection that forces `try_shutdown_relay` to abort exit.
+        assert!(probe_relay_alive(&socket));
+        assert!(
+            !try_shutdown_relay(
+                &socket,
+                socket_id,
+                &mut listener,
+                &state,
+                &wake_tx,
+                Duration::from_millis(200),
+            ),
+            "shutdown must abort after observing a probe queued before LOCK_EX"
+        );
+        assert!(
+            socket.exists(),
+            "aborted shutdown must keep socket in place"
+        );
+
+        // Drain the admitted probe client so shutdown can proceed on the next call.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !state.lock().unwrap().clients.is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 2. While shutdown holds `LOCK_EX`, `probe_relay_alive` blocks until
+        // unlink + listener drop complete, then reports false instead of racing.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(socket.with_extension("bind.lock"))
+            .unwrap();
+        // SAFETY: `lock_file` is a valid open descriptor owned by this scope.
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+
+        let sock_for_probe = socket.clone();
+        let probe_handle = std::thread::spawn(move || probe_relay_alive(&sock_for_probe));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !probe_handle.is_finished(),
+            "probe_relay_alive must wait while bind.lock is held exclusively"
+        );
+
+        let _ = std::fs::remove_file(&socket);
+        let _ = listener.take();
+        drop(lock_file);
+
+        assert!(
+            !probe_handle.join().unwrap(),
+            "probe unblocking after shutdown must observe the socket dead"
+        );
     }
 }
