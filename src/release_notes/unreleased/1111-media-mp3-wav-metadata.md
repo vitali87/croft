@@ -1,0 +1,1 @@
+- Media info view now parses VBR/CBR `Xing`/`Info`/`VBRI` MP3 frames, MPEG-2/2.5 bitrate and sample-rate tables, MP3 files with ID3v2 cover art larger than 512 KB, and `WAVE_FORMAT_EXTENSIBLE` WAV SubFormat GUIDs.
