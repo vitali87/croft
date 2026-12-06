@@ -35,7 +35,8 @@ pub(super) fn split_launch_location(
         return (path, None, path_at);
     };
     let split = crate::view_ipc::split_location(cwd, &file).or_else(|| {
-        launch_root(&cwd.join(&path)).and_then(|root| crate::view_ipc::split_location(&root, &file))
+        launch_root(&cwd.join(&path), cwd)
+            .and_then(|root| crate::view_ipc::split_location(&root, &file))
     });
     match split {
         Some((file, at)) => (path, Some(file), Some(at)),
@@ -45,9 +46,9 @@ pub(super) fn split_launch_location(
 
 /// The folder a relative `--open-file` is looked for under once `path` is
 /// resolved as [`resolve_workspace_from`] does: the directory itself, a
-/// `.code-workspace` file's primary folder, or a file's parent. `None` when
-/// there is none to search.
-pub(super) fn launch_root(path: &Path) -> Option<PathBuf> {
+/// `.code-workspace` file's primary folder, or the workspace root resolved
+/// for a file argument. `None` when there is none to search.
+pub(super) fn launch_root(path: &Path, cwd: &Path) -> Option<PathBuf> {
     if path.is_dir() {
         return Some(path.to_path_buf());
     }
@@ -58,8 +59,118 @@ pub(super) fn launch_root(path: &Path) -> Option<PathBuf> {
             .next();
     }
     path.is_file()
-        .then(|| path.parent().map(Path::to_path_buf))
+        .then(|| {
+            path.canonicalize()
+                .ok()
+                .and_then(|canon| canon.parent().map(Path::to_path_buf))
+                .map(|parent| file_workspace_root(&parent, cwd))
+        })
         .flatten()
+}
+
+const PROJECT_MARKERS: &[&str] = &[
+    "Cargo.toml",
+    "go.mod",
+    "go.work",
+    "pyproject.toml",
+    "package.json",
+    "pytest.ini",
+    "setup.py",
+    "setup.cfg",
+    "tox.ini",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "CMakeLists.txt",
+    "Makefile",
+    "meson.build",
+    "Gemfile",
+    "composer.json",
+    "mix.exs",
+    "Package.swift",
+    "deno.json",
+    "deno.jsonc",
+    "bunfig.toml",
+    "flake.nix",
+];
+
+/// True when `dir` is too broad to adopt automatically as a workspace root
+/// when opening a file (filesystem root, the user's home directory, or the
+/// system temporary directory).
+fn is_broad_dir(dir: &Path, home: Option<&Path>, temp_dirs: &[PathBuf]) -> bool {
+    dir.parent().is_none() || home == Some(dir) || temp_dirs.iter().any(|t| t == dir)
+}
+
+/// True when `dir` holds a git marker or a recognized project manifest.
+fn has_project_marker(dir: &Path) -> bool {
+    dir.join(".git").exists() || PROJECT_MARKERS.iter().any(|m| dir.join(m).exists())
+}
+
+/// Walk up from `start` (stopping before broad directories such as `$HOME`,
+/// `/` or `/tmp`) to find the enclosing git root, or else the nearest
+/// ancestor carrying a project manifest (#943).
+fn find_project_root(start: &Path, home: Option<&Path>, temp_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let mut marker_root = None;
+    for dir in start.ancestors() {
+        if is_broad_dir(dir, home, temp_dirs) {
+            break;
+        }
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        if marker_root.is_none() && PROJECT_MARKERS.iter().any(|m| dir.join(m).exists()) {
+            marker_root = Some(dir.to_path_buf());
+        }
+    }
+    marker_root
+}
+
+/// Choose the workspace root for a file whose canonical parent is `parent`
+/// when croft was launched from `cwd` (#943):
+///
+/// 1. If `cwd` contains the file (and is not a broad directory like `/` or
+///    `$HOME`), root at `cwd` — unless `cwd` sits above the file's own
+///    project root without being a project root itself (e.g. `cd ~/projects`
+///    and `croft repo/store/store.go`).
+/// 2. Otherwise, root at the file's enclosing git repository or nearest
+///    ancestor project marker.
+/// 3. Fall back to `parent` for stray documents outside any project.
+fn file_workspace_root(parent: &Path, cwd: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .and_then(|h| h.canonicalize().ok());
+    let mut temp_dirs = Vec::new();
+    if let Ok(t) = std::env::temp_dir().canonicalize() {
+        temp_dirs.push(t);
+    }
+    #[cfg(unix)]
+    if let Ok(t) = Path::new("/tmp").canonicalize()
+        && !temp_dirs.contains(&t)
+    {
+        temp_dirs.push(t);
+    }
+    let canon_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let project_root = find_project_root(parent, home.as_deref(), &temp_dirs);
+
+    if parent.starts_with(&canon_cwd) && !is_broad_dir(&canon_cwd, home.as_deref(), &temp_dirs) {
+        if has_project_marker(&canon_cwd) {
+            return canon_cwd;
+        }
+        if let Some(ref root) = project_root
+            && root.starts_with(&canon_cwd)
+            && root != &canon_cwd
+        {
+            return root.clone();
+        }
+        return canon_cwd;
+    }
+
+    if let Some(root) = project_root {
+        return root;
+    }
+
+    parent.to_path_buf()
 }
 
 /// An `--open-file` path made absolute: a relative one names a file under
@@ -113,12 +224,9 @@ pub(super) fn resolve_workspace_from(
             // folder and open the file as a new buffer, as `code new.md` and
             // `vim new.md` do (#1157). A missing folder is still an error.
             if let Some((parent, name)) = new_file_in_existing_dir(&joined, &e) {
-                let open_file = open_file.map(|f| resolve_open_file(f, &parent, cwd));
-                return Ok((
-                    parent.clone(),
-                    open_file.or(Some(parent.join(name))),
-                    Vec::new(),
-                ));
+                let root = file_workspace_root(&parent, cwd);
+                let open_file = open_file.map(|f| resolve_open_file(f, &root, cwd));
+                return Ok((root, open_file.or(Some(parent.join(name))), Vec::new()));
             }
             return Err(e).with_context(|| format!("resolving workspace path {}", path.display()));
         }
@@ -142,6 +250,7 @@ pub(super) fn resolve_workspace_from(
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?
         .to_path_buf();
-    let open_file = open_file.map(|f| resolve_open_file(f, &parent, cwd));
-    Ok((parent, open_file.or(Some(path)), Vec::new()))
+    let root = file_workspace_root(&parent, cwd);
+    let open_file = open_file.map(|f| resolve_open_file(f, &root, cwd));
+    Ok((root, open_file.or(Some(path)), Vec::new()))
 }

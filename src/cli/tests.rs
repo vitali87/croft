@@ -331,6 +331,74 @@ fn file_path_roots_the_workspace_at_its_parent_and_opens_it() {
     assert_eq!(open, Some(file.canonicalize().unwrap()));
 }
 
+/// #943: opening a file inside a project (`croft store/store.go` from the
+/// repo root, or by path from outside) roots the workspace at the enclosing
+/// project / cwd rather than shrinking it to the file's immediate subfolder,
+/// while stray documents outside any project still root at their parent.
+#[test]
+fn file_in_subfolder_roots_at_cwd_or_enclosing_project_not_subfolder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+
+    // 1. Go project with .git and go.mod: `croft store/store.go` from root.
+    let goproj = base.join("goproj");
+    std::fs::create_dir_all(goproj.join(".git")).unwrap();
+    std::fs::create_dir_all(goproj.join("store")).unwrap();
+    std::fs::write(goproj.join("go.mod"), "module example.com/goproj\n").unwrap();
+    let store_go = goproj.join("store/store.go");
+    std::fs::write(&store_go, "package store\n").unwrap();
+
+    let (root, open, _) =
+        resolve_workspace_from(Path::new("store/store.go"), None, &goproj).unwrap();
+    assert_eq!(root, goproj);
+    assert_eq!(open, Some(store_go.clone()));
+
+    // Not-yet-written file inside a subfolder also keeps the project root.
+    let (root, open, _) =
+        resolve_workspace_from(Path::new("store/new_file.go"), None, &goproj).unwrap();
+    assert_eq!(root, goproj);
+    assert_eq!(open, Some(goproj.join("store/new_file.go")));
+
+    // Launched from an unrelated cwd (or Finder /): git root wins over store/.
+    let other = base.join("elsewhere");
+    std::fs::create_dir_all(&other).unwrap();
+    let (root, open, _) = resolve_workspace_from(&store_go, None, &other).unwrap();
+    assert_eq!(root, goproj);
+    assert_eq!(open, Some(store_go.clone()));
+
+    // Launched from a non-project container folder above the repo (`cd base &&
+    // croft goproj/store/store.go`): picks the repo root, not the parent bag.
+    let (root, open, _) =
+        resolve_workspace_from(Path::new("goproj/store/store.go"), None, &base).unwrap();
+    assert_eq!(root, goproj);
+    assert_eq!(open, Some(store_go));
+
+    // 2. Non-git project with only a Cargo.toml manifest: from outside cwd.
+    let crate_root = base.join("mycrate");
+    std::fs::create_dir_all(crate_root.join("src")).unwrap();
+    std::fs::write(crate_root.join("Cargo.toml"), "[package]\nname = \"m\"\n").unwrap();
+    let lib_rs = crate_root.join("src/lib.rs");
+    std::fs::write(&lib_rs, "pub fn hi() {}\n").unwrap();
+    let (root, open, _) = resolve_workspace_from(&lib_rs, None, &other).unwrap();
+    assert_eq!(root, crate_root);
+    assert_eq!(open, Some(lib_rs));
+
+    // 3. Plain folder with no git or markers: `croft sub/notes.txt` keeps cwd.
+    let plain = base.join("plain");
+    std::fs::create_dir_all(plain.join("sub")).unwrap();
+    let note = plain.join("sub/notes.txt");
+    std::fs::write(&note, "hello\n").unwrap();
+    let (root, open, _) = resolve_workspace_from(Path::new("sub/notes.txt"), None, &plain).unwrap();
+    assert_eq!(root, plain);
+    assert_eq!(open, Some(note.clone()));
+
+    // Same stray file opened from outside any enclosing project falls back to
+    // its immediate parent (`plain/sub`).
+    let (root, open, _) = resolve_workspace_from(&note, None, &other).unwrap();
+    assert_eq!(root, plain.join("sub"));
+    assert_eq!(open, Some(note));
+}
+
 #[test]
 fn directory_path_stays_the_workspace_root() {
     let dir = tempfile::tempdir().unwrap();

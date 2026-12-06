@@ -1,0 +1,1 @@
+fix: Launching croft on a file inside a project (such as `croft store/store.go` or `croft src/lib.rs`) now roots the workspace at the current directory or enclosing git/project root instead of shrinking the workspace to the file's immediate subfolder, so Testing, Go to File, Search, Explorer and terminals see the whole project (#943).
