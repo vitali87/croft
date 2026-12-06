@@ -1,0 +1,1 @@
+- Run Task skips `::=` / `:::=` variable assignments and `define` blocks in Makefiles, splits multi-target rules (`build test:`), detects quiet `@recipe:` entries in justfiles (including `@build:` for Run Build Task), and hides `[private]` and `_name` justfile recipes.

@@ -716,43 +716,131 @@ fn js_runner(root: &Path) -> &'static str {
     }
 }
 
+/// Whether a trimmed Makefile line starts a `define ... endef` block
+/// (including optional `override` / `export` / `private` qualifiers), while
+/// leaving a target literally named `define:` untouched (#1081).
+fn opens_make_define(trimmed: &str) -> bool {
+    let mut words = trimmed.split_whitespace();
+    let mut word = words.next();
+    while matches!(word, Some("override" | "export" | "private")) {
+        word = words.next();
+    }
+    word == Some("define") && words.next().is_some_and(|name| !name.starts_with(':'))
+}
+
+/// Whether a trimmed Makefile line closes a `define ... endef` block (#1081).
+fn closes_make_define(trimmed: &str) -> bool {
+    trimmed == "endef"
+        || trimmed
+            .strip_prefix("endef")
+            .is_some_and(|rest| rest.starts_with([' ', '\t', '#']))
+}
+
+/// Whether a justfile attribute line (`[private]`, `[group('ci'), private]`)
+/// carries the `private` attribute outside quoted arguments (#1081).
+fn just_attr_has_private(trimmed: &str) -> bool {
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut start = 0;
+    for (i, ch) in inner.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' && q == '"' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            ',' => {
+                if inner[start..i].trim() == "private" {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    inner[start..].trim() == "private"
+}
+
 fn makefile_tasks(root: &Path) -> Vec<Task> {
     let Some(text) = read_first(root, &["Makefile", "makefile", "GNUmakefile"]) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut in_define = false;
     for line in text.lines() {
+        let trimmed = line.trim_start();
+        if in_define {
+            if closes_make_define(trimmed) {
+                in_define = false;
+            }
+            continue;
+        }
+        if opens_make_define(trimmed) {
+            in_define = true;
+            continue;
+        }
         // Recipe lines are tab-indented; rules start at column zero.
         if line.starts_with(['\t', ' ', '#']) {
             continue;
         }
-        // `target: deps` — but not `var := value` / `var = value`, not
-        // pattern rules (`%.o:`), not special targets (`.PHONY:`).
+        // `target: deps` (and double-colon rules `target:: deps`) — skip
+        // assignments (`=`, `:=`, `::=`, `:::=`), pattern rules (`%.o:`),
+        // special targets (`.PHONY:`), and directives (`vpath`, `ifeq`, …).
         let Some((head, rest)) = line.split_once(':') else {
             continue;
         };
-        if rest.starts_with('=') {
-            continue;
-        }
-        let name = head.trim();
-        if name.is_empty()
-            || name.starts_with('.')
-            || name.contains(['%', '$', '=', ' ', '\t'])
-            || !seen.insert(name.to_string())
+        if rest.starts_with('=')
+            || rest.starts_with(":=")
+            || rest.starts_with("::=")
+            || head.contains(['=', '#'])
         {
             continue;
         }
-        out.push(Task {
-            label: format!("make {name}"),
-            command: format!("make {name}"),
-            source: "Makefile".to_string(),
-            is_build: name == "build" || name == "all",
-            is_default: false,
-            problem_matcher: None,
-            is_background: false,
-            vscode: None,
-        });
+        if matches!(
+            head.split_whitespace().next(),
+            Some(
+                "ifeq"
+                    | "ifneq"
+                    | "ifdef"
+                    | "ifndef"
+                    | "include"
+                    | "-include"
+                    | "sinclude"
+                    | "vpath"
+                    | "undefine"
+            )
+        ) {
+            continue;
+        }
+        for name in head.split_whitespace() {
+            if name.is_empty()
+                || name.starts_with('.')
+                || name.contains(['%', '$', '=', ';', '(', ')', '"', '\''])
+                || !seen.insert(name.to_string())
+            {
+                continue;
+            }
+            out.push(Task {
+                label: format!("make {name}"),
+                command: format!("make {name}"),
+                source: "Makefile".to_string(),
+                is_build: name == "build" || name == "all",
+                is_default: false,
+                problem_matcher: None,
+                is_background: false,
+                vscode: None,
+            });
+        }
     }
     out
 }
@@ -762,20 +850,38 @@ fn justfile_tasks(root: &Path) -> Vec<Task> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut pending_private = false;
     for line in text.lines() {
-        if line.starts_with([' ', '\t', '#', '@']) || line.starts_with("set ") {
+        if line.starts_with([' ', '\t', '#']) {
             continue;
         }
-        // `recipe arg="x":` — the name is the first word; assignments
-        // (`name := value`) carry `:=` and are skipped.
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if just_attr_has_private(trimmed) {
+                pending_private = true;
+            }
+            continue;
+        }
+        let is_private = std::mem::take(&mut pending_private);
+        if line.starts_with("set ") {
+            continue;
+        }
+        // `recipe arg="x":` and quiet `@recipe:` — the name is the first word;
+        // assignments (`name := value`) carry `:=` and are skipped.
         let Some((head, rest)) = line.split_once(':') else {
             continue;
         };
         if rest.starts_with('=') {
             continue;
         }
-        let name = head.split_whitespace().next().unwrap_or("");
-        if name.is_empty()
+        let raw_name = head.split_whitespace().next().unwrap_or("");
+        let name = raw_name.strip_prefix('@').unwrap_or(raw_name);
+        if is_private
+            || name.is_empty()
+            || name.starts_with('_')
             || !name
                 .chars()
                 .all(|c| c.is_alphanumeric() || "_-".contains(c))
@@ -1761,6 +1867,133 @@ mod tests {
                 .iter()
                 .any(|c| c.contains("version") || c.contains("set ")),
             "assignments and settings are not recipes: {cmds:?}"
+        );
+    }
+
+    /// #1081: Makefiles skip `::=`/`:::=` assignments and `define ... endef`
+    /// blocks while emitting every target on multi-target and `::` rules;
+    /// justfiles include quiet `@recipe:` rules (including `@build:` as build)
+    /// while hiding `[private]` and `_name` recipes.
+    #[test]
+    fn makefile_and_justfile_parsers_handle_assignments_defines_multi_targets_and_quiet_private() {
+        let mk = tempfile::tempdir().unwrap();
+        std::fs::write(
+            mk.path().join("Makefile"),
+            "\
+SHELL := /bin/bash
+VERSION ::= 1.2.3
+IMMEDIATE :::= 4.5.6
+IMAGE ?= myapp
+PATH = /usr/bin:/bin
+
+define USAGE
+Targets:
+build: compile everything
+endef
+export USAGE
+
+.PHONY: all build test lint fmt deps deploy help
+
+all: build
+
+build test: deps
+\t@echo running $@
+
+deps:
+\t@echo deps
+
+lint fmt:
+\t@echo $@ ok
+
+deploy::
+\t@echo deploying
+
+help:
+\t@echo \"$$USAGE\"
+",
+        )
+        .unwrap();
+        let mk_cmds = commands(mk.path());
+        assert_eq!(
+            mk_cmds,
+            vec![
+                "make all",
+                "make build",
+                "make test",
+                "make deps",
+                "make lint",
+                "make fmt",
+                "make deploy",
+                "make help",
+            ]
+        );
+        let mk_tasks = discover_tasks(mk.path());
+        assert!(
+            mk_tasks
+                .iter()
+                .find(|t| t.command == "make build")
+                .unwrap()
+                .is_build
+        );
+
+        let jf = tempfile::tempdir().unwrap();
+        std::fs::write(
+            jf.path().join("justfile"),
+            "\
+set dotenv-load
+
+version := \"1.2.3\"
+alias b := build
+
+# List recipes
+default:
+    @just --list
+
+# Build quietly
+@build:
+    echo building {{version}}
+
+# Run tests
+test *args: build
+    echo testing {{args}}
+
+[private]
+helper:
+    echo helper
+
+[group('ci'), private]
+@quiet_helper:
+    echo secret
+
+_cleanup:
+    echo cleanup
+
+@_quiet_cleanup:
+    echo secret cleanup
+
+[private]
+alias h := helper
+
+[doc(\"not, private\")]
+[group('ci')]
+@lint:
+    echo linting
+",
+        )
+        .unwrap();
+        let jf_tasks = discover_tasks(jf.path());
+        let jf_cmds: Vec<String> = jf_tasks.iter().map(|t| t.command.clone()).collect();
+        assert_eq!(
+            jf_cmds,
+            vec!["just default", "just build", "just test", "just lint"]
+        );
+        assert!(
+            jf_tasks
+                .iter()
+                .find(|t| t.command == "just build")
+                .unwrap()
+                .is_build,
+            "quiet @build: must still be detected as the build task"
         );
     }
 
