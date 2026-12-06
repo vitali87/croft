@@ -263,8 +263,10 @@ pub(crate) fn seat_pilot(
 /// [`local::stream_turn`] per queued turn body.
 pub(crate) fn seat_local(
     socket: &Path,
+    history: Option<PathBuf>,
     name: &str,
     base_url: &str,
+    context: Option<usize>,
     model: &str,
     events: Option<Sender<crate::pair_host::PairEvent>>,
 ) -> Result<Pilot> {
@@ -278,16 +280,82 @@ pub(crate) fn seat_local(
     // Detached worker: owns the conversation, exits when the queue closes.
     {
         let state = Arc::clone(&state);
+        let stop = Arc::clone(&stop);
         let (base_url, model) = (base_url.to_string(), model.to_string());
         let system = system_prompt(&Provider::Local {
             base_url: base_url.clone(),
+            context,
         })
         .into_owned();
         std::thread::spawn(move || {
-            let mut messages: Vec<Value> = Vec::new();
+            let mut messages: Vec<Value> = history
+                .as_deref()
+                .map(history::load_local)
+                .unwrap_or_default();
+            // No fit here: a window can only be fitted with the new user
+            // turn in place, or a trim could leave an assistant reply
+            // without its question at the head of the conversation.
             while let Ok(body) = turns_rx.recv() {
                 messages.push(json!({ "role": "user", "content": body }));
-                local::stream_turn(&base_url, &model, &system, &mut messages, &state, &end_tx);
+                if let Some(limit) = context {
+                    // Fit a copy: a turn that cannot fit even alone is refused
+                    // and must leave the saved conversation as it was.
+                    let mut fitted = messages.clone();
+                    let verdict = context::fit(&system, &mut fitted, limit);
+                    if !matches!(verdict, context::Fit::TooBig { .. }) {
+                        messages = fitted;
+                    }
+                    match verdict {
+                        context::Fit::TooBig { used } => {
+                            messages.pop();
+                            local::refuse_turn(
+                                &state,
+                                &end_tx,
+                                context::too_big_message(used, limit),
+                            );
+                            continue;
+                        }
+                        context::Fit::Trimmed { dropped, used } => diag(
+                            &state,
+                            crate::output::OutputLevel::Info,
+                            &format!(
+                                "[pair] context: dropped {dropped} old message(s) to stay within \
+                                 {limit} tokens (now ~{used})"
+                            ),
+                        ),
+                        context::Fit::Ok { used } if used * 5 >= limit * 4 => diag(
+                            &state,
+                            crate::output::OutputLevel::Warn,
+                            &format!(
+                                "[pair] context is {}% full (~{used}/{limit} tokens)",
+                                used * 100 / limit
+                            ),
+                        ),
+                        context::Fit::Ok { .. } => {}
+                    }
+                }
+                // The reply may not outgrow what the window kept for it (an
+                // explicit larger cap is lowered to this, never raised).
+                let ceiling = match context {
+                    Some(limit) => (context::reserve(limit) as u64).max(1),
+                    None => u64::MAX,
+                };
+                local::stream_turn_capped(
+                    &base_url,
+                    &model,
+                    &system,
+                    &mut messages,
+                    &state,
+                    &end_tx,
+                    ceiling,
+                );
+                // A seat retired mid-request (toggled off, maybe on again)
+                // must not overwrite what its replacement has saved since.
+                if !stop.load(Ordering::Relaxed)
+                    && let Some(h) = &history
+                {
+                    history::save_local(h, &messages);
+                }
             }
         });
     }
