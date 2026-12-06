@@ -121,6 +121,11 @@ impl Node {
 pub struct FileTree {
     pub root: PathBuf,
     pub nodes: Vec<Node>,
+    /// Cached canonicalized path for each workspace root (`depth == 0`), so
+    /// [`Self::index_of_dir`] and bulk refreshes can bridge `/tmp` vs
+    /// `/private/tmp` (or symlinked checkouts) by prefix rewrite without
+    /// calling `realpath()` per folder node (#1015).
+    canon_roots: HashMap<PathBuf, PathBuf>,
     pub selected: usize,
     pub scroll: usize,
     /// Git-ignored paths (absolute; fully-ignored dirs collapsed to one
@@ -207,6 +212,9 @@ pub struct FileTree {
 
 impl FileTree {
     pub fn new(root: PathBuf) -> Self {
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let mut canon_roots = HashMap::new();
+        canon_roots.insert(root.clone(), canon_root);
         let mut tree = Self {
             root: root.clone(),
             nodes: vec![Node {
@@ -217,6 +225,7 @@ impl FileTree {
                 loaded: false,
                 folded: 0,
             }],
+            canon_roots,
             selected: 0,
             scroll: 0,
             ignored: Arc::default(),
