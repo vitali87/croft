@@ -1613,6 +1613,7 @@ impl App {
         // (guests never write shared files). Diffing it against the doc
         // would broadcast a delete-everything/reinsert-the-old-file op set
         // and revert every peer; the attach pass below seeds it instead.
+        let is_owner = !self.is_collab_guest();
         let mut extract = |editors: &mut [crate::widgets::editor::Editor]| {
             for ed in editors.iter_mut() {
                 if ed.has_non_text_view() {
@@ -1621,11 +1622,14 @@ impl App {
                 let Some(file) = ed.path.as_ref().and_then(|p| collab_file_key(&root, p)) else {
                     continue;
                 };
-                if ed.collab_doc_gen == 0
-                    || ed.edit_seq == ed.collab_synced_seq
-                    || !session.is_live(&file)
-                {
+                if ed.collab_doc_gen == 0 || !session.is_live(&file) {
                     continue;
+                }
+                if ed.edit_seq == ed.collab_synced_seq {
+                    continue;
+                }
+                if is_owner {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
                 }
                 session.local_change(&file, &ed.lines.join("\n"));
                 ed.collab_synced_seq = ed.edit_seq;
@@ -1640,7 +1644,7 @@ impl App {
         // requested file as a background tab when needed, so guest edits
         // land in a real buffer that saves, auto-saves, and reloads through
         // the one code path.
-        let events = session.poll(|file| self.owner_buffer_text(&root, file));
+        let events = session.poll_with_meta(|file| self.owner_buffer_doc(&root, file));
         for event in events {
             changed = true;
             match event {
@@ -1776,6 +1780,32 @@ impl App {
                         session.send_note(&note);
                     }
                 }
+                CollabEvent::DocMeta {
+                    file,
+                    final_newline,
+                } => {
+                    if let Some(path) = crate::collab::contained_path(&root, &file) {
+                        for ed in self
+                            .editor_layout
+                            .all_groups_mut(&mut self.editor)
+                            .flat_map(|g| g.editors.iter_mut())
+                        {
+                            if !ed.has_non_text_view() && ed.path.as_deref() == Some(path.as_path())
+                            {
+                                let was_synced = ed.edit_seq == ed.collab_synced_seq;
+                                ed.set_final_newline(final_newline);
+                                if was_synced {
+                                    // Echo suppression: `set_final_newline` bumps
+                                    // `edit_seq` (and `last_edit_at`) for delayed
+                                    // autosave; keep `collab_synced_seq` aligned
+                                    // when no unextracted local edit was pending.
+                                    ed.collab_synced_seq = ed.edit_seq;
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1801,7 +1831,15 @@ impl App {
                 let Some(doc_gen) = session.doc_gen(&file) else {
                     continue;
                 };
-                if ed.collab_doc_gen == doc_gen
+                if ed.collab_doc_gen == 0
+                    && is_owner
+                    && session.known_doc_final_newline(&file).is_none()
+                {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
+                }
+                let doc_fnl = session.known_doc_final_newline(&file);
+                let meta_differs = doc_fnl.is_some_and(|fnl| ed.has_final_newline() != fnl);
+                if (ed.collab_doc_gen == doc_gen && !meta_differs)
                     || (ed.collab_doc_gen != 0 && ed.edit_seq != ed.collab_synced_seq)
                 {
                     continue;
@@ -1814,6 +1852,12 @@ impl App {
                 // doc text: attach without a cursor-jolting replace.
                 if ed.lines.join("\n") != text {
                     ed.replace_all_lines(text.split('\n').map(str::to_string).collect());
+                    changed = true;
+                }
+                if let Some(doc_fnl) = doc_fnl
+                    && ed.has_final_newline() != doc_fnl
+                {
+                    ed.set_final_newline(doc_fnl);
                     changed = true;
                 }
                 ed.collab_synced_seq = ed.edit_seq;
@@ -1966,7 +2010,12 @@ impl App {
     /// buffer if any, else open it as a background tab (keeping the owner's
     /// focus where it was) and read that. None declines the request
     /// (missing, unreadable, or not a text buffer).
+    #[cfg(test)]
     pub(super) fn owner_buffer_text(&mut self, root: &Path, file: &str) -> Option<String> {
+        self.owner_buffer_doc(root, file).map(|(text, _)| text)
+    }
+
+    pub(super) fn owner_buffer_doc(&mut self, root: &Path, file: &str) -> Option<(String, bool)> {
         let path = crate::collab::contained_path(root, file)?;
         // First TEXT tab with the path: a diff tab of the same file found
         // first must not make the owner decline a share its real buffer
@@ -1983,7 +2032,7 @@ impl App {
             .flat_map(|g| g.editors.iter())
             .find(is_text)
         {
-            return Some(ed.lines.join("\n"));
+            return Some((ed.lines.join("\n"), ed.has_final_newline()));
         }
         if !path.is_file() {
             return None;
@@ -1993,7 +2042,8 @@ impl App {
         let opened = self.editor.active_index();
         self.editor.select(keep);
         let ed = &self.editor.editors[opened];
-        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none()).then(|| ed.lines.join("\n"))
+        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none())
+            .then(|| (ed.lines.join("\n"), ed.has_final_newline()))
     }
 
     /// Close a remote undo group in every text tab of `file` (#1207).
