@@ -37,6 +37,17 @@ pub(super) fn push_config_files(
     resolution: &SyncResolution,
     log: &mut dyn FnMut(String),
 ) {
+    let _ = push_config_files_checked(ssh, resolution, log);
+}
+
+/// Core of [`push_config_files`], returning `Err` when syncing failed (so
+/// `croft sync-config` exits non-zero while connect-time sync remains
+/// best-effort, #960).
+pub(super) fn push_config_files_checked(
+    ssh: &SshControl,
+    resolution: &SyncResolution,
+    log: &mut dyn FnMut(String),
+) -> Result<()> {
     // User layers only: a workspace must not decide what leaves the laptop.
     let prefs = crate::config_layers::load_merged(None).prefs;
     if crate::config_sync::host_excluded(&ssh.host, &prefs.config_sync_excluded_hosts) {
@@ -44,7 +55,7 @@ pub(super) fn push_config_files(
             "Config sync: off for {} (config_sync_excluded_hosts)",
             ssh.host
         ));
-        return;
+        return Ok(());
     }
     let (files, skipped) = crate::config_sync::apply_exclusions(
         crate::config_sync::local_files(),
@@ -57,7 +68,7 @@ pub(super) fn push_config_files(
         ));
     }
     if files.is_empty() {
-        return;
+        return Ok(());
     }
     // `mkdir -p` first: rsync will not create the remote parent, and a
     // fresh box has no ~/.config/croft until croft has run there once.
@@ -66,10 +77,10 @@ pub(super) fn push_config_files(
     // shell for the user's keystrokes.
     let mut mk = ssh.background_shell("mkdir -p ~/.config/croft");
     if !matches!(mk.status(), Ok(st) if st.success()) {
-        log(String::from(
-            "Config sync: could not create ~/.config/croft on the remote; skipping",
-        ));
-        return;
+        let msg =
+            String::from("Config sync: could not create ~/.config/croft on the remote; skipping");
+        log(msg.clone());
+        anyhow::bail!("{msg}");
     }
 
     // What is there now, so a copy edited on the remote is never replaced
@@ -79,23 +90,27 @@ pub(super) fn push_config_files(
         &ssh.host,
         &crate::config_sync::remote_hash_script(),
     )) else {
-        log(String::from(
+        let msg = String::from(
             "Config sync: could not read the remote's copies; pushing nothing rather than risk overwriting them",
-        ));
-        return;
+        );
+        log(msg.clone());
+        anyhow::bail!("{msg}");
     };
     let state_path = crate::config_sync::SyncState::path();
     let mut state = crate::config_sync::SyncState::load(&state_path);
 
     let bulk = crate::remote_bulk::establish(&ssh.host, &ssh.socket_path, |_| {});
     let mut pushed = Vec::new();
-    let mut failed = Vec::new();
+    let mut failed: Vec<(&str, String)> = Vec::new();
     let mut kept = Vec::new();
     let mut conflicts = Vec::new();
     for (syncable, local) in &files {
-        let Ok(bytes) = std::fs::read(local) else {
-            failed.push(syncable.name);
-            continue;
+        let bytes = match std::fs::read(local) {
+            Ok(b) => b,
+            Err(e) => {
+                failed.push((syncable.name, format!("could not read local file: {e}")));
+                continue;
+            }
         };
         let local_hash = crate::config_sync::content_hash(&bytes);
         let there = remote.get(syncable.name).map(String::as_str);
@@ -111,16 +126,22 @@ pub(super) fn push_config_files(
         };
         match plan {
             crate::config_sync::Plan::Push => {
-                let dest = crate::config_sync::remote_dest(&ssh.host, syncable.name);
-                let mut rsync = ship_file_rsync_command(&bulk.lane, &ssh.socket_path, local, &dest);
-                match rsync.status() {
-                    Ok(st) if st.success() => {
+                match ship_config_file(
+                    &bulk.lane,
+                    &ssh.socket_path,
+                    &ssh.host,
+                    syncable.name,
+                    local,
+                    &bytes,
+                    false,
+                ) {
+                    Ok(()) => {
                         let entry = state.file_mut(&ssh.host, syncable.name);
                         entry.pushed = Some(local_hash);
                         entry.kept = None;
                         pushed.push(syncable);
                     }
-                    _ => failed.push(syncable.name),
+                    Err(reason) => failed.push((syncable.name, reason)),
                 }
             }
             crate::config_sync::Plan::UpToDate => {
@@ -166,11 +187,22 @@ pub(super) fn push_config_files(
         ));
     }
     if !failed.is_empty() {
-        log(format!(
-            "Config sync: could not push {} (the remote keeps its own copy)",
-            failed.join(", ")
-        ));
+        let names: Vec<&str> = failed.iter().map(|(n, _)| *n).collect();
+        let all_present = names.iter().all(|n| remote.contains_key(*n));
+        let remote_note = if all_present {
+            "the remote keeps its existing copy"
+        } else {
+            "the remote will use defaults for missing files"
+        };
+        let reason = &failed[0].1;
+        let msg = format!(
+            "Config sync: could not push {} ({reason}; {remote_note})",
+            names.join(", ")
+        );
+        log(msg.clone());
+        anyhow::bail!("{msg}");
     }
+    Ok(())
 }
 
 /// How the user settled config files that differ on the remote (#262):
@@ -203,10 +235,7 @@ pub fn sync_config_now(host: &str, resolution: &SyncResolution, diff: Option<&st
     let ssh = SshControl::start(host)?;
     match diff {
         Some(name) => print_config_diff(&ssh, name),
-        None => {
-            push_config_files(&ssh, resolution, &mut |msg| println!("{msg}"));
-            Ok(())
-        }
+        None => push_config_files_checked(&ssh, resolution, &mut |msg| println!("{msg}")),
     }
 }
 
@@ -353,6 +382,93 @@ pub(super) fn ship_file_rsync_command(
     rsync
 }
 
+/// Push one config file via `rsync` over the bulk lane, falling back to an
+/// atomic SSH stdin pipe (`cat > tmp && mv tmp dest`) when `rsync` is missing
+/// or fails on either side (#960).
+pub(super) fn ship_config_file(
+    lane: &crate::remote_bulk::BulkLane,
+    interactive_socket: &Path,
+    host: &str,
+    name: &str,
+    local: &Path,
+    bytes: &[u8],
+    quiet: bool,
+) -> std::result::Result<(), String> {
+    let dest = crate::config_sync::remote_dest(host, name);
+    let mut rsync = ship_file_rsync_command(lane, interactive_socket, local, &dest);
+    if quiet {
+        rsync
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
+    let rsync_err = match rsync.status() {
+        Ok(st) if st.success() => return Ok(()),
+        Ok(st) => format!("rsync exited with {st}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::from("rsync not found"),
+        Err(e) => format!("rsync failed: {e}"),
+    };
+    ship_file_over_ssh(interactive_socket, host, name, bytes, quiet)
+        .map_err(|e| format!("{rsync_err}; ssh fallback failed: {e}"))
+}
+
+/// Atomic fallback transport for a single config file over the existing SSH
+/// control socket when `rsync` is unavailable (#960).
+fn ship_file_over_ssh(
+    socket: &Path,
+    host: &str,
+    name: &str,
+    bytes: &[u8],
+    quiet: bool,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid config file name: {name}"),
+        ));
+    }
+    let script = format!(
+        "set -e; mkdir -p \"$HOME/.config/croft\"; \
+         tmp=\"$HOME/.config/croft/.croft-sync-$$-{name}\"; \
+         trap 'rm -f \"$tmp\"' EXIT; \
+         cat > \"$tmp\" && mv -f \"$tmp\" \"$HOME/.config/croft/{name}\"; \
+         trap - EXIT"
+    );
+    let mut cmd = ssh_socket_command(socket, false);
+    cmd.arg(host)
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    if quiet {
+        cmd.stderr(Stdio::null());
+    } else {
+        cmd.stderr(Stdio::piped());
+    }
+    let mut child = crate::proc::spawn_retrying_busy(&mut cmd)?;
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(bytes)
+    } else {
+        Ok(())
+    };
+    let out = child.wait_with_output()?;
+    if out.status.success() {
+        write_res?;
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let msg = if stderr.is_empty() {
+        format!("ssh exited with {}", out.status)
+    } else {
+        stderr
+    };
+    Err(std::io::Error::other(msg))
+}
+
 #[cfg(all(test, unix))]
 mod scratch_tests {
     use super::*;
@@ -383,5 +499,91 @@ mod scratch_tests {
         assert_ne!(a, b, "each diff gets a name of its own");
         let _ = std::fs::remove_file(a);
         let _ = std::fs::remove_file(b);
+    }
+
+    /// #960: when `rsync` is unavailable (exit 127), `ship_config_file` falls
+    /// back to atomic SSH stdin piping and streams the file's bytes; when both
+    /// transports fail, the error names both causes instead of hiding them.
+    #[test]
+    fn config_sync_falls_back_to_ssh_pipe_without_rsync_and_reports_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let local = dir.path().join("keybindings.json");
+        let payload = br#"[{"key":"ctrl+s","command":"save"}]"#;
+        std::fs::write(&local, payload).unwrap();
+        let captured = dir.path().join("ssh-body.json");
+        let args_log = dir.path().join("ssh-args.txt");
+
+        let bin_path = bin.path().to_path_buf();
+        let local_c = local.clone();
+        let captured_c = captured.clone();
+        let args_log_c = args_log.clone();
+        let ok_res = std::thread::spawn(move || {
+            crate::proc::stand_in_script(&bin_path, "rsync", "exit 127\n");
+            crate::proc::stand_in_script(
+                &bin_path,
+                "ssh",
+                &format!(
+                    "printf '%s\\n' \"$*\" > '{}'\ncat > '{}'\n",
+                    args_log_c.display(),
+                    captured_c.display()
+                ),
+            );
+            let lane = crate::remote_bulk::BulkLane::new(
+                crate::remote_bulk::LaneMode::SharedMux,
+                crate::remote_bulk::BWLIMIT_FLOOR_KBPS,
+            );
+            ship_config_file(
+                &lane,
+                Path::new("/tmp/fake.ctl"),
+                "devbox",
+                "keybindings.json",
+                &local_c,
+                payload,
+                false,
+            )
+        })
+        .join()
+        .unwrap();
+        assert!(ok_res.is_ok(), "ssh fallback must succeed: {ok_res:?}");
+        assert_eq!(std::fs::read(&captured).unwrap(), payload);
+        let ssh_args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(
+            ssh_args.contains("keybindings.json") && ssh_args.contains("mv -f"),
+            "fallback must atomically move temp file into ~/.config/croft: {ssh_args}"
+        );
+
+        // Negative: when both rsync and ssh fail, error reports both causes.
+        let bin2 = tempfile::tempdir().unwrap();
+        let bin2_path = bin2.path().to_path_buf();
+        let local2 = local.clone();
+        let err = std::thread::spawn(move || {
+            crate::proc::stand_in_script(&bin2_path, "rsync", "exit 127\n");
+            crate::proc::stand_in_script(
+                &bin2_path,
+                "ssh",
+                "echo 'permission denied' >&2\nexit 1\n",
+            );
+            let lane = crate::remote_bulk::BulkLane::new(
+                crate::remote_bulk::LaneMode::SharedMux,
+                crate::remote_bulk::BWLIMIT_FLOOR_KBPS,
+            );
+            ship_config_file(
+                &lane,
+                Path::new("/tmp/fake.ctl"),
+                "devbox",
+                "keybindings.json",
+                &local2,
+                payload,
+                false,
+            )
+        })
+        .join()
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            err.contains("rsync") && err.contains("permission denied"),
+            "failure must name both rsync and ssh error: {err}"
+        );
     }
 }
