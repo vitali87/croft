@@ -1,0 +1,1 @@
+- The SARIF viewer now stacks its preview and details pane below the result list on narrow viewports (under 90 inner columns) when height permits, and reports a clear status hint instead of silently doing nothing on very small panes.

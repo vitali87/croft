@@ -1658,3 +1658,82 @@ esac
         );
     });
 }
+
+/// #1093: on narrow terminals where the SARIF editor pane is under 90 inner
+/// columns (e.g. default 150-column layout with Explorer and Outline open),
+/// the details/preview pane stacks below the result list instead of vanishing;
+/// when the viewport is also too short to fit both panes, Space and `d` report
+/// why and the footer drops those entries.
+#[test]
+fn sarif_details_and_preview_stack_below_list_on_narrow_panes() {
+    let (tmp, log) = sarif_fixture();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&log).unwrap();
+    // Move selection off the group header onto the first result entry.
+    app.handle_sarif_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+    // At 100×36 with Explorer open the SARIF inner width is well below 90,
+    // so the details pane must stack vertically below the list.
+    let screen = draw_screen(&mut app, 100, 36);
+    {
+        let view = app.editor.sarif.as_ref().unwrap();
+        assert!(
+            view.list_width < 90,
+            "test must exercise the narrow (<90 cols) path, got {}",
+            view.list_width
+        );
+        assert!(
+            view.details_visible && view.details_rows_visible > 0,
+            "stacked details pane should be visible at 100x36"
+        );
+    }
+    assert!(
+        screen.contains("Info") && screen.contains("Steps"),
+        "details tab strip missing on narrow pane:\n{screen}"
+    );
+    assert!(
+        screen.contains("Space preview"),
+        "footer should keep Space preview when stacked pane fits:\n{screen}"
+    );
+
+    // Space opens the source preview in the stacked pane.
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.refresh_sarif_preview();
+    let preview_screen = draw_screen(&mut app, 100, 36);
+    assert!(
+        preview_screen.contains("Preview ·"),
+        "Space preview should render inside the stacked pane:\n{preview_screen}"
+    );
+    // Close preview before shrinking.
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.refresh_sarif_preview();
+
+    // When both narrow (<90 inner cols) AND very short (body_h < 9), the
+    // details pane cannot fit: hide it from the footer and explain on Space/d.
+    let tiny = draw_screen(&mut app, 100, 11);
+    assert!(
+        !app.editor.sarif.as_ref().unwrap().details_visible,
+        "details pane should hide on a very short narrow pane"
+    );
+    assert!(
+        !tiny.contains("Space preview"),
+        "footer must omit Space preview when details pane cannot fit:\n{tiny}"
+    );
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(
+        app.status.contains("Ctrl+B"),
+        "Space on hidden details pane should explain why, got: {}",
+        app.status
+    );
+    assert!(
+        !app.editor.sarif.as_ref().unwrap().previewing,
+        "Space must not silently enable preview when hidden"
+    );
+    app.status.clear();
+    app.handle_sarif_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(
+        app.status.contains("Ctrl+B"),
+        "d on hidden details pane should explain why, got: {}",
+        app.status
+    );
+}
