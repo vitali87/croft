@@ -2607,3 +2607,64 @@ fn redrawing_the_file_tree_makes_no_heap_allocations() {
         "collapsed children must not remain painted"
     );
 }
+
+/// #1015: bulk changes across many folders must not scan the tree
+/// quadratically or call `canonicalize()` on every folder node, while still
+/// resolving canonicalized/symlinked root aliases and refreshing expanded
+/// folders.
+#[test]
+fn bulk_refresh_and_index_of_dir_scale_across_many_folders_and_symlink_root() {
+    let tmp = TempDir::new().unwrap();
+    let real_root = tmp.path().join("real");
+    fs::create_dir(&real_root).unwrap();
+    let mut dirs = Vec::with_capacity(500);
+    for i in 0..500 {
+        let d = real_root.join(format!("d{i:04}"));
+        fs::create_dir(&d).unwrap();
+        dirs.push(d);
+    }
+    // Mount through a symlinked workspace root so raw vs canonical root paths
+    // differ on every platform (Linux as well as macOS).
+    #[cfg(unix)]
+    let root = {
+        let link = tmp.path().join("link_root");
+        std::os::unix::fs::symlink(&real_root, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let root = real_root.clone();
+
+    let mut tree = FileTree::new(root.clone());
+    // Expand the last directory so we can verify bulk refresh updates expanded
+    // folders while skipping collapsed ones cheaply.
+    let last_dir = root.join("d0499");
+    let last_canon = real_root.canonicalize().unwrap().join("d0499");
+    let last_idx = tree
+        .index_of_dir(&last_canon)
+        .expect("canonical path under symlinked root must resolve");
+    assert_eq!(tree.nodes[last_idx].path, last_dir);
+    tree.selected = last_idx;
+    tree.activate();
+    fs::write(last_dir.join("added.py"), "x = 1\n").unwrap();
+
+    // Feed all 500 directories in canonical form (matching a watcher stream).
+    let canon_root = real_root.canonicalize().unwrap();
+    let batch: Vec<PathBuf> = (0..500)
+        .map(|i| canon_root.join(format!("d{i:04}")))
+        .collect();
+    tree.refresh_dirs(&batch);
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|n| n.path.ends_with("d0499/added.py")),
+        "expanded folder must refresh during bulk refresh_dirs"
+    );
+    // Negative: a collapsed folder not in the batch stays unloaded, and a
+    // non-existent child directory under the workspace returns None without
+    // scanning or failing.
+    assert!(
+        !tree.nodes[1].expanded && !tree.nodes[1].loaded,
+        "collapsed sibling stays collapsed and unloaded"
+    );
+    assert_eq!(tree.index_of_dir(&canon_root.join("d0000/missing")), None);
+}
