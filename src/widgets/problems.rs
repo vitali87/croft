@@ -261,6 +261,9 @@ pub struct ProblemsPanel {
     /// in the same burst, resolves against the groups the screen shows.
     drawn_groups: Option<Vec<ProblemGroup>>,
     viewport_rows: u16,
+    /// Monotonic counter bumped whenever groups, filters, collapse state, or
+    /// grouping change so resting row tooltips revalidate (#1104).
+    revision: u64,
 }
 
 impl ProblemsPanel {
@@ -286,6 +289,7 @@ impl ProblemsPanel {
             last_scroll: 0,
             drawn_groups: None,
             viewport_rows: 0,
+            revision: 0,
         }
     }
 
@@ -307,6 +311,7 @@ impl ProblemsPanel {
         // The first groups replaced since the frame are the ones on screen.
         self.drawn_groups.get_or_insert(old);
         self.scroll = self.scroll.min(self.max_scroll());
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -351,6 +356,7 @@ impl ProblemsPanel {
         // A collapse changes total row count, so a stale scroll could strand
         // the viewport past the new end.
         self.scroll = self.scroll.min(self.max_scroll());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn scroll_down(&mut self, n: usize) {
@@ -411,6 +417,7 @@ impl ProblemsPanel {
             |t, at| crate::widgets::line_edit::insert_at(t, at, s),
         ) {
             self.scroll = 0;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -426,6 +433,7 @@ impl ProblemsPanel {
             |t, at| crate::widgets::line_edit::delete_before(t, at, word),
         ) {
             self.scroll = 0;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -436,6 +444,7 @@ impl ProblemsPanel {
             |t, at| crate::widgets::line_edit::delete_at(t, at, word),
         ) {
             self.scroll = 0;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -448,6 +457,7 @@ impl ProblemsPanel {
         self.text_filter.clear();
         self.text_filter_caret = None;
         self.scroll = 0;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -532,6 +542,28 @@ impl ProblemsPanel {
         diagnostic_of(self.drawn_groups(), self.rows.get(self.last_scroll + line)?)
     }
 
+    /// The diagnostic at screen row `y` under the live groups, filters,
+    /// collapse state, and scroll — used for Problems hover tooltip
+    /// revalidation so scrolling or incoming diagnostics take down stale
+    /// tooltips even before the next frame paints (#1104).
+    pub fn live_diagnostic_at(&self, y: u16) -> Option<(PathBuf, ProblemItem)> {
+        let line = self.line_at_y(y)?;
+        let rows = self.layout();
+        diagnostic_of(&self.groups, rows.get(self.scroll + line)?)
+    }
+
+    /// Snapshot of the state affecting which diagnostic sits at each screen
+    /// row, so [`App::reread_ui_tooltip`] revalidates only on changes (#1104).
+    pub fn hint_state(&self) -> (u64, usize, usize, u16, u16) {
+        (
+            self.revision,
+            self.scroll,
+            self.last_scroll,
+            self.last_area.y,
+            self.last_area.height,
+        )
+    }
+
     /// The first diagnostic the next frame draws, with the screen row it is
     /// on, for a menu opened from the keyboard beside it. That frame lays
     /// the rows out afresh from the live groups, filter and scroll.
@@ -588,12 +620,14 @@ impl ProblemsPanel {
     fn cycle_filter(&mut self) {
         self.filter = self.filter.next();
         self.scroll = self.scroll.min(self.max_scroll());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Toggle grouping diagnostics by file (toolbar). Resets scroll.
     fn toggle_group_by_file(&mut self) {
         self.group_by_file = !self.group_by_file;
         self.scroll = self.scroll.min(self.max_scroll());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Handle a click at `(x, y)`. Returns true if it landed on a toolbar

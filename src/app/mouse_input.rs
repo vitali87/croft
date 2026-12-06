@@ -70,7 +70,7 @@ impl App {
         {
             return None;
         }
-        let (path, item) = self.problems.diagnostic_at(row)?;
+        let (path, item) = self.problems.live_diagnostic_at(row)?;
         let file = self.status_path(&path);
         let source = match &item.code {
             Some(code) => code.label(&item.source),
@@ -216,32 +216,58 @@ impl App {
         })
     }
 
-    /// Read the hint again when the Search list changed under a resting
-    /// pointer (#2008): rows move as hits stream in or the list scrolls by
-    /// wheel, key or scrollbar, and empty when the search is cleared, so a
-    /// hint naming the file that was there would mislabel the row there now.
-    /// A changed hint waits out its own dwell, as one the pointer moved to.
-    /// An empty row a hit fills under the pointer gets its hint too, but a
-    /// control's hint that a click dismissed stays dismissed. Returns whether
-    /// a showing hint was taken down.
+    /// Read the hint again when the Search or Problems list changed under a
+    /// resting pointer (#2008, #1104): rows move as hits/diagnostics arrive or
+    /// the list scrolls by wheel, key or scrollbar, so a hint naming the old
+    /// row would mislabel the row there now. A changed hint waits out its own
+    /// dwell, as one the pointer moved to. Returns whether a showing hint was
+    /// taken down.
     pub(super) fn reread_ui_tooltip(&mut self) -> bool {
-        let shown = (
+        let search_shown = (
             self.search.scroll,
             self.search.hits.len(),
             self.show_tree && self.sidebar_view == SidebarView::Search,
         );
-        if std::mem::replace(&mut self.search_hint_view, shown) == shown {
+        let search_changed =
+            std::mem::replace(&mut self.search_hint_view, search_shown) != search_shown;
+        let problems_shown = (
+            self.problems.hint_state(),
+            self.bottom_panel_tab == BottomPanelTab::Problems,
+        );
+        let problems_changed =
+            std::mem::replace(&mut self.problems_hint_view, problems_shown) != problems_shown;
+        if !search_changed && !problems_changed {
             return false;
         }
         let Some((col, row)) = self.pointer_cell else {
             return false;
         };
-        let result = self.search_result_hint_at(col, row);
-        let on_result = result.is_some();
-        let label = result
+        // If the pointer moved onto an open tooltip (e.g. to scroll a long
+        // diagnostic), validate against the tooltip's anchor row so an intact
+        // diagnostic stays open while a replaced/removed one dismisses (#1104).
+        if let Some(popup) = self.ui_tooltip.as_ref()
+            && rect_contains(popup.last_area, col, row)
+        {
+            let (ac, ar) = popup.anchor;
+            let anchor_label: Option<std::borrow::Cow<'static, str>> = self
+                .search_result_hint_at(ac, ar)
+                .or_else(|| self.problem_row_hint_at(ac, ar))
+                .map(Into::into);
+            if anchor_label == self.ui_tooltip_label {
+                return false;
+            }
+            self.ui_hover.clear();
+            self.ui_tooltip_label = None;
+            return self.ui_tooltip.take().is_some();
+        }
+        let row_hint = self
+            .search_result_hint_at(col, row)
+            .or_else(|| self.problem_row_hint_at(col, row));
+        let on_row = row_hint.is_some();
+        let label = row_hint
             .map(Into::into)
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into));
-        if label == self.ui_tooltip_label || (self.ui_tooltip_label.is_none() && !on_result) {
+        if label == self.ui_tooltip_label || (self.ui_tooltip_label.is_none() && !on_row) {
             return false;
         }
         self.ui_hover.clear();
@@ -287,6 +313,17 @@ impl App {
             .is_some_and(|p| rect_contains(p.last_area, col, row))
         {
             self.hover.dwell.clear();
+            return;
+        }
+        // Same for a scrollable UI tooltip (such as a long Problems diagnostic,
+        // #1104): moving onto the popup keeps it open so the wheel can scroll
+        // past its height cap.
+        if self
+            .ui_tooltip
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.ui_hover.clear();
             return;
         }
         // Activity-bar hover: brighten the icon under the pointer. Re-emit the
@@ -1883,6 +1920,21 @@ impl App {
         // The wheel over a hover scrolls its text rather than dismissing it
         // (#1254): a long docstring's Returns/Raises sit below the box.
         if let Some(popup) = self.hover.popup.as_mut()
+            && rect_contains(popup.last_area, m.column, m.row)
+        {
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    popup.scroll_by(3);
+                    return;
+                }
+                MouseEventKind::ScrollUp => {
+                    popup.scroll_by(-3);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(popup) = self.ui_tooltip.as_mut()
             && rect_contains(popup.last_area, m.column, m.row)
         {
             match m.kind {
