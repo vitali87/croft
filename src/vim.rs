@@ -173,8 +173,15 @@ pub enum VimAction {
     ExitInsert,
     /// Run an ex command (text after `:`, without the colon).
     RunEx(String),
-    /// Execute a search for `pattern` in `dir` and move to the next hit.
-    Search(SearchDir, String),
+    /// Execute a search for `pattern` in `dir`, advancing `count` matches
+    /// (default 1) and optionally applying `op` (`d/foo`, `c?bar`, `dn`) over
+    /// the exclusive span to the landing match (#1043).
+    Search {
+        dir: SearchDir,
+        pattern: String,
+        count: usize,
+        op: Option<Op>,
+    },
     /// Clear any pending operator/count and drop the visual selection.
     ClearPending,
     /// `q{a-z}` — start recording into a register, or `q` while recording
@@ -231,6 +238,13 @@ pub struct VimState {
     cmdline: String,
     /// Direction of the search line currently being typed.
     search_dir: SearchDir,
+    /// Pending count captured when `/` or `?` opened (`3/self`, `2d3/foo`) (#1043).
+    search_count: usize,
+    /// Pending operator captured when `/` or `?` opened (`d/foo`, `c?bar`) (#1043).
+    search_op: Option<Op>,
+    /// Mode to return to when the search command line finishes or cancels
+    /// (Normal, Visual, or VisualLine) (#1043).
+    search_return_mode: VimMode,
     /// Last completed search, reused by `n` / `N`.
     last_search: Option<(SearchDir, String)>,
     /// Anchor of the active visual selection (row, col).
@@ -253,6 +267,9 @@ impl Default for VimState {
             pending_g: false,
             cmdline: String::new(),
             search_dir: SearchDir::Forward,
+            search_count: 1,
+            search_op: None,
+            search_return_mode: VimMode::Normal,
             last_search: None,
             visual_anchor: None,
         }
@@ -360,6 +377,8 @@ impl VimState {
         self.pending_g = false;
         self.pending_record = false;
         self.pending_replay = false;
+        self.search_count = 1;
+        self.search_op = None;
     }
 
     fn take_count(&mut self) -> usize {
@@ -419,26 +438,53 @@ impl VimState {
         match key.code {
             KeyCode::Esc => {
                 self.cmdline.clear();
-                self.mode = VimMode::Normal;
+                self.mode = if is_search {
+                    self.search_return_mode
+                } else {
+                    VimMode::Normal
+                };
+                self.search_return_mode = VimMode::Normal;
+                self.clear_pending();
                 VimKeyResult::Consumed(vec![])
             }
             KeyCode::Enter => {
                 let text = std::mem::take(&mut self.cmdline);
-                self.mode = VimMode::Normal;
-                if text.is_empty() {
-                    return VimKeyResult::Consumed(vec![]);
-                }
-                if is_search {
-                    self.last_search = Some((self.search_dir, text.clone()));
-                    VimKeyResult::Consumed(vec![VimAction::Search(self.search_dir, text)])
+                self.mode = if is_search {
+                    self.search_return_mode
                 } else {
+                    VimMode::Normal
+                };
+                self.search_return_mode = VimMode::Normal;
+                if is_search {
+                    let count = std::mem::replace(&mut self.search_count, 1);
+                    let op = self.search_op.take();
+                    if text.is_empty() {
+                        return VimKeyResult::Consumed(vec![]);
+                    }
+                    self.last_search = Some((self.search_dir, text.clone()));
+                    VimKeyResult::Consumed(vec![VimAction::Search {
+                        dir: self.search_dir,
+                        pattern: text,
+                        count,
+                        op,
+                    }])
+                } else {
+                    if text.is_empty() {
+                        return VimKeyResult::Consumed(vec![]);
+                    }
                     VimKeyResult::Consumed(vec![VimAction::RunEx(text)])
                 }
             }
             KeyCode::Backspace => {
                 if self.cmdline.pop().is_none() {
                     // Backspacing past the leading sigil cancels the line.
-                    self.mode = VimMode::Normal;
+                    self.mode = if is_search {
+                        self.search_return_mode
+                    } else {
+                        VimMode::Normal
+                    };
+                    self.search_return_mode = VimMode::Normal;
+                    self.clear_pending();
                 }
                 VimKeyResult::Consumed(vec![])
             }
@@ -631,6 +677,10 @@ impl VimState {
             }
             ';' => self.resolve_motion(Motion::RepeatFind),
             ',' => self.resolve_motion(Motion::RepeatFindRev),
+            '/' => self.enter_search(SearchDir::Forward),
+            '?' => self.enter_search(SearchDir::Backward),
+            'n' => self.repeat_search(false),
+            'N' => self.repeat_search(true),
             _ => {
                 if let Some(m) = simple_motion(c) {
                     return self.resolve_motion(m);
@@ -775,16 +825,8 @@ impl VimState {
                 self.mode = VimMode::Command;
                 VimKeyResult::Consumed(vec![])
             }
-            'n' => match self.last_search.clone() {
-                Some((dir, term)) => VimKeyResult::Consumed(vec![VimAction::Search(dir, term)]),
-                None => VimKeyResult::Consumed(vec![]),
-            },
-            'N' => match self.last_search.clone() {
-                Some((dir, term)) => {
-                    VimKeyResult::Consumed(vec![VimAction::Search(dir.reversed(), term)])
-                }
-                None => VimKeyResult::Consumed(vec![]),
-            },
+            'n' => self.repeat_search(false),
+            'N' => self.repeat_search(true),
             '.' | '>' | '<' => {
                 self.clear_pending();
                 let what = if c == '.' {
@@ -821,12 +863,226 @@ impl VimState {
     }
 
     fn enter_search(&mut self, dir: SearchDir) -> VimKeyResult {
+        let op = self.pending_op.take();
+        let count = if op.is_some() {
+            self.operator_eff()
+        } else {
+            self.take_count()
+        };
+        let return_mode = if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+            self.mode
+        } else {
+            VimMode::Normal
+        };
         self.clear_pending();
         self.cmdline.clear();
         self.search_dir = dir;
+        self.search_count = count;
+        self.search_op = op;
+        self.search_return_mode = return_mode;
         self.mode = VimMode::Search;
         VimKeyResult::Consumed(vec![])
     }
+
+    fn repeat_search(&mut self, reversed: bool) -> VimKeyResult {
+        let op = self.pending_op.take();
+        let count = if op.is_some() {
+            self.operator_eff()
+        } else {
+            self.take_count()
+        };
+        self.clear_pending();
+        let Some((dir, pattern)) = self.last_search.clone() else {
+            return VimKeyResult::Consumed(vec![]);
+        };
+        let dir = if reversed { dir.reversed() } else { dir };
+        VimKeyResult::Consumed(vec![VimAction::Search {
+            dir,
+            pattern,
+            count,
+            op,
+        }])
+    }
+}
+
+/// A compiled Vim `/` / `?` search pattern (#1043).
+pub struct CompiledVimSearch {
+    pub regex: regex::Regex,
+    /// Translated Rust-regex source passed to the editor's search highlighter.
+    pub regex_source: String,
+    pub case_sensitive: bool,
+}
+
+/// Compile a Vim search pattern (`/` / `?`) into a Rust regex, honouring
+/// Vim's default magic mode (`\m`) as well as `\v` (very magic), `\M`
+/// (nomagic), `\V` (very nomagic), `\c` / `\C` case flags, word boundaries
+/// (`\<`, `\>`), alternation (`\|`), groups (`\(` `\)`), quantifiers (`\+`,
+/// `\=`, `\?`, `\{n,m}`), and character classes (`[...]`) (#1043).
+pub fn compile_vim_search(pattern: &str) -> Result<CompiledVimSearch, String> {
+    let (regex_source, case_sensitive) = translate_vim_pattern(pattern)?;
+    let regex = regex::RegexBuilder::new(&regex_source)
+        .case_insensitive(!case_sensitive)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(CompiledVimSearch {
+        regex,
+        regex_source,
+        case_sensitive,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+enum Magic {
+    VeryMagic,
+    Magic,
+    NoMagic,
+    VeryNoMagic,
+}
+
+fn push_escaped_literal(out: &mut String, c: char) {
+    if matches!(
+        c,
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '-'
+    ) {
+        out.push('\\');
+    }
+    out.push(c);
+}
+
+fn read_char_class(chars: &[char], i: &mut usize, out: &mut String) {
+    out.push('[');
+    if *i < chars.len() && chars[*i] == '^' {
+        out.push('^');
+        *i += 1;
+    }
+    if *i < chars.len() && chars[*i] == ']' {
+        out.push_str("\\]");
+        *i += 1;
+    }
+    while *i < chars.len() {
+        let c = chars[*i];
+        *i += 1;
+        if c == '\\' && *i < chars.len() {
+            let next = chars[*i];
+            *i += 1;
+            out.push('\\');
+            out.push(next);
+        } else if c == ']' {
+            out.push(']');
+            return;
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+fn read_brace_quantifier(chars: &[char], i: &mut usize, out: &mut String) {
+    let mut non_greedy = false;
+    if *i < chars.len() && chars[*i] == '-' {
+        non_greedy = true;
+        *i += 1;
+    }
+    let mut inner = String::new();
+    let mut closed = false;
+    while *i < chars.len() {
+        let c = chars[*i];
+        if c == '}' {
+            *i += 1;
+            closed = true;
+            break;
+        }
+        if c == '\\' && *i + 1 < chars.len() && chars[*i + 1] == '}' {
+            *i += 2;
+            closed = true;
+            break;
+        }
+        inner.push(c);
+        *i += 1;
+    }
+    if !closed {
+        out.push_str("\\{");
+        if non_greedy {
+            out.push('-');
+        }
+        for c in inner.chars() {
+            push_escaped_literal(out, c);
+        }
+        return;
+    }
+    if inner.is_empty() {
+        out.push('*');
+    } else if inner.starts_with(',') {
+        out.push_str("{0");
+        out.push_str(&inner);
+        out.push('}');
+    } else {
+        out.push('{');
+        out.push_str(&inner);
+        out.push('}');
+    }
+    if non_greedy {
+        out.push('?');
+    }
+}
+
+fn translate_vim_pattern(pattern: &str) -> Result<(String, bool), String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut magic = Magic::Magic;
+    let mut saw_icase = false;
+    let mut saw_case = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if c == '\\' {
+            let Some(&next) = chars.get(i) else {
+                return Err(String::from("trailing backslash"));
+            };
+            i += 1;
+            match next {
+                'v' => magic = Magic::VeryMagic,
+                'm' => magic = Magic::Magic,
+                'M' => magic = Magic::NoMagic,
+                'V' => magic = Magic::VeryNoMagic,
+                'c' => saw_icase = true,
+                'C' => saw_case = true,
+                '<' | '>' => out.push_str("\\b"),
+                'd' | 'D' | 'w' | 'W' | 's' | 'S' | 't' | 'r' | 'n' => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                '|' | '(' | ')' | '+' if magic != Magic::VeryMagic => out.push(next),
+                '=' | '?' if magic != Magic::VeryMagic => out.push('?'),
+                '{' if magic != Magic::VeryMagic => read_brace_quantifier(&chars, &mut i, &mut out),
+                '.' | '*' if matches!(magic, Magic::NoMagic | Magic::VeryNoMagic) => out.push(next),
+                '^' | '$' if magic == Magic::VeryNoMagic => out.push(next),
+                '[' if matches!(magic, Magic::NoMagic | Magic::VeryNoMagic) => {
+                    read_char_class(&chars, &mut i, &mut out);
+                }
+                other => push_escaped_literal(&mut out, other),
+            }
+            continue;
+        }
+        match c {
+            '[' if matches!(magic, Magic::VeryMagic | Magic::Magic) => {
+                read_char_class(&chars, &mut i, &mut out);
+            }
+            '{' if magic == Magic::VeryMagic => {
+                read_brace_quantifier(&chars, &mut i, &mut out);
+            }
+            '^' | '$' if magic != Magic::VeryNoMagic => out.push(c),
+            '.' | '*' if matches!(magic, Magic::VeryMagic | Magic::Magic) => out.push(c),
+            '+' | '?' | '(' | ')' | '|' | '}' if magic == Magic::VeryMagic => out.push(c),
+            other => push_escaped_literal(&mut out, other),
+        }
+    }
+    // Vim's `\C` overrides `\c` if both appear in the pattern.
+    let case_sensitive = !saw_icase || saw_case;
+    Ok((out, case_sensitive))
 }
 
 /// The literal key that doubles an operator into its linewise form.
@@ -1326,10 +1582,12 @@ mod tests {
         assert_eq!(v.command_line().as_deref(), Some("/foo"));
         assert_eq!(
             v.on_key(key(KeyCode::Enter)),
-            VimKeyResult::Consumed(vec![VimAction::Search(
-                SearchDir::Forward,
-                String::from("foo")
-            )])
+            VimKeyResult::Consumed(vec![VimAction::Search {
+                dir: SearchDir::Forward,
+                pattern: String::from("foo"),
+                count: 1,
+                op: None,
+            }])
         );
         assert_eq!(v.mode(), VimMode::Normal);
     }
@@ -1342,10 +1600,12 @@ mod tests {
         assert_eq!(v.command_line().as_deref(), Some("?a"));
         assert_eq!(
             v.on_key(key(KeyCode::Enter)),
-            VimKeyResult::Consumed(vec![VimAction::Search(
-                SearchDir::Backward,
-                String::from("a")
-            )])
+            VimKeyResult::Consumed(vec![VimAction::Search {
+                dir: SearchDir::Backward,
+                pattern: String::from("a"),
+                count: 1,
+                op: None,
+            }])
         );
     }
 
@@ -1366,17 +1626,21 @@ mod tests {
         v.on_key(key(KeyCode::Enter));
         assert_eq!(
             v.on_key(ch('n')),
-            VimKeyResult::Consumed(vec![VimAction::Search(
-                SearchDir::Forward,
-                String::from("x")
-            )])
+            VimKeyResult::Consumed(vec![VimAction::Search {
+                dir: SearchDir::Forward,
+                pattern: String::from("x"),
+                count: 1,
+                op: None,
+            }])
         );
         assert_eq!(
             v.on_key(shift('N')),
-            VimKeyResult::Consumed(vec![VimAction::Search(
-                SearchDir::Backward,
-                String::from("x")
-            )])
+            VimKeyResult::Consumed(vec![VimAction::Search {
+                dir: SearchDir::Backward,
+                pattern: String::from("x"),
+                count: 1,
+                op: None,
+            }])
         );
     }
 
@@ -1384,6 +1648,124 @@ mod tests {
     fn n_without_prior_search_is_a_noop() {
         let mut v = enabled();
         assert_eq!(v.on_key(ch('n')), VimKeyResult::Consumed(vec![]));
+    }
+
+    /// #1043: counts on `/`, `?`, `n`, and `N` are consumed by the search
+    /// action and never leak into the next command; operators (`d/foo`) carry
+    /// onto the search and clear on Esc.
+    #[test]
+    fn search_and_repeat_consume_counts_and_operators_without_leaking() {
+        let mut v = enabled();
+        // `3/self<Enter>` emits count=3 and leaves count clean for `x`.
+        v.on_key(ch('3'));
+        v.on_key(ch('/'));
+        for c in "self".chars() {
+            v.on_key(ch(c));
+        }
+        assert_eq!(
+            v.on_key(key(KeyCode::Enter)),
+            VimKeyResult::Consumed(vec![VimAction::Search {
+                dir: SearchDir::Forward,
+                pattern: String::from("self"),
+                count: 3,
+                op: None,
+            }])
+        );
+        assert!(!v.has_pending());
+        assert_eq!(
+            v.on_key(ch('x')),
+            VimKeyResult::Consumed(vec![VimAction::DeleteChar(1)])
+        );
+
+        // `3n` consumes 3 so following `x` deletes 1 char, not 3.
+        v.on_key(ch('3'));
+        assert_eq!(
+            v.on_key(ch('n')),
+            VimKeyResult::Consumed(vec![VimAction::Search {
+                dir: SearchDir::Forward,
+                pattern: String::from("self"),
+                count: 3,
+                op: None,
+            }])
+        );
+        assert!(!v.has_pending());
+        assert_eq!(
+            v.on_key(ch('x')),
+            VimKeyResult::Consumed(vec![VimAction::DeleteChar(1)])
+        );
+
+        // `3n` with no prior search still clears the count.
+        let mut fresh = enabled();
+        fresh.on_key(ch('3'));
+        assert_eq!(fresh.on_key(ch('n')), VimKeyResult::Consumed(vec![]));
+        assert!(!fresh.has_pending());
+
+        // `d/foo<Enter>` carries Op::Delete; `d/foo<Esc>` clears the operator.
+        v.on_key(ch('d'));
+        v.on_key(ch('/'));
+        v.on_key(ch('f'));
+        assert_eq!(v.on_key(key(KeyCode::Esc)), VimKeyResult::Consumed(vec![]));
+        assert!(!v.has_pending());
+
+        v.on_key(ch('d'));
+        v.on_key(ch('2'));
+        v.on_key(ch('/'));
+        for c in "foo".chars() {
+            v.on_key(ch(c));
+        }
+        assert_eq!(
+            v.on_key(key(KeyCode::Enter)),
+            VimKeyResult::Consumed(vec![VimAction::Search {
+                dir: SearchDir::Forward,
+                pattern: String::from("foo"),
+                count: 2,
+                op: Some(Op::Delete),
+            }])
+        );
+        assert!(!v.has_pending());
+    }
+
+    /// #1043: Vim regex atoms (`^`, `$`, `\<`, `\>`, `\|`, `\.`, `\+`, `\=`,
+    /// `\{n,m}`, `\v`, `\V`, `\c`, `\C`) compile cleanly to Rust regexes.
+    #[test]
+    fn compile_vim_search_translates_vim_regex_atoms() {
+        let re = compile_vim_search("^class").unwrap().regex;
+        assert!(re.is_match("class Cart:"));
+        assert!(!re.is_match("  class Cart:"));
+
+        let re = compile_vim_search("return$").unwrap().regex;
+        assert!(re.is_match("  return"));
+        assert!(!re.is_match("return 1"));
+
+        let re = compile_vim_search(r"\<item\>").unwrap().regex;
+        assert!(re.is_match("for item in items:"));
+        assert!(!re.is_match("items"));
+        assert!(!re.is_match("my_item"));
+
+        let re = compile_vim_search(r"qty\|price").unwrap().regex;
+        assert!(re.is_match("unit_price"));
+        assert!(re.is_match("qty = 1"));
+        assert!(!re.is_match("other"));
+
+        let re = compile_vim_search(r"item\.qty").unwrap().regex;
+        assert!(re.is_match("item.qty"));
+        assert!(!re.is_match("itemXqty"));
+
+        let re = compile_vim_search(r"\v(foo|bar)+").unwrap().regex;
+        assert!(re.is_match("foobar"));
+
+        let re = compile_vim_search(r"\Vitem.qty").unwrap().regex;
+        assert!(re.is_match("item.qty"));
+        assert!(!re.is_match("itemXqty"));
+
+        let re = compile_vim_search(r"cart\c").unwrap().regex;
+        assert!(re.is_match("Cart"));
+        let re = compile_vim_search(r"cart\c\C").unwrap().regex;
+        assert!(!re.is_match("Cart"));
+
+        let re = compile_vim_search(r"a\{2,3}").unwrap().regex;
+        assert!(re.is_match("aa"));
+        assert!(!re.is_match("a"));
     }
 
     #[test]

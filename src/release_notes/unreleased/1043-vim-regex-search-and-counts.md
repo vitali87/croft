@@ -1,0 +1,1 @@
+fix: Vim mode `/` and `?` search now compiles Vim regex patterns (`^`, `$`, `.`, `*`, `[...]`, `\<`/`\>`, `\|`, `\(`/`\)`, `\+`, `\=`, `\{n,m}`, `\.`, `\v`/`\m`/`\M`/`\V`, `\c`/`\C`), consumes counts on `/`, `?`, `n`, and `N` without leaking them into subsequent commands, and supports operator+search (`d/foo`) with clean pending-operator clearing on failure.

@@ -699,3 +699,97 @@ fn vim_mode_leaves_ctrl_n_to_the_side_bar() {
     let label = app.editor.tab_display_label(app.editor.active_index());
     assert_eq!(label, "Untitled-1");
 }
+
+/// #1043: Vim `/` and `?` search as regex patterns (`^`, `$`, `\<...\>`, `\|`,
+/// `\.`), `3n` and `3/pat` jump to the 3rd match without leaking the count to
+/// the following `x`, and a failed `d/missing` leaves both buffer and operator
+/// state untouched.
+#[test]
+fn vim_regex_search_and_counts_match_vim_behavior() {
+    let src = "\
+def compute_total(items):
+    return sum(item.qty * item.price for item in items)
+class Cart:
+    def add(self, item):
+        self.a = item
+        self.b = item
+        self.c = item";
+
+    // `/^class<Enter>dd` deletes `class Cart:`, not line 1.
+    let (mut app, _t) = vim_app(src);
+    type_keys(&mut app, "/^class");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_row, 2);
+    assert_eq!(app.editor.cursor_col, 0);
+    assert_eq!(app.editor.active_search_match, Some((2, 0, 5)));
+    type_keys(&mut app, "dd");
+    assert_eq!(app.editor.lines[0], "def compute_total(items):");
+    assert_eq!(app.editor.lines[2], "    def add(self, item):");
+
+    // `/\<item\><Enter>x` lands on whole-word `item` (skipping `items`), and
+    // deletes only `'i'`.
+    let (mut app, _t) = vim_app(src);
+    type_keys(&mut app, r"/\<item\>");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_row, 1);
+    assert_eq!(app.editor.cursor_col, 15);
+    type_char(&mut app, 'x');
+    assert!(app.editor.lines[1].contains("sum(tem.qty"));
+
+    // `/qty\|price<Enter>` matches `qty`, then `n` matches `price`.
+    let (mut app, _t) = vim_app(src);
+    type_keys(&mut app, r"/qty\|price");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.active_search_match, Some((1, 20, 3)));
+    type_char(&mut app, 'n');
+    assert_eq!(app.editor.active_search_match, Some((1, 31, 5)));
+
+    // `/item\.qty<Enter>` matches literal `item.qty` (not `itemXqty`).
+    let (mut app, _t) = vim_app("itemXqty item.qty");
+    type_keys(&mut app, r"/item\.qty");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_col, 9);
+
+    // `/item<Enter>3nx` jumps 3 matches ahead and deletes 1 char, not 3.
+    let (mut app, _t) = vim_app("zero item one item two item three item four");
+    type_keys(&mut app, "/item");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_col, 5);
+    type_keys(&mut app, "3nx");
+    assert_eq!(
+        app.editor.lines[0],
+        "zero item one item two item three tem four"
+    );
+
+    // `3/self<Enter>` lands on the 3rd `self` (line 5 `self.b`).
+    let (mut app, _t) = vim_app(src);
+    type_keys(&mut app, "3/self");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_row, 5);
+    assert_eq!(app.editor.cursor_col, 8);
+
+    // `d/missing<Enter>` fails cleanly and clears the pending operator so a
+    // subsequent `j` only moves down instead of deleting two lines.
+    let (mut app, _t) = vim_app("one\ntwo\nthree");
+    type_keys(&mut app, "d/missing");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines, vec!["one", "two", "three"]);
+    assert!(!app.vim.has_pending());
+    type_char(&mut app, 'j');
+    assert_eq!(app.editor.lines, vec!["one", "two", "three"]);
+    assert_eq!(app.editor.cursor_row, 1);
+
+    // `d/bar<Enter>` deletes exclusively up to `bar`.
+    let (mut app, _t) = vim_app("foo bar baz");
+    type_keys(&mut app, "d/bar");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "bar baz");
+}
