@@ -322,6 +322,41 @@ pub(crate) fn push_table(md: &mut String, mut rows: Vec<Vec<String>>, mut cut: b
     }
 }
 
+/// Open `<w:tbl>` frame on the `.docx` walker's table stack (#1145).
+struct DocxTable {
+    rows: Vec<Vec<String>>,
+    /// How many grid columns the open cell covers (`<w:gridSpan>`, #1225).
+    span: usize,
+}
+
+/// Open `<w:p>` frame on the `.docx` walker's paragraph stack (#1145), so
+/// nested paragraphs (e.g. inside text boxes) do not wipe the enclosing
+/// paragraph's text.
+#[derive(Default)]
+struct DocxPara {
+    text: String,
+    heading: usize,
+    listed: bool,
+}
+
+/// Flatten a nested table's non-empty cells into single-line text suitable for
+/// placement inside an outer Markdown pipe-table cell (which cannot nest pipe
+/// tables or contain unescaped `|`) (#1145).
+fn flatten_nested_table(rows: &[Vec<String>]) -> String {
+    let mut flat_rows = Vec::new();
+    for row in rows {
+        let cells: Vec<&str> = row
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !cells.is_empty() {
+            flat_rows.push(cells.join(" \u{00b7} "));
+        }
+    }
+    flat_rows.join("; ")
+}
+
 fn docx_to_md(
     xml: &str,
     rels: &str,
@@ -332,111 +367,193 @@ fn docx_to_md(
     let mut md = String::new();
     let mut r = quick_xml::Reader::from_str(xml);
     let dec = r.decoder();
-    let mut para = String::new();
-    let mut heading = 0usize;
-    let mut listed = false;
+    let mut para_stack: Vec<DocxPara> = Vec::new();
     let mut bold = false;
     let mut italic = false;
     let mut in_rpr = false;
-    let mut table: Option<Vec<Vec<String>>> = None;
-    // How many grid columns the open cell covers (`<w:gridSpan>`, #1225).
-    let mut span = 1usize;
+    let mut tables: Vec<DocxTable> = Vec::new();
+    // Tracked deletions (`<w:del>`, `<w:delText>`, `<w:moveFrom>`) and field
+    // instructions (`<w:instrText>`, `<w:delInstrText>`, `<w:fldData>`, and
+    // complex fields between `begin` and `separate`) are hidden in Word's
+    // final view and must not render as live body text (#1145).
+    let mut del_depth = 0usize;
+    let mut hidden_text_depth = 0usize;
+    // Stack of open complex fields (`<w:fldChar>`): `false` while reading
+    // instructions (`begin`..`separate`), `true` once past `separate` (result).
+    let mut field_stack: Vec<bool> = Vec::new();
     while let Ok(ev) = r.read_event() {
+        let is_start = matches!(&ev, Event::Start(_));
         match &ev {
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
-                b"p" => {
-                    para.clear();
-                    heading = 0;
-                    listed = false;
+                b"del" | b"moveFrom" if is_start => del_depth += 1,
+                b"delText" | b"instrText" | b"delInstrText" | b"fldData" if is_start => {
+                    hidden_text_depth += 1;
                 }
-                b"gridSpan" => span = attr_count(e, dec, b"val"),
-                b"rPr" => in_rpr = true,
-                b"b" if in_rpr => bold = true,
-                b"i" if in_rpr => italic = true,
-                b"pStyle" => {
+                b"fldChar" if del_depth == 0 => {
                     for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == b"val"
+                        if a.key.local_name().as_ref() == b"fldCharType"
                             && let Ok(v) = a.decode_and_unescape_value(dec)
-                            && let Some(n) = v.strip_prefix("Heading")
                         {
-                            heading = n.parse().unwrap_or(0);
+                            match v.as_ref() {
+                                "begin" => field_stack.push(false),
+                                "separate" => {
+                                    if let Some(top) = field_stack.last_mut() {
+                                        *top = true;
+                                    }
+                                }
+                                "end" => {
+                                    field_stack.pop();
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
-                b"numPr" => listed = true,
-                b"tbl" => table = Some(Vec::new()),
-                b"tr" => {
-                    if let Some(t) = table.as_mut() {
-                        t.push(Vec::new());
+                b"p" if is_start => para_stack.push(DocxPara::default()),
+                b"gridSpan" => {
+                    if let Some(t) = tables.last_mut() {
+                        t.span = attr_count(e, dec, b"val");
+                    }
+                }
+                b"rPr" if is_start => in_rpr = true,
+                b"b" if in_rpr => bold = true,
+                b"i" if in_rpr => italic = true,
+                b"pStyle" => {
+                    if let Some(p) = para_stack.last_mut() {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"val"
+                                && let Ok(v) = a.decode_and_unescape_value(dec)
+                                && let Some(n) = v.strip_prefix("Heading")
+                            {
+                                p.heading = n.parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                b"numPr" => {
+                    if let Some(p) = para_stack.last_mut() {
+                        p.listed = true;
+                    }
+                }
+                b"tbl" if is_start => tables.push(DocxTable {
+                    rows: Vec::new(),
+                    span: 1,
+                }),
+                b"tr" if is_start => {
+                    if let Some(t) = tables.last_mut() {
+                        t.rows.push(Vec::new());
                     }
                 }
                 b"tc" => {
-                    span = 1;
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        row.push(String::new());
+                    if let Some(t) = tables.last_mut() {
+                        t.span = 1;
+                        if let Some(row) = t.rows.last_mut() {
+                            row.push(String::new());
+                        }
                     }
                 }
-                b"blip" => {
+                b"blip" if del_depth == 0 => {
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == b"embed"
                             && let Ok(id) = a.decode_and_unescape_value(dec)
                             && let Some(member) = targets.get(id.as_ref())
                             && let Some(p) = extract_image(z, member, scratch)
+                            && let Some(para) = para_stack.last_mut()
                         {
-                            para.push_str(&format!("![image]({})", p.display()));
+                            para.text.push_str(&format!("![image]({})", p.display()));
                         }
                     }
                 }
                 _ => {}
             },
             Event::End(e) => match e.local_name().as_ref() {
+                b"del" | b"moveFrom" => del_depth = del_depth.saturating_sub(1),
+                b"delText" | b"instrText" | b"delInstrText" | b"fldData" => {
+                    hidden_text_depth = hidden_text_depth.saturating_sub(1);
+                }
                 b"rPr" => in_rpr = false,
                 b"r" => {
                     bold = false;
                     italic = false;
                 }
                 b"p" => {
-                    let text = para.trim();
-                    if let Some(row) = table
-                        .as_mut()
-                        .and_then(|t| t.last_mut())
+                    let Some(finished) = para_stack.pop() else {
+                        continue;
+                    };
+                    let text = finished.text.trim();
+                    if let Some(outer) = para_stack.last_mut() {
+                        if !text.is_empty() {
+                            if !outer.text.is_empty() {
+                                outer.text.push(' ');
+                            }
+                            outer.text.push_str(text);
+                        }
+                    } else if let Some(cell) = tables
+                        .last_mut()
+                        .and_then(|t| t.rows.last_mut())
                         .and_then(|r| r.last_mut())
                     {
                         if !text.is_empty() {
-                            if !row.is_empty() {
-                                row.push(' ');
+                            if !cell.is_empty() {
+                                cell.push(' ');
                             }
-                            row.push_str(text);
+                            cell.push_str(text);
                         }
                     } else if !text.is_empty() {
-                        if heading > 0 {
-                            md.push_str(&"#".repeat(heading.min(6)));
+                        if finished.heading > 0 {
+                            md.push_str(&"#".repeat(finished.heading.min(6)));
                             md.push(' ');
-                        } else if listed {
+                        } else if finished.listed {
                             md.push_str("- ");
                         }
                         md.push_str(text);
                         md.push_str("\n\n");
                     }
-                    para.clear();
                 }
                 // A merged cell holds every grid column it covers, so the
                 // cells after it stay under their own headers.
                 b"tc" => {
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        row.extend(std::iter::repeat_n(String::new(), span - 1));
+                    if let Some(t) = tables.last_mut() {
+                        if let Some(row) = t.rows.last_mut() {
+                            row.extend(std::iter::repeat_n(
+                                String::new(),
+                                t.span.saturating_sub(1),
+                            ));
+                        }
+                        t.span = 1;
                     }
-                    span = 1;
                 }
                 b"tbl" => {
-                    if let Some(rows) = table.take() {
-                        push_table(&mut md, rows, false);
+                    if let Some(finished) = tables.pop() {
+                        if let Some(parent_cell) = tables
+                            .last_mut()
+                            .and_then(|t| t.rows.last_mut())
+                            .and_then(|r| r.last_mut())
+                        {
+                            let flat = flatten_nested_table(&finished.rows);
+                            if !flat.is_empty() {
+                                if !parent_cell.is_empty() {
+                                    parent_cell.push(' ');
+                                }
+                                parent_cell.push_str(&flat);
+                            }
+                        } else {
+                            push_table(&mut md, finished.rows, false);
+                        }
                     }
                 }
                 _ => {}
             },
             Event::Text(t) => {
-                if let Ok(text) = t.xml_content() {
+                if del_depth > 0
+                    || hidden_text_depth > 0
+                    || !field_stack.iter().all(|&in_result| in_result)
+                {
+                    continue;
+                }
+                if let Ok(text) = t.xml_content()
+                    && let Some(para) = para_stack.last_mut()
+                {
                     let text = md_escape(&text);
                     let styled = if bold && italic {
                         format!("***{text}***")
@@ -447,7 +564,7 @@ fn docx_to_md(
                     } else {
                         text
                     };
-                    para.push_str(&styled);
+                    para.text.push_str(&styled);
                 }
             }
             Event::Eof => break,
@@ -928,5 +1045,60 @@ mod tests {
         z.write_all(b"x").unwrap();
         z.finish().unwrap();
         assert!(to_markdown(&p, tmp.path()).is_none());
+    }
+
+    /// #1145: `.docx` preview omits tracked deletions (`<w:del>` /
+    /// `<w:delText>`), skips field instruction codes (`<w:instrText>` and text
+    /// before `separate`) while keeping field results, and preserves all outer
+    /// cells when a table contains a nested table.
+    #[test]
+    fn docx_skips_tracked_deletions_and_field_codes_and_preserves_nested_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("contract.docx");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("word/document.xml", o).unwrap();
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Outer A1</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner X</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Inner Y</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t></w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Outer A2</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Outer B2</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl>"#,
+            r#"<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr>"#,
+            r#"<w:r><w:t xml:space="preserve">Tracked: </w:t></w:r>"#,
+            r#"<w:ins w:id="1" w:author="a"><w:r><w:t>INSERTED-TEXT</w:t></w:r></w:ins>"#,
+            r#"<w:del w:id="2" w:author="a"><w:r><w:delText>DELETED-TEXT</w:delText></w:r></w:del></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>3</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> of contents: </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText>TOC \o "1-3" \h \z \u</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>Section 1</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        z.write_all(xml.as_bytes()).unwrap();
+        z.finish().unwrap();
+
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert!(md.contains("|Outer A1|Inner X \u{00b7} Inner Y|"), "{md}");
+        assert!(md.contains("|Outer A2|Outer B2|"), "{md}");
+        assert!(md.contains("Tracked: INSERTED-TEXT"), "{md}");
+        assert!(!md.contains("DELETED-TEXT"), "deleted text leaked: {md}");
+        assert!(md.contains("Page 3 of contents: Section 1"), "{md}");
+        assert!(!md.contains("PAGE"), "PAGE field code leaked: {md}");
+        assert!(!md.contains("TOC"), "TOC field code leaked: {md}");
     }
 }
