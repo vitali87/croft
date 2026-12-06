@@ -1806,8 +1806,12 @@ pub struct App {
     /// never land in the new folder's list (#2573).
     deps_fetch: Option<crate::jobs::Job<Vec<Dependency>>>,
     /// The workspace root DEPENDENCIES was detected/fetched for, so detection
-    /// and the fetch fire once per root (re-fired by Make Root / re-root).
+    /// and the fetch fire once per root (re-fired by Make Root / re-root or
+    /// manifest changes, #1074).
     deps_fetched: Option<PathBuf>,
+    /// Debounced deadline to refresh DEPENDENCIES after external manifest or
+    /// lockfile writes on disk (#1074).
+    deps_refresh_at: Option<std::time::Instant>,
     /// Push-to-talk voice input (Termux OSK mic): the live session, whose
     /// result `drain_voice` reads and which a second mic tap cancels.
     voice_handle: Option<crate::voice::VoiceHandle>,
@@ -3878,6 +3882,7 @@ impl App {
             history_restore: None,
             deps_fetch: None,
             deps_fetched: None,
+            deps_refresh_at: None,
             voice_handle: None,
             voice_canceling: false,
             voice_ready: None,

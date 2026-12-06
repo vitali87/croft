@@ -851,7 +851,15 @@ impl App {
         // is hidden and dropped from the ⋯ menu (the rule every reference editor
         // follows). The fetch only fires when the section is actually shown. ---
         // Compared in place: the root is copied only when it moved (#2062).
+        if self
+            .deps_refresh_at
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.deps_refresh_at = None;
+            self.deps_fetched = None;
+        }
         if self.deps_fetched.as_ref() != Some(&self.tree.root) {
+            self.deps_refresh_at = None;
             let root = self.tree.root.clone();
             self.deps_fetched = Some(root.clone());
             self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
@@ -1110,7 +1118,10 @@ impl App {
         if now_visible {
             match view {
                 ExplorerView::Timeline => self.timeline_fetched = None,
-                ExplorerView::Dependencies => self.deps_fetched = None,
+                ExplorerView::Dependencies => {
+                    self.deps_fetched = None;
+                    self.deps_refresh_at = None;
+                }
                 _ => {}
             }
         }
@@ -1414,6 +1425,16 @@ impl App {
             // (#471): an agent rewriting the working file, or a save from a
             // sibling tab, re-diffs it in place.
             self.refresh_open_diff_views(false, &[], &drain.changed_files);
+            let touched_manifest = drain
+                .changed_files
+                .iter()
+                .chain(drain.created_files.iter())
+                .chain(drain.moved_in.iter())
+                .chain(drain.vanished.iter())
+                .any(|p| crate::dependencies::is_manifest_or_lockfile(&self.tree.root, p));
+            if touched_manifest {
+                self.schedule_dependencies_refresh();
+            }
         }
         // Attribute the writes to whichever agents were working when they
         // landed (#345). Done after the reload so an agent's write to the
@@ -1433,6 +1454,7 @@ impl App {
         // dropped writes may have landed a moment ago, while the pane's
         // sampled status has since flipped to idle.
         if drain.rescan_dropped_events {
+            self.schedule_dependencies_refresh();
             self.agent_ledger.note_dropped_events();
             if !self.working_agents().is_empty() {
                 self.status = String::from(
@@ -1442,6 +1464,22 @@ impl App {
         }
         let polled = self.poll_filesystem_changes();
         drain.got_any || init_changed || polled
+    }
+
+    /// Schedule a debounced refresh of the Explorer's Dependencies section
+    /// after an external manifest/lockfile change on disk (#1074).
+    pub(super) fn schedule_dependencies_refresh(&mut self) {
+        const DEPS_REFRESH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+        self.deps_refresh_at = Some(std::time::Instant::now() + DEPS_REFRESH_DEBOUNCE);
+    }
+
+    /// Immediately invalidate the cached Dependencies list when `path` is a
+    /// manifest or lockfile saved from croft (#1074).
+    pub(super) fn refresh_dependencies_if_manifest(&mut self, path: &Path) {
+        if crate::dependencies::is_manifest_or_lockfile(&self.tree.root, path) {
+            self.deps_fetched = None;
+            self.deps_refresh_at = None;
+        }
     }
 
     /// Tell the language servers about files that changed on disk (#908):
