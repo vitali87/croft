@@ -3323,11 +3323,12 @@ impl App {
                     // instead. Sits in the sign margin one cell left of the
                     // fold chevron, checked before the editor-body Alt+click
                     // caret so the modifier never adds a caret here.
-                    if let Some(name) = self.editor.test_glyph_at(m.column, m.row) {
+                    if let Some((name, line)) = self.editor.test_glyph_with_line_at(m.column, m.row)
+                    {
                         if m.modifiers.contains(KeyModifiers::ALT) {
                             self.debug_named_test(name);
                         } else {
-                            self.run_named_test(name);
+                            self.run_named_test_at(name, Some(line));
                         }
                         return;
                     }
