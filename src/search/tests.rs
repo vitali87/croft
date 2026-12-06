@@ -1819,3 +1819,56 @@ fn the_scan_prefilter_rejects_lines_that_cannot_match() {
     assert!(line_may_match("ERROR here", "error", ci), "case folds");
     assert!(!line_may_match("ERROR here", "warning", ci));
 }
+
+/// #1019: Search Replace All and inline replace preview share VS Code's
+/// `\u`/`\l`/`\U`/`\L` case modifiers, `$&`, and `\n`/`\t`/`\\` escapes in
+/// regex mode while leaving literal mode verbatim.
+#[test]
+fn search_regex_replace_supports_case_modifiers_whole_match_and_escapes() {
+    let re = SearchOpts {
+        use_regex: true,
+        ..SearchOpts::default()
+    };
+    let line = "user_name = get_user_name(user_id)\n";
+    assert_eq!(
+        replace_in_text(line, r"_(\w)", r"\u$1", re),
+        Some((String::from("userName = getUserName(userId)\n"), 4))
+    );
+    assert_eq!(
+        replace_in_text(line, r"(\w+)", r"\U$1", re),
+        Some((String::from("USER_NAME = GET_USER_NAME(USER_ID)\n"), 3))
+    );
+    assert_eq!(
+        replace_in_text(line, r"user_\w+", r"<$&>", re),
+        Some((
+            String::from("<user_name> = get_<user_name>(<user_id>)\n"),
+            3
+        ))
+    );
+    assert_eq!(
+        replace_in_text("Foo_BAR\n", r"(\w+)_(\w+)", r"\L$1-\u\L$2", re),
+        Some((String::from("foo-Bar\n"), 1))
+    );
+    assert_eq!(
+        replace_in_text("a,b\n", ",", r"\n\t", re),
+        Some((String::from("a\n\tb\n"), 1))
+    );
+    assert_eq!(expand_replacement("_name", r"_(\w)", r"\u$1", re), "Name");
+    assert_eq!(
+        expand_replacement("user_id", r"user_\w+", r"<\U$&>", re),
+        "<USER_ID>"
+    );
+    // Negative: escaped `\\u` and non-capture `\U` stay literal; literal mode is verbatim.
+    assert_eq!(
+        replace_in_text("foo\n", "(foo)", r"\\u$1", re),
+        Some((String::from("\\ufoo\n"), 1))
+    );
+    assert_eq!(
+        replace_in_text("foo\n", "(foo)", r"C:\Users\\$1", re),
+        Some((String::from("C:\\Users\\foo\n"), 1))
+    );
+    assert_eq!(
+        replace_in_text("foo\n", "foo", r"\u$1$&", SearchOpts::default()),
+        Some((String::from("\\u$1$&\n"), 1))
+    );
+}
