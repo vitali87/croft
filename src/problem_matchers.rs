@@ -29,7 +29,7 @@
 //! surfaced once at load; the stream path only ever sees compiled regexes.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use regex::Regex;
@@ -91,6 +91,532 @@ pub struct Background {
     active_on_start: bool,
 }
 
+/// How a tasks.json `problemMatcher`'s `fileLocation` resolves captured file
+/// paths (#1065), following VS Code's schema.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum FileLocation {
+    /// Unspecified: leave captured paths untouched for the caller to resolve
+    /// against the pane's cwd / workspace root.
+    #[default]
+    Default,
+    /// `"absolute"` or `["absolute"]`.
+    Absolute,
+    /// `"relative"` or `["relative", "<dir>"]`.
+    Relative(PathBuf),
+    /// `"autoDetect"` or `["autoDetect", "<dir>"]`: try `base`, else
+    /// `workspace` when the file exists there.
+    AutoDetect { base: PathBuf, workspace: PathBuf },
+    /// `["search", { "include": [...], "exclude": [...] }]`.
+    Search {
+        include: Vec<PathBuf>,
+        exclude: Vec<PathBuf>,
+    },
+}
+
+/// Normalize `.` and `..` segments lexically so resolved paths match editor
+/// keys in `build_diagnostics` (e.g. `src/./pkg/mod.py` -> `src/pkg/mod.py`).
+fn clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn expand_location_dir(raw: &str, workspace: &Path, cwd: &Path) -> PathBuf {
+    let ws = workspace.to_string_lossy();
+    let cwd_str = cwd.to_string_lossy();
+    let expanded = raw
+        .replace("${workspaceFolder}", &ws)
+        .replace("${workspaceRoot}", &ws)
+        .replace("${cwd}", &cwd_str);
+    let p = PathBuf::from(&expanded);
+    if p.is_absolute() || workspace.as_os_str().is_empty() {
+        clean_path(&p)
+    } else {
+        clean_path(&workspace.join(p))
+    }
+}
+
+fn parse_dir_list(v: Option<&serde_json::Value>, workspace: &Path, cwd: &Path) -> Vec<PathBuf> {
+    match v {
+        Some(serde_json::Value::String(s)) => vec![expand_location_dir(s, workspace, cwd)],
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|i| i.as_str())
+            .map(|s| expand_location_dir(s, workspace, cwd))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_file_location(
+    v: &serde_json::Value,
+    workspace: &Path,
+    cwd: &Path,
+) -> Option<FileLocation> {
+    match v {
+        serde_json::Value::String(s) => match s.as_str() {
+            "absolute" => Some(FileLocation::Absolute),
+            "relative" => Some(FileLocation::Relative(workspace.to_path_buf())),
+            "autoDetect" => Some(FileLocation::AutoDetect {
+                base: workspace.to_path_buf(),
+                workspace: workspace.to_path_buf(),
+            }),
+            "search" => {
+                let include = if workspace.as_os_str().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![workspace.to_path_buf()]
+                };
+                Some(FileLocation::Search {
+                    include,
+                    exclude: Vec::new(),
+                })
+            }
+            _ => None,
+        },
+        serde_json::Value::Array(items) => {
+            let mode = items.first()?.as_str()?;
+            match mode {
+                "absolute" => Some(FileLocation::Absolute),
+                "relative" => {
+                    let base = items
+                        .get(1)
+                        .and_then(|v| v.as_str())
+                        .map(|s| expand_location_dir(s, workspace, cwd))
+                        .unwrap_or_else(|| workspace.to_path_buf());
+                    Some(FileLocation::Relative(base))
+                }
+                "autoDetect" => {
+                    let base = items
+                        .get(1)
+                        .and_then(|v| v.as_str())
+                        .map(|s| expand_location_dir(s, workspace, cwd))
+                        .unwrap_or_else(|| workspace.to_path_buf());
+                    Some(FileLocation::AutoDetect {
+                        base,
+                        workspace: workspace.to_path_buf(),
+                    })
+                }
+                "search" => {
+                    let obj = items.get(1).and_then(|v| v.as_object());
+                    let mut include =
+                        parse_dir_list(obj.and_then(|o| o.get("include")), workspace, cwd);
+                    if include.is_empty() && !workspace.as_os_str().is_empty() {
+                        include.push(workspace.to_path_buf());
+                    }
+                    let exclude =
+                        parse_dir_list(obj.and_then(|o| o.get("exclude")), workspace, cwd);
+                    Some(FileLocation::Search { include, exclude })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_excluded_path(path: &Path, exclude: &[PathBuf]) -> bool {
+    exclude.iter().any(|ex| path.starts_with(ex))
+}
+
+/// Strip `count` trailing path components, returning the ancestor directory.
+fn strip_tail_components(path: &Path, count: usize) -> Option<PathBuf> {
+    let mut out = path.to_path_buf();
+    for _ in 0..count {
+        if !out.pop() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(unix)]
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_dir().then_some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_identity(path: &Path) -> Option<PathBuf> {
+    let canon = path.canonicalize().ok()?;
+    canon.is_dir().then_some(canon)
+}
+
+/// Split a normalized relative path into `(leading_parent_dirs, tail, tail_component_count)`.
+fn split_parent_prefix(norm: &Path) -> (usize, PathBuf, usize) {
+    let mut up = 0usize;
+    let mut tail = PathBuf::new();
+    let mut tail_len = 0usize;
+    let mut in_prefix = true;
+    for comp in norm.components() {
+        if in_prefix && matches!(comp, Component::ParentDir) {
+            up += 1;
+        } else {
+            in_prefix = false;
+            tail.push(comp);
+            tail_len += 1;
+        }
+    }
+    (up, tail, tail_len)
+}
+
+/// Single-pass inverted-index BFS for `FileLocation::Search` (#1065).
+///
+/// Instead of probing `dir.join(raw).is_file()` for every `(dir, diagnostic)`
+/// pair (which is O(dirs * distinct_diagnostics) syscalls), we index unresolved
+/// diagnostics by their basename once and inspect entries yielded by a single
+/// BFS walk. Directory symlinks are followed with inode cycle detection;
+/// nested parent-relative paths (`../src/main.c`) match via tracked ancestor
+/// depths with zero per-diagnostic probes; and high-volume build/vendor
+/// folders (`target`, `node_modules`) are deferred behind normal source
+/// directories rather than pruned, so source directories named `target` still
+/// resolve when needed.
+fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [BuildDiag]) {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::ffi::OsString;
+
+    const MAX_DIRS: usize = 20_000;
+    const MAX_DIRECT_PROBES: usize = 500;
+    const TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+    struct SearchTarget {
+        norm: PathBuf,
+        up_count: usize,
+        tail: PathBuf,
+        tail_len: usize,
+    }
+
+    let started = std::time::Instant::now();
+    let roots: Vec<PathBuf> = include
+        .iter()
+        .map(|d| clean_path(d))
+        .filter(|d| !is_excluded_path(d, exclude))
+        .collect();
+    if roots.is_empty() {
+        return;
+    }
+
+    // Deduplicate relative diagnostic paths so repeated files resolve once.
+    let mut raw_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut targets: Vec<SearchTarget> = Vec::new();
+    let mut by_basename: HashMap<OsString, Vec<usize>> = HashMap::new();
+    let mut parent_rel_indices: Vec<usize> = Vec::new();
+    let mut needed_up_depths: Vec<usize> = Vec::new();
+
+    for d in diags.iter() {
+        if raw_to_idx.contains_key(&d.file) {
+            continue;
+        }
+        let p = Path::new(&d.file);
+        if p.is_absolute() {
+            continue;
+        }
+        let norm = clean_path(p);
+        let (up_count, tail, tail_len) = split_parent_prefix(&norm);
+        let idx = targets.len();
+        raw_to_idx.insert(d.file.clone(), idx);
+        if up_count > 0 {
+            parent_rel_indices.push(idx);
+            if !needed_up_depths.contains(&up_count) {
+                needed_up_depths.push(up_count);
+            }
+        }
+        if let Some(name) = tail.file_name() {
+            by_basename
+                .entry(name.to_os_string())
+                .or_default()
+                .push(idx);
+        }
+        targets.push(SearchTarget {
+            norm,
+            up_count,
+            tail,
+            tail_len,
+        });
+    }
+
+    let mut resolved: Vec<Option<String>> = vec![None; targets.len()];
+
+    // Check direct `root.join(norm)` for parent-relative targets that step
+    // outside an include root (e.g. `../sibling/file.c`).
+    let mut probes = 0usize;
+    'parent_loop: for &idx in &parent_rel_indices {
+        for root in &roots {
+            if probes >= MAX_DIRECT_PROBES || started.elapsed() >= TIME_BUDGET {
+                break 'parent_loop;
+            }
+            probes += 1;
+            let cand = clean_path(&root.join(&targets[idx].norm));
+            if !is_excluded_path(&cand, exclude) && cand.is_file() {
+                resolved[idx] = Some(cand.to_string_lossy().into_owned());
+                break;
+            }
+        }
+    }
+
+    // Single BFS walk across `roots`, matching both plain relative paths and
+    // nested parent-relative paths via the inverted basename table.
+    let mut remaining: usize = targets
+        .iter()
+        .enumerate()
+        .filter(|(idx, t)| resolved[*idx].is_none() && t.tail.file_name().is_some())
+        .count();
+    if remaining > 0 {
+        let mut queue: VecDeque<(usize, PathBuf)> = VecDeque::new();
+        let mut deferred_queue: VecDeque<(usize, PathBuf)> = VecDeque::new();
+        // Track visited directory identities per include root so overlapping
+        // includes (e.g. `["/ws", "/ws/pkg"]`) still traverse nested folders
+        // under the outer root while breaking symlink cycles within each root.
+        let mut visited_dirs: Vec<HashSet<_>> = vec![HashSet::new(); roots.len()];
+        for (i, r) in roots.iter().enumerate() {
+            if let Some(id) = dir_identity(r) {
+                visited_dirs[i].insert(id);
+            }
+            queue.push_back((i, r.clone()));
+        }
+
+        // For nested `../...` targets: `(root_idx, up_count)` -> ancestor
+        // directories reachable by stepping `up_count` levels up from any
+        // visited directory under `roots[root_idx]`.
+        let mut visited_ancestors: HashMap<(usize, usize), HashSet<PathBuf>> = HashMap::new();
+        // Candidate file hits for `../...` targets encountered before a child
+        // directory at depth `up_count` under their base was visited.
+        let mut pending_parent_hits: Vec<(usize, usize, PathBuf, PathBuf)> = Vec::new();
+
+        let mut visited = 0usize;
+        while let Some((root_idx, dir)) = queue.pop_front().or_else(|| deferred_queue.pop_front()) {
+            if remaining == 0 || visited >= MAX_DIRS || started.elapsed() >= TIME_BUDGET {
+                break;
+            }
+            visited += 1;
+            if is_excluded_path(&dir, exclude) {
+                continue;
+            }
+            for &k in &needed_up_depths {
+                if let Some(anc) = strip_tail_components(&dir, k) {
+                    visited_ancestors
+                        .entry((root_idx, k))
+                        .or_default()
+                        .insert(anc);
+                }
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut subdirs: Vec<(bool, PathBuf)> = Vec::new();
+            let mut matched_files: Vec<(OsString, PathBuf)> = Vec::new();
+            for entry in entries.filter_map(Result::ok) {
+                let name = entry.file_name();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if name.to_str() == Some(".git") {
+                        continue;
+                    }
+                    let sub = entry.path();
+                    if !is_excluded_path(&sub, exclude)
+                        && dir_identity(&sub).is_none_or(|id| visited_dirs[root_idx].insert(id))
+                    {
+                        let defer = matches!(name.to_str(), Some("node_modules" | "target"));
+                        subdirs.push((defer, sub));
+                    }
+                } else if ft.is_symlink() {
+                    let path = entry.path();
+                    if is_excluded_path(&path, exclude) {
+                        continue;
+                    }
+                    if let Some(id) = dir_identity(&path) {
+                        if name.to_str() != Some(".git") && visited_dirs[root_idx].insert(id) {
+                            let defer = matches!(name.to_str(), Some("node_modules" | "target"));
+                            subdirs.push((defer, path));
+                        }
+                    } else if by_basename.contains_key(&name) && path.is_file() {
+                        matched_files.push((name, path));
+                    }
+                } else if ft.is_file() && by_basename.contains_key(&name) {
+                    let path = entry.path();
+                    if !is_excluded_path(&path, exclude) {
+                        matched_files.push((name, path));
+                    }
+                }
+            }
+            matched_files.sort_by(|a, b| a.1.cmp(&b.1));
+            for (name, path) in matched_files {
+                let Ok(rel) = path.strip_prefix(&roots[root_idx]) else {
+                    continue;
+                };
+                if let Some(indices) = by_basename.get(&name) {
+                    for &idx in indices {
+                        if resolved[idx].is_some() {
+                            continue;
+                        }
+                        let target = &targets[idx];
+                        if target.up_count == 0 {
+                            if rel.ends_with(&target.tail) {
+                                resolved[idx] =
+                                    Some(clean_path(&path).to_string_lossy().into_owned());
+                                remaining -= 1;
+                            }
+                        } else if path.ends_with(&target.tail)
+                            && let Some(base) = strip_tail_components(&path, target.tail_len)
+                        {
+                            if visited_ancestors
+                                .get(&(root_idx, target.up_count))
+                                .is_some_and(|set| set.contains(&base))
+                            {
+                                resolved[idx] =
+                                    Some(clean_path(&path).to_string_lossy().into_owned());
+                                remaining -= 1;
+                            } else {
+                                pending_parent_hits.push((root_idx, idx, base, path.clone()));
+                            }
+                        }
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+            subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+            for (defer, sub) in subdirs {
+                if defer {
+                    deferred_queue.push_back((root_idx, sub));
+                } else {
+                    queue.push_back((root_idx, sub));
+                }
+            }
+        }
+
+        // Resolve any parent-relative file hit whose sibling/child directory
+        // was visited later in the BFS walk.
+        for (root_idx, idx, base, path) in pending_parent_hits {
+            if resolved[idx].is_some() {
+                continue;
+            }
+            let up_count = targets[idx].up_count;
+            if visited_ancestors
+                .get(&(root_idx, up_count))
+                .is_some_and(|set| set.contains(&base))
+            {
+                resolved[idx] = Some(clean_path(&path).to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    for d in diags.iter_mut() {
+        if let Some(&idx) = raw_to_idx.get(&d.file)
+            && let Some(hit) = resolved[idx].as_ref()
+        {
+            d.file = hit.clone();
+        }
+    }
+}
+
+impl FileLocation {
+    /// Resolve every diagnostic's file path in `diags`, memoizing repeated
+    /// filenames (#1065).
+    fn resolve_batch(&self, diags: &mut [BuildDiag]) {
+        if *self == FileLocation::Default || diags.is_empty() {
+            return;
+        }
+        if let FileLocation::Search { include, exclude } = self {
+            resolve_search_batch(include, exclude, diags);
+            return;
+        }
+        let started = std::time::Instant::now();
+        const MAX_AUTODETECT_PROBES: usize = 256;
+        const AUTODETECT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+        let mut probes = 0usize;
+        let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for d in diags.iter_mut() {
+            if let Some(cached) = cache.get(&d.file) {
+                d.file = cached.clone();
+                continue;
+            }
+            let raw = d.file.clone();
+            let resolved = self.resolve_non_search(
+                &raw,
+                &mut probes,
+                MAX_AUTODETECT_PROBES,
+                started,
+                AUTODETECT_BUDGET,
+            );
+            cache.insert(raw, resolved.clone());
+            d.file = resolved;
+        }
+    }
+
+    fn resolve_non_search(
+        &self,
+        raw: &str,
+        probes: &mut usize,
+        max_probes: usize,
+        started: std::time::Instant,
+        budget: std::time::Duration,
+    ) -> String {
+        let p = Path::new(raw);
+        match self {
+            FileLocation::Default | FileLocation::Absolute | FileLocation::Search { .. } => {
+                raw.to_string()
+            }
+            FileLocation::Relative(base) => {
+                if p.is_absolute() || base.as_os_str().is_empty() {
+                    raw.to_string()
+                } else {
+                    clean_path(&base.join(p)).to_string_lossy().into_owned()
+                }
+            }
+            FileLocation::AutoDetect { base, workspace } => {
+                if p.is_absolute() {
+                    return raw.to_string();
+                }
+                if base.as_os_str().is_empty() {
+                    return raw.to_string();
+                }
+                let cand = clean_path(&base.join(p));
+                // When `base` and `workspace` are the same directory (or no
+                // separate workspace root is configured), `cand` is always the
+                // unique answer — no filesystem probe is needed at all.
+                if workspace.as_os_str().is_empty() || clean_path(base) == clean_path(workspace) {
+                    return cand.to_string_lossy().into_owned();
+                }
+                // Keep UI / PTY threads bounded on slow or network mounts: once
+                // the probe/time cap is reached, leave `raw` untouched instead
+                // of blocking or guessing an unchecked path under `base`.
+                if *probes >= max_probes || started.elapsed() >= budget {
+                    return raw.to_string();
+                }
+                *probes += 1;
+                if cand.is_file() {
+                    return cand.to_string_lossy().into_owned();
+                }
+                let ws_cand = clean_path(&workspace.join(p));
+                if ws_cand.is_file() {
+                    return ws_cand.to_string_lossy().into_owned();
+                }
+                cand.to_string_lossy().into_owned()
+            }
+        }
+    }
+}
+
 /// One matcher, from any source, compiled and ready to scan.
 #[derive(Clone, Debug)]
 pub struct CompiledMatcher {
@@ -106,6 +632,8 @@ pub struct CompiledMatcher {
     /// Glob over the finished command line (batch scans only): the matcher
     /// fires only for commands it claims. No glob ⇒ every command.
     applies_to: Option<String>,
+    /// How captured file paths are resolved (`tasks.json` `fileLocation`, #1065).
+    file_location: FileLocation,
     pub background: Option<Background>,
     /// The rest of a tasks.json matcher list (`["$tsc", "$eslint-stylish"]`):
     /// batch scans run each and concatenate, as VS Code does (#1240).
@@ -179,22 +707,25 @@ impl CompiledMatcher {
     /// [`Self::scan_batch`] for this matcher alone, without the rest of its
     /// list.
     fn scan_batch_own(&self, output: &str) -> Vec<BuildDiag> {
-        if self.patterns.is_empty() {
+        let mut out = if self.patterns.is_empty() {
             let mut diags = crate::build_matchers::scan(output);
             if let Some(tag) = self.builtin_filter {
                 diags.retain(|d| d.source == tag);
             }
-            return diags;
-        }
-        let lines: Vec<&str> = output.lines().collect();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < lines.len() {
-            match self.try_sequence_at(&lines, i, &mut out) {
-                Some(consumed) => i += consumed.max(1),
-                None => i += 1,
+            diags
+        } else {
+            let lines: Vec<&str> = output.lines().collect();
+            let mut diags = Vec::new();
+            let mut i = 0;
+            while i < lines.len() {
+                match self.try_sequence_at(&lines, i, &mut diags) {
+                    Some(consumed) => i += consumed.max(1),
+                    None => i += 1,
+                }
             }
-        }
+            diags
+        };
+        self.file_location.resolve_batch(&mut out);
         out
     }
 
@@ -539,6 +1070,7 @@ fn compile_row(row: MatcherRow) -> Result<CompiledMatcher, String> {
         builtin_filter: None,
         severity_map,
         applies_to: row.applies_to,
+        file_location: FileLocation::Default,
         background,
         also: Vec::new(),
     })
@@ -562,6 +1094,7 @@ pub fn well_known(name: &str) -> Option<CompiledMatcher> {
                 builtin_filter: Some("tsc"),
                 severity_map: BTreeMap::new(),
                 applies_to: None,
+                file_location: FileLocation::Default,
                 background: Some(Background {
                     begins: Regex::new(
                         r"Starting compilation in watch mode|File change detected\. Starting incremental compilation",
@@ -581,6 +1114,7 @@ pub fn well_known(name: &str) -> Option<CompiledMatcher> {
         builtin_filter: Some(filter),
         severity_map: BTreeMap::new(),
         applies_to: None,
+        file_location: FileLocation::Default,
         background: None,
         also: Vec::new(),
     })
@@ -591,6 +1125,22 @@ pub fn well_known(name: &str) -> Option<CompiledMatcher> {
 /// usable matcher": unknown `$names` and untranslatable shapes degrade to
 /// the built-in first-match-wins scan rather than erroring.
 pub fn from_tasks_json(value: &serde_json::Value) -> Option<CompiledMatcher> {
+    from_tasks_json_in(value, Path::new(""))
+}
+
+/// Like [`from_tasks_json`], resolving `fileLocation` variables such as
+/// `${workspaceFolder}` against `workspace` (#1065).
+pub fn from_tasks_json_in(value: &serde_json::Value, workspace: &Path) -> Option<CompiledMatcher> {
+    from_tasks_json_with_cwd(value, workspace, workspace)
+}
+
+/// Like [`from_tasks_json_in`], also expanding `${cwd}` in `fileLocation`
+/// against the task's actual working directory `cwd` (#1065).
+pub fn from_tasks_json_with_cwd(
+    value: &serde_json::Value,
+    workspace: &Path,
+    cwd: &Path,
+) -> Option<CompiledMatcher> {
     match value {
         serde_json::Value::String(s) => {
             let known = well_known(s);
@@ -608,7 +1158,10 @@ pub fn from_tasks_json(value: &serde_json::Value) -> Option<CompiledMatcher> {
             known
         }
         serde_json::Value::Array(items) => {
-            let mut all: Vec<CompiledMatcher> = items.iter().filter_map(from_tasks_json).collect();
+            let mut all: Vec<CompiledMatcher> = items
+                .iter()
+                .filter_map(|item| from_tasks_json_with_cwd(item, workspace, cwd))
+                .collect();
             // A background entry anywhere makes it a watch task (VS Code), and
             // the pane's watch engine reads the head's `background`.
             let head = all.iter().position(|m| m.background.is_some()).unwrap_or(0);
@@ -619,16 +1172,24 @@ pub fn from_tasks_json(value: &serde_json::Value) -> Option<CompiledMatcher> {
             head.also.extend(all);
             Some(head)
         }
-        serde_json::Value::Object(o) => from_vscode_object(o),
+        serde_json::Value::Object(o) => from_vscode_object(o, workspace, cwd),
         _ => None,
     }
 }
 
 /// An inline VS Code problemMatcher object: `pattern` uses NUMERIC group
-/// indices (`"file": 1`), `background.beginsPattern`/`endsPattern` gate
-/// watch mode. `base` (`"$tsc"`-style) supplies what the object omits.
-fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<CompiledMatcher> {
+/// indices (`"file": 1`), `fileLocation` resolves captured paths (#1065),
+/// `background.beginsPattern`/`endsPattern` gate watch mode. `base`
+/// (`"$tsc"`-style) supplies what the object omits.
+fn from_vscode_object(
+    o: &serde_json::Map<String, serde_json::Value>,
+    workspace: &Path,
+    cwd: &Path,
+) -> Option<CompiledMatcher> {
     let base = o.get("base").and_then(|b| b.as_str()).and_then(well_known);
+    let file_location = o
+        .get("fileLocation")
+        .and_then(|v| parse_file_location(v, workspace, cwd));
     let idx = |v: Option<&serde_json::Value>, default: usize| -> GroupRef {
         match v.and_then(|v| v.as_u64()) {
             Some(i) => GroupRef::Index(i as usize),
@@ -659,11 +1220,23 @@ fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<
                 .collect();
             // A partially-compiled sequence would mis-consume lines.
             if compiled.len() != seq.len() {
-                return base;
+                return base.map(|mut b| {
+                    if let Some(loc) = file_location {
+                        b.file_location = loc;
+                    }
+                    b
+                });
             }
             compiled
         }
-        Some(serde_json::Value::String(s)) => return well_known(s).or(base),
+        Some(serde_json::Value::String(s)) => {
+            return well_known(s).or(base).map(|mut m| {
+                if let Some(loc) = file_location {
+                    m.file_location = loc;
+                }
+                m
+            });
+        }
         _ => Vec::new(),
     };
     let pattern_str = |v: Option<&serde_json::Value>| -> Option<Regex> {
@@ -681,7 +1254,7 @@ fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<
                 .unwrap_or(false),
         })
     });
-    if patterns.is_empty() && background.is_none() {
+    if patterns.is_empty() && background.is_none() && file_location.is_none() {
         return base;
     }
     let owner = o
@@ -695,6 +1268,7 @@ fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<
         builtin_filter: None,
         severity_map: BTreeMap::new(),
         applies_to: None,
+        file_location: FileLocation::Default,
         background: None,
         also: Vec::new(),
     });
@@ -712,6 +1286,7 @@ fn from_vscode_object(o: &serde_json::Map<String, serde_json::Value>) -> Option<
         builtin_filter: base.builtin_filter,
         severity_map: base.severity_map,
         applies_to: None,
+        file_location: file_location.unwrap_or(base.file_location),
         background: background.or(base.background),
         also: Vec::new(),
     })
@@ -1316,5 +1891,292 @@ mod tests {
         assert!(glob_match("l?nt", "lint"));
         assert!(!glob_match("mylint*", "cargo build"));
         assert!(glob_match("*", "anything at all"));
+    }
+
+    #[test]
+    fn tasks_json_file_location_resolves_relative_autodetect_absolute_and_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src/pkg")).unwrap();
+        std::fs::create_dir_all(ws.join("packages/ui/components")).unwrap();
+        std::fs::write(ws.join("src/pkg/mod.py"), "x = undefined_name\n").unwrap();
+        std::fs::write(ws.join("root.py"), "y = 1\n").unwrap();
+        std::fs::write(ws.join("packages/ui/components/btn.ts"), "export {}\n").unwrap();
+
+        // ["relative", "${workspaceFolder}/src"] (the #1065 repro)
+        let rel_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["relative", "${workspaceFolder}/src"],
+            "pattern": {
+                "regexp": r"^(.+)\((\d+),(\d+)\): (error|warning) (\w+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "severity": 4, "code": 5, "message": 6
+            }
+        });
+        let rel_m = from_tasks_json_in(&rel_val, ws).expect("relative matcher");
+        let diags = rel_m.scan_batch("pkg/mod.py(2,12): error LNT001: undefined name");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(PathBuf::from(&diags[0].file), ws.join("src/pkg/mod.py"));
+
+        // ["autoDetect", "${workspaceFolder}/src"]: prefers src/ when present,
+        // falls back to workspace root when the file sits there.
+        let auto_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["autoDetect", "${workspaceFolder}/src"],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let auto_m = from_tasks_json_in(&auto_val, ws).expect("autoDetect matcher");
+        let diags = auto_m.scan_batch("pkg/mod.py:1:1: in src\nroot.py:1:1: in root\n");
+        assert_eq!(diags.len(), 2);
+        assert_eq!(PathBuf::from(&diags[0].file), ws.join("src/pkg/mod.py"));
+        assert_eq!(PathBuf::from(&diags[1].file), ws.join("root.py"));
+
+        // "absolute" keeps absolute paths intact.
+        let abs_file = ws.join("src/pkg/mod.py");
+        let abs_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": "absolute",
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let abs_m = from_tasks_json_in(&abs_val, ws).expect("absolute matcher");
+        let diags = abs_m.scan_batch(&format!("{}:1:1: abs err", abs_file.display()));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(PathBuf::from(&diags[0].file), abs_file);
+
+        // ["search", { "include": ["${workspaceFolder}/packages"] }] finds nested files.
+        let search_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["search", { "include": ["${workspaceFolder}/packages"] }],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let search_m = from_tasks_json_in(&search_val, ws).expect("search matcher");
+        let diags = search_m.scan_batch("components/btn.ts:1:1: found via search");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("packages/ui/components/btn.ts")
+        );
+
+        // Bare string `"search"` searches the workspace root.
+        let bare_search_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": "search",
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let bare_search_m = from_tasks_json_in(&bare_search_val, ws).expect("bare search");
+        let diags = bare_search_m.scan_batch("components/btn.ts:1:1: found via bare search");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("packages/ui/components/btn.ts")
+        );
+
+        // Excluded candidate paths (even when raw filename contains the
+        // excluded folder prefix) must be skipped so allowed matches win.
+        std::fs::create_dir_all(ws.join("vendor")).unwrap();
+        std::fs::write(ws.join("vendor/a.ts"), "export const x = 0;\n").unwrap();
+        std::fs::create_dir_all(ws.join("src/vendor")).unwrap();
+        std::fs::write(ws.join("src/vendor/a.ts"), "export const x = 1;\n").unwrap();
+        let excl_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["search", {
+                "include": ["${workspaceFolder}"],
+                "exclude": ["${workspaceFolder}/vendor"]
+            }],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let excl_m = from_tasks_json_in(&excl_val, ws).expect("search with exclude");
+        let diags = excl_m.scan_batch("vendor/a.ts:1:1: should skip excluded vendor/a.ts");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("src/vendor/a.ts"),
+            "excluded direct candidate must be skipped in favor of allowed match"
+        );
+
+        // Extending a built-in base with only `fileLocation` still applies it.
+        let base_val = serde_json::json!({
+            "base": "$gcc",
+            "fileLocation": ["relative", "${workspaceFolder}/src"]
+        });
+        let base_m = from_tasks_json_in(&base_val, ws).expect("base + fileLocation");
+        let diags = base_m.scan_batch("pkg/mod.py:1:1: error: boom");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(PathBuf::from(&diags[0].file), ws.join("src/pkg/mod.py"));
+
+        // Search does not falsely match a file against the include root's own
+        // trailing directory name (`include: [ws/src]` must not match
+        // `ws/src/main.ts` when searching for `src/main.ts`).
+        std::fs::write(ws.join("src/main.ts"), "export {};\n").unwrap();
+        let root_name_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["search", { "include": ["${workspaceFolder}/src"] }],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let root_name_m = from_tasks_json_in(&root_name_val, ws).expect("root name search");
+        let diags = root_name_m.scan_batch("src/main.ts:1:1: not nested under src/src");
+        assert_eq!(diags[0].file, "src/main.ts");
+    }
+
+    /// #1065: `fileLocation: "search"` scales cleanly to large workspaces (600+
+    /// packages) AND stays fast on thousands of distinct unresolved diagnostic
+    /// paths because it uses a single-pass inverted basename index instead of
+    /// O(dirs * files) `is_file()` probes.
+    #[test]
+    fn search_file_location_covers_600_packages_and_stays_bounded_on_unresolved_batches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        for i in 0..605 {
+            let pkg = ws.join(format!("pkg-{i:04}"));
+            if i == 604 {
+                std::fs::create_dir_all(pkg.join("src")).unwrap();
+                std::fs::write(pkg.join("src/late_hit.ts"), "export const ok = 1;\n").unwrap();
+            } else {
+                std::fs::create_dir_all(&pkg).unwrap();
+            }
+        }
+        let search_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": "search",
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let matcher = from_tasks_json_in(&search_val, ws).expect("search matcher");
+        let mut output = String::from("src/late_hit.ts:1:1: found past dir 600\n");
+        for i in 0..2_000 {
+            output.push_str(&format!("missing_{i}.ts:1:1: unresolved\n"));
+        }
+        let started = std::time::Instant::now();
+        let diags = matcher.scan_batch(&output);
+        let elapsed = started.elapsed();
+        assert_eq!(diags.len(), 2_001);
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("pkg-0604/src/late_hit.ts"),
+            "search must discover files beyond 500 directories"
+        );
+        assert_eq!(diags[1].file, "missing_0.ts");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "2,000 unresolved distinct paths across 605 dirs took too long: {elapsed:?}"
+        );
+    }
+
+    /// #1065: `${cwd}` expands against the task's working directory; search
+    /// follows symlinked directories (without looping on cycles), resolves
+    /// nested `../...` paths, and finds source directories named `target`.
+    #[test]
+    fn file_location_supports_cwd_symlinks_parent_relative_and_target_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let task_cwd = ws.join("subproj");
+        std::fs::create_dir_all(task_cwd.join("src")).unwrap();
+        std::fs::write(task_cwd.join("src/a.c"), "int main() {}\n").unwrap();
+
+        // 1) ["relative", "${cwd}"] expands ${cwd} to the task's cwd, not workspace.
+        let cwd_val = serde_json::json!({
+            "owner": "cc",
+            "fileLocation": ["relative", "${cwd}"],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let cwd_m = from_tasks_json_with_cwd(&cwd_val, &ws, &task_cwd).expect("cwd matcher");
+        let diags = cwd_m.scan_batch("src/a.c:1:1: oops");
+        assert_eq!(PathBuf::from(&diags[0].file), task_cwd.join("src/a.c"));
+
+        // 2) Source directory named `target` is NOT silently excluded.
+        std::fs::create_dir_all(ws.join("packages/app/src/target")).unwrap();
+        std::fs::write(ws.join("packages/app/src/target/foo.ts"), "export {};\n").unwrap();
+
+        // 3) Nested parent-relative path (`../src/main.c` from `packages/ui/build`).
+        std::fs::create_dir_all(ws.join("packages/ui/src")).unwrap();
+        std::fs::create_dir_all(ws.join("packages/ui/build")).unwrap();
+        std::fs::write(ws.join("packages/ui/src/main.c"), "int x;\n").unwrap();
+
+        // 4) Symlinked package directory + symlink cycle back to `packages`.
+        #[cfg(unix)]
+        {
+            let ext = tmp.path().join("external/linked/src");
+            std::fs::create_dir_all(&ext).unwrap();
+            std::fs::write(ext.join("linked_mod.ts"), "export const v = 1;\n").unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("external/linked"),
+                ws.join("packages/linked"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(ws.join("packages"), ws.join("packages/cycle")).unwrap();
+        }
+
+        let search_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["search", { "include": ["${workspaceFolder}/packages"] }],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let search_m = from_tasks_json_in(&search_val, &ws).expect("search matcher");
+        let diags = search_m.scan_batch(
+            "src/target/foo.ts:1:1: in target dir\n\
+             ../src/main.c:1:1: parent relative\n\
+             src/linked_mod.ts:1:1: via symlink\n",
+        );
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("packages/app/src/target/foo.ts"),
+            "source directory named `target` must still resolve"
+        );
+        assert_eq!(
+            PathBuf::from(&diags[1].file),
+            ws.join("packages/ui/src/main.c"),
+            "nested `../src/main.c` must resolve via sibling build dir"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            PathBuf::from(&diags[2].file),
+            ws.join("packages/linked/src/linked_mod.ts"),
+            "symlinked directory must be followed without looping on cycles"
+        );
+
+        // 5) Overlapping include roots (`["${workspaceFolder}", "${workspaceFolder}/packages"]`)
+        // must still resolve `packages/ui/src/main.c` through the outer root.
+        let overlap_val = serde_json::json!({
+            "owner": "lnt",
+            "fileLocation": ["search", {
+                "include": ["${workspaceFolder}", "${workspaceFolder}/packages"]
+            }],
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        });
+        let overlap_m = from_tasks_json_in(&overlap_val, &ws).expect("overlap matcher");
+        let overlap_diags = overlap_m.scan_batch("packages/ui/src/main.c:1:1: nested include\n");
+        assert_eq!(
+            PathBuf::from(&overlap_diags[0].file),
+            ws.join("packages/ui/src/main.c"),
+            "overlapping include roots must not hide nested files from the outer root"
+        );
     }
 }
