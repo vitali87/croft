@@ -57,6 +57,14 @@ pub(crate) fn reply_cap(base_url: &str, model: &str) -> u64 {
 /// turns go straight to `/v1/chat/completions`.
 static OPENAI_ENDPOINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Whether this run found `base_url` to be an OpenAI-wire server (its
+/// /v1/messages was a missing route and the fallback worked).
+pub(crate) fn learned_openai(base_url: &str) -> bool {
+    OPENAI_ENDPOINTS
+        .lock()
+        .is_ok_and(|l| l.iter().any(|u| u == base_url))
+}
+
 /// `CROFT_PAIR_API`: `openai` or `anthropic` pins the wire; anything else
 /// (or unset) leaves it to the 404 probe.
 fn pinned_api() -> Option<Api> {

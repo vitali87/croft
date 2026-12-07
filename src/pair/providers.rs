@@ -117,12 +117,32 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Provider>, String> {
 /// The list; empty when there is no file, and when it is unreadable (the
 /// reason goes to the log, not to every caller).
 pub(crate) fn load() -> Vec<Provider> {
+    match load_state() {
+        Loaded::Valid(list) => list,
+        Loaded::Absent | Loaded::Invalid => Vec::new(),
+    }
+}
+
+/// How the providers file stands: none, readable and valid, or present but
+/// not usable (a parse error, an unreadable file). Credentials treat the last
+/// as "unknown", never as "no entries".
+pub(crate) enum Loaded {
+    Absent,
+    Valid(Vec<Provider>),
+    Invalid,
+}
+
+pub(crate) fn load_state() -> Loaded {
     match std::fs::read_to_string(path()) {
-        Ok(text) => parse(&text).unwrap_or_else(|e| {
-            crate::output::push("Navigator", crate::output::OutputLevel::Warn, &e);
-            Vec::new()
-        }),
-        Err(_) => Vec::new(),
+        Ok(text) => match parse(&text) {
+            Ok(list) => Loaded::Valid(list),
+            Err(e) => {
+                crate::output::push("Navigator", crate::output::OutputLevel::Warn, &e);
+                Loaded::Invalid
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::Absent,
+        Err(_) => Loaded::Invalid,
     }
 }
 
@@ -153,7 +173,17 @@ pub(crate) fn for_base(providers: &[Provider], base_url: &str) -> Option<Provide
 /// The token to send to `base_url`: its provider's own key when the list
 /// has one, else `ANTHROPIC_AUTH_TOKEN` (the single-server setup).
 pub(crate) fn token_for(base_url: &str) -> Option<String> {
-    token_in(&load(), base_url)
+    token_with(load_state(), base_url)
+}
+
+pub(crate) fn token_with(state: Loaded, base_url: &str) -> Option<String> {
+    match state {
+        Loaded::Valid(list) => token_in(&list, base_url),
+        Loaded::Absent => token_in(&[], base_url),
+        // A providers file that cannot be read says nothing about which key
+        // belongs here: send none rather than another provider's.
+        Loaded::Invalid => None,
+    }
 }
 
 /// [`token_for`] over a given list. A matched entry sends its own key and,
@@ -172,7 +202,15 @@ pub(crate) fn token_in(providers: &[Provider], base_url: &str) -> Option<String>
 /// (`wire_base`); a credential follows only to the configured origin or to a
 /// destination that has its own `providers.toml` entry (and so its own key).
 pub(crate) fn token_for_route(configured: &str, dest: &str) -> Option<String> {
-    token_route_in(&load(), configured, dest)
+    token_route_with(load_state(), configured, dest)
+}
+
+pub(crate) fn token_route_with(state: Loaded, configured: &str, dest: &str) -> Option<String> {
+    match state {
+        Loaded::Valid(list) => token_route_in(&list, configured, dest),
+        Loaded::Absent => token_route_in(&[], configured, dest),
+        Loaded::Invalid => None,
+    }
 }
 
 pub(crate) fn token_route_in(
@@ -267,6 +305,19 @@ api = "openai"
         // Another configured origin: its own key (here unset: none).
         assert_eq!(
             token_route_in(&list, "https://a.example/v1", "https://b.example/v1"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unusable_providers_file_sends_no_credential() {
+        assert_eq!(token_with(Loaded::Invalid, "https://a.example/v1"), None);
+        assert_eq!(
+            token_route_with(
+                Loaded::Invalid,
+                "https://a.example/v1",
+                "https://a.example/v1"
+            ),
             None
         );
     }

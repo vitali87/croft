@@ -3220,6 +3220,48 @@ fn inline_suggestions_turned_on_after_a_crash_no_tick_saw_come_back() {
     assert_ne!(app.status, INLINE_SUGGESTIONS_STOPPED);
 }
 
+/// A record written by `croft pair` for a local server (provider "ollama", no
+/// wire pin) keeps its local backend for inline suggestions: its code does not
+/// go to the cloud because of a pin the user never made. A record that says
+/// the server speaks the OpenAI wire is left out, as the inline worker has no
+/// route for it.
+#[test]
+fn inline_suggestions_keep_an_unpinned_local_record_and_skip_an_openai_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.rs", "let x = \n");
+    let record = |api: Option<&str>| crate::session::PairRecord {
+        model: Some("qwen3-coder:30b".into()),
+        name: "navigator".into(),
+        enabled: true,
+        task: None,
+        provider: Some("ollama".into()),
+        base_url: Some("http://localhost:11434".into()),
+        context: None,
+        tuning: crate::session::PairTuning {
+            api: api.map(String::from),
+            ..Default::default()
+        },
+    };
+    let path = crate::session::pair_record_path(&app.tree.root);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::session::write_pair_record(&path, &record(None)).unwrap();
+    app.toggle_inline_suggestions();
+    assert!(matches!(
+        app.inline_config.as_ref().map(|c| &c.backend),
+        Some(crate::inline_complete::Backend::Local { .. })
+    ));
+    // Start over, then pin the record to the OpenAI wire.
+    app.inline_config = None;
+    app.inline_enabled = false;
+    crate::session::write_pair_record(&path, &record(Some("openai"))).unwrap();
+    app.toggle_inline_suggestions();
+    assert!(!matches!(
+        app.inline_config.as_ref().map(|c| &c.backend),
+        Some(crate::inline_complete::Backend::Local { .. })
+    ));
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn an_inline_suggestion_appears_after_a_pause_and_tab_takes_it() {
     let (url, requests) = fake_messages_endpoint("1 + 1;");

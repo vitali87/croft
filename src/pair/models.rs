@@ -217,6 +217,18 @@ fn remember(base_url: &str, list: Option<Vec<ModelInfo>>) {
     }
 }
 
+/// Record a failed fetch unless a list has been published meanwhile; returns
+/// the list that stands.
+fn remember_failure(base_url: &str) -> Option<Vec<ModelInfo>> {
+    let mut lists = LISTS.lock().ok()?;
+    if let Some((_, Some(list), _)) = lists.iter().find(|(b, _, _)| b == base_url) {
+        return Some(list.clone());
+    }
+    lists.retain(|(b, _, _)| b != base_url);
+    lists.push((base_url.to_string(), None, std::time::Instant::now()));
+    None
+}
+
 /// A list the picker fetched: later turns use it (wire, base URL, limits).
 pub(crate) fn publish(base_url: &str, list: &[ModelInfo]) {
     remember(base_url, Some(list.to_vec()));
@@ -240,12 +252,23 @@ pub(crate) fn lookup(base_url: &str, model: &str) -> Option<ModelInfo> {
         Some((Some(list), _)) => Some(list),
         Some((None, at)) if at.elapsed() < RETRY_AFTER => None,
         _ => {
-            let list = fetch(base_url).ok();
-            remember(base_url, list.clone());
-            list
+            match fetch(base_url) {
+                Ok(list) => {
+                    remember(base_url, Some(list.clone()));
+                    Some(list)
+                }
+                // A failure must not wipe a list the picker published while
+                // this fetch was running.
+                Err(_) => remember_failure(base_url),
+            }
         }
     };
     list?.into_iter().find(|m| m.id == model)
+}
+
+#[cfg(test)]
+pub(crate) fn fail_for_test(base_url: &str) -> Option<Vec<ModelInfo>> {
+    remember_failure(base_url)
 }
 
 #[cfg(test)]

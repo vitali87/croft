@@ -1036,16 +1036,24 @@ impl App {
         let local = crate::session::read_pair_record(&crate::session::pair_record_path(&self.tree.root))
                 .filter(|r| crate::pair::is_local(r.provider.as_deref()))
                 // The inline worker only speaks /v1/messages and has no
-                // fallback to /v1/chat/completions: a local server is used
-                // only when the record says it speaks that wire
-                // (`api = "anthropic"`). Otherwise a server with no such route
-                // would 404 every request and shadow a working key or the
-                // language server.
+                // fallback to /v1/chat/completions. A record that says its
+                // server is OpenAI-wire (`api = "openai"`), or one the
+                // navigator already found to be (its /v1/messages is a 404),
+                // is left out; it would fail every request. An unpinned
+                // record keeps its local server (an ollama record is written
+                // that way), so a local user's code never goes to the cloud
+                // because of a pin they did not make.
                 .filter(|r| {
-                    r.tuning
+                    let pinned_openai = r
+                        .tuning
                         .api
                         .as_deref()
-                        .is_some_and(|a| a.eq_ignore_ascii_case("anthropic"))
+                        .is_some_and(|a| a.eq_ignore_ascii_case("openai"));
+                    let learned_openai = r
+                        .base_url
+                        .as_deref()
+                        .is_some_and(crate::pair::local::learned_openai);
+                    !pinned_openai && !learned_openai
                 })
                 .map(|r| {
                     (

@@ -3276,6 +3276,26 @@ fn a_published_list_replaces_a_cached_failure() {
     assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
 }
 
+/// A fetch that fails after the picker published a list must not wipe it.
+#[test]
+fn a_late_failed_fetch_keeps_a_published_list() {
+    use super::models::{self, ModelInfo};
+    let base = "http://127.0.0.1:1/race-test";
+    let m = ModelInfo {
+        id: "m".into(),
+        chat: true,
+        wire: None,
+        wire_base: None,
+        context: None,
+        output: None,
+        training: false,
+        free: false,
+    };
+    models::publish(base, std::slice::from_ref(&m));
+    assert_eq!(models::fail_for_test(base), Some(vec![m.clone()]));
+    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
+}
+
 /// Anthropic's list marks every entry `"type": "model"`; those are chat
 /// models, and an embeddings entry still is not.
 #[test]
