@@ -507,7 +507,7 @@ pub enum CliCommand {
     /// Sign this machine into Croft Cloud so running croft instances appear in
     /// your remote web dashboard (end-to-end encrypted).
     Login {
-        /// Control plane URL (default: https://app.croft-software.com, or CROFT_CLOUD_URL).
+        /// Control plane URL (default: https://app.croft.software, or CROFT_CLOUD_URL).
         #[arg(long)]
         server: Option<String>,
         /// Display name for this machine in the dashboard (default: hostname).

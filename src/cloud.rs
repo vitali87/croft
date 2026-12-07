@@ -3,7 +3,7 @@
 //! Public, auditable client connector:
 //! - Discovers live `.mux.sock` sessions under `~/.cache/croft/sessions/`.
 //! - Maintains one outbound WebSocket tunnel to the configured server
-//!   (defaulting to `https://app.croft-software.com`).
+//!   (defaulting to `https://app.croft.software`).
 //! - End-to-end encrypts all workspace metadata, hover snapshots, and interactive
 //!   terminal streams using `X25519` + `HKDF-SHA256` + `AES-256-GCM` + `Ed25519`
 //!   so the relay only routes opaque ciphertext.

@@ -11,7 +11,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 /// Default hosted endpoint for croft cloud remote sessions.
-pub const DEFAULT_SERVER_URL: &str = "https://app.croft-software.com";
+pub const DEFAULT_SERVER_URL: &str = "https://app.croft.software";
 
 fn default_auto_host() -> bool {
     true
