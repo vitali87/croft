@@ -72,22 +72,137 @@ pub fn compute_machine_attest(uvk: &[u8; 32], machine_id: &str, ed25519_pub: &[u
     tag.as_ref().try_into().unwrap()
 }
 
-/// Verify an owner-authenticated remote quit request signed under `UVK`.
-pub fn verify_quit_mac(
+/// Maximum clock skew tolerated on owner-authenticated control requests.
+pub const REQUEST_MAX_SKEW_SECS: u64 = 300;
+
+/// Returns true if `ts_unix` is within [`REQUEST_MAX_SKEW_SECS`] of `now_unix`.
+pub fn verify_fresh_timestamp(ts_unix: u64, now_unix: u64) -> bool {
+    now_unix.abs_diff(ts_unix) <= REQUEST_MAX_SKEW_SECS
+}
+
+/// Sign an `open_stream` request binding the browser's ephemeral X25519 public
+/// key, target machine, instance, and timestamp under `UVK`.
+#[allow(dead_code)]
+pub fn sign_open_stream_auth(
+    uvk: &[u8; 32],
+    machine_id: &str,
+    instance_id: &str,
+    browser_pub: &[u8],
+    ts_unix: u64,
+) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, uvk);
+    let msg = build_open_stream_auth_msg(machine_id, instance_id, browser_pub, ts_unix);
+    hmac::sign(&key, &msg).as_ref().try_into().unwrap()
+}
+
+/// Verify an owner-authenticated `open_stream` request so a compromised relay
+/// cannot substitute its own X25519 key to read or control a session.
+pub fn verify_open_stream_auth(
+    uvk: &[u8; 32],
+    machine_id: &str,
+    instance_id: &str,
+    browser_pub: &[u8],
+    ts_unix: u64,
+    mac_bytes: &[u8],
+) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, uvk);
+    let msg = build_open_stream_auth_msg(machine_id, instance_id, browser_pub, ts_unix);
+    hmac::verify(&key, &msg, mac_bytes).is_ok()
+}
+
+fn build_open_stream_auth_msg(
+    machine_id: &str,
+    instance_id: &str,
+    browser_pub: &[u8],
+    ts_unix: u64,
+) -> Vec<u8> {
+    let mut msg =
+        Vec::with_capacity(16 + machine_id.len() + instance_id.len() + browser_pub.len() + 8);
+    msg.extend_from_slice(b"croft-open-v1:");
+    msg.extend_from_slice(machine_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(instance_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(browser_pub);
+    msg.push(b':');
+    msg.extend_from_slice(&ts_unix.to_be_bytes());
+    msg
+}
+
+/// Sign a `snapshot_req` binding the browser's ephemeral X25519 public key,
+/// target machine, instance, request ID, and timestamp under `UVK`.
+#[allow(dead_code)]
+pub fn sign_snapshot_req_auth(
     uvk: &[u8; 32],
     machine_id: &str,
     instance_id: &str,
     req_id: &str,
+    browser_pub: &[u8],
+    ts_unix: u64,
+) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, uvk);
+    let msg = build_snapshot_auth_msg(machine_id, instance_id, req_id, browser_pub, ts_unix);
+    hmac::sign(&key, &msg).as_ref().try_into().unwrap()
+}
+
+/// Verify an owner-authenticated `snapshot_req` before exposing screen data.
+pub fn verify_snapshot_req_auth(
+    uvk: &[u8; 32],
+    machine_id: &str,
+    instance_id: &str,
+    req_id: &str,
+    browser_pub: &[u8],
+    ts_unix: u64,
     mac_bytes: &[u8],
 ) -> bool {
     let key = hmac::Key::new(hmac::HMAC_SHA256, uvk);
-    let mut msg = Vec::with_capacity(20 + machine_id.len() + instance_id.len() + req_id.len());
-    msg.extend_from_slice(b"croft-quit-v1:");
+    let msg = build_snapshot_auth_msg(machine_id, instance_id, req_id, browser_pub, ts_unix);
+    hmac::verify(&key, &msg, mac_bytes).is_ok()
+}
+
+fn build_snapshot_auth_msg(
+    machine_id: &str,
+    instance_id: &str,
+    req_id: &str,
+    browser_pub: &[u8],
+    ts_unix: u64,
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(
+        18 + machine_id.len() + instance_id.len() + req_id.len() + browser_pub.len() + 8,
+    );
+    msg.extend_from_slice(b"croft-snap-v1:");
     msg.extend_from_slice(machine_id.as_bytes());
     msg.push(b':');
     msg.extend_from_slice(instance_id.as_bytes());
     msg.push(b':');
     msg.extend_from_slice(req_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(browser_pub);
+    msg.push(b':');
+    msg.extend_from_slice(&ts_unix.to_be_bytes());
+    msg
+}
+
+/// Verify an owner-authenticated remote quit request signed under `UVK` with
+/// freshness timestamp `ts_unix`.
+pub fn verify_quit_mac(
+    uvk: &[u8; 32],
+    machine_id: &str,
+    instance_id: &str,
+    req_id: &str,
+    ts_unix: u64,
+    mac_bytes: &[u8],
+) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, uvk);
+    let mut msg = Vec::with_capacity(28 + machine_id.len() + instance_id.len() + req_id.len());
+    msg.extend_from_slice(b"croft-quit-v2:");
+    msg.extend_from_slice(machine_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(instance_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(req_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(&ts_unix.to_be_bytes());
     hmac::verify(&key, &msg, mac_bytes).is_ok()
 }
 
@@ -420,11 +535,84 @@ mod tests {
     #[test]
     fn quit_mac_verifies_exact_parameters_only() {
         let uvk = [9u8; 32];
+        let ts = 1_750_000_000u64;
         let key = hmac::Key::new(hmac::HMAC_SHA256, &uvk);
-        let tag = hmac::sign(&key, b"croft-quit-v1:m1:inst1:req1");
-        assert!(verify_quit_mac(&uvk, "m1", "inst1", "req1", tag.as_ref()));
-        assert!(!verify_quit_mac(&uvk, "m1", "inst2", "req1", tag.as_ref()));
-        assert!(!verify_quit_mac(&uvk, "m1", "inst1", "req2", tag.as_ref()));
+        let mut msg = b"croft-quit-v2:m1:inst1:req1:".to_vec();
+        msg.extend_from_slice(&ts.to_be_bytes());
+        let tag = hmac::sign(&key, &msg);
+        assert!(verify_quit_mac(
+            &uvk,
+            "m1",
+            "inst1",
+            "req1",
+            ts,
+            tag.as_ref()
+        ));
+        assert!(!verify_quit_mac(
+            &uvk,
+            "m1",
+            "inst2",
+            "req1",
+            ts,
+            tag.as_ref()
+        ));
+        assert!(!verify_quit_mac(
+            &uvk,
+            "m1",
+            "inst1",
+            "req2",
+            ts,
+            tag.as_ref()
+        ));
+        assert!(!verify_quit_mac(
+            &uvk,
+            "m1",
+            "inst1",
+            "req1",
+            ts + 1,
+            tag.as_ref()
+        ));
+    }
+
+    #[test]
+    fn browser_request_auth_binds_key_target_and_freshness() {
+        let uvk = [42u8; 32];
+        let pub_a = [1u8; 32];
+        let pub_b = [2u8; 32];
+        let ts = 1_750_000_123u64;
+
+        let open_mac = sign_open_stream_auth(&uvk, "m1", "inst1", &pub_a, ts);
+        assert!(verify_open_stream_auth(
+            &uvk, "m1", "inst1", &pub_a, ts, &open_mac
+        ));
+        assert!(!verify_open_stream_auth(
+            &uvk, "m1", "inst1", &pub_b, ts, &open_mac
+        ));
+        assert!(!verify_open_stream_auth(
+            &uvk, "m1", "inst2", &pub_a, ts, &open_mac
+        ));
+        assert!(!verify_open_stream_auth(
+            &uvk,
+            "m1",
+            "inst1",
+            &pub_a,
+            ts + 1,
+            &open_mac
+        ));
+
+        let snap_mac = sign_snapshot_req_auth(&uvk, "m1", "inst1", "req-9", &pub_a, ts);
+        assert!(verify_snapshot_req_auth(
+            &uvk, "m1", "inst1", "req-9", &pub_a, ts, &snap_mac
+        ));
+        assert!(!verify_snapshot_req_auth(
+            &uvk, "m1", "inst1", "req-X", &pub_a, ts, &snap_mac
+        ));
+        assert!(!verify_snapshot_req_auth(
+            &uvk, "m1", "inst1", "req-9", &pub_b, ts, &snap_mac
+        ));
+
+        assert!(verify_fresh_timestamp(ts, ts + REQUEST_MAX_SKEW_SECS));
+        assert!(!verify_fresh_timestamp(ts, ts + REQUEST_MAX_SKEW_SECS + 1));
     }
 
     #[test]

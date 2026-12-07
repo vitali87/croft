@@ -8,16 +8,18 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use crate::cloud::config::{CloudConfig, daemon_lock_path, load};
+use crate::cloud::config::{CloudConfig, daemon_lock_path, load, quit_replay_path};
 use crate::cloud::crypto::{
-    INNER_BYTES, INNER_CONTROL, StreamCipher, encrypt_metadata, encrypt_snapshot, verify_quit_mac,
+    INNER_BYTES, INNER_CONTROL, REQUEST_MAX_SKEW_SECS, StreamCipher, encrypt_metadata,
+    encrypt_snapshot, verify_fresh_timestamp, verify_open_stream_auth, verify_quit_mac,
+    verify_snapshot_req_auth,
 };
 use crate::cloud::mirror::SessionMirror;
 use crate::cloud::ws_client::{self, WsWriter};
@@ -36,6 +38,10 @@ enum RelayToMachine {
         stream_id: u32,
         instance_id: String,
         browser_pub: String,
+        #[serde(default)]
+        ts_unix: u64,
+        #[serde(default)]
+        browser_auth: String,
     },
     CloseStream {
         stream_id: u32,
@@ -44,10 +50,16 @@ enum RelayToMachine {
         req_id: String,
         instance_id: String,
         browser_pub: String,
+        #[serde(default)]
+        ts_unix: u64,
+        #[serde(default)]
+        browser_auth: String,
     },
     QuitInstance {
         req_id: String,
         instance_id: String,
+        #[serde(default)]
+        ts_unix: u64,
         auth_mac: String,
     },
 }
@@ -98,7 +110,8 @@ enum MachineToRelay {
 
 struct ActiveStream {
     cipher: Arc<Mutex<StreamCipher>>,
-    unix_tx: Arc<Mutex<UnixStream>>,
+    unix_in: mpsc::SyncSender<(Vec<u8>, bool)>,
+    unix_shutdown: Arc<UnixStream>,
     stop: Arc<AtomicBool>,
 }
 
@@ -108,6 +121,71 @@ struct LiveInstance {
     last_meta_json: Vec<u8>,
 }
 
+struct ReplayGuard {
+    seen: Mutex<HashMap<String, u64>>,
+    quit_ledger_path: Option<PathBuf>,
+}
+
+impl ReplayGuard {
+    fn new(quit_ledger_path: Option<PathBuf>) -> Self {
+        let mut seen = HashMap::new();
+        if let Some(path) = &quit_ledger_path
+            && let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(map) = serde_json::from_str::<HashMap<String, u64>>(&raw)
+        {
+            let now = now_unix();
+            for (k, exp) in map {
+                if exp >= now {
+                    seen.insert(k, exp);
+                }
+            }
+        }
+        Self {
+            seen: Mutex::new(seen),
+            quit_ledger_path,
+        }
+    }
+
+    fn check_and_record(&self, key: String, now: u64, persist: bool) -> bool {
+        let mut map = self.seen.lock().unwrap();
+        map.retain(|_, exp| *exp >= now);
+        if map.contains_key(&key) {
+            return false;
+        }
+        let exp = now.saturating_add(REQUEST_MAX_SKEW_SECS.saturating_mul(2));
+        map.insert(key, exp);
+        if persist && let Some(path) = &self.quit_ledger_path {
+            let quit_only: HashMap<&String, &u64> =
+                map.iter().filter(|(k, _)| k.starts_with("quit:")).collect();
+            if let Ok(json) = serde_json::to_vec(&quit_only) {
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = path.with_extension("json.tmp");
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    && f.write_all(&json).is_ok()
+                {
+                    let _ = std::fs::rename(&tmp, path);
+                }
+            }
+        }
+        true
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 struct DaemonState {
     cfg: CloudConfig,
     uvk: [u8; 32],
@@ -115,6 +193,7 @@ struct DaemonState {
     sessions_root: PathBuf,
     instances: Mutex<HashMap<String, LiveInstance>>,
     streams: Mutex<HashMap<u32, ActiveStream>>,
+    replay: ReplayGuard,
 }
 
 /// Try to acquire the single-instance daemon flock (non-blocking).
@@ -152,8 +231,18 @@ pub fn is_daemon_running() -> bool {
     }
 }
 
-/// Spawn `croft daemon` detached in the background if logged in and not already running.
+/// Spawn `croft daemon` detached in the background off the calling thread so
+/// interactive launches never block before their first frame.
 pub fn ensure_daemon_running() {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(ensure_daemon_running_sync);
+}
+
+/// Synchronously spawn `croft daemon` if logged in and not already running
+/// (used by `croft login` after replacing credentials).
+pub fn ensure_daemon_running_sync() {
     if cfg!(test) {
         return;
     }
@@ -182,19 +271,39 @@ pub fn ensure_daemon_running() {
     let _ = cmd.spawn();
 }
 
-/// Stop any running daemon cleanly by signaling the PID stored in `daemon.lock` (best-effort).
-pub fn stop_daemon() {
+/// Stop any running daemon for the active profile only when its `flock` is
+/// actively held (never signaling a stale PID after exit/crash), and wait up
+/// to `timeout` for the lock to be released. Returns true when no daemon holds
+/// the lock.
+pub fn stop_daemon_and_wait(timeout: Duration) -> bool {
     let path = daemon_lock_path();
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    if let Ok(pid) = raw.trim().parse::<libc::pid_t>()
-        && pid > 0
-    {
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
+    // If we can acquire the flock right now, no daemon is running — do not read
+    // or signal any stale PID that may have been left behind on disk.
+    match try_acquire_daemon_lock(&path) {
+        Ok(Some(_lock)) => return true,
+        Ok(None) => {}
+        Err(_) => return false,
     }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<libc::pid_t>() else {
+        return false;
+    };
+    if pid <= 0 || pid == std::process::id() as libc::pid_t {
+        return false;
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(Some(_lock)) = try_acquire_daemon_lock(&path) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    matches!(try_acquire_daemon_lock(&path), Ok(Some(_)))
 }
 
 /// Foreground entry point for `croft daemon`.
@@ -206,7 +315,7 @@ pub fn run() -> Result<()> {
         return Ok(());
     };
     let _ = lock_file.set_len(0);
-    let _ = write!(lock_file, "{}\n", std::process::id());
+    let _ = writeln!(lock_file, "{}", std::process::id());
     let _ = lock_file.flush();
 
     let uvk = cfg.vault_key()?;
@@ -218,6 +327,7 @@ pub fn run() -> Result<()> {
         sessions_root: sessions_dir(),
         instances: Mutex::new(HashMap::new()),
         streams: Mutex::new(HashMap::new()),
+        replay: ReplayGuard::new(Some(quit_replay_path())),
     });
 
     run_reconnect_loop(state, &AtomicBool::new(false))
@@ -239,6 +349,7 @@ pub(crate) fn run_with_config(
         sessions_root,
         instances: Mutex::new(HashMap::new()),
         streams: Mutex::new(HashMap::new()),
+        replay: ReplayGuard::new(None),
     });
     run_reconnect_loop(state, &stop)
 }
@@ -331,7 +442,10 @@ fn run_connected_session(
         })
     };
 
-    // 4. Main inbound message loop.
+    // 4. Main inbound message loop with heartbeat pong watchdog (reconnects if
+    // the relay stops responding to 25s pings for >65s).
+    let _ = reader.set_read_timeout(Some(Duration::from_secs(15)));
+    let mut last_inbound = Instant::now();
     let result = loop {
         if stop.load(Ordering::SeqCst) {
             writer.close();
@@ -340,18 +454,35 @@ fn run_connected_session(
         match reader.next_message() {
             Ok(None) | Ok(Some(Message::Close)) => break Ok(()),
             Ok(Some(Message::Ping(p))) => {
+                last_inbound = Instant::now();
                 if let Err(e) = writer.send_pong(&p) {
                     break Err(e);
                 }
             }
-            Ok(Some(Message::Pong)) => {}
+            Ok(Some(Message::Pong)) => {
+                last_inbound = Instant::now();
+            }
             Ok(Some(Message::Text(txt))) => {
+                last_inbound = Instant::now();
                 if let Ok(msg) = serde_json::from_str::<RelayToMachine>(&txt) {
                     handle_relay_control(&state, &writer, msg);
                 }
             }
             Ok(Some(Message::Binary(wire))) => {
+                last_inbound = Instant::now();
                 handle_inbound_binary(&state, &wire);
+            }
+            Err(e)
+                if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+                }) =>
+            {
+                if last_inbound.elapsed() >= Duration::from_secs(65) {
+                    break Err(anyhow::anyhow!("relay heartbeat pong timed out"));
+                }
             }
             Err(e) => break Err(e),
         }
@@ -482,8 +613,17 @@ fn handle_relay_control(state: &Arc<DaemonState>, writer: &WsWriter, msg: RelayT
             req_id,
             instance_id,
             browser_pub,
+            ts_unix,
+            browser_auth,
         } => {
-            let reply = build_snapshot_reply(state, &req_id, &instance_id, &browser_pub);
+            let reply = build_snapshot_reply(
+                state,
+                &req_id,
+                &instance_id,
+                &browser_pub,
+                ts_unix,
+                &browser_auth,
+            );
             if let Ok(json) = serde_json::to_string(&reply) {
                 let _ = writer.send_text(&json);
             }
@@ -492,6 +632,8 @@ fn handle_relay_control(state: &Arc<DaemonState>, writer: &WsWriter, msg: RelayT
             stream_id,
             instance_id,
             browser_pub,
+            ts_unix,
+            browser_auth,
         } => {
             open_stream(
                 Arc::clone(state),
@@ -499,6 +641,8 @@ fn handle_relay_control(state: &Arc<DaemonState>, writer: &WsWriter, msg: RelayT
                 stream_id,
                 &instance_id,
                 &browser_pub,
+                ts_unix,
+                &browser_auth,
             );
         }
         RelayToMachine::CloseStream { stream_id } => {
@@ -507,18 +651,42 @@ fn handle_relay_control(state: &Arc<DaemonState>, writer: &WsWriter, msg: RelayT
         RelayToMachine::QuitInstance {
             req_id,
             instance_id,
+            ts_unix,
             auth_mac,
         } => {
-            handle_quit_instance(state, &req_id, &instance_id, &auth_mac);
+            handle_quit_instance(state, &req_id, &instance_id, ts_unix, &auth_mac);
         }
     }
 }
 
-fn handle_quit_instance(state: &DaemonState, req_id: &str, instance_id: &str, auth_mac_b64: &str) {
+fn handle_quit_instance(
+    state: &DaemonState,
+    req_id: &str,
+    instance_id: &str,
+    ts_unix: u64,
+    auth_mac_b64: &str,
+) {
+    let now = now_unix();
+    if !verify_fresh_timestamp(ts_unix, now) {
+        return;
+    }
     let Ok(mac) = base64::engine::general_purpose::STANDARD.decode(auth_mac_b64) else {
         return;
     };
-    if !verify_quit_mac(&state.uvk, &state.cfg.machine_id, instance_id, req_id, &mac) {
+    if !verify_quit_mac(
+        &state.uvk,
+        &state.cfg.machine_id,
+        instance_id,
+        req_id,
+        ts_unix,
+        &mac,
+    ) {
+        return;
+    }
+    if !state
+        .replay
+        .check_and_record(format!("quit:{req_id}"), now, true)
+    {
         return;
     }
     let socket = {
@@ -534,6 +702,7 @@ fn handle_quit_instance(state: &DaemonState, req_id: &str, instance_id: &str, au
     let Ok(mut stream) = UnixStream::connect(&socket) else {
         return;
     };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let hello = Control::Hello {
         name: String::from("web"),
         cols: 0,
@@ -554,6 +723,8 @@ fn build_snapshot_reply(
     req_id: &str,
     instance_id: &str,
     browser_pub_b64: &str,
+    ts_unix: u64,
+    browser_auth_b64: &str,
 ) -> MachineToRelay {
     let err = |msg: String| MachineToRelay::SnapshotRes {
         req_id: req_id.to_string(),
@@ -565,6 +736,26 @@ fn build_snapshot_reply(
     let Ok(browser_pub) = base64::engine::general_purpose::STANDARD.decode(browser_pub_b64) else {
         return err(String::from("invalid browser_pub base64"));
     };
+    let now = now_unix();
+    let Ok(auth_mac) = base64::engine::general_purpose::STANDARD.decode(browser_auth_b64) else {
+        return err(String::from("unauthorized_browser"));
+    };
+    if !verify_fresh_timestamp(ts_unix, now)
+        || !verify_snapshot_req_auth(
+            &state.uvk,
+            &state.cfg.machine_id,
+            instance_id,
+            req_id,
+            &browser_pub,
+            ts_unix,
+            &auth_mac,
+        )
+        || !state
+            .replay
+            .check_and_record(format!("snap:{req_id}"), now, false)
+    {
+        return err(String::from("unauthorized_browser"));
+    }
     let snap = {
         let map = state.instances.lock().unwrap();
         let Some(live) = map.get(instance_id) else {
@@ -595,6 +786,8 @@ fn open_stream(
     stream_id: u32,
     instance_id: &str,
     browser_pub_b64: &str,
+    ts_unix: u64,
+    browser_auth_b64: &str,
 ) {
     let fail = |reason: &str| {
         let msg = MachineToRelay::StreamClosed {
@@ -609,6 +802,27 @@ fn open_stream(
         fail("invalid browser_pub");
         return;
     };
+    let now = now_unix();
+    let Ok(auth_mac) = base64::engine::general_purpose::STANDARD.decode(browser_auth_b64) else {
+        fail("unauthorized_browser");
+        return;
+    };
+    if !verify_fresh_timestamp(ts_unix, now)
+        || !verify_open_stream_auth(
+            &state.uvk,
+            &state.cfg.machine_id,
+            instance_id,
+            &browser_pub,
+            ts_unix,
+            &auth_mac,
+        )
+        || !state
+            .replay
+            .check_and_record(format!("open:{browser_pub_b64}"), now, false)
+    {
+        fail("unauthorized_browser");
+        return;
+    }
     let (socket, init_cols, init_rows, redraw) = {
         let map = state.instances.lock().unwrap();
         let Some(live) = map.get(instance_id) else {
@@ -630,16 +844,20 @@ fn open_stream(
         fail("session_unreachable");
         return;
     };
-    let Ok(unix_tx) = unix_rx.try_clone() else {
+    let Ok(mut unix_tx) = unix_rx.try_clone() else {
         fail("socket_clone_failed");
         return;
     };
-    let unix_tx = Arc::new(Mutex::new(unix_tx));
+    let Ok(unix_shutdown) = unix_rx.try_clone() else {
+        fail("socket_clone_failed");
+        return;
+    };
+    let unix_shutdown = Arc::new(unix_shutdown);
+    let _ = unix_tx.set_write_timeout(Some(Duration::from_secs(2)));
 
     // Attach to session_host as 0x0 Fit/Zoom observer first, then claim same-owner
     // write control using the mode-0600 owner sidecar so desktop never shrinks.
     {
-        let mut tx = unix_tx.lock().unwrap();
         let hello = Control::Hello {
             name: String::from("web"),
             cols: 0,
@@ -647,25 +865,44 @@ fn open_stream(
             version: String::from(env!("CARGO_PKG_VERSION")),
             client_id: format!("cloud-stream-{stream_id}"),
         };
-        if tx.write_all(&encode_control_frame(&hello)).is_err() {
+        if unix_tx.write_all(&encode_control_frame(&hello)).is_err() {
             fail("session_hello_failed");
             return;
         }
         if let Some(owner_token) = read_owner_token(&socket) {
             let claim = Control::OwnerClaim { token: owner_token };
-            let _ = tx.write_all(&encode_control_frame(&claim));
+            let _ = unix_tx.write_all(&encode_control_frame(&claim));
         }
     }
 
     let cipher = Arc::new(Mutex::new(cipher));
     let stop = Arc::new(AtomicBool::new(false));
+    let (in_tx, in_rx) = mpsc::sync_channel::<(Vec<u8>, bool)>(64);
+    {
+        let stop_w = Arc::clone(&stop);
+        let shutdown_w = Arc::clone(&unix_shutdown);
+        std::thread::spawn(move || {
+            while let Ok((frame, close_after)) = in_rx.recv() {
+                if stop_w.load(Ordering::SeqCst)
+                    || unix_tx.write_all(&frame).is_err()
+                    || close_after
+                {
+                    let _ = unix_tx.flush();
+                    stop_w.store(true, Ordering::SeqCst);
+                    let _ = shutdown_w.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+        });
+    }
     {
         let mut streams = state.streams.lock().unwrap();
         streams.insert(
             stream_id,
             ActiveStream {
                 cipher: Arc::clone(&cipher),
-                unix_tx: Arc::clone(&unix_tx),
+                unix_in: in_tx,
+                unix_shutdown,
                 stop: Arc::clone(&stop),
             },
         );
@@ -759,9 +996,9 @@ fn handle_inbound_binary(state: &DaemonState, wire: &[u8]) {
         let streams = state.streams.lock().unwrap();
         streams
             .get(&stream_id)
-            .map(|s| (Arc::clone(&s.cipher), Arc::clone(&s.unix_tx)))
+            .map(|s| (Arc::clone(&s.cipher), s.unix_in.clone()))
     };
-    let Some((cipher, unix_tx)) = entry else {
+    let Some((cipher, unix_in)) = entry else {
         return;
     };
     let Ok((kind, payload)) = cipher.lock().unwrap().open_b2m(wire) else {
@@ -770,7 +1007,9 @@ fn handle_inbound_binary(state: &DaemonState, wire: &[u8]) {
     match kind {
         INNER_BYTES => {
             let frame = encode_bytes_frame(&payload);
-            let _ = unix_tx.lock().unwrap().write_all(&frame);
+            if unix_in.try_send((frame, false)).is_err() {
+                close_stream(state, stream_id);
+            }
         }
         INNER_CONTROL => {
             let Ok(ctrl) = serde_json::from_slice::<Control>(&payload) else {
@@ -787,9 +1026,12 @@ fn handle_inbound_binary(state: &DaemonState, wire: &[u8]) {
             ) {
                 let closing = matches!(ctrl, Control::Detach | Control::Kill);
                 let frame = encode_control_frame(&ctrl);
-                let _ = unix_tx.lock().unwrap().write_all(&frame);
-                if closing {
+                if unix_in.try_send((frame, closing)).is_err() {
                     close_stream(state, stream_id);
+                } else if closing {
+                    // Detach from the map immediately so no further input is
+                    // accepted while the writer flushes the final Detach/Kill.
+                    state.streams.lock().unwrap().remove(&stream_id);
                 }
             }
         }
@@ -801,9 +1043,7 @@ fn close_stream(state: &DaemonState, stream_id: u32) {
     let removed = state.streams.lock().unwrap().remove(&stream_id);
     if let Some(s) = removed {
         s.stop.store(true, Ordering::SeqCst);
-        if let Ok(tx) = s.unix_tx.lock() {
-            let _ = tx.shutdown(std::net::Shutdown::Both);
-        }
+        let _ = s.unix_shutdown.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -817,8 +1057,6 @@ fn teardown_all_streams(state: &DaemonState) {
         .collect();
     for s in all {
         s.stop.store(true, Ordering::SeqCst);
-        if let Ok(tx) = s.unix_tx.lock() {
-            let _ = tx.shutdown(std::net::Shutdown::Both);
-        }
+        let _ = s.unix_shutdown.shutdown(std::net::Shutdown::Both);
     }
 }

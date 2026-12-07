@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::cloud::config::{
     CloudConfig, DEFAULT_SERVER_URL, config_path, default_machine_name, load, remove_from, save,
+    validate_server_url,
 };
 use crate::cloud::crypto::{compute_machine_attest, derive_vault_key, generate_ed25519_keypair};
-use crate::cloud::daemon::{ensure_daemon_running, is_daemon_running, stop_daemon};
+use crate::cloud::daemon::{ensure_daemon_running_sync, is_daemon_running, stop_daemon_and_wait};
 
 #[derive(Debug, Deserialize)]
 struct DeviceCodeResponse {
@@ -95,6 +96,7 @@ pub fn login(
         .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string())
         .trim_end_matches('/')
         .to_string();
+    validate_server_url(&server_url)?;
     let machine_name = machine_name.unwrap_or_else(default_machine_name);
 
     let agent = crate::net::builder(&server_url)
@@ -207,10 +209,16 @@ pub fn login(
     };
     save(&cfg)?;
 
-    // Restart daemon so it picks up fresh credentials.
-    stop_daemon();
-    std::thread::sleep(Duration::from_millis(100));
-    ensure_daemon_running();
+    // Restart daemon so it picks up fresh credentials, waiting cleanly for the
+    // previous daemon to release its profile lock before spawning the new one.
+    let stopped = stop_daemon_and_wait(Duration::from_secs(2));
+    if stopped {
+        ensure_daemon_running_sync();
+    } else {
+        eprintln!(
+            "Warning: previous croft daemon did not exit in time; run `croft daemon` after stopping it."
+        );
+    }
 
     println!("Signed in as @{user_handle} on {machine_name} ({server_url}).");
     if auto_host {
@@ -230,15 +238,24 @@ pub fn logout() -> Result<()> {
         cfg.server_url.trim_end_matches('/'),
         cfg.machine_id
     );
-    let _ = crate::net::builder(&revoke_url)
+    let revoke_res = crate::net::builder(&revoke_url)
         .timeout(Duration::from_secs(5))
         .build()
         .delete(&revoke_url)
         .set("Authorization", &format!("Bearer {}", cfg.device_token))
         .call();
-    stop_daemon();
+    let _ = stop_daemon_and_wait(Duration::from_secs(2));
     remove_from(&config_path())?;
-    println!("Signed out {} from {}.", cfg.machine_name, cfg.server_url);
+    if let Err(e) = revoke_res {
+        eprintln!(
+            "Warning: could not revoke machine on {} ({}). Local credentials were removed; revoke \"{}\" in the dashboard.",
+            cfg.server_url,
+            crate::net::describe(&e),
+            cfg.machine_name
+        );
+    } else {
+        println!("Signed out {} from {}.", cfg.machine_name, cfg.server_url);
+    }
     Ok(())
 }
 

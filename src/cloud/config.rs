@@ -70,6 +70,7 @@ impl CloudConfig {
 
     /// Derive the outbound WebSocket URL for `/ws/machine` from `server_url`.
     pub fn machine_ws_url(&self) -> Result<String> {
+        validate_server_url(&self.server_url)?;
         let base = self.server_url.trim_end_matches('/');
         if let Some(rest) = base.strip_prefix("https://") {
             Ok(format!("wss://{rest}/ws/machine"))
@@ -78,6 +79,28 @@ impl CloudConfig {
         } else {
             anyhow::bail!("unsupported cloud server_url scheme: {}", self.server_url)
         }
+    }
+}
+
+/// Enforce HTTPS for remote cloud endpoints; plaintext HTTP is allowed only for
+/// explicit local loopback hosts (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn validate_server_url(server_url: &str) -> Result<()> {
+    let parsed = url::Url::parse(server_url)
+        .with_context(|| format!("invalid cloud server URL: {server_url}"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let is_loopback = matches!(
+                parsed.host_str(),
+                Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+            );
+            anyhow::ensure!(
+                is_loopback,
+                "refusing insecure non-loopback cloud endpoint `{server_url}`; use https://"
+            );
+            Ok(())
+        }
+        other => anyhow::bail!("unsupported cloud server URL scheme: {other}"),
     }
 }
 
@@ -91,9 +114,26 @@ pub fn config_path() -> PathBuf {
     crate::paths::config_dir().join("cloud.json")
 }
 
-/// Path to the daemon single-instance lock file.
+/// Path to the daemon single-instance lock file, scoped to the active cloud
+/// config profile so separate `CROFT_CLOUD_CONFIG` profiles do not collide.
 pub fn daemon_lock_path() -> PathBuf {
-    crate::session_state::dirs_cache_croft().join("daemon.lock")
+    let dir = crate::session_state::dirs_cache_croft();
+    if let Some(p) = std::env::var_os("CROFT_CLOUD_CONFIG")
+        && !p.is_empty()
+    {
+        let digest = ring::digest::digest(&ring::digest::SHA256, p.as_encoded_bytes());
+        let suffix: String = digest.as_ref()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        return dir.join(format!("daemon-{suffix}.lock"));
+    }
+    dir.join("daemon.lock")
+}
+
+/// Path to the persisted replay-protection ledger for remote quit requests.
+pub fn quit_replay_path() -> PathBuf {
+    daemon_lock_path().with_extension("quit-replay.json")
 }
 
 /// Load `CloudConfig` from `path`, returning `Ok(None)` if not logged in.
@@ -161,4 +201,19 @@ pub fn default_machine_name() -> String {
         }
     }
     String::from("croft-machine")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_server_url_requires_tls_off_loopback() {
+        assert!(validate_server_url("https://app.croft.software").is_ok());
+        assert!(validate_server_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_server_url("http://localhost:8080").is_ok());
+        assert!(validate_server_url("http://[::1]:8080").is_ok());
+        assert!(validate_server_url("http://example.com").is_err());
+        assert!(validate_server_url("ftp://app.croft.software").is_err());
+    }
 }

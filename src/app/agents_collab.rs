@@ -882,7 +882,9 @@ impl App {
         };
         let socket_path = channel.socket.clone();
         self.last_session_presence_poll = std::time::Instant::now();
-        self.refresh_session_instance_meta(&socket_path);
+        if !crate::startup_gate::first_frame_pending() {
+            self.refresh_session_instance_meta(&socket_path);
+        }
         let Some(channel) = self.session_channel.as_ref() else {
             return false;
         };

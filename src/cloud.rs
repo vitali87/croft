@@ -19,10 +19,16 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// Fast startup check: true when the user is signed in with `auto_host` enabled.
+/// Fast startup check: true when the user is signed in with `auto_host` enabled
+/// and this process is not already running inside a `session_host` PTY.
 /// Costs a single stat when logged out so local launch latency stays unaffected.
 pub fn should_auto_host() -> bool {
     if cfg!(test) {
+        return false;
+    }
+    if std::env::var_os("CROFT_SESSION_SOCKET").is_some()
+        || std::env::var_os("CROFT_SESSION_PERSISTENT").is_some()
+    {
         return false;
     }
     let path = config::config_path();

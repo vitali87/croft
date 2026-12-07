@@ -171,6 +171,10 @@ struct Client {
     /// When true, this client drives the PTY dimensions directly instead of
     /// participating in `min_winsize`.
     active_size: bool,
+    /// Set by `kick` (e.g. in-app `SessionDetach`) so disconnecting an
+    /// ephemeral host's last local client via an explicit detach preserves
+    /// the session rather than terminating it.
+    deliberately_disconnected: bool,
 }
 
 struct Host {
@@ -179,6 +183,10 @@ struct Host {
     pty_input: Mutex<Box<dyn Write + Send>>,
     master: Mutex<MasterHandle>,
     last_size: Mutex<(u16, u16)>,
+    /// Serializes target selection, PTY resize, and ordered `PtySize` enqueue
+    /// so concurrent resize events never apply stale targets or publish out of
+    /// order. Never held across reentrant `broadcast` calls.
+    resize_lock: Mutex<()>,
     socket: PathBuf,
     /// Shared secret for the inner croft's privileged control channel,
     /// exported to the inner command as CROFT_SESSION_TOKEN.

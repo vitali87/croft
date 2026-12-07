@@ -6,10 +6,10 @@
 //! without contending on a single TLS state lock.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -59,6 +59,13 @@ impl PlainStream {
             Self::Unix(s) => s.set_read_timeout(t),
         }
     }
+
+    fn set_write_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(t),
+            Self::Unix(s) => s.set_write_timeout(t),
+        }
+    }
 }
 
 impl Read for PlainStream {
@@ -97,6 +104,9 @@ pub struct WsReader {
 #[derive(Clone)]
 pub struct WsWriter {
     stream: Arc<Mutex<PlainStream>>,
+    /// Lock-free shutdown handle so teardown interrupts a blocked `write_all`
+    /// immediately without waiting for `stream`.
+    shutdown_handle: Arc<PlainStream>,
 }
 
 impl WsWriter {
@@ -117,10 +127,13 @@ impl WsWriter {
     }
 
     pub fn close(&self) {
-        let _ = self.send_frame(OP_CLOSE, &[]);
-        if let Ok(s) = self.stream.lock() {
-            s.shutdown();
+        if let Ok(mut s) = self.stream.try_lock()
+            && let Ok(frame) = encode_client_frame(OP_CLOSE, &[])
+        {
+            let _ = s.write_all(&frame);
+            let _ = s.flush();
         }
+        self.shutdown_handle.shutdown();
     }
 
     fn send_frame(&self, opcode: u8, payload: &[u8]) -> Result<()> {
@@ -136,6 +149,11 @@ impl WsWriter {
 }
 
 impl WsReader {
+    /// Configure the underlying read timeout (used for heartbeat/pong checks).
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.stream.set_read_timeout(timeout)
+    }
+
     /// Read the next complete WebSocket message from the server.
     /// Returns `Ok(None)` on clean EOF or Close frame.
     pub fn next_message(&mut self) -> Result<Option<Message>> {
@@ -144,7 +162,10 @@ impl WsReader {
             if let Some(msg) = self.try_decode()? {
                 return Ok(Some(msg));
             }
-            let n = self.stream.read(&mut tmp).context("reading WebSocket")?;
+            let n = match self.stream.read(&mut tmp) {
+                Ok(n) => n,
+                Err(e) => return Err(e).context("reading WebSocket"),
+            };
             if n == 0 {
                 return Ok(None);
             }
@@ -260,16 +281,48 @@ pub fn connect(url_str: &str, headers: &[(&str, &str)]) -> Result<(WsWriter, WsR
         path.push_str(q);
     }
 
-    let addr = format!("{host}:{port}");
-    let tcp = TcpStream::connect(&addr).with_context(|| format!("connecting to {addr}"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let addr_str = format!("{host}:{port}");
+    let addrs: Vec<_> = addr_str
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {addr_str}"))?
+        .collect();
+    let mut tcp_opt = None;
+    let mut last_err = None;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out connecting to {addr_str}");
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(s) => {
+                tcp_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = match tcp_opt {
+        Some(s) => s,
+        None => {
+            return Err(last_err
+                .map(anyhow::Error::from)
+                .unwrap_or_else(|| anyhow::anyhow!("no addresses resolved for {addr_str}"))
+                .context(format!("connecting to {addr_str}")));
+        }
+    };
     let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
     let mut stream = if tls {
         PlainStream::Unix(wrap_client_tls(tcp, &host)?)
     } else {
         PlainStream::Tcp(tcp)
     };
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(!remaining.is_zero(), "timed out before WebSocket upgrade");
+    stream.set_read_timeout(Some(remaining))?;
+    stream.set_write_timeout(Some(remaining))?;
 
     let mut key_raw = [0u8; 16];
     SystemRandom::new()
@@ -299,11 +352,16 @@ pub fn connect(url_str: &str, headers: &[(&str, &str)]) -> Result<(WsWriter, WsR
         .context("sending WebSocket upgrade")?;
     stream.flush()?;
 
-    // Read HTTP response headers byte-by-byte up to `\r\n\r\n` so we never
-    // over-read WebSocket frame bytes that follow the 101 reply.
+    // Read HTTP response headers byte-by-byte up to `\r\n\r\n` bounded by the
+    // single connection attempt deadline so trickle servers cannot stall us.
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out reading HTTP upgrade response");
+        }
+        stream.set_read_timeout(Some(remaining))?;
         if head.len() >= 16 * 1024 || stream.read(&mut b)? == 0 {
             bail!("incomplete HTTP response during WebSocket upgrade");
         }
@@ -329,10 +387,13 @@ pub fn connect(url_str: &str, headers: &[(&str, &str)]) -> Result<(WsWriter, WsR
     }
 
     stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let write_half = stream.try_clone().context("cloning WebSocket stream")?;
+    let shutdown_handle = stream.try_clone().context("cloning shutdown handle")?;
     Ok((
         WsWriter {
             stream: Arc::new(Mutex::new(write_half)),
+            shutdown_handle: Arc::new(shutdown_handle),
         },
         WsReader {
             stream,
@@ -384,6 +445,7 @@ fn wrap_client_tls(tcp: TcpStream, host: &str) -> Result<UnixStream> {
         .context("creating TLS client connection")?;
     let tls = Arc::new(Mutex::new(tls));
     let (ours, theirs) = UnixStream::pair().context("creating TLS socketpair")?;
+    let _ = ours.set_write_timeout(Some(Duration::from_secs(10)));
 
     // Kick off ClientHello immediately so the handshake starts before writes.
     {

@@ -165,14 +165,15 @@ pub(super) fn run_host(
     master: MasterHandle,
     mut child: ChildHandle,
 ) -> Result<i32> {
-    write_owner_token(socket, owner_token);
     let child_pid = child.process_id();
+    let initial_size = master.current_size().unwrap_or((80, 24));
     let host = Arc::new(Host {
         clients: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(0),
         pty_input: Mutex::new(writer),
         master: Mutex::new(master),
-        last_size: Mutex::new((80, 24)),
+        last_size: Mutex::new(initial_size),
+        resize_lock: Mutex::new(()),
         socket: socket.to_path_buf(),
         token: token.to_string(),
         owner_token: owner_token.to_string(),
@@ -345,50 +346,63 @@ pub(super) fn broadcast(host: &Host, frame: &[u8]) -> bool {
 /// dtach's `-r winch` played; a same-size reattach would otherwise stare at
 /// a blank terminal).
 pub(super) fn apply_winsize(host: &Host, force_repaint: bool) {
-    let target = {
-        let clients = host.clients.lock().unwrap();
-        effective_winsize(
-            clients
-                .iter()
-                .filter(|c| !c.silent)
-                .map(|c| (c.cols, c.rows, c.active_size)),
-        )
-    };
-    let resized_to = {
-        let mut last = host.last_size.lock().unwrap();
-        let master = host.master.lock().unwrap();
-        let size = |cols: u16, rows: u16| PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
+    let pruned = {
+        let _resize_guard = host.resize_lock.lock().unwrap();
+        let target = {
+            let clients = host.clients.lock().unwrap();
+            effective_winsize(
+                clients
+                    .iter()
+                    .filter(|c| !c.silent)
+                    .map(|c| (c.cols, c.rows, c.active_size)),
+            )
         };
-        match target {
-            Some(target) if *last != target => {
-                let _ = master.resize(size(target.0, target.1));
-                *last = target;
-                Some(target)
+        let resized_to = {
+            let mut last = host.last_size.lock().unwrap();
+            let master = host.master.lock().unwrap();
+            let size = |cols: u16, rows: u16| PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            };
+            match target {
+                Some(target) if *last != target => {
+                    if master.resize(size(target.0, target.1)).is_ok() {
+                        *last = target;
+                        Some(target)
+                    } else {
+                        None
+                    }
+                }
+                // The jiggle runs at the CURRENT size whenever a repaint was asked
+                // for, even with no sized client connected (#53): an attach from a
+                // 0x0 PTY (`script`, headless CI) used to return before this
+                // branch, so an observer-only attach never produced a Resize and
+                // the inner croft never repainted — a blank screen with a blinking
+                // cursor and no way to recover.
+                _ if force_repaint => {
+                    let (cols, rows) = *last;
+                    let _ = master.resize(size(cols, rows.saturating_sub(1).max(1)));
+                    let _ = master.resize(size(cols, rows));
+                    None
+                }
+                _ => None,
             }
-            // The jiggle runs at the CURRENT size whenever a repaint was asked
-            // for, even with no sized client connected (#53): an attach from a
-            // 0x0 PTY (`script`, headless CI) used to return before this
-            // branch, so an observer-only attach never produced a Resize and
-            // the inner croft never repainted — a blank screen with a blinking
-            // cursor and no way to recover.
-            _ if force_repaint => {
-                let (cols, rows) = *last;
-                let _ = master.resize(size(cols, rows.saturating_sub(1).max(1)));
-                let _ = master.resize(size(cols, rows));
-                None
-            }
-            _ => None,
+        };
+        if let Some((cols, rows)) = resized_to {
+            let frame = encode_control_frame(&Control::PtySize { cols, rows });
+            let mut clients = host.clients.lock().unwrap();
+            let before = clients.len();
+            clients.retain(|c| c.outbox.push(&frame));
+            clients.len() != before
+        } else {
+            false
         }
     };
-    if let Some((cols, rows)) = resized_to {
-        broadcast(
-            host,
-            &encode_control_frame(&Control::PtySize { cols, rows }),
-        );
+    if pruned {
+        apply_winsize(host, false);
+        update_presence(host);
     }
 }
 

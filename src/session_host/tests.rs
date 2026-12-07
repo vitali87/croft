@@ -1780,6 +1780,7 @@ fn bare_host(socket: &Path) -> Arc<Host> {
         pty_input: Mutex::new(Box::new(Vec::new())),
         master: Mutex::new(MasterHandle::Adopted(-1)),
         last_size: Mutex::new((80, 24)),
+        resize_lock: Mutex::new(()),
         socket: socket.to_path_buf(),
         token: String::from(TEST_TOKEN),
         owner_token: String::from("owner-test-token"),
@@ -2460,6 +2461,22 @@ fn owner_claim_grants_control_to_observer_and_rejects_wrong_token() {
         token: String::from("00000000000000000000000000000000"),
     }));
     mobile.send(&encode_bytes_frame(b"NOPE\n"));
+    // Processing barrier: resize triggers Presence after the rejected claim and blocked bytes.
+    mobile.send(&encode_control_frame(&Control::Resize { cols: 0, rows: 0 }));
+    let barrier = mobile.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::Presence { participants }) if participants.len() == 2
+        )
+    });
+    assert!(
+        barrier.iter().any(|f| matches!(
+            f,
+            Frame::Control(Control::Presence { participants })
+                if participants.iter().any(|p| p.name == "mobile" && !p.control)
+        )),
+        "wrong owner token must leave mobile read-only"
+    );
 
     // Valid token grants write control even at 0x0.
     mobile.send(&encode_control_frame(&Control::OwnerClaim { token }));
@@ -2471,8 +2488,14 @@ fn owner_claim_grants_control_to_observer_and_rejects_wrong_token() {
         )
     });
     mobile.send(&encode_bytes_frame(b"HELLO_OWNER\n"));
-    desktop
+    let echoed = desktop
         .read_until(|f| matches!(f, Frame::Bytes(b) if b.windows(11).any(|w| w == b"HELLO_OWNER")));
+    assert!(
+        !echoed
+            .iter()
+            .any(|f| matches!(f, Frame::Bytes(b) if b.windows(4).any(|w| w == b"NOPE"))),
+        "blocked input before valid OwnerClaim must never reach PTY"
+    );
 
     drop(mobile);
     drop(desktop);
@@ -2605,6 +2628,35 @@ fn ephemeral_host_exits_when_local_window_closes_but_survives_explicit_detach() 
     assert!(
         crate::session::is_alive(&sock2),
         "non-owner Kill must not stop the session"
+    );
+
+    // Deliberate kick of a local client (the in-app SessionDetach path) must also
+    // preserve an ephemeral host rather than killing it.
+    let mut local3 = TestClient::connect(&sock2, "local3", 80, 24);
+    let pres = local3.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::Presence { participants })
+                if participants.iter().any(|p| p.name == "local3")
+        )
+    });
+    let local3_id = pres
+        .iter()
+        .rev()
+        .find_map(|f| match f {
+            Frame::Control(Control::Presence { participants }) => participants
+                .iter()
+                .find(|p| p.name == "local3")
+                .map(|p| p.id),
+            _ => None,
+        })
+        .expect("local3 id");
+    local3.send(&encode_control_frame(&Control::Kick { id: local3_id }));
+    drop(local3);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        crate::session::is_alive(&sock2),
+        "deliberate Kick (SessionDetach) must keep an ephemeral host alive"
     );
 
     // OwnerClaim + Control::Kill ends the session cleanly.

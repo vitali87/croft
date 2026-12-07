@@ -36,6 +36,20 @@ pub struct ScreenSnapshot {
     pub ansi_b64: String,
 }
 
+/// Upper bounds on headless mirror grid allocations to prevent a corrupt
+/// sidecar or oversized resize from exhausting daemon memory.
+const MAX_MIRROR_COLS: u16 = 512;
+const MAX_MIRROR_ROWS: u16 = 256;
+const MAX_MIRROR_CELLS: usize = 65_536;
+
+fn valid_mirror_size(cols: u16, rows: u16) -> bool {
+    cols >= 2
+        && rows >= 2
+        && cols <= MAX_MIRROR_COLS
+        && rows <= MAX_MIRROR_ROWS
+        && (cols as usize) * (rows as usize) <= MAX_MIRROR_CELLS
+}
+
 struct MirrorState {
     term: Term<VoidListener>,
     parser: Processor<StdSyncHandler>,
@@ -46,8 +60,11 @@ struct MirrorState {
 
 impl MirrorState {
     fn new(cols: u16, rows: u16) -> Self {
-        let cols = cols.max(2);
-        let rows = rows.max(2);
+        let (cols, rows) = if valid_mirror_size(cols, rows) {
+            (cols, rows)
+        } else {
+            (120, 36)
+        };
         let cfg = Config {
             scrolling_history: 0,
             ..Config::default()
@@ -63,7 +80,7 @@ impl MirrorState {
     }
 
     fn sync_size(&mut self, cols: u16, rows: u16) {
-        if cols >= 2 && rows >= 2 && (cols != self.cols || rows != self.rows) {
+        if valid_mirror_size(cols, rows) && (cols != self.cols || rows != self.rows) {
             self.cols = cols;
             self.rows = rows;
             resize_term(&mut self.term, TermSize::new(cols as usize, rows as usize));

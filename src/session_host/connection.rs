@@ -104,6 +104,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                                 silent: true,
                                 owner: false,
                                 active_size: false,
+                                deliberately_disconnected: false,
                             });
                         }
                         displaced
@@ -233,6 +234,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                                 silent: false,
                                 owner,
                                 active_size,
+                                deliberately_disconnected: false,
                             });
                         }
                         displaced
@@ -422,18 +424,18 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
             let mut clients = host.clients.lock().unwrap();
             // Kill the outbox on the way out so this client's writer thread
             // wakes and exits instead of parking on an empty queue forever.
-            let (was_silent, was_local) =
-                clients
-                    .iter()
-                    .find(|c| c.id == id)
-                    .map_or((false, false), |c| {
-                        c.outbox.kill();
-                        (c.silent, !c.silent && !c.owner)
-                    });
+            let (was_silent, was_local, was_deliberate) = clients
+                .iter()
+                .find(|c| c.id == id)
+                .map_or((false, false, false), |c| {
+                    c.outbox.kill();
+                    (c.silent, !c.silent && !c.owner, c.deliberately_disconnected)
+                });
             clients.retain(|c| c.id != id);
             let no_local_left = !clients.iter().any(|c| !c.silent && !c.owner);
             let should_end = host.ephemeral
                 && !detached_deliberately
+                && !was_deliberate
                 && was_local
                 && no_local_left
                 && !host.swapping.load(Ordering::SeqCst);
@@ -560,13 +562,14 @@ pub(super) fn sole_participant_lacks_control(participants: &[Participant]) -> bo
 /// only). Shutting the stream down unblocks the target's client thread,
 /// which then deregisters and updates presence itself.
 pub(super) fn kick(host: &Host, privileged: bool, requester: Option<u64>, target: u64) {
-    let clients = host.clients.lock().unwrap();
+    let mut clients = host.clients.lock().unwrap();
     let allowed =
         privileged || requester.is_some_and(|id| clients.iter().any(|c| c.id == id && c.control));
     if !allowed {
         return;
     }
-    if let Some(c) = clients.iter().find(|c| c.id == target) {
+    if let Some(c) = clients.iter_mut().find(|c| c.id == target) {
+        c.deliberately_disconnected = true;
         // Kill the outbox too: the writer thread may be parked on a wedged
         // socket, and shutdown alone would leave it holding the stream lock
         // until its deadline expired.
