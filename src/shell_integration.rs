@@ -907,7 +907,9 @@ if set -q CROFT_FISH_XDG_DATA_DIR
 end
 
 if status is-interactive
-    set --global _croft_tok_param ""
+    if not set -q _croft_tok_param
+        set --global _croft_tok_param ""
+    end
     if set -q CROFT_OSC133_TOKEN
         set --local _croft_tok "$CROFT_OSC133_TOKEN"
         set --erase CROFT_OSC133_TOKEN
@@ -1003,8 +1005,44 @@ if status is-interactive
 end
 "#;
 
-/// Write croft's fish `vendor_conf.d` integration (idempotently) and return
-/// the XDG data dir to prepend to `XDG_DATA_DIRS`.
+/// Bootstrap script passed via `fish --no-config -C 'source $CROFT_FISH_BOOTSTRAP'`
+/// when an OSC 133 authentication token is armed: captures and removes
+/// `CROFT_OSC133_TOKEN` from the environment BEFORE any user `conf.d` snippet
+/// or `config.fish` runs, then replays fish's normal startup sequence.
+const FISH_BOOTSTRAP: &str = r#"# croft fish bootstrap (auto-generated; do not edit)
+set --erase CROFT_FISH_BOOTSTRAP
+
+set --global _croft_tok_param ""
+if set -q CROFT_OSC133_TOKEN
+    set --local _croft_tok "$CROFT_OSC133_TOKEN"
+    set --erase CROFT_OSC133_TOKEN
+    if test -n "$_croft_tok"
+        set --global _croft_tok_param ";croft=$_croft_tok"
+    end
+end
+
+# Replay fish's standard config order now that the token is no longer exported:
+# user conf.d -> sysconf conf.d -> vendor conf.d (deduplicated by basename),
+# followed by sysconf config.fish and user config.fish.
+set --local _croft_seen
+set --local _croft_vendor_dirs $__fish_vendor_confdirs
+if set -q CROFT_FISH_XDG_DATA_DIR
+    set --append _croft_vendor_dirs "$CROFT_FISH_XDG_DATA_DIR/fish/vendor_conf.d"
+end
+for _croft_file in $__fish_config_dir/conf.d/*.fish $__fish_sysconf_dir/conf.d/*.fish $_croft_vendor_dirs/*.fish
+    set --local _croft_base (string replace -r '^.*/' '' -- "$_croft_file")
+    contains -- "$_croft_base" $_croft_seen; and continue
+    set --append _croft_seen "$_croft_base"
+    if test -f "$_croft_file" -a -r "$_croft_file"
+        source "$_croft_file"
+    end
+end
+test -r "$__fish_sysconf_dir/config.fish"; and source "$__fish_sysconf_dir/config.fish"
+test -r "$__fish_config_dir/config.fish"; and source "$__fish_config_dir/config.fish"
+"#;
+
+/// Write croft's fish `vendor_conf.d` integration and bootstrap script
+/// (idempotently) and return the XDG data dir to prepend to `XDG_DATA_DIRS`.
 pub fn ensure_fish_integration(config_dir: &std::path::Path) -> std::io::Result<PathBuf> {
     let dir = config_dir.join("shell-integration").join("fish");
     let conf_dir = dir.join("fish").join("vendor_conf.d");
@@ -1013,6 +1051,11 @@ pub fn ensure_fish_integration(config_dir: &std::path::Path) -> std::io::Result<
     if std::fs::read_to_string(&path).ok().as_deref() != Some(FISH_INTEGRATION) {
         let mut f = std::fs::File::create(&path)?;
         f.write_all(FISH_INTEGRATION.as_bytes())?;
+    }
+    let bootstrap = dir.join("bootstrap.fish");
+    if std::fs::read_to_string(&bootstrap).ok().as_deref() != Some(FISH_BOOTSTRAP) {
+        let mut f = std::fs::File::create(&bootstrap)?;
+        f.write_all(FISH_BOOTSTRAP.as_bytes())?;
     }
     Ok(dir)
 }
@@ -1707,6 +1750,16 @@ mod tests {
         assert!(
             FISH_INTEGRATION.contains("forward-char-passive; or test -n \"$_croft_tok_param\""),
             "modern fish must install authenticated croft hooks when armed with a token"
+        );
+        let unset_fish = FISH_BOOTSTRAP
+            .find("set --erase CROFT_OSC133_TOKEN")
+            .expect("fish bootstrap must erase token");
+        let source_fish_confd = FISH_BOOTSTRAP
+            .find("$__fish_config_dir/conf.d/*.fish")
+            .expect("fish bootstrap must replay user conf.d");
+        assert!(
+            unset_fish < source_fish_confd,
+            "fish bootstrap must erase CROFT_OSC133_TOKEN before sourcing user conf.d snippets"
         );
     }
 }

@@ -35,6 +35,7 @@ pub(super) fn apply_shell_integration_env_with_token(
     osc_token: Option<&str>,
 ) -> (Vec<String>, bool) {
     cmd.env_remove(crate::shell_integration::OSC133_TOKEN_ENV);
+    cmd.env_remove("CROFT_FISH_BOOTSTRAP");
     if std::env::var("CROFT_SHELL_INTEGRATION").as_deref() == Ok("0") {
         return (args, false);
     }
@@ -126,7 +127,20 @@ pub(super) fn apply_shell_integration_env_with_token(
             );
             cmd.env("CROFT_FISH_XDG_DATA_DIR", &dir);
             let armed = set_token(cmd);
-            (args, armed)
+            if armed {
+                // Fish reads user `~/.config/fish/conf.d/*.fish` BEFORE vendor
+                // `conf.d`, so `croft.fish` alone would erase the token too late.
+                // Start with `--no-config` and run our bootstrap first via `-C`
+                // so the token is captured and erased before any user startup
+                // snippet runs, then replay fish's normal startup sequence.
+                cmd.env("CROFT_FISH_BOOTSTRAP", dir.join("bootstrap.fish"));
+                let mut fish_args = args;
+                fish_args.push("--no-config".to_string());
+                fish_args.push("-C".to_string());
+                fish_args.push("source $CROFT_FISH_BOOTSTRAP".to_string());
+                return (fish_args, true);
+            }
+            (args, false)
         }
         _ => (args, false),
     }
