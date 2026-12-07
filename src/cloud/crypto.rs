@@ -72,6 +72,25 @@ pub fn compute_machine_attest(uvk: &[u8; 32], machine_id: &str, ed25519_pub: &[u
     tag.as_ref().try_into().unwrap()
 }
 
+/// Verify an owner-authenticated remote quit request signed under `UVK`.
+pub fn verify_quit_mac(
+    uvk: &[u8; 32],
+    machine_id: &str,
+    instance_id: &str,
+    req_id: &str,
+    mac_bytes: &[u8],
+) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, uvk);
+    let mut msg = Vec::with_capacity(20 + machine_id.len() + instance_id.len() + req_id.len());
+    msg.extend_from_slice(b"croft-quit-v1:");
+    msg.extend_from_slice(machine_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(instance_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(req_id.as_bytes());
+    hmac::verify(&key, &msg, mac_bytes).is_ok()
+}
+
 /// Encrypt instance metadata JSON under `UVK` with AES-256-GCM: `[12B nonce][ciphertext || 16B tag]`.
 pub fn encrypt_metadata(uvk: &[u8; 32], instance_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
     let rng = SystemRandom::new();
@@ -396,6 +415,16 @@ mod tests {
         assert_eq!(a1, a2);
         assert_ne!(a1, compute_machine_attest(&uvk, "m2", &pub_a));
         assert_ne!(a1, compute_machine_attest(&uvk, "m1", &pub_b));
+    }
+
+    #[test]
+    fn quit_mac_verifies_exact_parameters_only() {
+        let uvk = [9u8; 32];
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &uvk);
+        let tag = hmac::sign(&key, b"croft-quit-v1:m1:inst1:req1");
+        assert!(verify_quit_mac(&uvk, "m1", "inst1", "req1", tag.as_ref()));
+        assert!(!verify_quit_mac(&uvk, "m1", "inst2", "req1", tag.as_ref()));
+        assert!(!verify_quit_mac(&uvk, "m1", "inst1", "req2", tag.as_ref()));
     }
 
     #[test]

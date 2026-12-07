@@ -45,6 +45,11 @@ pub struct CloudConfig {
     /// running instance is visible and attachable remotely.
     #[serde(default = "default_auto_host")]
     pub auto_host: bool,
+    /// When false (default), closing a plain auto-hosted `croft` window ends
+    /// its session (use `croft attach` or `Cmd+K Shift+Q` Detach to keep a
+    /// session running in the background). Set true to always persist on close.
+    #[serde(default)]
+    pub persist_on_close: bool,
 }
 
 impl CloudConfig {

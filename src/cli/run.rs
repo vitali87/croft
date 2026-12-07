@@ -115,6 +115,7 @@ impl Cli {
                 serve,
                 socket,
                 workspace,
+                ephemeral,
                 inner,
             }) => {
                 if probe {
@@ -122,7 +123,18 @@ impl Cli {
                 }
                 let socket = socket.context("session-host requires --socket")?;
                 let code = if serve {
-                    crate::session_host::serve(&socket, workspace.as_deref(), &inner)?
+                    crate::session_host::serve_with_options(
+                        &socket,
+                        workspace.as_deref(),
+                        &inner,
+                        ephemeral,
+                    )?
+                } else if ephemeral {
+                    crate::session_host::attach_or_create_ephemeral(
+                        &socket,
+                        workspace.as_deref(),
+                        &inner,
+                    )?
                 } else {
                     crate::session_host::attach_or_create(&socket, workspace.as_deref(), &inner)?
                 };

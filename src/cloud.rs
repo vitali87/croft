@@ -67,8 +67,18 @@ pub fn run_auto_hosted(
     }
     let dir = crate::session::sessions_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let mux = crate::session::mux_socket_path(&canonical);
-    let code = crate::session_host::attach_or_create(&mux, Some(&canonical), &inner)?;
+    let persist_on_close = config::load()
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.persist_on_close);
+    // Per-window socket key so opening multiple independent `croft` windows on
+    // the same folder creates distinct sessions in the dashboard.
+    let mux = crate::session::window_mux_socket_path(&canonical)?;
+    let code = if persist_on_close {
+        crate::session_host::attach_or_create(&mux, Some(&canonical), &inner)?
+    } else {
+        crate::session_host::attach_or_create_ephemeral(&mux, Some(&canonical), &inner)?
+    };
     if code != 0 {
         std::process::exit(code);
     }

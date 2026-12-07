@@ -22,6 +22,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
     let mut buf = [0u8; 16384];
     let mut my_id: Option<u64> = None;
     let mut privileged = false;
+    let mut detached_deliberately = false;
     'conn: loop {
         let n = match stream.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -356,26 +357,56 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         set_control(host, privileged, my_id, id, true);
                     }
                 }
-                Frame::Control(Control::Detach) => break 'conn,
+                Frame::Control(Control::Detach) => {
+                    detached_deliberately = true;
+                    break 'conn;
+                }
+                Frame::Control(Control::Kill) => {
+                    let allowed = privileged
+                        || my_id.is_some_and(|id| {
+                            host.clients
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|c| c.id == id && !c.silent && c.owner)
+                        });
+                    if allowed {
+                        terminate_child(host);
+                        break 'conn;
+                    }
+                }
                 _ => {}
             }
         }
     }
     if let Some(id) = my_id {
-        let was_silent = {
+        let (was_silent, should_end_ephemeral) = {
             let mut clients = host.clients.lock().unwrap();
             // Kill the outbox on the way out so this client's writer thread
             // wakes and exits instead of parking on an empty queue forever.
-            let was_silent = clients.iter().find(|c| c.id == id).is_some_and(|c| {
-                c.outbox.kill();
-                c.silent
-            });
+            let (was_silent, was_local) =
+                clients
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map_or((false, false), |c| {
+                        c.outbox.kill();
+                        (c.silent, !c.silent && !c.owner)
+                    });
             clients.retain(|c| c.id != id);
-            was_silent
+            let no_local_left = !clients.iter().any(|c| !c.silent && !c.owner);
+            let should_end = host.ephemeral
+                && !detached_deliberately
+                && was_local
+                && no_local_left
+                && !host.swapping.load(Ordering::SeqCst);
+            (was_silent, should_end)
         };
         if !was_silent {
             apply_winsize(host, false);
             update_presence(host);
+        }
+        if should_end_ephemeral {
+            terminate_child(host);
         }
     }
 }

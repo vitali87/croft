@@ -194,6 +194,10 @@ pub enum CliCommand {
         /// Workspace recorded in the session sidecar for `croft ls`.
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// End the inner croft when the last local terminal window closes
+        /// without an explicit detach (`Cmd+K Shift+Q`).
+        #[arg(long, default_value_t = false)]
+        ephemeral: bool,
         /// The inner command after `--` (the real croft invocation).
         #[arg(last = true)]
         inner: Vec<String>,

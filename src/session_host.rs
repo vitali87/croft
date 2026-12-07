@@ -50,6 +50,7 @@ use frame_write::*;
 pub(crate) use identity::client_name;
 use identity::*;
 pub use launch::attach_or_create;
+pub use launch::attach_or_create_ephemeral;
 #[cfg(test)]
 use launch::*;
 #[cfg(test)]
@@ -72,7 +73,7 @@ pub use roster::sole_detach_target;
 pub use roster::stale_client_notice;
 pub use roster::stale_client_notice_on_change;
 use roster::*;
-pub use server::serve;
+pub use server::serve_with_options;
 #[cfg(test)]
 pub(crate) use server::serve_with_token;
 use server::*;
@@ -80,6 +81,7 @@ pub use sidecars::AgentBadge;
 pub use sidecars::InstanceMeta;
 pub use sidecars::instance_meta_path;
 pub use sidecars::owner_token_path;
+pub use sidecars::presence_path;
 pub use sidecars::read_host_version;
 pub use sidecars::read_instance_meta;
 pub use sidecars::read_owner_token;
@@ -184,6 +186,12 @@ struct Host {
     /// Distinct owner secret written to `<socket>.owner` (mode `0600`) for
     /// [`Control::OwnerClaim`] without handing out `Control::Inner`.
     owner_token: String,
+    /// PID of the inner croft child, used to terminate cleanly on owner
+    /// [`Control::Kill`] or when an ephemeral window closes.
+    child_pid: Option<u32>,
+    /// When true (plain auto-hosted `croft`), closing the last local terminal
+    /// window without an explicit `Control::Detach` ends the inner croft.
+    ephemeral: bool,
     /// Authenticated privileged channels (the inner croft); they receive
     /// typing attribution, never PTY bytes or presence frames.
     privileged: Mutex<Vec<Arc<Mutex<UnixStream>>>>,

@@ -203,6 +203,7 @@ pub fn login(
         vault_key_b64,
         machine_attest_b64,
         auto_host,
+        persist_on_close: false,
     };
     save(&cfg)?;
 

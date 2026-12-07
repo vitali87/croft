@@ -42,6 +42,19 @@ pub(crate) fn mux_socket_path(workspace: &Path) -> PathBuf {
     sessions_dir().join(format!("{}.mux.sock", socket_name(workspace)))
 }
 
+/// Per-window mux socket (`<16hex>-<8hex>.mux.sock`) for auto-hosted plain
+/// `croft` windows so opening multiple independent windows on the same folder
+/// creates distinct sessions instead of sharing one PTY.
+pub(crate) fn window_mux_socket_path(workspace: &Path) -> Result<PathBuf> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut nonce = [0u8; 4];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow::anyhow!("RNG failed generating window session id"))?;
+    let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(sessions_dir().join(format!("{}-{suffix}.mux.sock", socket_name(workspace))))
+}
+
 /// Socket carrying Phase D collab ops between independent-viewport
 /// participants (never PTY bytes), sibling to the mux socket with the same
 /// keying (see docs/MULTIPLAYER.md).
@@ -56,17 +69,26 @@ pub(crate) fn hook_socket_path(workspace: &Path) -> PathBuf {
     sessions_dir().join(format!("{}.hook.sock", socket_name(workspace)))
 }
 
-/// Whether a file in the sessions folder is a session's socket: the mux
-/// `<hash>.mux.sock` or the legacy dtach `<hash>.sock`, where `<hash>` is a
-/// [`socket_name`]. An allowlist, so the next socket that moves into the
-/// folder can't show up in `croft ls` as a phantom session.
+/// Whether a file in the sessions folder is a session's socket: a workspace
+/// mux `<16hex>.mux.sock`, a per-window mux `<16hex>-<8hex>.mux.sock`, or a
+/// legacy dtach `<16hex>.sock`, where `<16hex>` is a [`socket_name`]. An
+/// allowlist, so the next socket that moves into the folder can't show up in
+/// `croft ls` as a phantom session.
 pub(crate) fn is_session_socket(file_name: &str) -> bool {
+    let is_hex = |s: &str, len: usize| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if let Some(stem) = file_name.strip_suffix(".mux.sock") {
+        if is_hex(stem, 16) {
+            return true;
+        }
+        return stem
+            .split_once('-')
+            .is_some_and(|(h, w)| is_hex(h, 16) && is_hex(w, 8));
+    }
     file_name
-        .strip_suffix(".mux.sock")
-        .or_else(|| file_name.strip_suffix(".sock"))
-        .is_some_and(|hash| {
-            hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        .strip_suffix(".sock")
+        .is_some_and(|hash| is_hex(hash, 16))
 }
 
 pub(crate) fn meta_path(socket: &Path) -> PathBuf {
@@ -404,6 +426,11 @@ mod tests {
         let ws = Path::new("/work/repo");
         let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
         assert!(is_session_socket(&name(mux_socket_path(ws))));
+        let w1 = window_mux_socket_path(ws).unwrap();
+        let w2 = window_mux_socket_path(ws).unwrap();
+        assert_ne!(w1, w2, "each window launch gets a distinct session socket");
+        assert!(is_session_socket(&name(w1)));
+        assert!(is_session_socket(&name(w2)));
         assert!(is_session_socket(&name(socket_path(ws))));
         assert!(!is_session_socket(&name(collab_socket_path(ws))));
         assert!(!is_session_socket(&name(hook_socket_path(ws))));

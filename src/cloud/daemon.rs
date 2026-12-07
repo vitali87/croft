@@ -17,14 +17,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::cloud::config::{CloudConfig, daemon_lock_path, load};
 use crate::cloud::crypto::{
-    INNER_BYTES, INNER_CONTROL, StreamCipher, encrypt_metadata, encrypt_snapshot,
+    INNER_BYTES, INNER_CONTROL, StreamCipher, encrypt_metadata, encrypt_snapshot, verify_quit_mac,
 };
 use crate::cloud::mirror::SessionMirror;
 use crate::cloud::ws_client::{self, WsWriter};
 use crate::session::{is_alive, is_session_socket, read_meta, sessions_dir};
 use crate::session_host::{
     Control, Frame, FrameReader, InstanceMeta, encode_bytes_frame, encode_control_frame,
-    read_instance_meta, read_owner_token,
+    presence_path, read_instance_meta, read_owner_token, read_presence,
 };
 use crate::web::ws::Message;
 
@@ -44,6 +44,11 @@ enum RelayToMachine {
         req_id: String,
         instance_id: String,
         browser_pub: String,
+    },
+    QuitInstance {
+        req_id: String,
+        instance_id: String,
+        auth_mac: String,
     },
 }
 
@@ -408,33 +413,50 @@ fn refresh_instances(state: &DaemonState) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn load_or_synthesize_meta(socket: &Path) -> InstanceMeta {
-    if let Some(meta) = read_instance_meta(socket) {
-        return meta;
-    }
-    let fallback = read_meta(socket);
-    let workspace = fallback
-        .as_ref()
-        .map(|m| m.workspace.display().to_string())
-        .unwrap_or_else(|| String::from("(workspace)"));
-    let name = fallback
-        .as_ref()
-        .and_then(|m| m.workspace.file_name())
+    let mut meta = if let Some(m) = read_instance_meta(socket) {
+        m
+    } else {
+        let fallback = read_meta(socket);
+        let workspace = fallback
+            .as_ref()
+            .map(|m| m.workspace.display().to_string())
+            .unwrap_or_else(|| String::from("(workspace)"));
+        let name = fallback
+            .as_ref()
+            .and_then(|m| m.workspace.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("croft")
+            .to_string();
+        let updated_unix = fallback.map(|m| m.created_unix).unwrap_or(0);
+        InstanceMeta {
+            workspace,
+            name,
+            branch: None,
+            active_file: None,
+            terminal_count: 0,
+            agents: Vec::new(),
+            pending_approvals: 0,
+            cols: 120,
+            rows: 36,
+            updated_unix,
+            local_attached: false,
+            persistent: false,
+        }
+    };
+    let fname = socket
+        .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("croft")
-        .to_string();
-    let updated_unix = fallback.map(|m| m.created_unix).unwrap_or(0);
-    InstanceMeta {
-        workspace,
-        name,
-        branch: None,
-        active_file: None,
-        terminal_count: 0,
-        agents: Vec::new(),
-        pending_approvals: 0,
-        cols: 120,
-        rows: 36,
-        updated_unix,
-    }
+        .unwrap_or_default();
+    // Workspace-keyed `<16hex>.mux.sock` sessions come from `croft attach`
+    // (persistent); per-window `<16hex>-<8hex>.mux.sock` come from plain `croft`.
+    meta.persistent = !fname.contains('-');
+    // Overlay live local-window attachment from the host's presence sidecar so
+    // `local` vs `detached` updates within 1s even when the inner croft is idle.
+    meta.local_attached = read_presence(&presence_path(socket))
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name != "web" && p.name != "browser" && p.cols > 0 && p.rows > 0);
+    meta
 }
 
 fn send_instances_sync(
@@ -482,7 +504,49 @@ fn handle_relay_control(state: &Arc<DaemonState>, writer: &WsWriter, msg: RelayT
         RelayToMachine::CloseStream { stream_id } => {
             close_stream(state, stream_id);
         }
+        RelayToMachine::QuitInstance {
+            req_id,
+            instance_id,
+            auth_mac,
+        } => {
+            handle_quit_instance(state, &req_id, &instance_id, &auth_mac);
+        }
     }
+}
+
+fn handle_quit_instance(state: &DaemonState, req_id: &str, instance_id: &str, auth_mac_b64: &str) {
+    let Ok(mac) = base64::engine::general_purpose::STANDARD.decode(auth_mac_b64) else {
+        return;
+    };
+    if !verify_quit_mac(&state.uvk, &state.cfg.machine_id, instance_id, req_id, &mac) {
+        return;
+    }
+    let socket = {
+        let map = state.instances.lock().unwrap();
+        map.get(instance_id).map(|live| live.socket.clone())
+    };
+    let Some(socket) = socket else {
+        return;
+    };
+    let Some(owner_token) = read_owner_token(&socket) else {
+        return;
+    };
+    let Ok(mut stream) = UnixStream::connect(&socket) else {
+        return;
+    };
+    let hello = Control::Hello {
+        name: String::from("web"),
+        cols: 0,
+        rows: 0,
+        version: String::from(env!("CARGO_PKG_VERSION")),
+        client_id: format!("cloud-quit-{req_id}"),
+    };
+    let _ = stream.write_all(&encode_control_frame(&hello));
+    let _ = stream.write_all(&encode_control_frame(&Control::OwnerClaim {
+        token: owner_token,
+    }));
+    let _ = stream.write_all(&encode_control_frame(&Control::Kill));
+    let _ = stream.flush();
 }
 
 fn build_snapshot_reply(
@@ -719,11 +783,12 @@ fn handle_inbound_binary(state: &DaemonState, wire: &[u8]) {
                     | Control::SetSizeMode { .. }
                     | Control::Claim
                     | Control::Detach
+                    | Control::Kill
             ) {
-                let detach = matches!(ctrl, Control::Detach);
+                let closing = matches!(ctrl, Control::Detach | Control::Kill);
                 let frame = encode_control_frame(&ctrl);
                 let _ = unix_tx.lock().unwrap().write_all(&frame);
-                if detach {
+                if closing {
                     close_stream(state, stream_id);
                 }
             }

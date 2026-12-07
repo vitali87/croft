@@ -182,11 +182,21 @@ fn session_rows(dir: &Path) -> Vec<SessionRow> {
             }
             let meta = read_meta(&socket);
             let stem = socket
-                .file_stem()
+                .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
+                .trim_end_matches(".mux.sock")
+                .trim_end_matches(".sock")
                 .to_string();
-            let id = stem.chars().take(8).collect::<String>();
+            let id = if let Some((h, w)) = stem.split_once('-') {
+                format!(
+                    "{}-{}",
+                    h.chars().take(4).collect::<String>(),
+                    w.chars().take(4).collect::<String>()
+                )
+            } else {
+                stem.chars().take(8).collect::<String>()
+            };
             let workspace = meta
                 .as_ref()
                 .map(|m| m.workspace.display().to_string())

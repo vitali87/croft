@@ -766,10 +766,12 @@ fn parses_session_host_probe_serve_and_inner_command() {
             serve,
             socket,
             workspace,
+            ephemeral,
             inner,
         }) => {
             assert!(!probe);
             assert!(serve);
+            assert!(!ephemeral);
             assert_eq!(socket, Some(PathBuf::from("/x/s.mux.sock")));
             assert_eq!(workspace, Some(PathBuf::from("/work/repo")));
             assert_eq!(inner, vec!["croft", "/work/repo"]);

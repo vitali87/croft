@@ -16,8 +16,15 @@ pub(super) fn collab_socket_for_mux(mux: &Path) -> PathBuf {
 /// broadcast output, arbitrate input. Returns the inner command's exit code
 /// once it terminates (the caller propagates it, so codes like croft's
 /// drop-to-local 88 survive the mux, which dtach never propagated).
-pub fn serve(socket: &Path, workspace: Option<&Path>, inner: &[String]) -> Result<i32> {
-    serve_with_token(socket, workspace, inner, &random_token()?)
+/// With `ephemeral = true`, ending the last local terminal window without an
+/// explicit detach (`Control::Detach`) terminates the inner command.
+pub fn serve_with_options(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+    ephemeral: bool,
+) -> Result<i32> {
+    serve_with_token_and_mode(socket, workspace, inner, &random_token()?, ephemeral)
 }
 
 /// A random hex token for the privileged channel. The socket is already
@@ -33,11 +40,22 @@ pub(super) fn random_token() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+#[cfg(test)]
 pub(crate) fn serve_with_token(
     socket: &Path,
     workspace: Option<&Path>,
     inner: &[String],
     token: &str,
+) -> Result<i32> {
+    serve_with_token_and_mode(socket, workspace, inner, token, false)
+}
+
+pub(crate) fn serve_with_token_and_mode(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+    token: &str,
+    ephemeral: bool,
 ) -> Result<i32> {
     anyhow::ensure!(
         !inner.is_empty(),
@@ -76,6 +94,8 @@ pub(crate) fn serve_with_token(
     // by a predecessor is obsolete the moment the socket answers.
     let _ = std::fs::remove_file(stale_marker_path(socket));
     write_host_version(socket);
+    let owner_token = random_token()?;
+    write_owner_token(socket, &owner_token);
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -117,11 +137,11 @@ pub(crate) fn serve_with_token(
         .try_clone_reader()
         .context("cloning pty reader")?;
     let writer = pair.master.take_writer().context("taking pty writer")?;
-    let owner_token = random_token()?;
     run_host(
         socket,
         token,
         &owner_token,
+        ephemeral,
         listener,
         Box::new(reader),
         writer,
@@ -138,6 +158,7 @@ pub(super) fn run_host(
     socket: &Path,
     token: &str,
     owner_token: &str,
+    ephemeral: bool,
     listener: std::os::unix::net::UnixListener,
     mut reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
@@ -145,6 +166,7 @@ pub(super) fn run_host(
     mut child: ChildHandle,
 ) -> Result<i32> {
     write_owner_token(socket, owner_token);
+    let child_pid = child.process_id();
     let host = Arc::new(Host {
         clients: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(0),
@@ -154,6 +176,8 @@ pub(super) fn run_host(
         socket: socket.to_path_buf(),
         token: token.to_string(),
         owner_token: owner_token.to_string(),
+        child_pid,
+        ephemeral,
         privileged: Mutex::new(Vec::new()),
         last_writer: Mutex::new(None),
         swapping: AtomicBool::new(false),
@@ -221,6 +245,28 @@ pub(super) fn run_host(
     // the dead session's created time and `croft ls` reports an inflated uptime.
     crate::session::remove_meta(socket);
     Ok(code)
+}
+
+/// End the inner command cleanly (`SIGTERM`, escalating to `SIGKILL` after 2 s).
+pub(super) fn terminate_child(host: &Host) {
+    let Some(pid) = host.child_pid else {
+        return;
+    };
+    let pid = pid as libc::pid_t;
+    if pid <= 0 {
+        return;
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    });
 }
 
 /// Queue `frame` for every connected client, pruning the ones whose

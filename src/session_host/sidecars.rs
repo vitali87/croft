@@ -127,6 +127,14 @@ pub struct InstanceMeta {
     pub rows: u16,
     #[serde(default)]
     pub updated_unix: u64,
+    /// True while at least one local terminal client is attached (computed
+    /// from the live presence roster by `croft daemon` before syncing).
+    #[serde(default)]
+    pub local_attached: bool,
+    /// True for explicit persistent `croft attach` sessions; false for
+    /// window-scoped auto-hosted `croft` windows.
+    #[serde(default)]
+    pub persistent: bool,
 }
 
 /// Path of the live instance metadata sidecar beside a mux socket.

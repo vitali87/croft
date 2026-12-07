@@ -998,6 +998,8 @@ impl App {
             cols: self.last_frame_area.width,
             rows: self.last_frame_area.height,
             updated_unix: 0,
+            local_attached: false,
+            persistent: false,
         };
         if self.session_meta_written.as_ref() == Some(&comparable) {
             return;

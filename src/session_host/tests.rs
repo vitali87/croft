@@ -1783,6 +1783,8 @@ fn bare_host(socket: &Path) -> Arc<Host> {
         socket: socket.to_path_buf(),
         token: String::from(TEST_TOKEN),
         owner_token: String::from("owner-test-token"),
+        child_pid: None,
+        ephemeral: false,
         privileged: Mutex::new(Vec::new()),
         last_writer: Mutex::new(None),
         swapping: AtomicBool::new(false),
@@ -2444,10 +2446,10 @@ fn owner_claim_grants_control_to_observer_and_rejects_wrong_token() {
     let socket = dir.path().join("s.mux.sock");
     let server = spawn_test_server_with(socket.clone(), vec![String::from("/bin/cat")]);
     wait_alive(&socket);
-    let token = read_owner_token(&socket).expect("owner token sidecar written");
 
     let mut desktop = TestClient::connect(&socket, "desktop", 120, 40);
     desktop.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1));
+    let token = read_owner_token(&socket).expect("owner token sidecar written");
 
     // Second client attaches at 0x0 (Fit/Zoom observer): starts read-only.
     let mut mobile = TestClient::connect(&socket, "mobile", 0, 0);
@@ -2499,10 +2501,10 @@ done
         ],
     );
     wait_alive(&socket);
-    let token = read_owner_token(&socket).expect("owner token sidecar");
 
     let mut desktop = TestClient::connect(&socket, "desktop", 160, 45);
     desktop.read_until(|f| matches!(f, Frame::Bytes(b) if b.windows(9).any(|w| w == b"SZ=45 160")));
+    let token = read_owner_token(&socket).expect("owner token sidecar");
 
     // Remote joins at 0x0 (observer): desktop stays 45x160.
     let mut remote = TestClient::connect(&socket, "remote", 0, 0);
@@ -2533,4 +2535,91 @@ done
     drop(remote);
     drop(desktop);
     drop(server);
+}
+
+#[test]
+fn ephemeral_host_exits_when_local_window_closes_but_survives_explicit_detach() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1: abrupt local disconnect (window closed) ends an ephemeral host.
+    let sock1 = dir.path().join("ephem-close.mux.sock");
+    let sock1_clone = sock1.clone();
+    let handle1 = std::thread::spawn(move || {
+        serve_with_options(
+            &sock1_clone,
+            None,
+            &[
+                String::from("/bin/sh"),
+                String::from("-c"),
+                String::from("sleep 30"),
+            ],
+            true,
+        )
+    });
+    wait_alive(&sock1);
+    let mut local1 = TestClient::connect(&sock1, "local", 80, 24);
+    local1.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1));
+    drop(local1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crate::session::is_alive(&sock1) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !crate::session::is_alive(&sock1),
+        "ephemeral host must stop once the last local window closes"
+    );
+    let _ = handle1.join();
+
+    // Case 2: explicit Control::Detach keeps an ephemeral host alive, and
+    // authenticated OwnerClaim + Control::Kill cleanly stops it.
+    let sock2 = dir.path().join("ephem-detach.mux.sock");
+    let sock2_clone = sock2.clone();
+    let handle2 = std::thread::spawn(move || {
+        serve_with_options(
+            &sock2_clone,
+            None,
+            &[
+                String::from("/bin/sh"),
+                String::from("-c"),
+                String::from("sleep 30"),
+            ],
+            true,
+        )
+    });
+    wait_alive(&sock2);
+    let mut local2 = TestClient::connect(&sock2, "local", 80, 24);
+    local2.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1));
+    let owner_token = read_owner_token(&sock2).expect("owner token sidecar");
+    local2.send(&encode_control_frame(&Control::Detach));
+    drop(local2);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        crate::session::is_alive(&sock2),
+        "explicit Detach must keep an ephemeral host alive"
+    );
+
+    // Non-owner Control::Kill is ignored.
+    let mut guest = TestClient::connect(&sock2, "guest", 0, 0);
+    guest.send(&encode_control_frame(&Control::Kill));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        crate::session::is_alive(&sock2),
+        "non-owner Kill must not stop the session"
+    );
+
+    // OwnerClaim + Control::Kill ends the session cleanly.
+    guest.send(&encode_control_frame(&Control::OwnerClaim {
+        token: owner_token,
+    }));
+    guest.send(&encode_control_frame(&Control::Kill));
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while crate::session::is_alive(&sock2) && Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !crate::session::is_alive(&sock2),
+        "owner Kill must terminate the session"
+    );
+    drop(guest);
+    let _ = handle2.join();
 }

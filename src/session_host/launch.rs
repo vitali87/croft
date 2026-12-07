@@ -6,9 +6,29 @@ use super::*;
 /// dtach `-A` semantics: attach the session on `socket` if it is alive,
 /// otherwise spawn a detached server for `inner` first, then attach.
 pub fn attach_or_create(socket: &Path, workspace: Option<&Path>, inner: &[String]) -> Result<i32> {
+    attach_or_create_with_mode(socket, workspace, inner, false)
+}
+
+/// Same as [`attach_or_create`], with `ephemeral = true` so closing the local
+/// terminal window without an explicit detach (`Cmd+K Shift+Q`) ends the
+/// inner croft cleanly instead of leaving a detached session running.
+pub fn attach_or_create_ephemeral(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+) -> Result<i32> {
+    attach_or_create_with_mode(socket, workspace, inner, true)
+}
+
+fn attach_or_create_with_mode(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+    ephemeral: bool,
+) -> Result<i32> {
     loop {
         if !crate::session::is_alive(socket) {
-            spawn_detached_server(socket, workspace, inner)?;
+            spawn_detached_server_with_mode(socket, workspace, inner, ephemeral)?;
             let deadline = Instant::now() + Duration::from_secs(5);
             while !crate::session::is_alive(socket) {
                 if Instant::now() > deadline {
@@ -99,10 +119,20 @@ pub(super) fn kill_stale_server(socket: &Path) {
 
 /// The argv (after the croft binary itself) that runs a detached server for
 /// `inner`. Pure so it can be unit-tested.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn detached_server_argv(
     socket: &Path,
     workspace: Option<&Path>,
     inner: &[String],
+) -> Vec<String> {
+    detached_server_argv_with_mode(socket, workspace, inner, false)
+}
+
+pub(super) fn detached_server_argv_with_mode(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+    ephemeral: bool,
 ) -> Vec<String> {
     let mut argv = vec![
         String::from("session-host"),
@@ -114,19 +144,25 @@ pub(super) fn detached_server_argv(
         argv.push(String::from("--workspace"));
         argv.push(ws.to_string_lossy().into_owned());
     }
+    if ephemeral {
+        argv.push(String::from("--ephemeral"));
+    }
     argv.push(String::from("--"));
     argv.extend(inner.iter().cloned());
     argv
 }
 
-pub(super) fn spawn_detached_server(
+pub(super) fn spawn_detached_server_with_mode(
     socket: &Path,
     workspace: Option<&Path>,
     inner: &[String],
+    ephemeral: bool,
 ) -> Result<()> {
     let exe = std::env::current_exe().context("resolving croft binary path")?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(detached_server_argv(socket, workspace, inner));
+    cmd.args(detached_server_argv_with_mode(
+        socket, workspace, inner, ephemeral,
+    ));
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
