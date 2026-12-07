@@ -9044,6 +9044,20 @@ fn rerun_command_requires_confirmation_and_menu_header_previews_command() {
     assert!(pending.destructive);
     assert!(!marker.exists(), "must not execute before confirmation");
 
+    // Modified keys (Ctrl+Shift+Y, Ctrl+Enter) must not confirm the pending rerun.
+    app.handle_key(key(
+        KeyCode::Char('Y'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.pending_rerun_command.is_some(),
+        "modified keys must not confirm or dismiss rerun modal"
+    );
+    assert!(!marker.exists(), "must not execute on modified keys");
+
     // Pressing Esc cancels without writing to the PTY.
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();

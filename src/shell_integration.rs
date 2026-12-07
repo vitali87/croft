@@ -595,6 +595,12 @@ impl OscSniffer {
 /// installs `precmd`/`preexec` hooks emitting OSC 133 marks and the OSC 7
 /// cwd report.
 const ZSH_SHIM_ZSHENV: &str = r#"# croft shell integration bootstrap (auto-generated; do not edit)
+# Capture and remove the OSC 133 authentication token BEFORE sourcing any user
+# startup files so children spawned by .zshenv/.zprofile/.zshrc never inherit it.
+if [[ -n "${CROFT_OSC133_TOKEN:-}" ]]; then
+  typeset -g _croft_tok="$CROFT_OSC133_TOKEN"
+  builtin unset CROFT_OSC133_TOKEN
+fi
 _croft_shim_zdotdir="$ZDOTDIR"
 # A CROFT_USER_ZDOTDIR pointing back at the shim is a poisoned inheritance
 # (croft launched from a croft pane); the user's real dotfiles live in HOME.
@@ -648,7 +654,9 @@ fi
 # Code, Ghostty, iTerm2 and WezTerm build command navigation on.
 if [[ -o interactive ]] && (( ! ${+_croft_si_installed} )); then
   typeset -g _croft_si_installed=1
-  typeset -g _croft_tok="${CROFT_OSC133_TOKEN:-}"
+  if [[ -z "${_croft_tok:-}" && -n "${CROFT_OSC133_TOKEN:-}" ]]; then
+    typeset -g _croft_tok="$CROFT_OSC133_TOKEN"
+  fi
   builtin unset CROFT_OSC133_TOKEN
   typeset -g _croft_tok_param="${_croft_tok:+;croft=$_croft_tok}"
   typeset -g _croft_b_mark=$'%{\e]133;B'"${_croft_tok_param}"$'\a%}'
@@ -713,6 +721,13 @@ pub fn resolve_user_zdotdir(
 const BASH_SHIM: &str = r#"# croft shell integration bootstrap (auto-generated; do not edit)
 [[ "$-" != *i* ]] && builtin return
 
+# Capture and remove the OSC 133 authentication token BEFORE sourcing any user
+# startup files so children spawned by /etc/profile or ~/.bashrc never inherit it.
+if [[ -n "${CROFT_OSC133_TOKEN:-}" ]]; then
+  _croft_tok="$CROFT_OSC133_TOKEN"
+  builtin unset CROFT_OSC133_TOKEN
+fi
+
 if [[ -n "$CROFT_BASH_INJECT" ]]; then
   builtin unset CROFT_BASH_INJECT
   builtin set +o posix
@@ -773,7 +788,9 @@ fi
 # Code, Ghostty, iTerm2 and WezTerm build command navigation on.
 if [[ -z "$_croft_si_installed" ]]; then
   _croft_si_installed=1
-  _croft_tok="${CROFT_OSC133_TOKEN:-}"
+  if [[ -z "${_croft_tok:-}" && -n "${CROFT_OSC133_TOKEN:-}" ]]; then
+    _croft_tok="$CROFT_OSC133_TOKEN"
+  fi
   builtin unset CROFT_OSC133_TOKEN
   _croft_tok_param="${_croft_tok:+;croft=$_croft_tok}"
   _croft_b_mark='\[\e]133;B'"${_croft_tok_param}"'\a\]'
@@ -913,10 +930,11 @@ if status is-interactive
         end
     end
 
-    # fish 4.0+ marks prompts natively (OSC 133 + OSC 7 for every
-    # terminal); emitting again would double-decorate. Old fish (<= 3.7)
-    # lacks the forward-char-passive binding and needs croft's hooks.
-    if not bind --function-names 2>/dev/null | string match -q forward-char-passive
+    # fish 4.0+ marks prompts natively without croft's auth token. Install
+    # croft's hooks on old fish (lacking forward-char-passive) OR whenever
+    # armed with an OSC 133 token (the sniffer drops unauthenticated native
+    # marks so modern fish keeps authenticated history without double-marking).
+    if not bind --function-names 2>/dev/null | string match -q forward-char-passive; or test -n "$_croft_tok_param"
         function _croft_mark_prompt --on-event fish_prompt --on-event fish_cancel --on-event fish_posterror
             if test "$_croft_prompt_state" = command
                 # the started command never reported back: close the cycle
@@ -1660,5 +1678,35 @@ mod tests {
         let bad = s.scan_with_auth(forged);
         assert_eq!(bad.len(), 4);
         assert!(bad.iter().all(|e| !e.authenticated));
+    }
+
+    #[test]
+    fn zsh_and_bash_shims_unset_osc133_token_before_sourcing_user_startup_files() {
+        let unset_zsh = ZSH_SHIM_ZSHENV
+            .find("builtin unset CROFT_OSC133_TOKEN")
+            .expect("zshenv shim must unset token");
+        let source_zsh = ZSH_SHIM_ZSHENV
+            .find("builtin source \"$ZDOTDIR/.zshenv\"")
+            .expect("zshenv shim must source user .zshenv");
+        assert!(
+            unset_zsh < source_zsh,
+            "zsh must unset CROFT_OSC133_TOKEN before sourcing user .zshenv"
+        );
+
+        let unset_bash = BASH_SHIM
+            .find("builtin unset CROFT_OSC133_TOKEN")
+            .expect("bash shim must unset token");
+        let source_bash = BASH_SHIM
+            .find("builtin source /etc/profile")
+            .expect("bash shim must source /etc/profile");
+        assert!(
+            unset_bash < source_bash,
+            "bash must unset CROFT_OSC133_TOKEN before sourcing user startup files"
+        );
+
+        assert!(
+            FISH_INTEGRATION.contains("forward-char-passive; or test -n \"$_croft_tok_param\""),
+            "modern fish must install authenticated croft hooks when armed with a token"
+        );
     }
 }

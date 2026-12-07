@@ -1649,30 +1649,15 @@ impl App {
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        // Prefer kernel-verified local shell cwd over untrusted OSC 7.
-                        let (cwd, host) = match t.local_shell_cwd() {
-                            Some(local_cwd) => (local_cwd.display().to_string(), String::new()),
-                            None => {
-                                let raw_host = f.host.as_deref().unwrap_or("");
-                                if crate::command_history::is_local_host(raw_host) {
-                                    // Local OSC 7 disagreed with the kernel (or no OSC 7 was
-                                    // emitted): trust the kernel cwd, never a forged local path.
-                                    let real = t
-                                        .kernel_shell_cwd()
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_default();
-                                    (real, String::new())
-                                } else {
-                                    (
-                                        f.cwd
-                                            .as_deref()
-                                            .map(|p| p.display().to_string())
-                                            .unwrap_or_default(),
-                                        raw_host.to_string(),
-                                    )
-                                }
-                            }
-                        };
+                        // Use the completion-time cwd/host already verified against
+                        // the kernel at 133;D in the reader thread (so a later `cd`
+                        // before UI drain cannot misattribute earlier completions).
+                        let cwd = f
+                            .cwd
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let host = f.host.clone().unwrap_or_default();
                         self.command_history
                             .append(crate::command_history::HistoryEntry {
                                 // The durable history is on disk and cross-

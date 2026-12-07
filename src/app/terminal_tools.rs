@@ -592,8 +592,10 @@ impl App {
         };
         let area = frame.area();
         let inner_w = confirm_width(area).saturating_sub(4) as usize;
-        let shown: Vec<String> = pending
-            .cmd
+        // Apply the same secret redaction the pane and history use to the
+        // displayed preview while keeping `pending.cmd` intact for execution.
+        let masked_cmd = crate::triggers::mask_text(&pending.cmd, &self.triggers, false);
+        let shown: Vec<String> = masked_cmd
             .lines()
             .take(8)
             .map(|l| {
@@ -606,7 +608,7 @@ impl App {
                 }
             })
             .collect();
-        let more = pending.cmd.lines().count().saturating_sub(shown.len());
+        let more = masked_cmd.lines().count().saturating_sub(shown.len());
         let (title, accent) = if !pending.authenticated {
             (
                 " RE-RUN UNVERIFIED COMMAND? ",
@@ -1191,7 +1193,11 @@ impl App {
         let cmd_preview = self
             .terminals
             .get(idx)
-            .map(|t| sanitize_single_line_preview(&t.command_input_text(&d), 40))
+            .map(|t| {
+                let masked =
+                    crate::triggers::mask_text(&t.command_input_text(&d), &self.triggers, false);
+                sanitize_single_line_preview(&masked, 40)
+            })
             .unwrap_or_default();
         let prefix = if d.authenticated {
             ""

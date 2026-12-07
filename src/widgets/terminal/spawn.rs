@@ -237,8 +237,10 @@ impl PtyTerminal {
             mut reader,
             poll_fd: pty_fd,
             shell_pid,
+            osc_token: link_osc_token,
             backend,
         } = PaneLink::open(source, cols, rows)?;
+        let osc_token = osc_token.or(link_osc_token);
         let (input_tx, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         // Ends once every sender is gone (the pane and its responder), or
         // when the child stops taking input.
@@ -403,8 +405,9 @@ impl PtyTerminal {
         let reader_thread = std::thread::spawn(move || {
             let mut processor = Processor::<StdSyncHandler>::new();
             let mut port_sniffer = crate::port_detect::PortSniffer::new();
-            let mut osc_sniffer = crate::shell_integration::OscSniffer::with_token(osc_token);
-            let mut has_authenticated_shell = false;
+            let mut osc_sniffer =
+                crate::shell_integration::OscSniffer::with_token(osc_token.clone());
+            let mut has_authenticated_shell = osc_token.is_some();
             let mut wipe_sniffer = WipeSniffer::default();
             let mut trigger_scanner = crate::triggers::TriggerScanner::new();
             let mut trigger_hits = Vec::new();
@@ -690,9 +693,18 @@ impl PtyTerminal {
                                                 let start =
                                                     run.out_line - (now - run.out_clock) as i32;
                                                 let output = command_output_text(&t, start);
-                                                let cwd = osc7_for_thread.lock().unwrap().clone();
-                                                let host =
+                                                let raw_cwd =
+                                                    osc7_for_thread.lock().unwrap().clone();
+                                                let raw_host =
                                                     osc7_host_for_thread.lock().unwrap().clone();
+                                                // Verify local cwd against the kernel at 133;D
+                                                // completion time rather than drain time, so a
+                                                // subsequent `cd` never overwrites an earlier
+                                                // command's directory while forged local OSC 7
+                                                // paths are still rejected.
+                                                let (cwd, host) = verify_completion_cwd(
+                                                    raw_cwd, raw_host, shell_pid,
+                                                );
                                                 let _ = finished_tx.send(FinishedCommand {
                                                     exit: *exit,
                                                     dur,
@@ -1016,4 +1028,37 @@ fn pane_settings() -> PaneSettings {
     #[cfg(test)]
     let published = PUBLISHED.get();
     published.unwrap_or_else(|| PaneSettings::from_prefs(&crate::config_layers::user_prefs()))
+}
+
+/// Verify a finished command's cwd/host right at `133;D` completion time.
+///
+/// For local hosts (empty, `"localhost"`, or the local hostname), compares any
+/// OSC 7 claim against [`crate::proc::cwd_of_pid`] so untrusted PTY output
+/// cannot forge a local directory while a subsequent `cd` before UI drain
+/// cannot overwrite an earlier completion's directory. Remote SSH hosts keep
+/// their OSC 7 claim and host label.
+fn verify_completion_cwd(
+    raw_cwd: Option<std::path::PathBuf>,
+    raw_host: Option<String>,
+    shell_pid: Option<i32>,
+) -> (Option<std::path::PathBuf>, Option<String>) {
+    let host_str = raw_host.as_deref().unwrap_or("");
+    if !crate::command_history::is_local_host(host_str) {
+        return (raw_cwd, raw_host);
+    }
+    let real = shell_pid
+        .and_then(|p| u32::try_from(p).ok())
+        .and_then(cwd_of_pid);
+    let verified = match (raw_cwd, real) {
+        (Some(claim), Some(real)) => {
+            if claim.canonicalize().ok() == real.canonicalize().ok() {
+                Some(claim)
+            } else {
+                Some(real)
+            }
+        }
+        (None, Some(real)) => Some(real),
+        (_, None) => None,
+    };
+    (verified, None)
 }

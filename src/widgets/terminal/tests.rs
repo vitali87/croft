@@ -936,7 +936,10 @@ fn an_exit_in_the_pane_hosts_greeting_keeps_its_code() {
         let (mut conn, _) = listener.accept().unwrap();
         let mut hello = [0u8; 512];
         let _ = conn.read(&mut hello);
-        let mut greeting = encode_control_frame(&Control::PaneInfo { pid: 4242 });
+        let mut greeting = encode_control_frame(&Control::PaneInfo {
+            pid: 4242,
+            osc_token: None,
+        });
         greeting.extend(encode_bytes_frame(b"bye\r\n"));
         greeting.extend(encode_control_frame(&Control::Exit { code: 7 }));
         conn.write_all(&greeting).unwrap();
@@ -986,7 +989,10 @@ fn a_signal_while_waiting_for_the_pane_hosts_greeting_does_not_end_the_attach() 
     unsafe { libc::pthread_kill(attacher_thread, libc::SIGUSR1) };
     std::thread::sleep(std::time::Duration::from_millis(100));
     // An attach that gave up has closed its end: the result says why.
-    let _ = conn.write_all(&encode_control_frame(&Control::PaneInfo { pid: 4242 }));
+    let _ = conn.write_all(&encode_control_frame(&Control::PaneInfo {
+        pid: 4242,
+        osc_token: None,
+    }));
     let pid = attacher.join().unwrap();
     assert_eq!(
         pid.map_err(|e| format!("{e:#}")),
@@ -6075,4 +6081,28 @@ fn unauthenticated_osc133_marks_are_dropped_after_authenticated_shell_speaks() {
     );
     assert_eq!(finished[0].cmd, "legit cmd");
     assert!(finished[0].authenticated);
+}
+
+#[test]
+fn hosted_pane_attach_recovers_osc133_token_from_pane_info() {
+    use crate::session_host::{Control, encode_control_frame};
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("pane.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let expected_tok = String::from("0123456789abcdef0123456789abcdef");
+    let tok_for_srv = expected_tok.clone();
+    let srv = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = std::io::Read::read(&mut conn, &mut buf);
+        let mut greeting = encode_control_frame(&Control::PaneInfo {
+            pid: 4242,
+            osc_token: Some(tok_for_srv),
+        });
+        greeting.extend(encode_control_frame(&Control::Exit { code: 0 }));
+        let _ = std::io::Write::write_all(&mut conn, &greeting);
+    });
+    let link = PaneLink::attach(&socket, 80, 24).unwrap();
+    srv.join().unwrap();
+    assert_eq!(link.osc_token.as_deref(), Some(expected_tok.as_str()));
 }

@@ -1104,14 +1104,19 @@ impl App {
         // (#1584): command re-run over run block over a terminal paste over
         // broadcast.
         if self.pending_rerun_command.is_some() {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    self.confirm_pending_rerun_command();
+            let unmodified = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+            if unmodified {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.confirm_pending_rerun_command();
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.cancel_pending_rerun_command();
+                    }
+                    _ => {}
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.cancel_pending_rerun_command();
-                }
-                _ => {}
             }
             return Ok(());
         }

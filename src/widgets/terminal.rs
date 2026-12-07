@@ -671,6 +671,7 @@ struct PaneLink {
     reader: Box<dyn Read + Send>,
     poll_fd: std::os::fd::RawFd,
     shell_pid: Option<i32>,
+    osc_token: Option<String>,
     backend: PaneBackend,
 }
 
