@@ -1294,7 +1294,7 @@ impl Editor {
     pub(super) fn open_media_preview(&mut self, path: &Path) -> Result<()> {
         let info = crate::media::probe(path)
             .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
-        let scratch = std::env::temp_dir().join(format!("croft-media-{}", std::process::id()));
+        let scratch = crate::paths::media_scratch_dir()?;
         let md_text = crate::media::to_markdown(path, &info, &scratch);
         let width = self.preview_table_width();
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
@@ -1347,7 +1347,7 @@ impl Editor {
     /// markdown and renders through the preview machinery; embedded
     /// images extract to scratch and ride the inline-image overlay.
     pub(super) fn open_doc_preview(&mut self, path: &Path) -> Result<()> {
-        let scratch = std::env::temp_dir().join("croft-doc-images");
+        let scratch = crate::paths::doc_images_scratch_dir()?;
         let md = crate::docx::to_markdown(path, &scratch)
             .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
         let width = self.preview_table_width();
@@ -2511,10 +2511,12 @@ impl Editor {
                 }
                 return;
             };
-            let scratch = if is_media {
-                std::env::temp_dir().join(format!("croft-media-{}", std::process::id()))
+            let Ok(scratch) = (if is_media {
+                crate::paths::media_scratch_dir()
             } else {
-                std::env::temp_dir().join("croft-doc-images")
+                crate::paths::doc_images_scratch_dir()
+            }) else {
+                return;
             };
             let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
                 &source,
@@ -2683,7 +2685,9 @@ impl Editor {
             .path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let scratch = std::env::temp_dir().join("croft-notebook-outputs");
+        let Ok(scratch) = crate::paths::notebook_outputs_scratch_dir() else {
+            return false;
+        };
         let Some((lines, images, runnables)) = crate::notebook::render(
             &text,
             self.theme,
