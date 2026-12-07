@@ -457,138 +457,402 @@ fn docx_to_md(
     md
 }
 
+/// Space count on an ODF `<text:s/>` element (`text:c`, defaulting to 1 when
+/// omitted and allowing explicit `0`). Capped so a crafted attribute cannot
+/// allocate an unbounded string.
+fn odt_space_count(e: &quick_xml::events::BytesStart<'_>, dec: quick_xml::Decoder) -> usize {
+    for a in e.attributes().flatten() {
+        if a.key.local_name().as_ref() == b"c"
+            && let Ok(v) = a.decode_and_unescape_value(dec)
+        {
+            return v.trim().parse::<usize>().unwrap_or(1).min(64);
+        }
+    }
+    1
+}
+
+#[derive(Default)]
+struct OdtPara {
+    text: String,
+    heading: usize,
+    in_table_cell: bool,
+    deferred_blocks: Vec<String>,
+}
+
+#[derive(Default)]
+struct OdtNote {
+    citation: String,
+    in_citation: bool,
+    in_body: bool,
+    para_stack: Vec<String>,
+    body_paras: Vec<String>,
+}
+
 fn odt_to_md(xml: &str, z: &mut zip::ZipArchive<std::fs::File>, scratch: &Path) -> String {
     let mut md = String::new();
     let mut r = quick_xml::Reader::from_str(xml);
     let dec = r.decoder();
-    let mut para = String::new();
-    let mut heading = 0usize;
+    // Stack of open paragraphs/headings so nested `<text:p>` elements (e.g.
+    // inside `<draw:text-box>`) never clear or corrupt the enclosing paragraph
+    // (#1146).
+    let mut para_stack: Vec<OdtPara> = Vec::new();
+    let mut note_stack: Vec<OdtNote> = Vec::new();
+    let mut footnotes: Vec<(String, String)> = Vec::new();
+    // Depth inside ignored subtrees (`text:tracked-changes`, `office:annotation`,
+    // non-body metadata/style containers). Incremented only on `Event::Start`.
+    let mut skip_depth = 0usize;
     let mut list_depth = 0usize;
     let mut table: Option<Vec<Vec<String>>> = None;
     // The open row's and cell's `number-*-repeated` counts.
     let mut row_repeat = 1usize;
     let mut cell_repeat = 1usize;
+    let push_text = |text: &str, para_stack: &mut Vec<OdtPara>, note_stack: &mut Vec<OdtNote>| {
+        if let Some(note) = note_stack.last_mut() {
+            if note.in_citation {
+                note.citation.push_str(text);
+            } else if note.in_body {
+                if note.para_stack.is_empty() {
+                    note.para_stack.push(String::new());
+                }
+                if let Some(p) = note.para_stack.last_mut() {
+                    p.push_str(&md_escape(text));
+                }
+            }
+        } else if let Some(p) = para_stack.last_mut() {
+            p.text.push_str(&md_escape(text));
+        }
+    };
+
     while let Ok(ev) = r.read_event() {
         let empty = matches!(&ev, Event::Empty(_));
+        if skip_depth > 0 {
+            match ev {
+                Event::Start(_) => skip_depth += 1,
+                Event::End(_) => skip_depth -= 1,
+                Event::Eof => break,
+                _ => {}
+            }
+            continue;
+        }
         match &ev {
-            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
-                b"table" if !empty => table = Some(Vec::new()),
-                b"table-row" => {
-                    if let Some(t) = table.as_mut() {
-                        t.push(Vec::new());
-                        row_repeat = attr_count(e, dec, b"number-rows-repeated");
-                        if empty {
+            Event::Start(e) | Event::Empty(e) => {
+                let local = e.local_name();
+                let name = local.as_ref();
+                // Skip whole non-live / non-body subtrees (`tracked-changes`,
+                // review `annotation`s, `change-info`, styles, scripts, forms).
+                if !empty
+                    && matches!(
+                        name,
+                        b"tracked-changes"
+                            | b"deletion"
+                            | b"annotation"
+                            | b"change-info"
+                            | b"automatic-styles"
+                            | b"font-face-decls"
+                            | b"scripts"
+                            | b"forms"
+                    )
+                {
+                    skip_depth = 1;
+                    continue;
+                }
+                if name == b"note" {
+                    if !empty {
+                        note_stack.push(OdtNote::default());
+                    }
+                    continue;
+                }
+                if let Some(note) = note_stack.last_mut() {
+                    match name {
+                        b"note-citation" if !empty => note.in_citation = true,
+                        b"note-body" if !empty => note.in_body = true,
+                        b"p" | b"h" if !empty && note.in_body => {
+                            note.para_stack.push(String::new());
+                        }
+                        b"tab" if note.in_body => {
+                            if let Some(p) = note.para_stack.last_mut() {
+                                p.push(' ');
+                            }
+                        }
+                        b"line-break" if note.in_body => {
+                            if let Some(p) = note.para_stack.last_mut() {
+                                p.push(' ');
+                            }
+                        }
+                        b"s" if note.in_body => {
+                            if let Some(p) = note.para_stack.last_mut() {
+                                let n = odt_space_count(e, dec);
+                                p.extend(std::iter::repeat_n(' ', n));
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                match name {
+                    b"table" if !empty => table = Some(Vec::new()),
+                    b"table-row" => {
+                        if let Some(t) = table.as_mut() {
+                            t.push(Vec::new());
+                            row_repeat = attr_count(e, dec, b"number-rows-repeated");
+                            if empty {
+                                repeat_last(t, row_repeat);
+                            }
+                        }
+                    }
+                    // A spanned cell is followed by a covered cell for each
+                    // column it covers, so a covered cell is an empty one and
+                    // the span itself needs no padding.
+                    b"table-cell" | b"covered-table-cell" => {
+                        if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
+                            row.push(String::new());
+                            cell_repeat = attr_count(e, dec, b"number-columns-repeated");
+                            if empty {
+                                repeat_last(row, cell_repeat);
+                            }
+                        }
+                    }
+                    b"h" if !empty => {
+                        let mut level = 1usize;
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"outline-level"
+                                && let Ok(v) = a.decode_and_unescape_value(dec)
+                            {
+                                level = v.parse().unwrap_or(1);
+                            }
+                        }
+                        let in_table_cell = table
+                            .as_ref()
+                            .and_then(|t| t.last())
+                            .is_some_and(|r| !r.is_empty());
+                        para_stack.push(OdtPara {
+                            heading: level,
+                            in_table_cell,
+                            ..Default::default()
+                        });
+                    }
+                    b"p" if !empty => {
+                        let in_table_cell = table
+                            .as_ref()
+                            .and_then(|t| t.last())
+                            .is_some_and(|r| !r.is_empty());
+                        para_stack.push(OdtPara {
+                            in_table_cell,
+                            ..Default::default()
+                        });
+                    }
+                    b"tab" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.text.push(' ');
+                        }
+                    }
+                    b"line-break" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            if p.in_table_cell {
+                                p.text.push(' ');
+                            } else {
+                                p.text.push_str("  \n");
+                            }
+                        }
+                    }
+                    b"s" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            let n = odt_space_count(e, dec);
+                            p.text.extend(std::iter::repeat_n(' ', n));
+                        }
+                    }
+                    b"list" if !empty => list_depth += 1,
+                    b"image" => {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"href"
+                                && let Ok(v) = a.decode_and_unescape_value(dec)
+                                && let Some(p) = extract_image(z, v.as_ref(), scratch)
+                            {
+                                let img = format!("![image]({})", p.display());
+                                if let Some(para) = para_stack.last_mut() {
+                                    para.text.push_str(&img);
+                                } else {
+                                    md.push_str(&img);
+                                    md.push_str("\n\n");
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(e) => {
+                let local = e.local_name();
+                let name = local.as_ref();
+                if !note_stack.is_empty() {
+                    match name {
+                        b"note" => {
+                            if let Some(mut finished) = note_stack.pop() {
+                                for leftover in finished.para_stack.drain(..) {
+                                    let t = leftover.trim();
+                                    if !t.is_empty() {
+                                        finished.body_paras.push(t.to_string());
+                                    }
+                                }
+                                let body = finished.body_paras.join(" ");
+                                if !body.is_empty() {
+                                    let cleaned: String = finished
+                                        .citation
+                                        .trim()
+                                        .chars()
+                                        .filter(|c| !c.is_whitespace() && *c != '[' && *c != ']')
+                                        .collect();
+                                    let mut label = if cleaned.is_empty() {
+                                        (footnotes.len() + 1).to_string()
+                                    } else {
+                                        cleaned
+                                    };
+                                    if footnotes.iter().any(|(k, _)| k == &label) {
+                                        let mut n = footnotes.len() + 1;
+                                        while footnotes.iter().any(|(k, _)| k == &n.to_string()) {
+                                            n += 1;
+                                        }
+                                        label = n.to_string();
+                                    }
+                                    let marker = format!("[^{label}]");
+                                    if let Some(parent_note) = note_stack.last_mut() {
+                                        if let Some(p) = parent_note.para_stack.last_mut() {
+                                            p.push_str(&marker);
+                                        }
+                                    } else if let Some(p) = para_stack.last_mut() {
+                                        p.text.push_str(&marker);
+                                    }
+                                    footnotes.push((label, body));
+                                }
+                            }
+                        }
+                        b"note-citation" => {
+                            if let Some(note) = note_stack.last_mut() {
+                                note.in_citation = false;
+                            }
+                        }
+                        b"note-body" => {
+                            if let Some(note) = note_stack.last_mut() {
+                                note.in_body = false;
+                            }
+                        }
+                        b"p" | b"h" => {
+                            if let Some(note) = note_stack.last_mut()
+                                && note.in_body
+                                && let Some(p) = note.para_stack.pop()
+                            {
+                                let t = p.trim();
+                                if !t.is_empty() {
+                                    note.body_paras.push(t.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                match name {
+                    b"table" => {
+                        if let Some(rows) = table.take() {
+                            push_table(&mut md, rows, false);
+                        }
+                    }
+                    b"table-row" => {
+                        if let Some(t) = table.as_mut() {
                             repeat_last(t, row_repeat);
                         }
+                        row_repeat = 1;
                     }
-                }
-                // A spanned cell is followed by a covered cell for each
-                // column it covers, so a covered cell is an empty one and
-                // the span itself needs no padding.
-                b"table-cell" | b"covered-table-cell" => {
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        row.push(String::new());
-                        cell_repeat = attr_count(e, dec, b"number-columns-repeated");
-                        if empty {
+                    b"table-cell" | b"covered-table-cell" => {
+                        if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
                             repeat_last(row, cell_repeat);
                         }
+                        cell_repeat = 1;
                     }
-                }
-                b"h" => {
-                    heading = 1;
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == b"outline-level"
-                            && let Ok(v) = a.decode_and_unescape_value(dec)
+                    b"h" | b"p" => {
+                        let Some(finished) = para_stack.pop() else {
+                            continue;
+                        };
+                        let text = finished.text.trim();
+                        if !para_stack.is_empty() {
+                            // Nested paragraph (e.g. inside `<draw:text-box>`):
+                            // queue it after the enclosing paragraph instead of
+                            // overwriting the outer buffer (#1146).
+                            if !text.is_empty() {
+                                let mut block = String::new();
+                                if finished.heading > 0 {
+                                    block.push_str(&"#".repeat(finished.heading.clamp(1, 6)));
+                                    block.push(' ');
+                                }
+                                block.push_str(text);
+                                block.push_str("\n\n");
+                                if let Some(parent) = para_stack.last_mut() {
+                                    parent.deferred_blocks.push(block);
+                                    parent.deferred_blocks.extend(finished.deferred_blocks);
+                                }
+                            } else if let Some(parent) = para_stack.last_mut() {
+                                parent.deferred_blocks.extend(finished.deferred_blocks);
+                            }
+                        } else if finished.in_table_cell
+                            && let Some(cell) = table
+                                .as_mut()
+                                .and_then(|t| t.last_mut())
+                                .and_then(|r| r.last_mut())
                         {
-                            heading = v.parse().unwrap_or(1);
+                            // Text inside a table cell joins that cell (#1225).
+                            if !text.is_empty() {
+                                if !cell.is_empty() {
+                                    cell.push(' ');
+                                }
+                                cell.push_str(text);
+                            }
+                            for block in finished.deferred_blocks {
+                                let t = block.trim();
+                                if !t.is_empty() {
+                                    if !cell.is_empty() {
+                                        cell.push(' ');
+                                    }
+                                    cell.push_str(&t.replace('\n', " "));
+                                }
+                            }
+                        } else {
+                            if !text.is_empty() {
+                                if finished.heading > 0 {
+                                    md.push_str(&"#".repeat(finished.heading.clamp(1, 6)));
+                                    md.push(' ');
+                                } else if list_depth > 0 {
+                                    md.push_str("- ");
+                                }
+                                md.push_str(text);
+                                md.push_str("\n\n");
+                            }
+                            for block in finished.deferred_blocks {
+                                md.push_str(&block);
+                            }
                         }
                     }
-                    para.clear();
+                    b"list" => list_depth = list_depth.saturating_sub(1),
+                    _ => {}
                 }
-                b"p" => para.clear(),
-                b"list" if matches!(&ev, Event::Start(_)) => list_depth += 1,
-                b"image" => {
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == b"href"
-                            && let Ok(v) = a.decode_and_unescape_value(dec)
-                            && let Some(p) = extract_image(z, v.as_ref(), scratch)
-                        {
-                            para.push_str(&format!("![image]({})", p.display()));
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Event::End(e) => match e.local_name().as_ref() {
-                b"table" => {
-                    if let Some(rows) = table.take() {
-                        push_table(&mut md, rows, false);
-                    }
-                }
-                b"table-row" => {
-                    if let Some(t) = table.as_mut() {
-                        repeat_last(t, row_repeat);
-                    }
-                    row_repeat = 1;
-                }
-                b"table-cell" | b"covered-table-cell" => {
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        repeat_last(row, cell_repeat);
-                    }
-                    cell_repeat = 1;
-                }
-                // Text inside a table cell joins that cell (#1225).
-                b"h" | b"p"
-                    if table
-                        .as_ref()
-                        .and_then(|t| t.last())
-                        .is_some_and(|r| !r.is_empty()) =>
-                {
-                    let text = para.trim();
-                    if let Some(cell) = table
-                        .as_mut()
-                        .and_then(|t| t.last_mut())
-                        .and_then(|r| r.last_mut())
-                        && !text.is_empty()
-                    {
-                        if !cell.is_empty() {
-                            cell.push(' ');
-                        }
-                        cell.push_str(text);
-                    }
-                    heading = 0;
-                    para.clear();
-                }
-                b"h" => {
-                    if !para.trim().is_empty() {
-                        md.push_str(&"#".repeat(heading.clamp(1, 6)));
-                        md.push(' ');
-                        md.push_str(para.trim());
-                        md.push_str("\n\n");
-                    }
-                    heading = 0;
-                    para.clear();
-                }
-                b"p" => {
-                    if !para.trim().is_empty() {
-                        if list_depth > 0 {
-                            md.push_str("- ");
-                        }
-                        md.push_str(para.trim());
-                        md.push_str("\n\n");
-                    }
-                    para.clear();
-                }
-                b"list" => list_depth = list_depth.saturating_sub(1),
-                _ => {}
-            },
+            }
             Event::Text(t) => {
                 if let Ok(text) = t.xml_content() {
-                    para.push_str(&md_escape(&text));
+                    push_text(&text, &mut para_stack, &mut note_stack);
+                }
+            }
+            Event::CData(c) => {
+                if let Ok(text) = std::str::from_utf8(c.as_ref()) {
+                    push_text(text, &mut para_stack, &mut note_stack);
                 }
             }
             Event::Eof => break,
             _ => {}
+        }
+    }
+    if !footnotes.is_empty() {
+        md.push_str("---\n\n");
+        for (label, body) in footnotes {
+            md.push_str(&format!("[^{label}]: {body}\n\n"));
         }
     }
     md
@@ -856,6 +1120,64 @@ mod tests {
         odt_fixture(&p, &format!("<table:table>{row}</table:table>"));
         let md = to_markdown(&p, tmp.path()).expect("recognised");
         assert_eq!(md, "|x|x|y|\n|---|---|---|\n\n");
+    }
+
+    /// #1146: footnotes, annotations, tracked deletions, tabs, line breaks,
+    /// repeated spaces, and nested text boxes must not lose outer heading or
+    /// paragraph text or leak deleted/comment metadata.
+    #[test]
+    fn odt_preserves_text_around_footnotes_comments_deletions_and_whitespace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("report.odt");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("content.xml", o).unwrap();
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+  xmlns:dc="http://purl.org/dc/elements/1.1/"
+  office:version="1.2">
+<office:body><office:text>
+<text:tracked-changes><text:changed-region text:id="ct1"><text:deletion>
+  <office:change-info><dc:creator>Bob</dc:creator></office:change-info>
+  <text:p>Clause 4 is removed.</text:p>
+</text:deletion></text:changed-region></text:tracked-changes>
+<text:h text:outline-level="1">Quarterly results<text:note text:id="n1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>Draft.</text:p></text:note-body></text:note></text:h>
+<text:p>Revenue grew 12% in Q3<text:note text:id="n2" text:note-class="footnote"><text:note-citation>2</text:note-citation><text:note-body><text:p>Unaudited figures.</text:p></text:note-body></text:note> and margins held.</text:p>
+<text:p>The board approved the plan<office:annotation><dc:creator>Ann</dc:creator><dc:date>2026-09-30T10:00:00</dc:date><text:p>Check with legal</text:p></office:annotation> on Monday.</text:p>
+<text:p>Owner<text:tab/>Alice<text:line-break/>Due<text:tab/>Friday</text:p>
+<text:p>Keep<text:s text:c="3"/>gaps<text:s/>here.<draw:frame><draw:text-box><text:p>Side callout.</text:p></draw:text-box></draw:frame></text:p>
+<text:p/>
+<text:p>END</text:p>
+</office:text></office:body></office:document-content>"#;
+        z.write_all(xml.as_bytes()).unwrap();
+        z.finish().unwrap();
+
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert!(md.contains("# Quarterly results[^1]"), "{md}");
+        assert!(
+            md.contains("Revenue grew 12% in Q3[^2] and margins held."),
+            "{md}"
+        );
+        assert!(
+            md.contains("The board approved the plan on Monday."),
+            "{md}"
+        );
+        assert!(md.contains("Owner Alice  \nDue Friday"), "{md}");
+        assert!(!md.contains("OwnerAliceDueFriday"), "{md}");
+        assert!(md.contains("Keep   gaps here."), "{md}");
+        assert!(md.contains("Side callout."), "{md}");
+        assert!(md.contains("END"), "{md}");
+        assert!(md.contains("[^1]: Draft."), "{md}");
+        assert!(md.contains("[^2]: Unaudited figures."), "{md}");
+        assert!(!md.contains("Clause 4 is removed."), "{md}");
+        assert!(!md.contains("Ann"), "{md}");
+        assert!(!md.contains("Bob"), "{md}");
+        assert!(!md.contains("Check with legal"), "{md}");
     }
 
     /// #1225: a .docx cell merged across two columns (`gridSpan`) holds both,
