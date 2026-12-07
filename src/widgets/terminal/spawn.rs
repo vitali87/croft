@@ -569,23 +569,31 @@ impl PtyTerminal {
                                     program_status_for_thread.lock().unwrap().apply(report);
                                 }
                                 E::InlineImage(data) => {
-                                    // Anchor the picture at the cursor's grid
-                                    // position, keyed on the scroll clock like
-                                    // an annotation (lock order term → clock).
-                                    let line_rec = t.grid().cursor.point.line.0;
-                                    let clock_rec = clock_for_thread.lock().unwrap().tick(&mut t);
-                                    let mut imgs = images_for_thread.lock().unwrap();
-                                    if imgs.len() >= IMAGES_MAX {
-                                        let drop_n = imgs.len() + 1 - IMAGES_MAX;
-                                        imgs.drain(..drop_n);
+                                    // Drop malformed or oversized decompression
+                                    // bombs on the reader thread in O(1) before
+                                    // storing or handing them to App::render.
+                                    if crate::iterm2_inline::validate_terminal_inline_image(&data)
+                                        .is_ok()
+                                    {
+                                        // Anchor the picture at the cursor's grid
+                                        // position, keyed on the scroll clock like
+                                        // an annotation (lock order term → clock).
+                                        let line_rec = t.grid().cursor.point.line.0;
+                                        let clock_rec =
+                                            clock_for_thread.lock().unwrap().tick(&mut t);
+                                        let mut imgs = images_for_thread.lock().unwrap();
+                                        if imgs.len() >= IMAGES_MAX {
+                                            let drop_n = imgs.len() + 1 - IMAGES_MAX;
+                                            imgs.drain(..drop_n);
+                                        }
+                                        image_seq += 1;
+                                        imgs.push(StoredImage {
+                                            seq: image_seq,
+                                            data: std::sync::Arc::new(data),
+                                            line_rec,
+                                            clock_rec,
+                                        });
                                     }
-                                    image_seq += 1;
-                                    imgs.push(StoredImage {
-                                        seq: image_seq,
-                                        data: std::sync::Arc::new(data),
-                                        line_rec,
-                                        clock_rec,
-                                    });
                                 }
                                 kind @ (E::PromptStart
                                 | E::PromptEnd

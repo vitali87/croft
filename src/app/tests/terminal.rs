@@ -8914,3 +8914,52 @@ fn the_shell_suggestion_never_draws_over_a_popup() {
         over.join(", ")
     );
 }
+
+#[test]
+fn failed_terminal_inline_image_is_not_rebaked_on_every_frame() {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+    // Valid 16x16 IHDR (passes header validation), corrupt IDAT (fails decode).
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut broken_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut broken_png, b"IHDR", &ihdr);
+    chunk(&mut broken_png, b"IDAT", b"not-valid-zlib");
+    chunk(&mut broken_png, b"IEND", &[]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::ITerm2;
+    app.cell_pixel = Some((10, 20));
+    app.focus_pane(Pane::Terminal);
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sleep",
+        &[String::from("30")],
+        tmp.path(),
+    )
+    .unwrap();
+    app.terminals[0].push_image_for_test(broken_png);
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+    crate::iterm2_inline::FIT_IMAGE_BAKES.with(|c| c.set(0));
+    term.draw(|f| app.render(f)).unwrap();
+    let after_first = crate::iterm2_inline::FIT_IMAGE_BAKES.with(|c| c.get());
+    term.draw(|f| app.render(f)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let after_three = crate::iterm2_inline::FIT_IMAGE_BAKES.with(|c| c.get());
+    assert_eq!(after_first, 1, "first frame attempts the bake once");
+    assert_eq!(
+        after_three, 1,
+        "subsequent frames must not retry a failed terminal inline image"
+    );
+    assert!(app.terminal_image_payload().is_none());
+}
