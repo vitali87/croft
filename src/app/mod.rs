@@ -1762,14 +1762,29 @@ pub struct App {
     /// TIMELINE once the snapshot actually exists on disk.
     history_done_rx: std::sync::mpsc::Receiver<PathBuf>,
     history_done_tx: std::sync::mpsc::Sender<PathBuf>,
-    /// The whole-project check in flight, if one is (#256). Its result is
-    /// where it ran and what the process did; the `io::Result` carries a
-    /// spawn failure separately from a run that produced output, because
-    /// those need different messages. While it runs, a second invocation
-    /// says so rather than stacking compilers; one whose thread crashed is
-    /// no longer running (#2562).
-    #[allow(clippy::type_complexity)]
-    project_check: Option<crate::jobs::Job<(PathBuf, std::io::Result<std::process::Output>)>>,
+    /// The whole-project check in flight, if one is (#256, #1105). While it
+    /// runs, an explicit invocation says so rather than stacking compilers and
+    /// saves coalesce via `project_check_auto_due` into one follow-up run; one
+    /// whose thread crashed is no longer running (#2562).
+    project_check: Option<crate::jobs::Job<ProjectCheckDone>>,
+    /// Whether the in-flight check should announce its outcome on the status
+    /// line: true for explicit `Problems: Check Whole Project` asks (including
+    /// when asked while an automatic run is already in flight), false for
+    /// background auto-runs (#1105).
+    project_check_announce: bool,
+    /// When the next debounced automatic whole-project check may start
+    /// (#1105): armed at workspace open (when `tsconfig.json` exists) and on
+    /// saving a TypeScript/JavaScript/JSON file under the root. Multiple saves
+    /// before firing — or while a check is already running — coalesce into one
+    /// follow-up run.
+    project_check_auto_due: Option<std::time::Instant>,
+    /// Whether the current workspace exceeded `project_check_auto_limit` under
+    /// `auto` mode (#1105), so later saves do not re-walk a huge tree until
+    /// the workspace changes or the mode leaves `auto`.
+    project_check_auto_too_large: bool,
+    /// File-count cap for unasked `auto` runs (normally
+    /// [`Self::PROJECT_CHECK_AUTO_MAX_FILES`]; overridable in tests).
+    project_check_auto_limit: usize,
     /// How many rows the last sweep produced (#256), counted before its
     /// items join a store shared with every other producer.
     project_check_rows: usize,
@@ -3826,6 +3841,22 @@ impl App {
             history_done_rx,
             history_done_tx,
             project_check: None,
+            project_check_announce: false,
+            project_check_auto_due: if Self::project_scope_mode(
+                if built.problems_project_scope.is_empty() {
+                    "auto"
+                } else {
+                    &built.problems_project_scope
+                },
+            ) != "off"
+                && root.join("tsconfig.json").is_file()
+            {
+                Some(std::time::Instant::now() + Self::PROJECT_CHECK_AUTO_DEBOUNCE)
+            } else {
+                None
+            },
+            project_check_auto_too_large: false,
+            project_check_auto_limit: Self::PROJECT_CHECK_AUTO_MAX_FILES,
             project_check_rows: 0,
             project_hint_rx,
             project_hint_tx,

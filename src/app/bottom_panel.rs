@@ -50,6 +50,14 @@ pub(super) fn plan_port_open(
     }
 }
 
+/// What a finished whole-project check job sends back to the UI thread
+/// (#256, #1105). `result: None` means an unasked `auto` check found the
+/// workspace over the file-count cap and declined without invoking `tsc`.
+pub(super) struct ProjectCheckDone {
+    pub(super) cwd: PathBuf,
+    pub(super) result: Option<std::io::Result<std::process::Output>>,
+}
+
 impl App {
     /// Lints every open `.md` tab and folds the results into the same
     /// diagnostics store a real language server writes to (`lsp_diagnostics`,
@@ -245,12 +253,13 @@ impl App {
         let Some(job) = self.project_check.as_ref() else {
             return false;
         };
-        let (cwd, done) = match job.poll() {
+        let done = match job.poll() {
             crate::jobs::Poll::Pending => return false,
             // The check's thread crashed. The crash notice has said so; the
             // check is no longer running, so the next one can start (#2562).
             crate::jobs::Poll::Died => {
                 self.project_check = None;
+                self.project_check_announce = false;
                 return true;
             }
             crate::jobs::Poll::Done(result) => {
@@ -258,8 +267,21 @@ impl App {
                 result
             }
         };
-        match done {
+        let announce = std::mem::take(&mut self.project_check_announce);
+        let Some(result) = done.result else {
+            // An unasked `auto` run declined because the workspace passed the
+            // file cap: remember it for this workspace so later saves do not
+            // re-walk the tree (#1105).
+            if Self::project_scope_mode(&self.problems_project_scope) == "auto" {
+                self.project_check_auto_too_large = true;
+            }
+            return false;
+        };
+        match result {
             Err(e) => {
+                if !announce {
+                    return false;
+                }
                 // true, not false: the status changed, so the frame must be
                 // redrawn or the message waits for an unrelated repaint.
                 self.status = format!("Could not run the project checker: {e}");
@@ -267,8 +289,19 @@ impl App {
             }
             Ok(out) => {
                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                self.ingest_project_check(Some(&cwd), &text);
-                self.rebuild_problems();
+                let matched_rows = self.matchers.scan_batch(&text, "tsc").len();
+                if !announce && matched_rows == 0 && !out.status.success() {
+                    // An unasked background run whose checker could not run
+                    // (e.g. tsc not installed): stay silent and keep any
+                    // existing rows rather than clobbering status on every save.
+                    return false;
+                }
+                let scan_changed = self.ingest_project_check(Some(&done.cwd), &text);
+                let panel_changed = self.rebuild_problems();
+                self.refresh_problems_badge();
+                if !announce {
+                    return scan_changed || panel_changed;
+                }
                 let n = self.project_check_count();
                 if n == 0 && !out.status.success() {
                     // The first NON-BLANK line, from either stream. Which
@@ -295,6 +328,264 @@ impl App {
         }
     }
 
+    /// How long automatic whole-project checks wait after workspace open or a
+    /// qualifying save before spawning `tsc` (#1105).
+    pub(super) const PROJECT_CHECK_AUTO_DEBOUNCE: std::time::Duration =
+        std::time::Duration::from_secs(1);
+
+    /// Whether saving `path` under `root` can affect a TypeScript whole-project
+    /// check (#1105): `.ts`/`.tsx`/`.mts`/`.cts`/`.js`/`.jsx`/`.mjs`/`.cjs`/
+    /// `.json` files inside the workspace root, skipping `node_modules`/`.git`.
+    pub(crate) fn is_project_check_trigger_file(root: &Path, path: &Path) -> bool {
+        let rel = match path.strip_prefix(root) {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => {
+                let (Ok(c_root), Ok(c_path)) =
+                    (std::fs::canonicalize(root), std::fs::canonicalize(path))
+                else {
+                    return false;
+                };
+                match c_path.strip_prefix(&c_root) {
+                    Ok(r) => r.to_path_buf(),
+                    Err(_) => return false,
+                }
+            }
+        };
+        if rel
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | ".git")))
+        {
+            return false;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "json"
+        )
+    }
+
+    /// Arm the initial debounced whole-project check for the current workspace
+    /// when auto-run is allowed and a `tsconfig.json` is present (#1105).
+    pub(super) fn arm_startup_project_check(&mut self) {
+        if Self::project_scope_mode(&self.problems_project_scope) == "off" {
+            self.project_check_auto_due = None;
+            return;
+        }
+        if self.workspace_root().join("tsconfig.json").is_file() {
+            self.project_check_auto_due =
+                Some(std::time::Instant::now() + Self::PROJECT_CHECK_AUTO_DEBOUNCE);
+        } else {
+            self.project_check_auto_due = None;
+        }
+    }
+
+    /// Schedule a debounced automatic whole-project check after `path` was
+    /// saved (#1105). Saves while a run is already in flight keep the deadline
+    /// armed so they coalesce into one follow-up run once it settles.
+    pub(super) fn note_saved_file_for_project_check(&mut self, path: &Path) {
+        let mode = Self::project_scope_mode(&self.problems_project_scope);
+        if mode == "off" || (self.project_check_auto_too_large && mode == "auto") {
+            return;
+        }
+        let root = self.workspace_root();
+        if !root.join("tsconfig.json").is_file() {
+            return;
+        }
+        if Self::is_project_check_trigger_file(root, path) {
+            self.project_check_auto_due =
+                Some(std::time::Instant::now() + Self::PROJECT_CHECK_AUTO_DEBOUNCE);
+        }
+    }
+
+    /// Fire a due automatic whole-project check (#1105). If a check is still
+    /// running, leaves the deadline armed so the coalesced follow-up starts as
+    /// soon as the in-flight check finishes.
+    pub(super) fn tick_auto_project_check(&mut self) -> bool {
+        self.tick_auto_project_check_at(std::time::Instant::now())
+    }
+
+    pub(super) fn tick_auto_project_check_at(&mut self, now: std::time::Instant) -> bool {
+        let Some(due) = self.project_check_auto_due else {
+            return false;
+        };
+        let mode = Self::project_scope_mode(&self.problems_project_scope);
+        if mode == "off" || (self.project_check_auto_too_large && mode == "auto") {
+            self.project_check_auto_due = None;
+            return false;
+        }
+        if self.project_check.is_some() || now < due {
+            return false;
+        }
+        self.project_check_auto_due = None;
+        self.start_project_check(true)
+    }
+
+    /// Start a whole-project check, either explicitly asked for by the user
+    /// (`auto == false`) or scheduled automatically on startup / save
+    /// (`auto == true`) (#256, #1105). Returns true when UI state changed.
+    pub(super) fn start_project_check(&mut self, auto: bool) -> bool {
+        let root = self.workspace_root().to_path_buf();
+        match Self::project_check_command(&root) {
+            None => {
+                if !auto {
+                    self.status = String::from(
+                        "No whole-project checker for this workspace (expected tsconfig.json)",
+                    );
+                    true
+                } else if self.project_check_rows > 0 {
+                    let changed = self.ingest_project_check(Some(&root), "");
+                    let panel = self.rebuild_problems();
+                    self.refresh_problems_badge();
+                    changed || panel
+                } else {
+                    false
+                }
+            }
+            Some(ProjectCheck::Empty) => {
+                if !auto {
+                    self.status =
+                        String::from("Whole-project check: tsconfig.json includes no files");
+                    true
+                } else if self.project_check_rows > 0 {
+                    let changed = self.ingest_project_check(Some(&root), "");
+                    let panel = self.rebuild_problems();
+                    self.refresh_problems_badge();
+                    changed || panel
+                } else {
+                    false
+                }
+            }
+            Some(_) if self.project_check.is_some() => {
+                if !auto {
+                    // Promote an in-flight background auto-run so its verdict
+                    // appears on the status line once it lands.
+                    self.project_check_announce = true;
+                    self.status = String::from("A whole-project check is already running");
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(ProjectCheck::Run(runs)) => {
+                // An explicit run supersedes any pending debounced auto-run
+                // armed before this point; later saves re-arm it.
+                if !auto {
+                    self.project_check_auto_due = None;
+                }
+                // Off the main loop: tsc on a large project takes tens of
+                // seconds, and running it inline froze input and redraw for the
+                // duration - the "Checking..." status below never even painted.
+                let root_for_thread = root.clone();
+                let mode = self.problems_project_scope.clone();
+                let hint_tx = self.project_hint_tx.clone();
+                // NOT set here: this fires for every explicit check, so a run
+                // under `on`, `off`, or an under-cap `auto` would consume the
+                // one-shot and a later oversized `auto` run would stay silent
+                // forever. The flag is set where the hint is RECEIVED, which is
+                // the only point that knows one was warranted.
+                let hinted = self.project_check_hinted;
+                let limit = self.project_check_auto_limit;
+                // Stoppable: one let go of (a workspace switch, #2903) kills
+                // its checker instead of compiling the old project to the end
+                // beside the new one's.
+                let job = crate::jobs::Job::spawn_stoppable(
+                    "check-project",
+                    crate::jobs::Start::Now,
+                    move |unwanted| {
+                        // The cap's one-time hint (#256 criterion 5). Computed
+                        // HERE, on the thread already spawned for the check,
+                        // because it is a whole-workspace walk - never on the
+                        // UI thread. An explicit run still proceeds; an unasked
+                        // `auto` run declines without invoking `tsc` (#1105).
+                        let auto_allowed =
+                            Self::project_check_auto_enabled(&root_for_thread, &mode, limit);
+                        if !hinted && !auto_allowed && Self::project_scope_mode(&mode) == "auto" {
+                            let _ = hint_tx.send(());
+                        }
+                        if auto && !auto_allowed {
+                            return ProjectCheckDone {
+                                cwd: root_for_thread,
+                                result: None,
+                            };
+                        }
+                        if unwanted.load(std::sync::atomic::Ordering::Relaxed) {
+                            return ProjectCheckDone {
+                                cwd: root_for_thread,
+                                result: None,
+                            };
+                        }
+                        // Both streams kept, never inherited: the checker must
+                        // not reach croft's TTY, or its diagnostics spray over
+                        // the UI. One run per referenced project, merged: both
+                        // streams concatenated, and the last failing status
+                        // kept, so one failing project fails the sweep.
+                        let mut done: Option<std::io::Result<std::process::Output>> = None;
+                        // tsc (or npx) is a Node program: under the node croft
+                        // found off its PATH (#2809).
+                        let node = crate::node::dir();
+                        for (program, args) in runs {
+                            let mut cmd = std::process::Command::new(&program);
+                            cmd.args(&args).current_dir(&root_for_thread);
+                            crate::node::put(&mut cmd, node.as_deref());
+                            let Some(out) = Self::run_project_checker(&mut cmd, unwanted) else {
+                                // Let go of: nobody reads the result.
+                                done = Some(Err(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "the whole-project check was stopped",
+                                )));
+                                break;
+                            };
+                            done = Some(match (done, out) {
+                                (Some(Ok(mut acc)), Ok(o)) => {
+                                    acc.stdout.extend(o.stdout);
+                                    acc.stderr.extend(o.stderr);
+                                    if !o.status.success() {
+                                        acc.status = o.status;
+                                    }
+                                    Ok(acc)
+                                }
+                                (Some(Err(e)), _) | (_, Err(e)) => Err(e),
+                                (None, Ok(o)) => Ok(o),
+                            });
+                            if matches!(done, Some(Err(_))) {
+                                break;
+                            }
+                        }
+                        // `runs` is never empty, so `done` is always set.
+                        let done =
+                            done.unwrap_or_else(|| Err(std::io::Error::other("no checker to run")));
+                        ProjectCheckDone {
+                            cwd: root_for_thread,
+                            result: Some(done),
+                        }
+                    },
+                );
+                match job {
+                    Ok(job) => {
+                        self.project_check = Some(job);
+                        self.project_check_announce = !auto;
+                        if !auto {
+                            self.status = String::from("Checking the whole project...");
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(e) => {
+                        if !auto {
+                            self.status = format!("Could not start the project check: {e}");
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Queue a finished check as the REAL job WITHOUT draining (#256).
     ///
     /// Test-only. The sibling helper drains immediately, which is right for
@@ -315,7 +606,11 @@ impl App {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         };
-        self.project_check = Some(crate::jobs::Job::finished((cwd.to_path_buf(), Ok(out))));
+        self.project_check_announce = true;
+        self.project_check = Some(crate::jobs::Job::finished(ProjectCheckDone {
+            cwd: cwd.to_path_buf(),
+            result: Some(Ok(out)),
+        }));
     }
 
     /// Whether the session's one-shot size hint has been spent (#256).
@@ -357,7 +652,11 @@ impl App {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         };
-        self.project_check = Some(crate::jobs::Job::finished((cwd.to_path_buf(), Ok(out))));
+        self.project_check_announce = true;
+        self.project_check = Some(crate::jobs::Job::finished(ProjectCheckDone {
+            cwd: cwd.to_path_buf(),
+            result: Some(Ok(out)),
+        }));
         self.drain_project_check();
     }
 
@@ -814,6 +1113,12 @@ impl App {
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
         self.project_check = None;
+        self.project_check_announce = false;
+        self.project_check_auto_due = None;
+        self.project_check_auto_too_large = false;
+        self.project_check_hinted = false;
+        self.project_check_rows = 0;
+        while self.project_hint_rx.try_recv().is_ok() {}
         self.rebuild_problems();
         self.refresh_problems_badge();
     }

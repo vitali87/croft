@@ -1577,6 +1577,12 @@ impl App {
             } else {
                 p.problems_project_scope.clone()
             };
+            self.project_check_auto_too_large = false;
+            if Self::project_scope_mode(&self.problems_project_scope) == "off" {
+                self.project_check_auto_due = None;
+            } else {
+                self.arm_startup_project_check();
+            }
         }
         if old.diff_ignore_whitespace != p.diff_ignore_whitespace {
             // The default a diff opens with; one already open keeps its own.

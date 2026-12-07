@@ -762,6 +762,7 @@ impl App {
             // Here, not at the spawn: only a hint that was actually WARRANTED
             // spends the one-shot.
             self.project_check_hinted = true;
+            self.project_check_auto_too_large = true;
         }
         // A whole-project check finished: its rows and its verdict land
         // together, so the status cannot describe a different run's result.
@@ -769,11 +770,23 @@ impl App {
             changed = true;
         }
         if hinted_now {
-            // Appended, so the outcome the user asked for still leads.
-            self.status.push_str(
-                " - too large for the whole-project check to run on its own; \
-                 set it to always in Problems: Whole-Project Check Auto-Run",
-            );
+            if self.status.is_empty() {
+                self.status = String::from(
+                    "Whole-project check: workspace too large to run on its own; \
+                     set it to always in Problems: Whole-Project Check Auto-Run",
+                );
+            } else {
+                // Appended, so the outcome the user asked for still leads.
+                self.status.push_str(
+                    " - too large for the whole-project check to run on its own; \
+                     set it to always in Problems: Whole-Project Check Auto-Run",
+                );
+            }
+            changed = true;
+        }
+        // Start a debounced startup or post-save whole-project check once due
+        // and any in-flight check has settled (#1105).
+        if self.tick_auto_project_check() {
             changed = true;
         }
         // A CodeQL database's folder size landed; drop one for a database
@@ -2271,6 +2284,7 @@ impl App {
             let _ = out.flush();
         }
         self.tree.set_root(new_root.clone());
+        self.arm_startup_project_check();
         self.tree_clipboard = None;
         self.compare_anchor = None;
         // The agent review queue belongs to the workspace that was left

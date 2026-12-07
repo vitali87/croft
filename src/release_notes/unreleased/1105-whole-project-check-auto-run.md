@@ -1,0 +1,1 @@
+fix: Whole-project check Auto-Run (`problems_project_scope`) now runs automatically once after opening a workspace with `tsconfig.json` and on a 1 s debounce after saving TypeScript, JavaScript, or JSON files (coalescing saves during an in-flight check into one follow-up run), so fixed `tsc` errors clear from PROBLEMS and the status-bar badge without re-running manually.
