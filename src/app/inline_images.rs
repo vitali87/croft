@@ -1606,13 +1606,21 @@ impl App {
                     && l.cell_w == desired.cell_w
                     && l.cell_h == desired.cell_h
             });
+        // If this same (seq, pane) image already failed to decode/bake, keep
+        // updating its layout without retrying the decoder on scroll or redraw.
+        let same_failed = !self.overlays.terminal_image.has_image()
+            && self
+                .overlays
+                .terminal_image
+                .layout()
+                .is_some_and(|l| l.seq == desired.seq && l.pane == desired.pane);
         self.overlays.terminal_image.request_clear_if_displayed();
-        if reusable {
+        if reusable || same_failed {
             self.overlays.terminal_image.set_layout(desired);
             return;
         }
         let bg = self.theme_bg_pixel();
-        let baked = crate::iterm2_inline::fit_image_auto(
+        let baked = crate::iterm2_inline::fit_terminal_inline_image(
             &img.data,
             cell_w as u32 * cw_px,
             cell_h as u32 * ch_px,
@@ -1635,6 +1643,8 @@ impl App {
         {
             let osc = self.wrap_for_terminal(raw);
             self.overlays.terminal_image.set(osc, desired);
+        } else {
+            self.overlays.terminal_image.set_failed(desired);
         }
     }
 
