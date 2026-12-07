@@ -116,11 +116,22 @@ impl CollabState {
 /// The AI navigator's own state (docs/MULTIPLAYER.md): its seat and the
 /// workspace's pair record, the single-host lock, the turn being streamed
 /// and the notes it left, and the proactive looks.
-/// A pair record's seat-defining fields: provider, server address, model.
-pub(super) type SeatKey = (Option<String>, Option<String>, Option<String>);
+/// A pair record's seat-defining fields: provider, server address, model and
+/// context window.
+pub(super) type SeatKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<usize>,
+);
 
 fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
-    (r.provider.clone(), r.base_url.clone(), r.model.clone())
+    (
+        r.provider.clone(),
+        r.base_url.clone(),
+        r.model.clone(),
+        r.context,
+    )
 }
 
 pub(super) struct PairState {
@@ -128,9 +139,10 @@ pub(super) struct PairState {
     /// host, seated while the workspace's pair record is enabled. Dropping
     /// it tears the seat down (revert, hang up, grace-kill).
     pub(super) host: Option<crate::pair_host::PairHost>,
-    /// What the seated host was built from (provider, server, model): a
-    /// record rewritten by ANOTHER window changes it, and the window that
-    /// hosts the navigator then replaces its host.
+    /// What the seated host was built from (provider, server, model, window):
+    /// a record rewritten by ANOTHER window, or by `croft pair --context`,
+    /// changes it, and the window that hosts the navigator then replaces its
+    /// host.
     pub(super) seated_for: Option<SeatKey>,
     /// The model list a "Navigator: Choose Model" fetch is bringing back (the
     /// request runs off the UI thread; the tick opens the picker).
@@ -1297,8 +1309,9 @@ impl App {
         }
         if self.pair.host.is_some() {
             // Another window may have chosen a different model or server in
-            // the shared record: this one hosts the navigator, so it
-            // replaces its host (the single-host lock stays held).
+            // the shared record, or a new context window was saved: this one
+            // hosts the navigator, so it replaces its host (the single-host
+            // lock stays held).
             let changed = record_changed
                 && record
                     .as_ref()

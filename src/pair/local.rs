@@ -123,6 +123,27 @@ struct Plan {
     unsupported: Option<String>,
 }
 
+/// Whether a model list's `wire_base` may replace the configured endpoint.
+pub(crate) fn trusted_wire_base(configured: &str, wire_base: &str) -> bool {
+    let origin = |u: &str| {
+        url::Url::parse(u).ok().map(|u| {
+            (
+                u.scheme().to_string(),
+                u.host_str().map(str::to_owned),
+                u.port_or_known_default(),
+            )
+        })
+    };
+    let (Some(c), Some(w)) = (origin(configured), origin(wire_base)) else {
+        return false;
+    };
+    // A destination that has its own providers.toml entry is one the user
+    // configured (and its key is its own).
+    c == w
+        || c.0 == "https"
+        || super::providers::for_base(&super::providers::load(), wire_base).is_some()
+}
+
 fn plan(
     info: Option<&super::models::ModelInfo>,
     base_url: &str,
@@ -147,8 +168,14 @@ fn plan(
             None => {}
         }
         // The list's base for that wire (OpenCode serves each wire under its own).
+        // A model list can be tampered with when it came over cleartext, so
+        // its base is taken only for the configured origin or when the
+        // configured endpoint is https (the list is then the server's own
+        // word). Otherwise the conversation and any credential would go to a
+        // host the list chose.
         if let Some(wire_base) = &info.wire_base
             && plan.api.is_some()
+            && trusted_wire_base(base_url, wire_base)
         {
             plan.base_url = wire_base.trim_end_matches('/').to_string();
         }
