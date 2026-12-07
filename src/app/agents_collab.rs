@@ -880,7 +880,12 @@ impl App {
         let Some(channel) = self.session_channel.as_ref() else {
             return false;
         };
+        let socket_path = channel.socket.clone();
         self.last_session_presence_poll = std::time::Instant::now();
+        self.refresh_session_instance_meta(&socket_path);
+        let Some(channel) = self.session_channel.as_ref() else {
+            return false;
+        };
         // #238: the serve wrapper normally re-execs itself into an updated
         // binary, carrying the session along - the marker appears only when
         // that handoff could not happen (exec failed, no handoff fds), so
@@ -950,6 +955,57 @@ impl App {
             }
         }
         true
+    }
+
+    /// Refresh the `<socket>.meta.json` sidecar beside this session's socket
+    /// whenever workspace metadata (branch, active file, terminals, agents,
+    /// pending approvals, or frame size) changed since the last write.
+    fn refresh_session_instance_meta(&mut self, socket: &Path) {
+        let root = self.workspace_root().to_path_buf();
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("croft")
+            .to_string();
+        let active_file = self
+            .editor
+            .editors
+            .get(self.editor.active_index())
+            .and_then(|ed| ed.path.as_ref())
+            .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string());
+        let agents = self
+            .terminals
+            .iter()
+            .filter_map(|t| t.agent())
+            .map(|a| crate::session_host::AgentBadge {
+                name: a.name.clone(),
+                status: match a.status {
+                    crate::agents::AgentStatus::Working => String::from("working"),
+                    crate::agents::AgentStatus::Waiting => String::from("waiting"),
+                    crate::agents::AgentStatus::Idle => String::from("idle"),
+                },
+            })
+            .collect();
+        let pending_approvals = self.approvals.len() + usize::from(self.approval_ui.is_some());
+        let comparable = crate::session_host::InstanceMeta {
+            workspace: root.display().to_string(),
+            name,
+            branch: self.source_control.status.branch.clone(),
+            active_file,
+            terminal_count: self.terminals.len(),
+            agents,
+            pending_approvals,
+            cols: self.last_frame_area.width,
+            rows: self.last_frame_area.height,
+            updated_unix: 0,
+        };
+        if self.session_meta_written.as_ref() == Some(&comparable) {
+            return;
+        }
+        self.session_meta_written = Some(comparable.clone());
+        let mut to_write = comparable;
+        to_write.updated_unix = crate::session::now_unix();
+        crate::session_host::write_instance_meta(socket, &to_write);
     }
 
     /// Update `self.session_participants` and the status bar from a changed

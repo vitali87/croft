@@ -109,7 +109,7 @@ pub fn describe(err: &ureq::Error) -> String {
 }
 
 /// The client TLS config every request shares, built on first use.
-fn tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let config = CONFIG.get_or_init(|| {
         let native = rustls_native_certs::load_native_certs();

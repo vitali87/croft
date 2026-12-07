@@ -13,6 +13,7 @@ mod build_matchers;
 mod cell_map;
 mod cli;
 mod clipboard;
+mod cloud;
 mod code_lens;
 mod codeql_ast;
 mod codeql_cfg;

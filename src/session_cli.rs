@@ -132,6 +132,7 @@ pub fn attach(path: Option<PathBuf>, solo: bool) -> Result<()> {
     }
 
     let mux = mux_socket_path(&workspace);
+    crate::cloud::daemon::ensure_daemon_running();
     let code = crate::session_host::attach_or_create(&mux, Some(&workspace), &inner)?;
     if code != 0 {
         std::process::exit(code);
@@ -175,6 +176,8 @@ fn session_rows(dir: &Path) -> Vec<SessionRow> {
                 let _ = std::fs::remove_file(&socket);
                 let _ = std::fs::remove_file(meta_path(&socket));
                 let _ = std::fs::remove_file(crate::web::record_path(&socket));
+                let _ = std::fs::remove_file(crate::session_host::owner_token_path(&socket));
+                let _ = std::fs::remove_file(crate::session_host::instance_meta_path(&socket));
                 continue;
             }
             let meta = read_meta(&socket);

@@ -3201,6 +3201,10 @@ pub struct App {
     session_presence_mtime: Option<std::time::SystemTime>,
     /// Cadence gate for the presence poll (stat every 500ms, not every tick).
     last_session_presence_poll: std::time::Instant,
+    /// Last instance metadata snapshot written to `<socket>.meta.json` (with
+    /// `updated_unix` zeroed for equality checks so steady-state ticks never
+    /// touch disk).
+    session_meta_written: Option<crate::session_host::InstanceMeta>,
     /// The multiplayer session: relay, merge bases, peer carets, AI stream
     /// (see [`agents_collab::CollabState`]).
     collab: agents_collab::CollabState,
@@ -4336,6 +4340,7 @@ impl App {
             session_carets: std::collections::HashMap::new(),
             session_presence_mtime: None,
             last_session_presence_poll: std::time::Instant::now(),
+            session_meta_written: None,
             collab: agents_collab::CollabState::new(),
             pair: agents_collab::PairState::new(&root, !built.disable_proactive_navigator),
             #[cfg(test)]

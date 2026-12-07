@@ -117,9 +117,11 @@ pub(crate) fn serve_with_token(
         .try_clone_reader()
         .context("cloning pty reader")?;
     let writer = pair.master.take_writer().context("taking pty writer")?;
+    let owner_token = random_token()?;
     run_host(
         socket,
         token,
+        &owner_token,
         listener,
         Box::new(reader),
         writer,
@@ -131,15 +133,18 @@ pub(crate) fn serve_with_token(
 /// The host proper, agnostic of how its session came to be (freshly
 /// spawned or adopted across a self-exec): pump PTY output to clients,
 /// accept clients, arbitrate input, and wait on the inner command.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_host(
     socket: &Path,
     token: &str,
+    owner_token: &str,
     listener: std::os::unix::net::UnixListener,
     mut reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     master: MasterHandle,
     mut child: ChildHandle,
 ) -> Result<i32> {
+    write_owner_token(socket, owner_token);
     let host = Arc::new(Host {
         clients: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(0),
@@ -148,6 +153,7 @@ pub(super) fn run_host(
         last_size: Mutex::new((80, 24)),
         socket: socket.to_path_buf(),
         token: token.to_string(),
+        owner_token: owner_token.to_string(),
         privileged: Mutex::new(Vec::new()),
         last_writer: Mutex::new(None),
         swapping: AtomicBool::new(false),
@@ -209,6 +215,8 @@ pub(super) fn run_host(
     let _ = std::fs::remove_file(presence_path(socket));
     let _ = std::fs::remove_file(stale_marker_path(socket));
     let _ = std::fs::remove_file(host_version_path(socket));
+    let _ = std::fs::remove_file(owner_token_path(socket));
+    let _ = std::fs::remove_file(instance_meta_path(socket));
     // Drop the meta sidecar too, or a later server for this workspace inherits
     // the dead session's created time and `croft ls` reports an inflated uptime.
     crate::session::remove_meta(socket);
@@ -293,7 +301,12 @@ pub(super) fn broadcast(host: &Host, frame: &[u8]) -> bool {
 pub(super) fn apply_winsize(host: &Host, force_repaint: bool) {
     let target = {
         let clients = host.clients.lock().unwrap();
-        min_winsize(clients.iter().map(|c| (c.cols, c.rows)))
+        effective_winsize(
+            clients
+                .iter()
+                .filter(|c| !c.silent)
+                .map(|c| (c.cols, c.rows, c.active_size)),
+        )
     };
     let mut last = host.last_size.lock().unwrap();
     let master = host.master.lock().unwrap();
@@ -340,6 +353,7 @@ pub(super) fn update_presence(host: &Host) {
         let clients = host.clients.lock().unwrap();
         clients
             .iter()
+            .filter(|c| !c.silent)
             .map(|c| Participant {
                 id: c.id,
                 name: c.name.clone(),

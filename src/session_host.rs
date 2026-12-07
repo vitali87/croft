@@ -65,6 +65,7 @@ pub use protocol::encode_control_frame;
 #[cfg(test)]
 use protocol::*;
 use pty::*;
+pub use roster::effective_winsize;
 pub use roster::min_winsize;
 pub use roster::session_version;
 pub use roster::sole_detach_target;
@@ -75,9 +76,16 @@ pub use server::serve;
 #[cfg(test)]
 pub(crate) use server::serve_with_token;
 use server::*;
+pub use sidecars::AgentBadge;
+pub use sidecars::InstanceMeta;
+pub use sidecars::instance_meta_path;
+pub use sidecars::owner_token_path;
 pub use sidecars::read_host_version;
+pub use sidecars::read_instance_meta;
+pub use sidecars::read_owner_token;
 pub use sidecars::read_presence;
 pub use sidecars::stale_marker_path;
+pub use sidecars::write_instance_meta;
 use sidecars::*;
 use swap::*;
 
@@ -153,6 +161,14 @@ struct Client {
     /// when the client did not supply one. Used to evict this client's own
     /// stale registration on reconnect (#229).
     client_id: String,
+    /// Silent internal observer: receives PTY bytes without appearing in
+    /// `Presence`, holding control, or contributing to PTY sizing.
+    silent: bool,
+    /// Authenticated as the session owner via [`Control::OwnerClaim`].
+    owner: bool,
+    /// When true, this client drives the PTY dimensions directly instead of
+    /// participating in `min_winsize`.
+    active_size: bool,
 }
 
 struct Host {
@@ -165,6 +181,9 @@ struct Host {
     /// Shared secret for the inner croft's privileged control channel,
     /// exported to the inner command as CROFT_SESSION_TOKEN.
     token: String,
+    /// Distinct owner secret written to `<socket>.owner` (mode `0600`) for
+    /// [`Control::OwnerClaim`] without handing out `Control::Inner`.
+    owner_token: String,
     /// Authenticated privileged channels (the inner croft); they receive
     /// typing attribution, never PTY bytes or presence frames.
     privileged: Mutex<Vec<Arc<Mutex<UnixStream>>>>,
@@ -201,6 +220,8 @@ pub struct InnerChannel {
     /// authenticated to is gone (killed, or swapped to a successor image,
     /// #238). The app revives a dead channel by connecting again.
     dead: bool,
+    /// The session socket this channel is connected to.
+    pub socket: PathBuf,
     /// The presence sidecar this session's host maintains.
     pub presence: PathBuf,
     /// The host's stale-image marker (#238): present once the host noticed

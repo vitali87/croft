@@ -504,4 +504,26 @@ pub enum CliCommand {
         #[arg(short, long, default_value_t = false)]
         yes: bool,
     },
+    /// Sign this machine into Croft Cloud so running croft instances appear in
+    /// your remote web dashboard (end-to-end encrypted).
+    Login {
+        /// Control plane URL (default: https://app.croft-software.com, or CROFT_CLOUD_URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// Display name for this machine in the dashboard (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// E2E Vault Passphrase (prefer the interactive prompt or CROFT_VAULT_PASSPHRASE).
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Do not auto-host plain `croft` launches (only sync explicit `croft attach` sessions).
+        #[arg(long, default_value_t = false)]
+        no_auto_host: bool,
+    },
+    /// Sign this machine out of Croft Cloud, revoke its device token, and stop the daemon.
+    Logout,
+    /// Show Croft Cloud sign-in and daemon status for this machine.
+    Status,
+    /// Run the background Croft Cloud connector daemon for this machine.
+    Daemon,
 }

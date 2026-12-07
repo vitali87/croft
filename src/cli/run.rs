@@ -508,6 +508,15 @@ impl Cli {
             Some(CliCommand::InstallLauncher { path, user, yes }) => {
                 install_launcher(path, user, yes)
             }
+            Some(CliCommand::Login {
+                server,
+                name,
+                passphrase,
+                no_auto_host,
+            }) => crate::cloud::auth::login(server, name, passphrase, !no_auto_host),
+            Some(CliCommand::Logout) => crate::cloud::auth::logout(),
+            Some(CliCommand::Status) => crate::cloud::auth::status(),
+            Some(CliCommand::Daemon) => crate::cloud::daemon::run(),
             None => {
                 let path = self
                     .path
@@ -515,6 +524,20 @@ impl Cli {
                 let cwd = std::env::current_dir().context("reading the current directory")?;
                 let (path, open_file, open_at) = split_launch_location(&path, self.open_file, &cwd);
                 let (path, open_file, folders) = resolve_workspace(&path, open_file)?;
+                if !self.inner_hosted
+                    && open_at.is_none()
+                    && folders.is_empty()
+                    && std::io::IsTerminal::is_terminal(&std::io::stdin())
+                    && std::io::IsTerminal::is_terminal(&std::io::stdout())
+                    && crate::cloud::should_auto_host()
+                {
+                    return crate::cloud::run_auto_hosted(
+                        &path,
+                        open_file.as_deref(),
+                        self.zen,
+                        self.restore_session.as_deref(),
+                    );
+                }
                 crate::app::run(
                     path,
                     self.restore_session,
