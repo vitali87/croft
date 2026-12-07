@@ -122,6 +122,12 @@ pub enum Control {
     /// falls back to the normal `min_winsize` / observer rules (`active: false`).
     /// Honored only for an owner or control-holding client.
     SetSizeMode { active: bool },
+    /// Host to clients (including silent observers): the ground-truth PTY
+    /// dimensions currently applied to the inner terminal. Sent right after
+    /// [`Control::ServerHello`], broadcast whenever the PTY size changes, and
+    /// echoed back on [`Control::SetSizeMode`] so remote clients stay locked
+    /// 1:1 with the real PTY grid.
+    PtySize { cols: u16, rows: u16 },
 }
 
 /// One attached client as reported in [`Control::Presence`].

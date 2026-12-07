@@ -2623,3 +2623,176 @@ fn ephemeral_host_exits_when_local_window_closes_but_survives_explicit_detach() 
     drop(guest);
     let _ = handle2.join();
 }
+
+#[test]
+fn pty_size_tracks_reflow_mobile_override_and_detached_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ptysize.mux.sock");
+    let script = r#"
+stty -echo
+trap 'printf "SZ=%s\n" "$(stty size)"' WINCH
+printf "SZ=%s\n" "$(stty size)"
+while IFS= read -r line; do
+  printf "IN=%s SZ=%s\n" "$line" "$(stty size)"
+done
+"#;
+    let server = spawn_test_server_with(
+        socket.clone(),
+        vec![
+            String::from("/bin/sh"),
+            String::from("-c"),
+            String::from(script),
+        ],
+    );
+    wait_alive(&socket);
+
+    // Local desktop attaches at 160x45.
+    let mut desktop = TestClient::connect(&socket, "desktop", 160, 45);
+    desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
+    let token = read_owner_token(&socket).expect("owner token sidecar");
+
+    // Silent observer gets the live PtySize (160x45) immediately after ServerHello.
+    let mut obs = UnixStream::connect(&socket).unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    obs.write_all(&encode_control_frame(&Control::SilentObserve {
+        client_id: String::from("obs-ptysize"),
+        repaint: false,
+    }))
+    .unwrap();
+    let mut obs_reader = FrameReader::new();
+    let mut buf = [0u8; 4096];
+    let mut obs_saw_size = false;
+    for _ in 0..20 {
+        let n = obs.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        for frame in obs_reader.push(&buf[..n]) {
+            if matches!(
+                frame,
+                Frame::Control(Control::PtySize {
+                    cols: 160,
+                    rows: 45
+                })
+            ) {
+                obs_saw_size = true;
+            }
+        }
+        if obs_saw_size {
+            break;
+        }
+    }
+    assert!(obs_saw_size, "silent observer must receive live PtySize");
+
+    // Narrow phone attaches as 0x0 Fit observer, claims owner, then enters Reflow (50x30).
+    let mut phone = TestClient::connect(&socket, "web", 0, 0);
+    phone.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
+    phone.send(&encode_control_frame(&Control::OwnerClaim { token }));
+    phone.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::Presence { participants })
+                if participants.iter().any(|p| p.name == "web" && p.control)
+        )
+    });
+    phone.send(&encode_control_frame(&Control::SetSizeMode {
+        active: true,
+    }));
+    phone.send(&encode_control_frame(&Control::Resize {
+        cols: 50,
+        rows: 30,
+    }));
+    desktop.read_until(|f| matches!(f, Frame::Control(Control::PtySize { cols: 50, rows: 30 })));
+
+    // Desktop types: narrow phone is displaced back to 0x0 Fit so desktop restores full 160x45!
+    desktop.send(&encode_bytes_frame(b"hi\n"));
+    desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
+    let frames =
+        phone.read_until(|f| matches!(f, Frame::Control(Control::SetSizeMode { active: false })));
+    if !frames.iter().any(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    }) {
+        phone.read_until(|f| {
+            matches!(
+                f,
+                Frame::Control(Control::PtySize {
+                    cols: 160,
+                    rows: 45
+                })
+            )
+        });
+    }
+
+    // Desktop detaches -> detached session. Phone enters Reflow (180x62), then unpresses to Fit.
+    desktop.send(&encode_control_frame(&Control::Detach));
+    drop(desktop);
+    phone.read_until(|f| {
+        matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1)
+    });
+
+    phone.send(&encode_control_frame(&Control::SetSizeMode {
+        active: true,
+    }));
+    phone.send(&encode_control_frame(&Control::Resize {
+        cols: 180,
+        rows: 62,
+    }));
+    phone.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 180,
+                rows: 62
+            })
+        )
+    });
+
+    // Unpressing Reflow -> Fit on a detached session keeps 180x62, repaints, and confirms PtySize.
+    phone.send(&encode_control_frame(&Control::Resize { cols: 0, rows: 0 }));
+    phone.send(&encode_control_frame(&Control::SetSizeMode {
+        active: false,
+    }));
+    phone.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 180,
+                rows: 62
+            })
+        )
+    });
+
+    drop(obs);
+    drop(phone);
+    drop(server);
+}

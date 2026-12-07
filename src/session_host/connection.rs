@@ -59,6 +59,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         tx.lock().unwrap().as_raw_fd()
                     };
                     spawn_writer(Arc::clone(&tx), Arc::clone(&outbox), fd);
+                    let (pty_cols, pty_rows) = *host.last_size.lock().unwrap();
                     let id = host.next_id.fetch_add(1, Ordering::Relaxed);
                     let mut refused = false;
                     let displaced = {
@@ -85,6 +86,10 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                             taken
                         };
                         if !refused {
+                            outbox.push(&encode_control_frame(&Control::PtySize {
+                                cols: pty_cols,
+                                rows: pty_rows,
+                            }));
                             clients.push(Client {
                                 id,
                                 name: String::from("observer"),
@@ -142,6 +147,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         tx.lock().unwrap().as_raw_fd()
                     };
                     spawn_writer(Arc::clone(&tx), Arc::clone(&outbox), fd);
+                    let (pty_cols, pty_rows) = *host.last_size.lock().unwrap();
                     let id = host.next_id.fetch_add(1, Ordering::Relaxed);
                     let mut refused = false;
                     let displaced = {
@@ -209,6 +215,10 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         let owner = displaced.iter().any(|c| c.owner);
                         let active_size = displaced.iter().any(|c| c.active_size);
                         if !refused {
+                            outbox.push(&encode_control_frame(&Control::PtySize {
+                                cols: pty_cols,
+                                rows: pty_rows,
+                            }));
                             clients.push(Client {
                                 id,
                                 name,
@@ -249,22 +259,37 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                 }
                 Frame::Bytes(bytes) => {
                     let Some(id) = my_id else { continue };
-                    let (has_control, cleared_other_active) = {
+                    let (has_control, cleared_outboxes) = {
                         let mut clients = host.clients.lock().unwrap();
                         let has_control = clients.iter().any(|c| c.id == id && c.control);
-                        let mut cleared = false;
+                        let mut cleared = Vec::new();
                         if has_control {
                             for c in clients.iter_mut() {
                                 if c.id != id && c.active_size {
                                     c.active_size = false;
-                                    cleared = true;
+                                    // Return a displaced remote owner (e.g. a narrow phone)
+                                    // to 0x0 Fit/Zoom observer so the typing laptop restores
+                                    // its full dimensions instead of staying pinned.
+                                    if c.owner {
+                                        c.cols = 0;
+                                        c.rows = 0;
+                                    }
+                                    cleared.push(Arc::clone(&c.outbox));
                                 }
                             }
                         }
                         (has_control, cleared)
                     };
-                    if cleared_other_active {
+                    if !cleared_outboxes.is_empty() {
                         apply_winsize(host, false);
+                        update_presence(host);
+                        let notice = encode_control_frame(&Control::SetSizeMode { active: false });
+                        let (cols, rows) = *host.last_size.lock().unwrap();
+                        let size_frame = encode_control_frame(&Control::PtySize { cols, rows });
+                        for outbox in cleared_outboxes {
+                            outbox.push(&notice);
+                            outbox.push(&size_frame);
+                        }
                     }
                     // Server-side enforcement: a read-only client's input
                     // never reaches the PTY (unlike abduco's advisory -r).
@@ -320,27 +345,40 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                 }
                 Frame::Control(Control::SetSizeMode { active }) => {
                     let Some(id) = my_id else { continue };
-                    let changed = {
+                    let (allowed, changed, outbox) = {
                         let mut clients = host.clients.lock().unwrap();
                         let allowed = clients
                             .iter()
                             .any(|c| c.id == id && !c.silent && (c.owner || c.control));
                         if !allowed {
-                            false
+                            (false, false, None)
                         } else {
                             let mut any = false;
+                            let mut sender_outbox = None;
                             for c in clients.iter_mut() {
                                 let want = c.id == id && active;
                                 if c.active_size != want {
                                     c.active_size = want;
                                     any = true;
                                 }
+                                if c.id == id {
+                                    sender_outbox = Some(Arc::clone(&c.outbox));
+                                }
                             }
-                            any
+                            (true, any, sender_outbox)
                         }
                     };
-                    if changed {
-                        apply_winsize(host, false);
+                    if allowed {
+                        if changed {
+                            // Force a repaint when leaving active reflow so a detached
+                            // session (whose PTY stays at its current size) cleanly
+                            // redraws every row and status bar for the Fit/Zoom canvas.
+                            apply_winsize(host, !active);
+                        }
+                        if let Some(outbox) = outbox {
+                            let (cols, rows) = *host.last_size.lock().unwrap();
+                            outbox.push(&encode_control_frame(&Control::PtySize { cols, rows }));
+                        }
                     }
                 }
                 Frame::Control(Control::Grant { id: target }) => {

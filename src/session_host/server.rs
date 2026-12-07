@@ -354,31 +354,41 @@ pub(super) fn apply_winsize(host: &Host, force_repaint: bool) {
                 .map(|c| (c.cols, c.rows, c.active_size)),
         )
     };
-    let mut last = host.last_size.lock().unwrap();
-    let master = host.master.lock().unwrap();
-    let size = |cols: u16, rows: u16| PtySize {
-        rows,
-        cols,
-        pixel_width: 0,
-        pixel_height: 0,
+    let resized_to = {
+        let mut last = host.last_size.lock().unwrap();
+        let master = host.master.lock().unwrap();
+        let size = |cols: u16, rows: u16| PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        match target {
+            Some(target) if *last != target => {
+                let _ = master.resize(size(target.0, target.1));
+                *last = target;
+                Some(target)
+            }
+            // The jiggle runs at the CURRENT size whenever a repaint was asked
+            // for, even with no sized client connected (#53): an attach from a
+            // 0x0 PTY (`script`, headless CI) used to return before this
+            // branch, so an observer-only attach never produced a Resize and
+            // the inner croft never repainted — a blank screen with a blinking
+            // cursor and no way to recover.
+            _ if force_repaint => {
+                let (cols, rows) = *last;
+                let _ = master.resize(size(cols, rows.saturating_sub(1).max(1)));
+                let _ = master.resize(size(cols, rows));
+                None
+            }
+            _ => None,
+        }
     };
-    match target {
-        Some(target) if *last != target => {
-            let _ = master.resize(size(target.0, target.1));
-            *last = target;
-        }
-        // The jiggle runs at the CURRENT size whenever a repaint was asked
-        // for, even with no sized client connected (#53): an attach from a
-        // 0x0 PTY (`script`, headless CI) used to return before this
-        // branch, so an observer-only attach never produced a Resize and
-        // the inner croft never repainted — a blank screen with a blinking
-        // cursor and no way to recover.
-        _ if force_repaint => {
-            let (cols, rows) = *last;
-            let _ = master.resize(size(cols, rows.saturating_sub(1).max(1)));
-            let _ = master.resize(size(cols, rows));
-        }
-        _ => {}
+    if let Some((cols, rows)) = resized_to {
+        broadcast(
+            host,
+            &encode_control_frame(&Control::PtySize { cols, rows }),
+        );
     }
 }
 

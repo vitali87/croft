@@ -183,6 +183,7 @@ fn run_mirror_loop(
         let mut reader = FrameReader::new();
         let mut buf = [0u8; 65536];
         let mut host_swapped = false;
+        let mut seen_pty_size = false;
         let mut last_meta_check = std::time::Instant::now();
         while !stop.load(Ordering::SeqCst) {
             match stream.read(&mut buf) {
@@ -192,7 +193,9 @@ fn run_mirror_loop(
                         match frame {
                             Frame::Bytes(bytes) => {
                                 let mut s = state.lock().unwrap();
-                                if last_meta_check.elapsed() >= Duration::from_secs(1) {
+                                if !seen_pty_size
+                                    && last_meta_check.elapsed() >= Duration::from_secs(1)
+                                {
                                     last_meta_check = std::time::Instant::now();
                                     if let Some(meta) = read_instance_meta(socket) {
                                         s.sync_size(meta.cols, meta.rows);
@@ -202,10 +205,16 @@ fn run_mirror_loop(
                                 parser.advance(term, &bytes);
                                 s.has_bytes = true;
                             }
+                            Frame::Control(Control::PtySize { cols, rows }) => {
+                                seen_pty_size = true;
+                                state.lock().unwrap().sync_size(cols, rows);
+                            }
                             Frame::Control(Control::Presence { participants }) => {
-                                if let Some((c, r)) = crate::session_host::min_winsize(
-                                    participants.iter().map(|p| (p.cols, p.rows)),
-                                ) {
+                                if !seen_pty_size
+                                    && let Some((c, r)) = crate::session_host::min_winsize(
+                                        participants.iter().map(|p| (p.cols, p.rows)),
+                                    )
+                                {
                                     state.lock().unwrap().sync_size(c, r);
                                 }
                             }
