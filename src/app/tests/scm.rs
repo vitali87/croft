@@ -9366,3 +9366,95 @@ fn initialize_repository_inside_a_repository_runs_no_git_init() {
         app.status
     );
 }
+
+/// #1090: after staging part of a hunk via Stage Selected Ranges, both `U`
+/// (unstage the staged portion) and `S` (stage the remaining unstaged portion)
+/// on that hunk — and selected-line unstaging against a partially staged index
+/// — must succeed instead of failing with "patch does not apply".
+#[test]
+fn partially_staged_hunk_supports_stage_and_unstage_hunk_and_selection() {
+    let (tmp, f) = repo_with_seed("alpha\nbeta\ngamma\ndelta\nepsilon\n");
+    let root = tmp.path();
+    std::fs::write(&f, "alpha\nBETA\nGAMMA\nDELTA\nepsilon\n").unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "seed.txt")
+    }));
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+
+    // 1. Select only the GAMMA row (row 2) and stage it.
+    {
+        let diff = app.editor.diff.as_mut().expect("diff tab open");
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+        diff.extend_selection_to(2, 5);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged selected lines in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\nGAMMA\ndelta\nepsilon\n"
+    );
+
+    // 2. Click inside the same hunk (row 1, zero-area selection) and press U:
+    // unstages the staged GAMMA portion cleanly.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
+    }
+    app.unstage_hunk_at_caret();
+    assert_eq!(app.status, "Unstaged hunk in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+        "U on partially staged hunk must unstage the staged portion"
+    );
+
+    // 3. Stage GAMMA again, then click row 2 (zero-area) and press S:
+    // stages the remaining BETA and DELTA lines cleanly.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+        diff.extend_selection_to(2, 5);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\nGAMMA\ndelta\nepsilon\n"
+    );
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged hunk in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nBETA\nGAMMA\nDELTA\nepsilon\n",
+        "S on partially staged hunk must stage the remaining lines"
+    );
+
+    // 4. Select only GAMMA when BETA+GAMMA+DELTA are all staged, and press U:
+    // unstages only GAMMA while leaving BETA and DELTA staged.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+        diff.extend_selection_to(2, 5);
+    }
+    app.unstage_hunk_at_caret();
+    assert_eq!(app.status, "Unstaged selected lines in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nBETA\ngamma\nDELTA\nepsilon\n",
+        "U on selected line must unstage only that line even with neighbouring staged edits"
+    );
+}

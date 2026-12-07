@@ -1737,6 +1737,263 @@ impl DiffData {
             body.join("\n")
         )
     }
+
+    /// Build a unified-diff patch applying ONLY the changed rows of `self` for
+    /// which `include_row` returns `true` (#1090).
+    ///
+    /// When `reverse_target` is `false` (applying forward to `left`, e.g.
+    /// staging `index -> working tree`), unselected changes are neutralised to
+    /// their `left` text and hunk starts are anchored on `left`.
+    /// When `reverse_target` is `true` (applying with `-R` to `right`, e.g.
+    /// unstaging `HEAD -> index`), unselected changes are neutralised to their
+    /// `right` text (which is what actually sits in the index) and hunk starts
+    /// are anchored on `right`.
+    ///
+    /// Returns `None` when no changed row matches `include_row`.
+    pub fn patch_for_selected_rows(
+        &self,
+        rel_path: &str,
+        reverse_target: bool,
+        mut include_row: impl FnMut(usize) -> bool,
+    ) -> Option<String> {
+        const CTX: usize = 3;
+        const NO_NL: &str = "\\ No newline at end of file";
+        let n = self.rows.len();
+        if n == 0 {
+            return None;
+        }
+        let is_change = |i: usize| !matches!(self.rows.get(i), Some(DiffRow::Equal { .. }) | None);
+        let mut selected: Vec<bool> = (0..n).map(|i| is_change(i) && include_row(i)).collect();
+        if !selected.iter().any(|&b| b) {
+            return None;
+        }
+        // Keep the #1232 final-newline rule: a line whose only change is its
+        // trailing newline travels with any selected change in the same run.
+        let newline_only = |i: usize| match self.rows.get(i) {
+            Some(DiffRow::Replaced { left, right }) => {
+                self.left_lines[*left] == self.right_lines[*right]
+                    && (*left + 1 == self.left_lines.len() || *right + 1 == self.right_lines.len())
+            }
+            _ => false,
+        };
+        let mut i = 0;
+        while i < n {
+            if !is_change(i) {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < n && is_change(i) {
+                i += 1;
+            }
+            let run_end = i;
+            if (run_start..run_end).any(|k| selected[k]) {
+                for (k, sel) in selected
+                    .iter_mut()
+                    .enumerate()
+                    .take(run_end)
+                    .skip(run_start)
+                {
+                    if newline_only(k) {
+                        *sel = true;
+                    }
+                }
+            }
+        }
+        // Build context windows `[s, e]` around selected rows and merge
+        // overlapping or touching windows into single `@@` hunks.
+        let mut windows: Vec<(usize, usize)> = Vec::new();
+        for (idx, &sel) in selected.iter().enumerate() {
+            if !sel {
+                continue;
+            }
+            let s = idx.saturating_sub(CTX);
+            let e = (idx + CTX).min(n - 1);
+            if let Some(last) = windows.last_mut()
+                && s <= last.1 + 1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                windows.push((s, e));
+            }
+        }
+        let left_line = |sig: char, idx: usize| {
+            let cr = if self.left_crlf.get(idx).copied().unwrap_or(false) {
+                "\r"
+            } else {
+                ""
+            };
+            format!("{sig}{}{cr}", self.left_lines[idx])
+        };
+        let right_line = |sig: char, idx: usize| {
+            let cr = if self.right_crlf.get(idx).copied().unwrap_or(false) {
+                "\r"
+            } else {
+                ""
+            };
+            format!("{sig}{}{cr}", self.right_lines[idx])
+        };
+        let left_last = |idx: usize| idx + 1 == self.left_lines.len() && self.left_no_final_nl;
+        let right_last = |idx: usize| idx + 1 == self.right_lines.len() && self.right_no_final_nl;
+
+        let mut hunks: Vec<String> = Vec::new();
+        let mut cumulative_delta: isize = 0;
+
+        for (s, e) in windows {
+            let mut old_anchor: Option<usize> = None;
+            let mut new_anchor: Option<usize> = None;
+            let mut old_count = 0usize;
+            let mut new_count = 0usize;
+            let mut body: Vec<String> = Vec::new();
+            let mut minus: Vec<String> = Vec::new();
+            let mut plus: Vec<String> = Vec::new();
+            let flush =
+                |body: &mut Vec<String>, minus: &mut Vec<String>, plus: &mut Vec<String>| {
+                    body.append(minus);
+                    body.append(plus);
+                };
+            for (row, &is_selected) in self.rows[s..=e].iter().zip(&selected[s..=e]) {
+                match *row {
+                    DiffRow::Equal { left, right } => {
+                        flush(&mut body, &mut minus, &mut plus);
+                        old_anchor.get_or_insert(left + 1);
+                        new_anchor.get_or_insert(right + 1);
+                        old_count += 1;
+                        new_count += 1;
+                        body.push(if reverse_target {
+                            right_line(' ', right)
+                        } else {
+                            left_line(' ', left)
+                        });
+                        if left_last(left) && right_last(right) {
+                            body.push(NO_NL.into());
+                        }
+                    }
+                    DiffRow::Removed { left } => {
+                        if is_selected {
+                            old_anchor.get_or_insert(left + 1);
+                            old_count += 1;
+                            minus.push(left_line('-', left));
+                            if left_last(left) {
+                                minus.push(NO_NL.into());
+                            }
+                        } else if !reverse_target {
+                            flush(&mut body, &mut minus, &mut plus);
+                            old_anchor.get_or_insert(left + 1);
+                            old_count += 1;
+                            new_count += 1;
+                            body.push(left_line(' ', left));
+                            if left_last(left) {
+                                body.push(NO_NL.into());
+                            }
+                        }
+                    }
+                    DiffRow::Added { right } => {
+                        if is_selected {
+                            new_anchor.get_or_insert(right + 1);
+                            new_count += 1;
+                            plus.push(right_line('+', right));
+                            if right_last(right) {
+                                plus.push(NO_NL.into());
+                            }
+                        } else if reverse_target {
+                            flush(&mut body, &mut minus, &mut plus);
+                            new_anchor.get_or_insert(right + 1);
+                            old_count += 1;
+                            new_count += 1;
+                            body.push(right_line(' ', right));
+                            if right_last(right) {
+                                body.push(NO_NL.into());
+                            }
+                        }
+                    }
+                    DiffRow::Replaced { left, right } => {
+                        if is_selected {
+                            old_anchor.get_or_insert(left + 1);
+                            new_anchor.get_or_insert(right + 1);
+                            old_count += 1;
+                            new_count += 1;
+                            minus.push(left_line('-', left));
+                            if left_last(left) {
+                                minus.push(NO_NL.into());
+                            }
+                            plus.push(right_line('+', right));
+                            if right_last(right) {
+                                plus.push(NO_NL.into());
+                            }
+                        } else if reverse_target {
+                            flush(&mut body, &mut minus, &mut plus);
+                            new_anchor.get_or_insert(right + 1);
+                            old_count += 1;
+                            new_count += 1;
+                            body.push(right_line(' ', right));
+                            if right_last(right) {
+                                body.push(NO_NL.into());
+                            }
+                        } else {
+                            flush(&mut body, &mut minus, &mut plus);
+                            old_anchor.get_or_insert(left + 1);
+                            old_count += 1;
+                            new_count += 1;
+                            body.push(left_line(' ', left));
+                            if left_last(left) {
+                                body.push(NO_NL.into());
+                            }
+                        }
+                    }
+                }
+            }
+            flush(&mut body, &mut minus, &mut plus);
+            let (old_start, new_start) = if reverse_target {
+                let ns = new_anchor.unwrap_or_else(|| {
+                    (e + 1..n)
+                        .find_map(|k| match self.rows.get(k) {
+                            Some(DiffRow::Equal { right, .. })
+                            | Some(DiffRow::Added { right })
+                            | Some(DiffRow::Replaced { right, .. }) => Some(*right),
+                            _ => None,
+                        })
+                        .unwrap_or(self.right_lines.len())
+                });
+                let os = if old_count == 0 {
+                    (ns as isize - cumulative_delta - 1).max(0) as usize
+                } else if new_count == 0 {
+                    (ns as isize - cumulative_delta + 1).max(1) as usize
+                } else {
+                    (ns as isize - cumulative_delta).max(1) as usize
+                };
+                (os, ns)
+            } else {
+                let os = old_anchor.unwrap_or_else(|| {
+                    (e + 1..n)
+                        .find_map(|k| match self.rows.get(k) {
+                            Some(DiffRow::Equal { left, .. })
+                            | Some(DiffRow::Removed { left })
+                            | Some(DiffRow::Replaced { left, .. }) => Some(*left),
+                            _ => None,
+                        })
+                        .unwrap_or(self.left_lines.len())
+                });
+                let ns = if new_count == 0 {
+                    (os as isize + cumulative_delta - 1).max(0) as usize
+                } else if old_count == 0 {
+                    (os as isize + cumulative_delta + 1).max(1) as usize
+                } else {
+                    (os as isize + cumulative_delta).max(1) as usize
+                };
+                (os, ns)
+            };
+            cumulative_delta += new_count as isize - old_count as isize;
+            hunks.push(format!(
+                "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{}",
+                body.join("\n")
+            ));
+        }
+        Some(format!(
+            "--- a/{rel_path}\n+++ b/{rel_path}\n{}\n",
+            hunks.join("\n")
+        ))
+    }
 }
 
 fn row_has_right(row: &DiffRow) -> bool {

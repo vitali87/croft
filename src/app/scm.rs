@@ -3538,6 +3538,251 @@ impl App {
     /// against HEAD, the same pair the gutter's bars come from. Refused
     /// with unsaved edits, since the patch is applied to the saved file.
     pub(super) fn editor_hunk_patch_at_caret(&mut self) -> Result<(String, String), &'static str> {
+        let ctx = self.editor_hunk_context_at_caret()?;
+        Ok((ctx.rel.clone(), ctx.diff.hunk_patch(&ctx.rel, ctx.range)))
+    }
+
+    /// `path` relative to the repository top level, where `git apply` runs
+    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
+    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
+    /// a same-named file at the top level.
+    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
+        relative_to_repo(path, &self.scm_root())
+    }
+
+    /// Stage only the hunk (or selected lines) under the diff caret
+    /// (`git apply --cached`). Builds the patch against the live index
+    /// (`index -> working tree`) so partially-staged hunks stage the remaining
+    /// unstaged lines cleanly instead of failing with "patch does not apply"
+    /// (#1090).
+    pub fn stage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(false);
+    }
+
+    /// Remove only the hunk (or selected lines) under the diff caret from the
+    /// index (`git apply --cached -R`). Builds the patch against `HEAD -> index`
+    /// so partially-staged hunks unstage whatever part is staged instead of
+    /// failing with "patch does not apply" (#1090).
+    pub fn unstage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(true);
+    }
+
+    /// Shared implementation of [`Self::stage_hunk_at_caret`] (`unstage == false`)
+    /// and [`Self::unstage_hunk_at_caret`] (`unstage == true`), targeting the
+    /// live index so partially-staged hunks work for both whole hunks and
+    /// selected ranges (#1090).
+    fn apply_index_hunk_action(&mut self, unstage: bool) {
+        enum ResolvedTarget {
+            /// `(rel_path, abs_path, head_to_wt_diff, hunk_range, optional_selection)`.
+            Diff {
+                rel: String,
+                abs: PathBuf,
+                diff: Box<crate::widgets::diff::DiffData>,
+                range: (usize, usize),
+                sel: Option<(usize, usize)>,
+            },
+            Error(String),
+        }
+
+        let target = match self.editor.diff.as_ref() {
+            None => match self.editor_hunk_context_at_caret() {
+                Ok(ctx) => ResolvedTarget::Diff {
+                    rel: ctx.rel,
+                    abs: ctx.abs,
+                    diff: ctx.diff,
+                    range: ctx.range,
+                    sel: None,
+                },
+                Err(msg) => ResolvedTarget::Error(msg.to_string()),
+            },
+            Some(diff) if !diff.left_is_git_head => ResolvedTarget::Error(String::from(
+                "Hunk actions need a working-tree diff from Source Control",
+            )),
+            Some(diff) if diff.right_is_unsaved => ResolvedTarget::Error(String::from(
+                "Save the file first: hunk actions apply to the file on disk",
+            )),
+            Some(diff) if diff.text_encoding != encoding_rs::UTF_8 => {
+                ResolvedTarget::Error(format!(
+                    "Hunk actions work on UTF-8 files only; this diff is {}: stage the whole file",
+                    diff.text_encoding.name()
+                ))
+            }
+            Some(diff) => match self.repo_relative_path(&diff.right_path) {
+                None => ResolvedTarget::Error(String::from("File is outside the repository")),
+                Some(rel) => {
+                    let sel = diff.selection.filter(|s| s.has_area()).and_then(|s| {
+                        let (start, end) = s.normalized();
+                        let lo = start.0.min(end.0);
+                        let hi = start.0.max(end.0).min(diff.rows.len().saturating_sub(1));
+                        let has_change = (lo..=hi).any(|i| {
+                            !matches!(
+                                diff.rows.get(i),
+                                Some(crate::diff::DiffRow::Equal { .. }) | None
+                            )
+                        });
+                        has_change.then_some((lo, hi))
+                    });
+                    let range = if let Some((lo, hi)) = sel {
+                        Some((lo, hi))
+                    } else {
+                        diff.hunk_range_at(diff.action_row())
+                    };
+                    match range {
+                        None => ResolvedTarget::Error(String::from("No change hunk at the cursor")),
+                        Some(range) => ResolvedTarget::Diff {
+                            rel,
+                            abs: diff.right_path.clone(),
+                            diff: Box::new(diff.clone()),
+                            range,
+                            sel,
+                        },
+                    }
+                }
+            },
+        };
+
+        let ResolvedTarget::Diff {
+            rel,
+            abs,
+            diff,
+            range,
+            sel,
+        } = target
+        else {
+            if let ResolvedTarget::Error(msg) = target {
+                self.status = msg;
+            }
+            return;
+        };
+
+        let is_selected = sel.is_some();
+        let root = self.scm_root();
+        let index_res = crate::git::read_file_at_stage(&root, &rel, 0);
+
+        enum BuiltPatch {
+            Patch(String),
+            NothingToDo,
+        }
+
+        let built = match index_res {
+            Ok(index_text) => {
+                if !unstage {
+                    // Stage: diff `index -> working tree` and select only rows
+                    // covered by this hunk (or selection) in the HEAD <-> WT diff.
+                    match std::fs::read_to_string(&abs) {
+                        Ok(disk_text) => {
+                            let idx_to_wt = crate::widgets::diff::DiffData::build_with_byte_check(
+                                PathBuf::from(&rel),
+                                abs.clone(),
+                                index_text.lines().map(str::to_string).collect(),
+                                disk_text.lines().map(str::to_string).collect(),
+                                Some(&index_text),
+                                Some(&disk_text),
+                            );
+                            match build_stage_patch_from_index(&rel, &diff, &idx_to_wt, range, sel)
+                            {
+                                Some(p) => BuiltPatch::Patch(p),
+                                None => BuiltPatch::NothingToDo,
+                            }
+                        }
+                        Err(_) => {
+                            let p = match sel {
+                                Some(s) => diff.selected_lines_patch(&rel, s),
+                                None => Some(diff.hunk_patch(&rel, range)),
+                            };
+                            match p {
+                                Some(p) => BuiltPatch::Patch(p),
+                                None => BuiltPatch::NothingToDo,
+                            }
+                        }
+                    }
+                } else {
+                    // Unstage: diff `HEAD -> index` and select only rows
+                    // covered by this hunk (or selection) in the HEAD <-> WT diff.
+                    match crate::git::read_file_at_head(&root, &rel) {
+                        Ok(head_text) => {
+                            let head_to_idx = crate::widgets::diff::DiffData::build_with_byte_check(
+                                PathBuf::from(&rel),
+                                PathBuf::from(&rel),
+                                head_text.lines().map(str::to_string).collect(),
+                                index_text.lines().map(str::to_string).collect(),
+                                Some(&head_text),
+                                Some(&index_text),
+                            );
+                            match build_unstage_patch_from_index(
+                                &rel,
+                                &diff,
+                                &head_to_idx,
+                                range,
+                                sel,
+                            ) {
+                                Some(p) => BuiltPatch::Patch(p),
+                                None => BuiltPatch::NothingToDo,
+                            }
+                        }
+                        Err(_) => {
+                            let p = match sel {
+                                Some(s) => diff.selected_lines_patch(&rel, s),
+                                None => Some(diff.hunk_patch(&rel, range)),
+                            };
+                            match p {
+                                Some(p) => BuiltPatch::Patch(p),
+                                None => BuiltPatch::NothingToDo,
+                            }
+                        }
+                    }
+                }
+            }
+            // File not yet in index (or unreadable): fall back to HEAD <-> WT patch.
+            Err(_) => {
+                let p = match sel {
+                    Some(s) => diff.selected_lines_patch(&rel, s),
+                    None => Some(diff.hunk_patch(&rel, range)),
+                };
+                match p {
+                    Some(p) => BuiltPatch::Patch(p),
+                    None => BuiltPatch::NothingToDo,
+                }
+            }
+        };
+
+        let patch = match built {
+            BuiltPatch::Patch(p) => p,
+            BuiltPatch::NothingToDo => {
+                self.status = match (unstage, is_selected) {
+                    (false, true) => format!("Selected lines in {rel} are already staged"),
+                    (false, false) => format!("Hunk in {rel} is already staged"),
+                    (true, true) => format!("Selected lines in {rel} have no staged changes"),
+                    (true, false) => format!("Hunk in {rel} has no staged changes"),
+                };
+                return;
+            }
+        };
+
+        match crate::git::apply_patch(&root, &patch, true, unstage) {
+            Ok(_) => {
+                self.status = match (unstage, is_selected) {
+                    (false, true) => format!("Staged selected lines in {rel}"),
+                    (false, false) => format!("Staged hunk in {rel}"),
+                    (true, true) => format!("Unstaged selected lines in {rel}"),
+                    (true, false) => format!("Unstaged hunk in {rel}"),
+                };
+                self.refresh_after_hunk_op();
+            }
+            Err(err) => {
+                let flat = format_git_patch_error(&err);
+                self.status = match (unstage, is_selected) {
+                    (false, true) => format!("Stage selected lines failed: {flat}"),
+                    (false, false) => format!("Stage hunk failed: {flat}"),
+                    (true, true) => format!("Unstage selected lines failed: {flat}"),
+                    (true, false) => format!("Unstage hunk failed: {flat}"),
+                };
+            }
+        }
+    }
+
+    /// Context for an editor-tab hunk action.
+    fn editor_hunk_context_at_caret(&mut self) -> Result<EditorHunkContext, &'static str> {
         let Some(path) = self.editor.path.clone() else {
             return Err("Hunk actions need a file in a git repository");
         };
@@ -3556,14 +3801,12 @@ impl App {
         let disk = std::fs::read_to_string(&path).map_err(|_| "Could not read the file")?;
         let data = crate::widgets::diff::DiffData::build_with_byte_check(
             PathBuf::from(&rel),
-            path,
+            path.clone(),
             head.lines().map(str::to_string).collect(),
             disk.lines().map(str::to_string).collect(),
             Some(&head),
             Some(&disk),
         );
-        // The diff row showing this line; a deletion bar sits on the line
-        // after the removed run, so its hunk is the row just above.
         use crate::diff::DiffRow;
         let at = data
             .rows
@@ -3583,93 +3826,12 @@ impl App {
             })
             .ok_or("No change at the cursor")?;
         let range = data.hunk_range_at(at).ok_or("No change at the cursor")?;
-        Ok((rel.clone(), data.hunk_patch(&rel, range)))
-    }
-
-    /// The workspace-relative path + patch for the SELECTED lines of the
-    /// open working-tree diff (VS Code's "Stage Selected Ranges"), or
-    /// `None` when there is no selection spanning a changed row, so the
-    /// caller falls back to the whole-hunk action.
-    pub(super) fn diff_selected_lines_patch(&self) -> Option<(String, String)> {
-        let diff = self.editor.diff.as_ref()?;
-        // Not UTF-8: left to the hunk path, which refuses it with a reason.
-        if !diff.left_is_git_head
-            || diff.right_is_unsaved
-            || diff.text_encoding != encoding_rs::UTF_8
-        {
-            return None;
-        }
-        let sel = diff.selection?;
-        if !sel.has_area() {
-            return None;
-        }
-        let rel = self.repo_relative_path(&diff.right_path)?;
-        let (start, end) = sel.normalized();
-        let patch = diff.selected_lines_patch(&rel, (start.0, end.0))?;
-        Some((rel, patch))
-    }
-
-    /// `path` relative to the repository top level, where `git apply` runs
-    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
-    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
-    /// a same-named file at the top level.
-    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
-        relative_to_repo(path, &self.scm_root())
-    }
-
-    /// Stage only the hunk under the diff caret (`git apply --cached`).
-    pub fn stage_hunk_at_caret(&mut self) {
-        // A selection spanning changed rows narrows the action to those
-        // lines (VS Code's "Stage Selected Ranges"); without one the whole
-        // hunk under the caret is staged, as before.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-                Ok(_) => {
-                    self.status = format!("Staged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Stage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-            Ok(_) => {
-                self.status = format!("Staged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Stage hunk failed: {err}"),
-        }
-    }
-
-    /// Remove only the hunk under the diff caret from the index
-    /// (`git apply --cached -R`). Errors surface verbatim, e.g. when the
-    /// hunk was never staged.
-    pub fn unstage_hunk_at_caret(&mut self) {
-        // Same selection-first rule as staging: the reverse patch removes
-        // exactly the selected lines from the index.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-                Ok(_) => {
-                    self.status = format!("Unstaged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Unstage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-            Ok(_) => {
-                self.status = format!("Unstaged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Unstage hunk failed: {err}"),
-        }
+        Ok(EditorHunkContext {
+            rel,
+            abs: path,
+            diff: Box::new(data),
+            range,
+        })
     }
 
     /// Arm the revert-hunk confirm popup for the hunk under the caret.
@@ -4686,4 +4848,220 @@ pub(super) fn relative_to_repo(path: &Path, root: &Path) -> Option<String> {
             .collect::<Vec<_>>()
             .join("/"),
     )
+}
+
+/// Flatten multi-line `git apply` errors with `"; "` for single-line status bar
+/// display so lines do not run together (`list.txt:1error:`) (#1090). The full
+/// multi-line error is already logged to `OUTPUT › Git`.
+fn format_git_patch_error(err: &str) -> String {
+    err.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn diff_prev_right(rows: &[crate::diff::DiffRow], idx: usize) -> Option<usize> {
+    use crate::diff::DiffRow;
+    rows[..idx].iter().rev().find_map(|r| match *r {
+        DiffRow::Equal { right, .. }
+        | DiffRow::Added { right }
+        | DiffRow::Replaced { right, .. } => Some(right),
+        DiffRow::Removed { .. } => None,
+    })
+}
+
+fn diff_next_right(rows: &[crate::diff::DiffRow], idx: usize) -> Option<usize> {
+    use crate::diff::DiffRow;
+    rows.get(idx + 1..)?.iter().find_map(|r| match *r {
+        DiffRow::Equal { right, .. }
+        | DiffRow::Added { right }
+        | DiffRow::Replaced { right, .. } => Some(right),
+        DiffRow::Removed { .. } => None,
+    })
+}
+
+fn diff_prev_left(rows: &[crate::diff::DiffRow], idx: usize) -> Option<usize> {
+    use crate::diff::DiffRow;
+    rows[..idx].iter().rev().find_map(|r| match *r {
+        DiffRow::Equal { left, .. }
+        | DiffRow::Removed { left }
+        | DiffRow::Replaced { left, .. } => Some(left),
+        DiffRow::Added { .. } => None,
+    })
+}
+
+fn diff_next_left(rows: &[crate::diff::DiffRow], idx: usize) -> Option<usize> {
+    use crate::diff::DiffRow;
+    rows.get(idx + 1..)?.iter().find_map(|r| match *r {
+        DiffRow::Equal { left, .. }
+        | DiffRow::Removed { left }
+        | DiffRow::Replaced { left, .. } => Some(left),
+        DiffRow::Added { .. } => None,
+    })
+}
+
+/// Widen `(lo, hi)` to its enclosing contiguous change run in `rows`.
+struct EditorHunkContext {
+    rel: String,
+    abs: PathBuf,
+    diff: Box<crate::widgets::diff::DiffData>,
+    range: (usize, usize),
+}
+
+fn enclosing_change_run(rows: &[crate::diff::DiffRow], (lo, hi): (usize, usize)) -> (usize, usize) {
+    let is_change =
+        |i: usize| !matches!(rows.get(i), Some(crate::diff::DiffRow::Equal { .. }) | None);
+    let mut s = lo.min(rows.len().saturating_sub(1));
+    while s > 0 && is_change(s - 1) {
+        s -= 1;
+    }
+    let mut e = hi.min(rows.len().saturating_sub(1));
+    while e + 1 < rows.len() && is_change(e + 1) {
+        e += 1;
+    }
+    (s, e)
+}
+
+/// Build a Stage patch (`index -> working tree`) restricted to the hunk or
+/// selection `(range, sel)` in `head_wt` (#1090).
+fn build_stage_patch_from_index(
+    rel: &str,
+    head_wt: &crate::widgets::diff::DiffData,
+    idx_wt: &crate::widgets::diff::DiffData,
+    range: (usize, usize),
+    sel: Option<(usize, usize)>,
+) -> Option<String> {
+    use crate::diff::DiffRow;
+    let (hunk_s, hunk_e) = enclosing_change_run(&head_wt.rows, range);
+    let wt_prev_eq = head_wt.rows[..hunk_s].iter().rev().find_map(|r| match *r {
+        DiffRow::Equal { right, .. } => Some(right),
+        _ => None,
+    });
+    let wt_next_eq = head_wt.rows.get(hunk_e + 1..).and_then(|tail| {
+        tail.iter().find_map(|r| match *r {
+            DiffRow::Equal { right, .. } => Some(right),
+            _ => None,
+        })
+    });
+    let min_wt = wt_prev_eq.map(|r| r + 1).unwrap_or(0);
+    let max_wt = wt_next_eq.unwrap_or(head_wt.right_lines.len());
+    let in_wt_gap = |i: usize| {
+        wt_prev_eq.is_none_or(|p| diff_prev_right(&idx_wt.rows, i).is_some_and(|pr| pr >= p))
+            && wt_next_eq.is_none_or(|n| diff_next_right(&idx_wt.rows, i).is_some_and(|nr| nr <= n))
+    };
+
+    if let Some((sel_s, sel_e)) = sel {
+        let mut sel_wt_lines: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut sel_removed_texts: Vec<&str> = Vec::new();
+        for row in &head_wt.rows[sel_s..=sel_e.min(head_wt.rows.len().saturating_sub(1))] {
+            match *row {
+                DiffRow::Added { right } | DiffRow::Replaced { right, .. } => {
+                    sel_wt_lines.insert(right);
+                }
+                DiffRow::Removed { left } => {
+                    sel_removed_texts.push(head_wt.left_lines[left].as_str());
+                }
+                DiffRow::Equal { .. } => {}
+            }
+        }
+        idx_wt.patch_for_selected_rows(rel, false, |i| match idx_wt.rows[i] {
+            DiffRow::Added { right } | DiffRow::Replaced { right, .. } => {
+                sel_wt_lines.contains(&right)
+            }
+            DiffRow::Removed { left } => {
+                if !in_wt_gap(i) {
+                    return false;
+                }
+                let text = idx_wt.left_lines[left].as_str();
+                if let Some(pos) = sel_removed_texts.iter().position(|&t| t == text) {
+                    sel_removed_texts.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            DiffRow::Equal { .. } => false,
+        })
+    } else {
+        idx_wt.patch_for_selected_rows(rel, false, |i| match idx_wt.rows[i] {
+            DiffRow::Added { right } | DiffRow::Replaced { right, .. } => {
+                right >= min_wt && right < max_wt
+            }
+            DiffRow::Removed { .. } => in_wt_gap(i),
+            DiffRow::Equal { .. } => false,
+        })
+    }
+}
+
+/// Build an Unstage patch (`HEAD -> index`, applied with `-R`) restricted to
+/// the hunk or selection `(range, sel)` in `head_wt` (#1090).
+fn build_unstage_patch_from_index(
+    rel: &str,
+    head_wt: &crate::widgets::diff::DiffData,
+    head_idx: &crate::widgets::diff::DiffData,
+    range: (usize, usize),
+    sel: Option<(usize, usize)>,
+) -> Option<String> {
+    use crate::diff::DiffRow;
+    let (hunk_s, hunk_e) = enclosing_change_run(&head_wt.rows, range);
+    let head_prev_eq = head_wt.rows[..hunk_s].iter().rev().find_map(|r| match *r {
+        DiffRow::Equal { left, .. } => Some(left),
+        _ => None,
+    });
+    let head_next_eq = head_wt.rows.get(hunk_e + 1..).and_then(|tail| {
+        tail.iter().find_map(|r| match *r {
+            DiffRow::Equal { left, .. } => Some(left),
+            _ => None,
+        })
+    });
+    let min_head = head_prev_eq.map(|l| l + 1).unwrap_or(0);
+    let max_head = head_next_eq.unwrap_or(head_wt.left_lines.len());
+    let in_head_gap = |i: usize| {
+        head_prev_eq.is_none_or(|p| diff_prev_left(&head_idx.rows, i).is_some_and(|pl| pl >= p))
+            && head_next_eq
+                .is_none_or(|n| diff_next_left(&head_idx.rows, i).is_some_and(|nl| nl <= n))
+    };
+
+    if let Some((sel_s, sel_e)) = sel {
+        let mut sel_head_lines: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut sel_added_texts: Vec<&str> = Vec::new();
+        for row in &head_wt.rows[sel_s..=sel_e.min(head_wt.rows.len().saturating_sub(1))] {
+            match *row {
+                DiffRow::Removed { left } | DiffRow::Replaced { left, .. } => {
+                    sel_head_lines.insert(left);
+                }
+                DiffRow::Added { right } => {
+                    sel_added_texts.push(head_wt.right_lines[right].as_str());
+                }
+                DiffRow::Equal { .. } => {}
+            }
+        }
+        head_idx.patch_for_selected_rows(rel, true, |i| match head_idx.rows[i] {
+            DiffRow::Removed { left } | DiffRow::Replaced { left, .. } => {
+                sel_head_lines.contains(&left)
+            }
+            DiffRow::Added { right } => {
+                if !in_head_gap(i) {
+                    return false;
+                }
+                let text = head_idx.right_lines[right].as_str();
+                if let Some(pos) = sel_added_texts.iter().position(|&t| t == text) {
+                    sel_added_texts.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            DiffRow::Equal { .. } => false,
+        })
+    } else {
+        head_idx.patch_for_selected_rows(rel, true, |i| match head_idx.rows[i] {
+            DiffRow::Removed { left } | DiffRow::Replaced { left, .. } => {
+                left >= min_head && left < max_head
+            }
+            DiffRow::Added { .. } => in_head_gap(i),
+            DiffRow::Equal { .. } => false,
+        })
+    }
 }

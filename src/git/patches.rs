@@ -160,9 +160,10 @@ pub fn apply_patch(
             ));
         }
     }
-    let retargeted = match (cached, reverse) {
-        (true, false) => retarget_hunk_starts(patch, HunkSide::Old),
-        (false, true) => retarget_hunk_starts(patch, HunkSide::New),
+    let single_hunk = patch.split('\n').filter(|l| l.starts_with("@@ -")).count() <= 1;
+    let retargeted = match (cached, reverse, single_hunk) {
+        (true, false, true) => retarget_hunk_starts(patch, HunkSide::Old),
+        (false, true, true) => retarget_hunk_starts(patch, HunkSide::New),
         _ => patch.to_string(),
     };
     // A path git stores LF but checks out CRLF (`eol=crlf`,

@@ -1,0 +1,1 @@
+- Diff tabs build hunk and selected-range Stage (`S`) patches against `index -> working tree` and Unstage (`U`) patches against `HEAD -> index`, so partially-staged hunks can be staged or unstaged cleanly instead of failing with "patch does not apply", and multi-line git apply errors join cleanly with `; ` in the status bar.
