@@ -91,6 +91,34 @@ pub(crate) fn is_session_socket(file_name: &str) -> bool {
         .is_some_and(|hash| is_hex(hash, 16))
 }
 
+/// Short human-readable ID shown by `croft ls` and accepted by `croft attach --session`.
+pub(crate) fn display_session_id(socket: &Path) -> String {
+    let stem = socket
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .trim_end_matches(".mux.sock")
+        .trim_end_matches(".sock")
+        .to_string();
+    if let Some((h, w)) = stem.split_once('-') {
+        format!(
+            "{}-{}",
+            h.chars().take(4).collect::<String>(),
+            w.chars().take(4).collect::<String>()
+        )
+    } else {
+        stem.chars().take(8).collect::<String>()
+    }
+}
+
+/// Whether `socket` is a per-window mux socket (`<16hex>-<8hex>.mux.sock`).
+pub(crate) fn is_window_session_socket(socket: &Path) -> bool {
+    socket
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".mux.sock") && n.contains('-'))
+}
+
 pub(crate) fn meta_path(socket: &Path) -> PathBuf {
     socket.with_extension("json")
 }

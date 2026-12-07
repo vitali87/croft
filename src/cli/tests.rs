@@ -722,6 +722,7 @@ fn parses_attach_command_with_and_without_path() {
         cli.command,
         Some(CliCommand::Attach {
             path: None,
+            session: None,
             solo: false
         })
     ));
@@ -729,6 +730,15 @@ fn parses_attach_command_with_and_without_path() {
     match cli.command {
         Some(CliCommand::Attach { path, .. }) => assert_eq!(path, Some(PathBuf::from("/work"))),
         _ => panic!("expected Attach"),
+    }
+    let cli = Cli::parse_from(["croft", "attach", "--session", "0db7-a1b2"]);
+    match cli.command {
+        Some(CliCommand::Attach {
+            path: None,
+            session,
+            solo: false,
+        }) => assert_eq!(session.as_deref(), Some("0db7-a1b2")),
+        _ => panic!("expected Attach --session"),
     }
 }
 
@@ -1003,7 +1013,7 @@ fn parses_solo_viewport_flags() {
     // Local: an independent-viewport guest session for a workspace.
     let cli = Cli::parse_from(["croft", "attach", "--solo", "/work"]);
     match cli.command {
-        Some(CliCommand::Attach { path, solo }) => {
+        Some(CliCommand::Attach { path, solo, .. }) => {
             assert_eq!(path, Some(PathBuf::from("/work")));
             assert!(solo);
         }

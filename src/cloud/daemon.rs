@@ -146,36 +146,42 @@ impl ReplayGuard {
         }
     }
 
-    fn check_and_record(&self, key: String, now: u64, persist: bool) -> bool {
+    fn check_and_record(&self, key: String, now: u64, persist: bool) -> Result<bool> {
         let mut map = self.seen.lock().unwrap();
         map.retain(|_, exp| *exp >= now);
         if map.contains_key(&key) {
-            return false;
+            return Ok(false);
         }
         let exp = now.saturating_add(REQUEST_MAX_SKEW_SECS.saturating_mul(2));
-        map.insert(key, exp);
         if persist && let Some(path) = &self.quit_ledger_path {
-            let quit_only: HashMap<&String, &u64> =
-                map.iter().filter(|(k, _)| k.starts_with("quit:")).collect();
-            if let Ok(json) = serde_json::to_vec(&quit_only) {
-                use std::os::unix::fs::OpenOptionsExt;
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let tmp = path.with_extension("json.tmp");
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&tmp)
-                    && f.write_all(&json).is_ok()
-                {
-                    let _ = std::fs::rename(&tmp, path);
-                }
+            let mut quit_only: HashMap<&str, u64> = map
+                .iter()
+                .filter(|(k, _)| k.starts_with("quit:"))
+                .map(|(k, &v)| (k.as_str(), v))
+                .collect();
+            if key.starts_with("quit:") {
+                quit_only.insert(key.as_str(), exp);
             }
+            let json = serde_json::to_vec(&quit_only)?;
+            crate::cloud::config::write_atomic_0600(path, &json)?;
         }
-        true
+        map.insert(key, exp);
+        Ok(true)
+    }
+}
+
+/// Read a session host's `.owner` sidecar, retrying briefly when a brand-new
+/// or freshly swapped host is still publishing it off its startup path.
+fn wait_owner_token(socket: &Path, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(tok) = read_owner_token(socket) {
+            return Some(tok);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -284,22 +290,26 @@ pub fn stop_daemon_and_wait(timeout: Duration) -> bool {
         Ok(None) => {}
         Err(_) => return false,
     }
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    let Ok(pid) = raw.trim().parse::<libc::pid_t>() else {
-        return false;
-    };
-    if pid <= 0 || pid == std::process::id() as libc::pid_t {
-        return false;
-    }
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
+    let my_pid = std::process::id() as libc::pid_t;
+    let mut signaled_pid: Option<libc::pid_t> = None;
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    loop {
         if let Ok(Some(_lock)) = try_acquire_daemon_lock(&path) {
             return true;
+        }
+        if signaled_pid.is_none()
+            && let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+            && pid > 0
+            && pid != my_pid
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            signaled_pid = Some(pid);
+        }
+        if Instant::now() >= deadline {
+            break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -308,7 +318,9 @@ pub fn stop_daemon_and_wait(timeout: Duration) -> bool {
 
 /// Foreground entry point for `croft daemon`.
 pub fn run() -> Result<()> {
-    let cfg = load()?.context("not logged in to croft cloud — run `croft login` first")?;
+    // Acquire profile lock BEFORE loading credentials so a concurrent
+    // `croft logout` that removes config first and then stops the daemon
+    // can never race with a starting daemon holding pre-loaded credentials.
     let lock_path = daemon_lock_path();
     let Some(mut lock_file) = try_acquire_daemon_lock(&lock_path)? else {
         // Another daemon already owns this machine; exit cleanly.
@@ -317,6 +329,14 @@ pub fn run() -> Result<()> {
     let _ = lock_file.set_len(0);
     let _ = writeln!(lock_file, "{}", std::process::id());
     let _ = lock_file.flush();
+
+    let cfg = match load()? {
+        Some(cfg) => cfg,
+        None => {
+            let _ = lock_file.set_len(0);
+            anyhow::bail!("not logged in to croft cloud — run `croft login` first");
+        }
+    };
 
     let uvk = cfg.vault_key()?;
     let ed25519_pkcs8 = cfg.ed25519_pkcs8()?;
@@ -683,12 +703,6 @@ fn handle_quit_instance(
     ) {
         return;
     }
-    if !state
-        .replay
-        .check_and_record(format!("quit:{req_id}"), now, true)
-    {
-        return;
-    }
     let socket = {
         let map = state.instances.lock().unwrap();
         map.get(instance_id).map(|live| live.socket.clone())
@@ -696,9 +710,19 @@ fn handle_quit_instance(
     let Some(socket) = socket else {
         return;
     };
-    let Some(owner_token) = read_owner_token(&socket) else {
+    let Some(owner_token) = wait_owner_token(&socket, Duration::from_millis(500)) else {
         return;
     };
+    // Require a durable quit-replay ledger update BEFORE sending Control::Kill;
+    // persistence failures abort cleanly and leave the request retryable.
+    if !matches!(
+        state
+            .replay
+            .check_and_record(format!("quit:{req_id}"), now, true),
+        Ok(true)
+    ) {
+        return;
+    }
     let Ok(mut stream) = UnixStream::connect(&socket) else {
         return;
     };
@@ -750,9 +774,12 @@ fn build_snapshot_reply(
             ts_unix,
             &auth_mac,
         )
-        || !state
-            .replay
-            .check_and_record(format!("snap:{req_id}"), now, false)
+        || !matches!(
+            state
+                .replay
+                .check_and_record(format!("snap:{req_id}"), now, false),
+            Ok(true)
+        )
     {
         return err(String::from("unauthorized_browser"));
     }
@@ -816,9 +843,12 @@ fn open_stream(
             ts_unix,
             &auth_mac,
         )
-        || !state
-            .replay
-            .check_and_record(format!("open:{browser_pub_b64}"), now, false)
+        || !matches!(
+            state
+                .replay
+                .check_and_record(format!("open:{browser_pub_b64}"), now, false),
+            Ok(true)
+        )
     {
         fail("unauthorized_browser");
         return;
@@ -869,7 +899,7 @@ fn open_stream(
             fail("session_hello_failed");
             return;
         }
-        if let Some(owner_token) = read_owner_token(&socket) {
+        if let Some(owner_token) = wait_owner_token(&socket, Duration::from_millis(500)) {
             let claim = Control::OwnerClaim { token: owner_token };
             let _ = unix_tx.write_all(&encode_control_frame(&claim));
         }
@@ -1058,5 +1088,55 @@ fn teardown_all_streams(state: &DaemonState) {
     for s in all {
         s.stop.store(true, Ordering::SeqCst);
         let _ = s.unix_shutdown.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_guard_fails_closed_when_ledger_unwritable_and_persists_when_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_unix();
+
+        // Parent path is a regular file so atomic persistence cannot succeed.
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad_ledger = blocker.join("quit-replay.json");
+        let guard = ReplayGuard::new(Some(bad_ledger));
+        assert!(
+            guard
+                .check_and_record(String::from("quit:req-1"), now, true)
+                .is_err(),
+            "persistence failure must fail closed"
+        );
+        // Failed persistence must NOT have recorded the key in memory, leaving it retryable.
+        assert!(
+            !guard.seen.lock().unwrap().contains_key("quit:req-1"),
+            "failed persistence must leave request retryable"
+        );
+
+        // Writable path succeeds, rejects duplicates, and survives a daemon restart.
+        let good_ledger = dir.path().join("quit-replay.json");
+        let guard2 = ReplayGuard::new(Some(good_ledger.clone()));
+        assert!(
+            guard2
+                .check_and_record(String::from("quit:req-1"), now, true)
+                .unwrap()
+        );
+        assert!(
+            !guard2
+                .check_and_record(String::from("quit:req-1"), now, true)
+                .unwrap(),
+            "immediate replay must be rejected"
+        );
+        let reloaded = ReplayGuard::new(Some(good_ledger));
+        assert!(
+            !reloaded
+                .check_and_record(String::from("quit:req-1"), now, true)
+                .unwrap(),
+            "persisted quit record must survive daemon restart"
+        );
     }
 }

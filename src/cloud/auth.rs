@@ -244,8 +244,16 @@ pub fn logout() -> Result<()> {
         .delete(&revoke_url)
         .set("Authorization", &format!("Bearer {}", cfg.device_token))
         .call();
-    let _ = stop_daemon_and_wait(Duration::from_secs(2));
+    // Remove local credentials BEFORE checking/stopping the daemon so a
+    // concurrently starting daemon that acquires the profile lock after us
+    // observes no config and exits instead of reconnecting.
     remove_from(&config_path())?;
+    let stopped = stop_daemon_and_wait(Duration::from_secs(2));
+    if !stopped {
+        eprintln!(
+            "Warning: croft daemon did not stop within 2s; stop it manually to terminate any active relay connection."
+        );
+    }
     if let Err(e) = revoke_res {
         eprintln!(
             "Warning: could not revoke machine on {} ({}). Local credentials were removed; revoke \"{}\" in the dashboard.",
@@ -253,7 +261,7 @@ pub fn logout() -> Result<()> {
             crate::net::describe(&e),
             cfg.machine_name
         );
-    } else {
+    } else if stopped {
         println!("Signed out {} from {}.", cfg.machine_name, cfg.server_url);
     }
     Ok(())

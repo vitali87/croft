@@ -8,6 +8,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,6 +108,9 @@ pub struct WsWriter {
     /// Lock-free shutdown handle so teardown interrupts a blocked `write_all`
     /// immediately without waiting for `stream`.
     shutdown_handle: Arc<PlainStream>,
+    /// Set once a partial/failed write or close tears down the connection so no
+    /// further frames (including Close) can be appended to a corrupt byte stream.
+    broken: Arc<AtomicBool>,
 }
 
 impl WsWriter {
@@ -127,7 +131,8 @@ impl WsWriter {
     }
 
     pub fn close(&self) {
-        if let Ok(mut s) = self.stream.try_lock()
+        if !self.broken.swap(true, Ordering::SeqCst)
+            && let Ok(mut s) = self.stream.try_lock()
             && let Ok(frame) = encode_client_frame(OP_CLOSE, &[])
         {
             let _ = s.write_all(&frame);
@@ -137,13 +142,22 @@ impl WsWriter {
     }
 
     fn send_frame(&self, opcode: u8, payload: &[u8]) -> Result<()> {
+        if self.broken.load(Ordering::SeqCst) {
+            bail!("WebSocket connection closed");
+        }
         let frame = encode_client_frame(opcode, payload)?;
         let mut s = self
             .stream
             .lock()
             .map_err(|_| anyhow::anyhow!("ws writer lock poisoned"))?;
-        s.write_all(&frame).context("writing WebSocket frame")?;
-        s.flush().context("flushing WebSocket frame")?;
+        if self.broken.load(Ordering::SeqCst) {
+            bail!("WebSocket connection closed");
+        }
+        if let Err(e) = s.write_all(&frame).and_then(|()| s.flush()) {
+            self.broken.store(true, Ordering::SeqCst);
+            self.shutdown_handle.shutdown();
+            return Err(e).context("writing WebSocket frame");
+        }
         Ok(())
     }
 }
@@ -257,32 +271,14 @@ impl WsReader {
     }
 }
 
-/// Connect to a `ws://` or `wss://` endpoint with optional extra headers.
+/// Connect to a `ws://` or `wss://` endpoint with optional extra headers,
+/// honoring the same proxy and `NO_PROXY` bypass environment rules as `crate::net`.
 pub fn connect(url_str: &str, headers: &[(&str, &str)]) -> Result<(WsWriter, WsReader)> {
-    let parsed = url::Url::parse(url_str).with_context(|| format!("parsing {url_str}"))?;
-    let tls = match parsed.scheme() {
-        "wss" => true,
-        "ws" => false,
-        other => bail!("unsupported WebSocket scheme {other:?}"),
-    };
-    let host = parsed
-        .host_str()
-        .context("WebSocket URL missing host")?
-        .to_string();
-    let port = parsed
-        .port_or_known_default()
-        .context("WebSocket URL missing port")?;
-    let mut path = parsed.path().to_string();
-    if path.is_empty() {
-        path.push('/');
-    }
-    if let Some(q) = parsed.query() {
-        path.push('?');
-        path.push_str(q);
-    }
+    let proxy = crate::net::proxy_for_url(url_str);
+    connect_with_proxy(url_str, headers, proxy.as_deref())
+}
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let addr_str = format!("{host}:{port}");
+fn connect_tcp(addr_str: &str, deadline: Instant) -> Result<TcpStream> {
     let addrs: Vec<_> = addr_str
         .to_socket_addrs()
         .with_context(|| format!("resolving {addr_str}"))?
@@ -313,11 +309,147 @@ pub fn connect(url_str: &str, headers: &[(&str, &str)]) -> Result<(WsWriter, WsR
     };
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    Ok(tcp)
+}
 
-    let mut stream = if tls {
-        PlainStream::Unix(wrap_client_tls(tcp, &host)?)
+fn read_http_head(stream: &mut PlainStream, deadline: Instant, what: &str) -> Result<String> {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out reading {what}");
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        if head.len() >= 16 * 1024 || stream.read(&mut b)? == 0 {
+            bail!("incomplete HTTP response during {what}");
+        }
+        head.push(b[0]);
+    }
+    Ok(String::from_utf8_lossy(&head).into_owned())
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn tunnel_via_proxy(
+    proxy_raw: &str,
+    target_authority: &str,
+    deadline: Instant,
+) -> Result<PlainStream> {
+    let proxy_with_scheme = if proxy_raw.contains("://") {
+        proxy_raw.to_string()
+    } else {
+        format!("http://{proxy_raw}")
+    };
+    let proxy_url = url::Url::parse(&proxy_with_scheme)
+        .with_context(|| format!("parsing proxy URL {proxy_raw:?}"))?;
+    let proxy_tls = match proxy_url.scheme() {
+        "http" => false,
+        "https" => true,
+        other => bail!("unsupported proxy scheme {other:?} for WebSocket relay"),
+    };
+    let proxy_host = proxy_url
+        .host_str()
+        .context("proxy URL missing host")?
+        .to_string();
+    let proxy_port = proxy_url
+        .port_or_known_default()
+        .context("proxy URL missing port")?;
+    let tcp = connect_tcp(&format!("{proxy_host}:{proxy_port}"), deadline)?;
+    let mut stream = if proxy_tls {
+        PlainStream::Unix(wrap_client_tls(
+            PlainStream::Tcp(tcp),
+            proxy_host.trim_matches(['[', ']']),
+        )?)
     } else {
         PlainStream::Tcp(tcp)
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(!remaining.is_zero(), "timed out before proxy CONNECT");
+    stream.set_read_timeout(Some(remaining))?;
+    stream.set_write_timeout(Some(remaining))?;
+
+    let mut req = format!(
+        "CONNECT {target_authority} HTTP/1.1\r\n\
+         Host: {target_authority}\r\n\
+         Proxy-Connection: Keep-Alive\r\n"
+    );
+    if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        let user = percent_decode(proxy_url.username());
+        let pass = proxy_url.password().map(percent_decode).unwrap_or_default();
+        let cred = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .context("sending proxy CONNECT")?;
+    stream.flush()?;
+
+    let head = read_http_head(&mut stream, deadline, "proxy CONNECT response")?;
+    let status = head.split("\r\n").next().unwrap_or_default();
+    if status.split_whitespace().nth(1) != Some("200") {
+        bail!("proxy CONNECT to {target_authority} rejected: {status}");
+    }
+    Ok(stream)
+}
+
+fn connect_with_proxy(
+    url_str: &str,
+    headers: &[(&str, &str)],
+    proxy_url: Option<&str>,
+) -> Result<(WsWriter, WsReader)> {
+    let parsed = url::Url::parse(url_str).with_context(|| format!("parsing {url_str}"))?;
+    let tls = match parsed.scheme() {
+        "wss" => true,
+        "ws" => false,
+        other => bail!("unsupported WebSocket scheme {other:?}"),
+    };
+    let host = parsed
+        .host_str()
+        .context("WebSocket URL missing host")?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .context("WebSocket URL missing port")?;
+    let mut path = parsed.path().to_string();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(q) = parsed.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let addr_str = format!("{host}:{port}");
+    let transport = match proxy_url {
+        Some(proxy) => tunnel_via_proxy(proxy, &addr_str, deadline)?,
+        None => PlainStream::Tcp(connect_tcp(&addr_str, deadline)?),
+    };
+
+    let mut stream = if tls {
+        PlainStream::Unix(wrap_client_tls(transport, host.trim_matches(['[', ']']))?)
+    } else {
+        transport
     };
     let remaining = deadline.saturating_duration_since(Instant::now());
     anyhow::ensure!(!remaining.is_zero(), "timed out before WebSocket upgrade");
@@ -352,22 +484,7 @@ pub fn connect(url_str: &str, headers: &[(&str, &str)]) -> Result<(WsWriter, WsR
         .context("sending WebSocket upgrade")?;
     stream.flush()?;
 
-    // Read HTTP response headers byte-by-byte up to `\r\n\r\n` bounded by the
-    // single connection attempt deadline so trickle servers cannot stall us.
-    let mut head = Vec::new();
-    let mut b = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            bail!("timed out reading HTTP upgrade response");
-        }
-        stream.set_read_timeout(Some(remaining))?;
-        if head.len() >= 16 * 1024 || stream.read(&mut b)? == 0 {
-            bail!("incomplete HTTP response during WebSocket upgrade");
-        }
-        head.push(b[0]);
-    }
-    let head_str = String::from_utf8_lossy(&head);
+    let head_str = read_http_head(&mut stream, deadline, "WebSocket upgrade response")?;
     let mut lines = head_str.split("\r\n");
     let status = lines.next().unwrap_or_default();
     if !status.contains(" 101 ") {
@@ -394,6 +511,7 @@ pub fn connect(url_str: &str, headers: &[(&str, &str)]) -> Result<(WsWriter, WsR
         WsWriter {
             stream: Arc::new(Mutex::new(write_half)),
             shutdown_handle: Arc::new(shutdown_handle),
+            broken: Arc::new(AtomicBool::new(false)),
         },
         WsReader {
             stream,
@@ -429,16 +547,16 @@ pub(crate) fn encode_client_frame(opcode: u8, payload: &[u8]) -> Result<Vec<u8>>
     Ok(out)
 }
 
-fn flush_tls(tls: &mut ClientConnection, mut tcp: &TcpStream) -> std::io::Result<()> {
+fn flush_tls(tls: &mut ClientConnection, transport: &mut PlainStream) -> std::io::Result<()> {
     while tls.wants_write() {
-        tls.write_tls(&mut tcp)?;
+        tls.write_tls(transport)?;
     }
     Ok(())
 }
 
-/// Wrap `tcp` in a client TLS session and return the plaintext side of a local
-/// Unix socketpair so reader and writer threads run independently.
-fn wrap_client_tls(tcp: TcpStream, host: &str) -> Result<UnixStream> {
+/// Wrap `transport` in a client TLS session and return the plaintext side of a
+/// local Unix socketpair so reader and writer threads run independently.
+fn wrap_client_tls(mut transport: PlainStream, host: &str) -> Result<UnixStream> {
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|_| anyhow::anyhow!("invalid TLS server name: {host}"))?;
     let tls = ClientConnection::new(crate::net::tls_config(), server_name)
@@ -450,14 +568,14 @@ fn wrap_client_tls(tcp: TcpStream, host: &str) -> Result<UnixStream> {
     // Kick off ClientHello immediately so the handshake starts before writes.
     {
         let mut t = tls.lock().unwrap();
-        flush_tls(&mut t, &tcp).context("sending TLS ClientHello")?;
+        flush_tls(&mut t, &mut transport).context("sending TLS ClientHello")?;
     }
 
     // Network -> plaintext.
     {
         let tls = Arc::clone(&tls);
-        let mut from_net = tcp.try_clone()?;
-        let to_net = tcp.try_clone()?;
+        let mut from_net = transport.try_clone()?;
+        let mut to_net = transport.try_clone()?;
         let mut to_plain = ours.try_clone()?;
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16 * 1024];
@@ -476,7 +594,7 @@ fn wrap_client_tls(tcp: TcpStream, host: &str) -> Result<UnixStream> {
                             break 'pump;
                         }
                         let processed = tls.process_new_packets();
-                        if flush_tls(&mut tls, &to_net).is_err() || processed.is_err() {
+                        if flush_tls(&mut tls, &mut to_net).is_err() || processed.is_err() {
                             break 'pump;
                         }
                     }
@@ -515,15 +633,135 @@ fn wrap_client_tls(tcp: TcpStream, host: &str) -> Result<UnixStream> {
                 break;
             }
             let mut tls = tls.lock().unwrap();
-            if tls.writer().write_all(&buf[..n]).is_err() || flush_tls(&mut tls, &tcp).is_err() {
+            if tls.writer().write_all(&buf[..n]).is_err()
+                || flush_tls(&mut tls, &mut transport).is_err()
+            {
                 break;
             }
         }
         let mut tls = tls.lock().unwrap();
         tls.send_close_notify();
-        let _ = flush_tls(&mut tls, &tcp);
-        let _ = tcp.shutdown(std::net::Shutdown::Both);
+        let _ = flush_tls(&mut tls, &mut transport);
+        transport.shutdown();
     });
 
     Ok(theirs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn ws_writer_shuts_down_after_write_error_without_appending_close_frame() {
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        ours.set_write_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        let writer = WsWriter {
+            stream: Arc::new(Mutex::new(PlainStream::Unix(ours.try_clone().unwrap()))),
+            shutdown_handle: Arc::new(PlainStream::Unix(ours)),
+            broken: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Flood the Unix socket buffer without reading so write_all times out mid-frame.
+        let big = vec![b'x'; 2 * 1024 * 1024];
+        assert!(
+            writer.send_binary(&big).is_err(),
+            "stalled peer must trigger write timeout"
+        );
+        assert!(
+            writer.broken.load(Ordering::SeqCst),
+            "write failure must mark connection broken"
+        );
+        // Subsequent sends fail fast without writing any bytes, and close() must not append OP_CLOSE.
+        assert!(writer.send_text("after-break").is_err());
+        writer.close();
+
+        // Drain whatever partial bytes were buffered before shutdown; peer must reach EOF cleanly.
+        let mut drained = Vec::new();
+        let _ = peer.read_to_end(&mut drained);
+        assert!(
+            drained.len() < big.len(),
+            "connection must have closed mid-write instead of queuing follow-up frames"
+        );
+    }
+
+    #[test]
+    fn connect_through_http_connect_proxy_tunnels_websocket_with_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // 1. Read HTTP CONNECT request.
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                conn.read_exact(&mut b).unwrap();
+                head.push(b[0]);
+            }
+            let connect_head = String::from_utf8_lossy(&head);
+            assert!(
+                connect_head.starts_with("CONNECT relay.example:443 HTTP/1.1\r\n"),
+                "unexpected CONNECT line: {connect_head}"
+            );
+            let expected_auth = base64::engine::general_purpose::STANDARD.encode("user:p@ss");
+            assert!(
+                connect_head.contains(&format!("Proxy-Authorization: Basic {expected_auth}\r\n")),
+                "missing decoded Proxy-Authorization header: {connect_head}"
+            );
+            conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+
+            // 2. Now behave as the tunneled WebSocket endpoint and complete RFC 6455 upgrade.
+            let mut ws_head = Vec::new();
+            while !ws_head.ends_with(b"\r\n\r\n") {
+                conn.read_exact(&mut b).unwrap();
+                ws_head.push(b[0]);
+            }
+            let ws_str = String::from_utf8_lossy(&ws_head);
+            let key = ws_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .expect("Sec-WebSocket-Key");
+            let accept = accept_key(&key);
+            conn.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+            // Send an unmasked server text frame `"ok"` through the tunnel.
+            conn.write_all(&[0x81, 0x02, b'o', b'k']).unwrap();
+            conn.flush().unwrap();
+        });
+
+        let proxy_url = format!("http://user:p%40ss@127.0.0.1:{proxy_port}");
+        let (writer, mut reader) = connect_with_proxy(
+            "ws://relay.example:443/ws/machine",
+            &[("Authorization", "Bearer tok")],
+            Some(&proxy_url),
+        )
+        .expect("WebSocket connection through HTTP CONNECT proxy");
+        assert!(matches!(
+            reader.next_message().unwrap(),
+            Some(Message::Text(ref s)) if s == "ok"
+        ));
+        writer.close();
+        server.join().unwrap();
+    }
 }

@@ -1085,6 +1085,12 @@ fn a_resumed_host_serves_the_inherited_session() {
     let sock = socket.clone();
     let server = std::thread::spawn(move || run_resumed(&sock, resumed).expect("resumed host"));
     wait_alive(&socket);
+    // Pre-cloud resumes without RESUME_OWNER_TOKEN_ENV or a pre-existing .owner
+    // sidecar must still publish a fresh owner token off the startup path.
+    assert!(
+        wait_owner_token(&socket).is_some(),
+        "resumed host must publish owner token sidecar"
+    );
 
     let mut a = TestClient::connect(&socket, "owner", 120, 40);
     let frames = a.read_until(|f| matches!(f, Frame::Control(Control::Presence { .. })));
@@ -1233,6 +1239,12 @@ fn the_end_note_says_whether_the_session_is_still_running() {
     assert_eq!(
         attach_end_note(&PumpOutcome::Disconnected, false),
         "The croft session ended."
+    );
+    let win_sock = Path::new("/tmp/0db75869317a960b-a1b2c3d4.mux.sock");
+    let win_note = attach_end_note_for_socket(win_sock, &PumpOutcome::Detached, true);
+    assert!(
+        win_note.contains("croft attach --session 0db7-a1b2"),
+        "detached window note must tell the user the exact reattach command: {win_note}"
     );
 }
 
@@ -2441,6 +2453,19 @@ fn silent_observer_receives_bytes_without_entering_presence() {
     drop(server);
 }
 
+fn wait_owner_token(socket: &Path) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(tok) = read_owner_token(socket) {
+            return Some(tok);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn owner_claim_grants_control_to_observer_and_rejects_wrong_token() {
     let dir = tempfile::tempdir().unwrap();
@@ -2450,7 +2475,7 @@ fn owner_claim_grants_control_to_observer_and_rejects_wrong_token() {
 
     let mut desktop = TestClient::connect(&socket, "desktop", 120, 40);
     desktop.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1));
-    let token = read_owner_token(&socket).expect("owner token sidecar written");
+    let token = wait_owner_token(&socket).expect("owner token sidecar written");
 
     // Second client attaches at 0x0 (Fit/Zoom observer): starts read-only.
     let mut mobile = TestClient::connect(&socket, "mobile", 0, 0);
@@ -2527,7 +2552,7 @@ done
 
     let mut desktop = TestClient::connect(&socket, "desktop", 160, 45);
     desktop.read_until(|f| matches!(f, Frame::Bytes(b) if b.windows(9).any(|w| w == b"SZ=45 160")));
-    let token = read_owner_token(&socket).expect("owner token sidecar");
+    let token = wait_owner_token(&socket).expect("owner token sidecar");
 
     // Remote joins at 0x0 (observer): desktop stays 45x160.
     let mut remote = TestClient::connect(&socket, "remote", 0, 0);
@@ -2612,7 +2637,7 @@ fn ephemeral_host_exits_when_local_window_closes_but_survives_explicit_detach() 
     wait_alive(&sock2);
     let mut local2 = TestClient::connect(&sock2, "local", 80, 24);
     local2.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1));
-    let owner_token = read_owner_token(&sock2).expect("owner token sidecar");
+    let owner_token = wait_owner_token(&sock2).expect("owner token sidecar");
     local2.send(&encode_control_frame(&Control::Detach));
     drop(local2);
     std::thread::sleep(Duration::from_millis(200));
@@ -2709,7 +2734,7 @@ done
             })
         )
     });
-    let token = read_owner_token(&socket).expect("owner token sidecar");
+    let token = wait_owner_token(&socket).expect("owner token sidecar");
 
     // Silent observer gets the live PtySize (160x45) immediately after ServerHello.
     let mut obs = UnixStream::connect(&socket).unwrap();

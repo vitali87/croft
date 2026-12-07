@@ -95,7 +95,6 @@ pub(crate) fn serve_with_token_and_mode(
     let _ = std::fs::remove_file(stale_marker_path(socket));
     write_host_version(socket);
     let owner_token = random_token()?;
-    write_owner_token(socket, &owner_token);
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -234,7 +233,28 @@ pub(super) fn run_host(
         });
     }
 
+    // Publish the mode-0600 owner token sidecar once off the startup path.
+    // Covers both fresh launches and pre-cloud HostSwap resumes without
+    // blocking first-frame rendering; `exiting` guarantees cleanup never races.
+    let exiting = Arc::new(AtomicBool::new(false));
+    {
+        let socket = socket.to_path_buf();
+        let token = owner_token.to_string();
+        let exiting = Arc::clone(&exiting);
+        std::thread::spawn(move || {
+            if !exiting.load(Ordering::SeqCst)
+                && read_owner_token(&socket).as_deref() != Some(token.as_str())
+            {
+                write_owner_token(&socket, &token);
+            }
+            if exiting.load(Ordering::SeqCst) {
+                let _ = std::fs::remove_file(owner_token_path(&socket));
+            }
+        });
+    }
+
     let code = child.wait_code()?;
+    exiting.store(true, Ordering::SeqCst);
     broadcast(&host, &encode_control_frame(&Control::Exit { code }));
     let _ = std::fs::remove_file(socket);
     let _ = std::fs::remove_file(presence_path(socket));

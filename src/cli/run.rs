@@ -59,7 +59,11 @@ impl Cli {
                     crate::remote::RemoteOutcome::Exited => Ok(()),
                 }
             }
-            Some(CliCommand::Attach { path, solo }) => crate::session_cli::attach(path, solo),
+            Some(CliCommand::Attach {
+                path,
+                session,
+                solo,
+            }) => crate::session_cli::attach(path, session, solo),
             Some(CliCommand::Record { path, out, stop }) => {
                 crate::session_record::record(path, out, stop)
             }
@@ -541,13 +545,14 @@ impl Cli {
                     && folders.is_empty()
                     && std::io::IsTerminal::is_terminal(&std::io::stdin())
                     && std::io::IsTerminal::is_terminal(&std::io::stdout())
-                    && crate::cloud::should_auto_host()
+                    && let Some(persist_on_close) = crate::cloud::auto_host_persist_on_close()
                 {
                     return crate::cloud::run_auto_hosted(
                         &path,
                         open_file.as_deref(),
                         self.zen,
                         self.restore_session.as_deref(),
+                        persist_on_close,
                     );
                 }
                 crate::app::run(

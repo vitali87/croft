@@ -20,6 +20,22 @@ pub fn attach_or_create_ephemeral(
     attach_or_create_with_mode(socket, workspace, inner, true)
 }
 
+/// Attach directly to an already-running session host (used by `croft attach
+/// --session <id>` to reattach to detached per-window or workspace sessions).
+pub fn attach_existing(socket: &Path) -> Result<i32> {
+    if !crate::session::is_alive(socket) {
+        anyhow::bail!("session on {} is no longer running", socket.display());
+    }
+    match attach_client(socket)? {
+        PumpOutcome::Exit(code) => Ok(code),
+        PumpOutcome::RestartRequested => {
+            kill_stale_server(socket);
+            Ok(0)
+        }
+        PumpOutcome::HostSwapped | PumpOutcome::Detached | PumpOutcome::Disconnected => Ok(0),
+    }
+}
+
 fn attach_or_create_with_mode(
     socket: &Path,
     workspace: Option<&Path>,
@@ -30,11 +46,13 @@ fn attach_or_create_with_mode(
         if !crate::session::is_alive(socket) {
             spawn_detached_server_with_mode(socket, workspace, inner, ephemeral)?;
             let deadline = Instant::now() + Duration::from_secs(5);
+            let mut poll_ms = 2u64;
             while !crate::session::is_alive(socket) {
                 if Instant::now() > deadline {
                     anyhow::bail!("session host did not start on {}", socket.display());
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(25);
             }
         }
         match attach_client(socket)? {

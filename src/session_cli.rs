@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::session::{
-    collab_socket_path, is_alive, is_session_socket, meta_path, mux_socket_path, now_unix,
-    read_meta, sessions_dir, socket_path, write_meta_preserving_created,
+    collab_socket_path, display_session_id, is_alive, is_session_socket, meta_path,
+    mux_socket_path, now_unix, read_meta, sessions_dir, socket_path, write_meta_preserving_created,
 };
 
 /// The dtach argv that runs `inner` (the real croft TUI) under an
@@ -81,16 +81,113 @@ fn exec_dtach(_socket: &Path, _inner: &[String]) -> Result<()> {
     anyhow::bail!("session persistence requires a Unix host")
 }
 
-/// `croft attach [path]`: attach to (or create) the persistent session for a
-/// workspace via the built-in session host (multiplayer mux; see
-/// docs/MULTIPLAYER.md), which needs no external binary. A workspace with a
-/// live legacy dtach session keeps reattaching through dtach so sessions
-/// started under an older croft are never orphaned.
+/// Look up a live session socket under `dir` by its `croft ls` ID (e.g.
+/// `0db7-a1b2` or `0db75869`), full socket stem, or unique prefix.
+fn resolve_session_socket(dir: &Path, query: &str) -> Result<Option<PathBuf>> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let mut exact = Vec::new();
+    let mut prefix = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let socket = entry.path();
+            if !socket
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_session_socket)
+                || !is_alive(&socket)
+            {
+                continue;
+            }
+            let stem = socket
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .trim_end_matches(".mux.sock")
+                .trim_end_matches(".sock")
+                .to_ascii_lowercase();
+            let id = display_session_id(&socket).to_ascii_lowercase();
+            if id == q || stem == q {
+                exact.push((id, socket));
+            } else if id.starts_with(&q) || stem.starts_with(&q) {
+                prefix.push((id, socket));
+            }
+        }
+    }
+    let mut matches = if !exact.is_empty() { exact } else { prefix };
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches.remove(0).1)),
+        _ => {
+            let ids: Vec<&str> = matches.iter().map(|(id, _)| id.as_str()).collect();
+            anyhow::bail!(
+                "session ID `{query}` is ambiguous (matches {}); pass a more specific ID from `croft ls`",
+                ids.join(", ")
+            );
+        }
+    }
+}
+
+fn attach_existing_socket(socket: &Path) -> Result<()> {
+    let is_mux = socket
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".mux.sock"));
+    if is_mux {
+        crate::cloud::daemon::ensure_daemon_running();
+        let code = crate::session_host::attach_existing(socket)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    if !dtach_on_path() {
+        anyhow::bail!(
+            "legacy session {} requires `dtach` on PATH",
+            display_session_id(socket)
+        );
+    }
+    let workspace = read_meta(socket)
+        .map(|m| m.workspace)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let croft = std::env::current_exe().context("resolving croft binary path")?;
+    let inner = vec![
+        croft.to_string_lossy().into_owned(),
+        workspace.to_string_lossy().into_owned(),
+    ];
+    exec_dtach(socket, &inner)
+}
+
+/// `croft attach [path]` / `croft attach --session <id>`: attach to (or create)
+/// the persistent session for a workspace, or reattach directly to a specific
+/// live session ID shown by `croft ls` (including detached per-window sessions).
 ///
 /// With `solo`, open an independent viewport instead: this process runs its
 /// own croft (no shared PTY) and replicates shared-file edits with the other
 /// participants over the workspace's collab relay (Phase D).
-pub fn attach(path: Option<PathBuf>, solo: bool) -> Result<()> {
+pub fn attach(path: Option<PathBuf>, session: Option<String>, solo: bool) -> Result<()> {
+    if let Some(id) = session {
+        let dir = sessions_dir();
+        let socket = resolve_session_socket(&dir, &id)?.with_context(|| {
+            format!("no live session matching `{id}` (run `croft ls` to list active sessions)")
+        })?;
+        return attach_existing_socket(&socket);
+    }
+
+    if !solo
+        && let Some(ref candidate) = path
+        && !candidate.exists()
+        && let Some(s) = candidate.to_str()
+        && !s.contains('/')
+        && !s.contains('\\')
+        && let Some(socket) = resolve_session_socket(&sessions_dir(), s)?
+    {
+        return attach_existing_socket(&socket);
+    }
+
     let workspace = match path {
         Some(p) => p,
         None => std::env::current_dir().context("resolving workspace path")?,
@@ -181,22 +278,7 @@ fn session_rows(dir: &Path) -> Vec<SessionRow> {
                 continue;
             }
             let meta = read_meta(&socket);
-            let stem = socket
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .trim_end_matches(".mux.sock")
-                .trim_end_matches(".sock")
-                .to_string();
-            let id = if let Some((h, w)) = stem.split_once('-') {
-                format!(
-                    "{}-{}",
-                    h.chars().take(4).collect::<String>(),
-                    w.chars().take(4).collect::<String>()
-                )
-            } else {
-                stem.chars().take(8).collect::<String>()
-            };
+            let id = display_session_id(&socket);
             let workspace = meta
                 .as_ref()
                 .map(|m| m.workspace.display().to_string())
@@ -374,6 +456,50 @@ mod tests {
                 "/usr/local/bin/croft",
                 "/work/repo",
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_session_socket_finds_detached_window_and_rejects_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_mux = dir.path().join("0db75869317a960b.mux.sock");
+        let _ws_listener = bind_socket_0600(&ws_mux).unwrap();
+        let win1 = dir.path().join("0db75869317a960b-a1b2c3d4.mux.sock");
+        let _w1_listener = bind_socket_0600(&win1).unwrap();
+        let win2 = dir.path().join("0db75869317a960b-a1b2ffff.mux.sock");
+        let _w2_listener = bind_socket_0600(&win2).unwrap();
+        let win3 = dir.path().join("0db75869317a960b-99990000.mux.sock");
+        let _w3_listener = bind_socket_0600(&win3).unwrap();
+
+        // Unambiguous short display ID for a detached window session resolves directly.
+        assert_eq!(
+            resolve_session_socket(dir.path(), "0db7-9999").unwrap(),
+            Some(win3)
+        );
+        // Two windows sharing the same 4-hex prefix are ambiguous until disambiguated.
+        assert!(
+            resolve_session_socket(dir.path(), "0db7-a1b2").is_err(),
+            "two windows sharing the same 4-hex prefix are ambiguous until disambiguated"
+        );
+        // Full stem selects the exact window session cleanly.
+        assert_eq!(
+            resolve_session_socket(dir.path(), "0db75869317a960b-a1b2c3d4").unwrap(),
+            Some(win1)
+        );
+        // Unique prefix on full stem also resolves cleanly.
+        assert_eq!(
+            resolve_session_socket(dir.path(), "0db75869317a960b-a1b2f").unwrap(),
+            Some(win2)
+        );
+        // Exact workspace display ID resolves without colliding with per-window sockets.
+        assert_eq!(
+            resolve_session_socket(dir.path(), "0db75869").unwrap(),
+            Some(ws_mux)
+        );
+        // Unknown ID returns None.
+        assert_eq!(
+            resolve_session_socket(dir.path(), "dead-beef").unwrap(),
+            None
         );
     }
 

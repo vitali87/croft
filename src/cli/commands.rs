@@ -101,8 +101,13 @@ pub enum CliCommand {
     /// external dependency); sessions started by an older croft under dtach keep
     /// reattaching through dtach until they end.
     Attach {
-        /// Workspace folder to open (defaults to the current directory).
+        /// Workspace folder to open (defaults to the current directory), or a
+        /// live session ID shown by `croft ls`.
         path: Option<PathBuf>,
+        /// Reattach to a specific live session ID shown by `croft ls` (for
+        /// example a detached per-window session like `0db7-a1b2`).
+        #[arg(long, conflicts_with_all = ["solo", "path"])]
+        session: Option<String>,
         /// Open an independent viewport on the workspace instead of joining
         /// the shared screen: your own croft process (scroll and navigate
         /// freely) with edits to shared files replicated between

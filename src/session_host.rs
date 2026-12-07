@@ -49,6 +49,7 @@ pub(crate) use frame_write::write_frame_blocking;
 use frame_write::*;
 pub(crate) use identity::client_name;
 use identity::*;
+pub use launch::attach_existing;
 pub use launch::attach_or_create;
 pub use launch::attach_or_create_ephemeral;
 #[cfg(test)]

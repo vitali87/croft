@@ -19,26 +19,21 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// Fast startup check: true when the user is signed in with `auto_host` enabled
-/// and this process is not already running inside a `session_host` PTY.
-/// Costs a single stat when logged out so local launch latency stays unaffected.
-pub fn should_auto_host() -> bool {
+/// Fast startup check: returns `Some(persist_on_close)` when the user is signed
+/// in with `auto_host` enabled and this process is not already inside a
+/// `session_host` PTY. Costs a single `open` (`ENOENT`) when logged out and
+/// avoids re-reading `cloud.json` inside [`run_auto_hosted`].
+pub fn auto_host_persist_on_close() -> Option<bool> {
     if cfg!(test) {
-        return false;
+        return None;
     }
     if std::env::var_os("CROFT_SESSION_SOCKET").is_some()
         || std::env::var_os("CROFT_SESSION_PERSISTENT").is_some()
     {
-        return false;
+        return None;
     }
-    let path = config::config_path();
-    if !path.exists() {
-        return false;
-    }
-    config::load_from(&path)
-        .ok()
-        .flatten()
-        .is_some_and(|c| c.auto_host)
+    let cfg = config::load().ok()??;
+    cfg.auto_host.then_some(cfg.persist_on_close)
 }
 
 /// Launch a plain `croft` invocation transparently under `session_host` so it
@@ -49,6 +44,7 @@ pub fn run_auto_hosted(
     open_file: Option<&Path>,
     zen: bool,
     restore_session: Option<&Path>,
+    persist_on_close: bool,
 ) -> Result<()> {
     daemon::ensure_daemon_running();
     let canonical = workspace
@@ -73,10 +69,6 @@ pub fn run_auto_hosted(
     }
     let dir = crate::session::sessions_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let persist_on_close = config::load()
-        .ok()
-        .flatten()
-        .is_some_and(|c| c.persist_on_close);
     // Per-window socket key so opening multiple independent `croft` windows on
     // the same folder creates distinct sessions in the dashboard.
     let mux = crate::session::window_mux_socket_path(&canonical)?;
