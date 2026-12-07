@@ -1294,14 +1294,15 @@ impl Editor {
     pub(super) fn open_media_preview(&mut self, path: &Path) -> Result<()> {
         let info = crate::media::probe(path)
             .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
-        let scratch = crate::paths::media_scratch_dir()?;
-        let md_text = crate::media::to_markdown(path, &info, &scratch);
+        let scratch = crate::paths::media_scratch_dir().ok();
+        let md_text =
+            crate::media::to_markdown(path, &info, scratch.as_deref().unwrap_or(Path::new("")));
         let width = self.preview_table_width();
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
             &md_text,
             self.theme,
             &mut self.registry,
-            Some(&scratch),
+            scratch.as_deref(),
             width.map(usize::from),
         );
         self.become_viewer(path, Self::disk_stamp_of(path));
@@ -1347,15 +1348,15 @@ impl Editor {
     /// markdown and renders through the preview machinery; embedded
     /// images extract to scratch and ride the inline-image overlay.
     pub(super) fn open_doc_preview(&mut self, path: &Path) -> Result<()> {
-        let scratch = crate::paths::doc_images_scratch_dir()?;
-        let md = crate::docx::to_markdown(path, &scratch)
+        let scratch = crate::paths::doc_images_scratch_dir().ok();
+        let md = crate::docx::to_markdown(path, scratch.as_deref().unwrap_or(Path::new("")))
             .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
         let width = self.preview_table_width();
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
             &md,
             self.theme,
             &mut self.registry,
-            Some(&scratch),
+            scratch.as_deref(),
             width.map(usize::from),
         );
         self.become_viewer(path, Self::disk_stamp_of(path));
@@ -2511,18 +2512,16 @@ impl Editor {
                 }
                 return;
             };
-            let Ok(scratch) = (if is_media {
-                crate::paths::media_scratch_dir()
+            let scratch = if is_media {
+                crate::paths::media_scratch_dir().ok()
             } else {
-                crate::paths::doc_images_scratch_dir()
-            }) else {
-                return;
+                crate::paths::doc_images_scratch_dir().ok()
             };
             let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
                 &source,
                 self.theme,
                 &mut self.registry,
-                Some(&scratch),
+                scratch.as_deref(),
                 Some(usize::from(width)),
             );
             if let Some(md) = self.markdown_preview.as_mut() {
@@ -2685,15 +2684,13 @@ impl Editor {
             .path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let Ok(scratch) = crate::paths::notebook_outputs_scratch_dir() else {
-            return false;
-        };
+        let scratch = crate::paths::notebook_outputs_scratch_dir().ok();
         let Some((lines, images, runnables)) = crate::notebook::render(
             &text,
             self.theme,
             &mut self.registry,
             base.as_deref(),
-            &scratch,
+            scratch.as_deref().unwrap_or(Path::new("")),
             &self.notebook_running,
         ) else {
             return false;
