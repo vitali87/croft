@@ -149,7 +149,8 @@ fn read_member(z: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<Str
 fn extract_image(
     z: &mut zip::ZipArchive<std::fs::File>,
     member: &str,
-    scratch: &Path,
+    scratch: &mut dyn FnMut() -> Option<PathBuf>,
+    used_scratch: &mut Option<PathBuf>,
 ) -> Option<PathBuf> {
     let mut bytes = Vec::new();
     let m = z.by_name(member).ok()?;
@@ -159,6 +160,14 @@ fn extract_image(
         return None;
     }
     image::load_from_memory(&bytes).ok()?;
+    let dir = match used_scratch {
+        Some(existing) => existing.clone(),
+        None => {
+            let fresh = scratch()?;
+            *used_scratch = Some(fresh.clone());
+            fresh
+        }
+    };
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
@@ -167,20 +176,22 @@ fn extract_image(
         .and_then(|e| e.to_str())
         .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
         .unwrap_or("png");
-    let path = scratch.join(format!("doc-{:016x}.{ext}", h.finish()));
-    crate::paths::write_private_no_follow(scratch, &path, &bytes).ok()?;
+    let path = dir.join(format!("doc-{:016x}.{ext}", h.finish()));
+    crate::paths::write_private_no_follow(&dir, &path, &bytes).ok()?;
     Some(path)
 }
 
-/// Convert the document into markdown text plus the scratch dir images
-/// resolve against. `None` when the file is not a recognisable
-/// docx/odt/doc.
-pub fn to_markdown(path: &Path, scratch: &Path) -> Option<String> {
+/// Convert the document into markdown text, requesting a scratch directory
+/// lazily only when an embedded image is actually extracted.
+pub fn to_markdown_lazy(
+    path: &Path,
+    scratch: &mut dyn FnMut() -> Option<PathBuf>,
+) -> Option<(String, Option<PathBuf>)> {
     // A Word 97-2003 `.doc` is a compound file, read by its own walker
     // (#1979). Decided by the bytes, not the name: a `.doc` that is really
     // a docx goes on to the zip route below.
     if is_word97(path) {
-        return crate::word97::to_markdown(path);
+        return crate::word97::to_markdown(path).map(|md| (md, None));
     }
     let meta = std::fs::metadata(path).ok()?;
     // Before the open, not after: the constructor below is where the
@@ -190,14 +201,25 @@ pub fn to_markdown(path: &Path, scratch: &Path) -> Option<String> {
     }
     let f = std::fs::File::open(path).ok()?;
     let mut z = zip::ZipArchive::new(f).ok()?;
+    let mut used_scratch = None;
     if let Some(xml) = read_member(&mut z, "word/document.xml") {
         let rels = read_member(&mut z, "word/_rels/document.xml.rels").unwrap_or_default();
-        return Some(docx_to_md(&xml, &rels, &mut z, scratch));
+        let md = docx_to_md(&xml, &rels, &mut z, scratch, &mut used_scratch);
+        return Some((md, used_scratch));
     }
     if let Some(xml) = read_member(&mut z, "content.xml") {
-        return Some(odt_to_md(&xml, &mut z, scratch));
+        let md = odt_to_md(&xml, &mut z, scratch, &mut used_scratch);
+        return Some((md, used_scratch));
     }
     None
+}
+
+/// Convert the document into markdown text plus the scratch dir images
+/// resolve against. `None` when the file is not a recognisable
+/// docx/odt/doc.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn to_markdown(path: &Path, scratch: &Path) -> Option<String> {
+    to_markdown_lazy(path, &mut || Some(scratch.to_path_buf())).map(|(md, _)| md)
 }
 
 /// Map r:embed relationship ids to media member names.
@@ -324,7 +346,8 @@ fn docx_to_md(
     xml: &str,
     rels: &str,
     z: &mut zip::ZipArchive<std::fs::File>,
-    scratch: &Path,
+    scratch: &mut dyn FnMut() -> Option<PathBuf>,
+    used_scratch: &mut Option<PathBuf>,
 ) -> String {
     let targets = rel_targets(rels);
     let mut md = String::new();
@@ -379,7 +402,7 @@ fn docx_to_md(
                         if a.key.local_name().as_ref() == b"embed"
                             && let Ok(id) = a.decode_and_unescape_value(dec)
                             && let Some(member) = targets.get(id.as_ref())
-                            && let Some(p) = extract_image(z, member, scratch)
+                            && let Some(p) = extract_image(z, member, scratch, used_scratch)
                         {
                             para.push_str(&format!("![image]({})", p.display()));
                         }
@@ -455,7 +478,12 @@ fn docx_to_md(
     md
 }
 
-fn odt_to_md(xml: &str, z: &mut zip::ZipArchive<std::fs::File>, scratch: &Path) -> String {
+fn odt_to_md(
+    xml: &str,
+    z: &mut zip::ZipArchive<std::fs::File>,
+    scratch: &mut dyn FnMut() -> Option<PathBuf>,
+    used_scratch: &mut Option<PathBuf>,
+) -> String {
     let mut md = String::new();
     let mut r = quick_xml::Reader::from_str(xml);
     let dec = r.decoder();
@@ -509,7 +537,7 @@ fn odt_to_md(xml: &str, z: &mut zip::ZipArchive<std::fs::File>, scratch: &Path) 
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == b"href"
                             && let Ok(v) = a.decode_and_unescape_value(dec)
-                            && let Some(p) = extract_image(z, v.as_ref(), scratch)
+                            && let Some(p) = extract_image(z, v.as_ref(), scratch, used_scratch)
                         {
                             para.push_str(&format!("![image]({})", p.display()));
                         }

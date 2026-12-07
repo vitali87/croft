@@ -324,28 +324,49 @@ fn session_scratch_dir(
     Ok(dir)
 }
 
+static DOC_IMAGES_SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static MEDIA_SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static NOTEBOOK_OUTPUTS_SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static ARCHIVE_SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 /// Private per-session scratch directory for docx/odt embedded images.
 pub(crate) fn doc_images_scratch_dir() -> std::io::Result<PathBuf> {
-    static DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-    session_scratch_dir(&DIR, "croft-doc-images")
+    session_scratch_dir(&DOC_IMAGES_SCRATCH, "croft-doc-images")
 }
 
 /// Private per-session scratch directory for media poster frames.
 pub(crate) fn media_scratch_dir() -> std::io::Result<PathBuf> {
-    static DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-    session_scratch_dir(&DIR, "croft-media")
+    session_scratch_dir(&MEDIA_SCRATCH, "croft-media")
 }
 
 /// Private per-session scratch directory for rendered notebook image outputs.
 pub(crate) fn notebook_outputs_scratch_dir() -> std::io::Result<PathBuf> {
-    static DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-    session_scratch_dir(&DIR, "croft-notebook-outputs")
+    session_scratch_dir(&NOTEBOOK_OUTPUTS_SCRATCH, "croft-notebook-outputs")
 }
 
 /// Private per-session scratch directory for extracted archive members.
 pub(crate) fn archive_scratch_dir() -> std::io::Result<PathBuf> {
-    static DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-    session_scratch_dir(&DIR, "croft-archive")
+    session_scratch_dir(&ARCHIVE_SCRATCH, "croft-archive")
+}
+
+/// Remove any private per-session scratch directories created by this process.
+///
+/// Called on clean exit so repeated launches do not leave duplicate scratch
+/// trees behind in the system temp directory.
+pub(crate) fn cleanup_session_scratch_dirs() {
+    for slot in [
+        &DOC_IMAGES_SCRATCH,
+        &MEDIA_SCRATCH,
+        &NOTEBOOK_OUTPUTS_SCRATCH,
+        &ARCHIVE_SCRATCH,
+    ] {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = guard.take()
+            && verify_private_dir(&dir).is_ok()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 #[cfg(test)]
