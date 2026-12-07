@@ -6173,3 +6173,176 @@ fn running_servers_omits_server_once_its_exit_flag_flips() {
         vec![("rust-analyzer".to_string(), Some(1001))]
     );
 }
+
+/// #1119: when a second server for a language (e.g. `ty` alongside `ruff`)
+/// finishes installing mid-session while the first server is already running,
+/// `probe_installed_servers` spawns only the missing server in registry order,
+/// sends `didOpen` for open documents only to the new server (leaving the
+/// already-running server untouched), and merges its capabilities, while
+/// ordinary `ensure_clients` keeps skipping non-empty lists.
+#[cfg(unix)]
+#[test]
+fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_open_docs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("sessions.py");
+    std::fs::write(&file, "def merge_setting():\n    pass\n").expect("write sessions.py");
+
+    let ruff_script = root.join("fake_ruff.py");
+    let ruff_log = root.join("ruff.log");
+    std::fs::write(
+        &ruff_script,
+        format!("CAPABILITIES = {{}}\n{FAKE_LSP_RECORDER}"),
+    )
+    .expect("write fake_ruff");
+
+    let ty_script = root.join("fake_ty.py");
+    let ty_log = root.join("ty.log");
+    std::fs::write(
+        &ty_script,
+        format!("CAPABILITIES = {{\"referencesProvider\": True}}\n{FAKE_LSP_RECORDER}"),
+    )
+    .expect("write fake_ty");
+
+    // `fake-ty` wrapper does not exist yet on first open (simulates pending managed install).
+    let ty_bin = root.join("fake-ty-bin");
+
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-ty",
+            command: ty_bin.display().to_string(),
+            args: vec![],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-ruff",
+            command: python.display().to_string(),
+            args: vec![
+                ruff_script.display().to_string(),
+                ruff_log.display().to_string(),
+            ],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+
+    let restarted = Arc::new(AtomicBool::new(false));
+    let (diag_tx, _diag_rx) = std_mpsc::channel();
+    let (prog_tx, _prog_rx) = std_mpsc::channel();
+    let mut state = WorkerState {
+        workspace_root: root.clone(),
+        extra_roots: Vec::new(),
+        registry,
+        clients: HashMap::new(),
+        docs: HashMap::new(),
+        capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
+        semantic_refresh: Arc::new(AtomicBool::new(false)),
+        inlay_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostics_tx: diag_tx,
+        progress_tx: prog_tx,
+        restarts: ServerRestarts::reporting_to(restarted),
+    };
+    let key: ClientKey = (Language::PYTHON, root.clone());
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    // 1. Opening a Python file starts `fake-ruff` only (`fake-ty` is not installed yet).
+    handle.block_on(state.open_doc(
+        file.clone(),
+        String::from("def merge_setting():\n    pass\n"),
+    ));
+    fn names<'a>(state: &'a WorkerState, key: &ClientKey) -> Vec<&'a str> {
+        state.clients[key].iter().map(|c| c.name.as_str()).collect()
+    }
+    assert_eq!(names(&state, &key), vec!["fake-ruff"]);
+    let ruff_pid = state.clients[&key][0].pid;
+    assert_eq!(
+        state
+            .capability_support
+            .lock()
+            .unwrap()
+            .references
+            .get(&Language::PYTHON),
+        Some(&false)
+    );
+    crate::test_budget::await_spawned(Duration::from_secs(5), "ruff didOpen", || {
+        std::fs::read_to_string(&ruff_log).is_ok_and(|s| s.contains("textDocument/didOpen"))
+    });
+
+    // 2. Now `fake-ty` lands on disk. Ordinary `ensure_clients` must NOT
+    //    re-probe a non-empty client list.
+    std::fs::write(
+        &ty_bin,
+        format!(
+            "#!/bin/sh\nexec '{}' '{}' '{}'\n",
+            python.display(),
+            ty_script.display(),
+            ty_log.display()
+        ),
+    )
+    .expect("write ty wrapper");
+    std::fs::set_permissions(&ty_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod ty wrapper");
+
+    handle.block_on(state.ensure_clients(Language::PYTHON, &root));
+    assert_eq!(
+        names(&state, &key),
+        vec!["fake-ruff"],
+        "ordinary ensure_clients must keep skipping non-empty lists"
+    );
+
+    // 3. `probe_installed_servers` (triggered by `take_just_installed()`)
+    //    spawns `fake-ty` in registry priority order, leaves `fake-ruff`
+    //    untouched, opens `sessions.py` on `fake-ty` only, and merges capabilities.
+    handle.block_on(state.probe_installed_servers(Language::PYTHON));
+    assert_eq!(
+        names(&state, &key),
+        vec!["fake-ty", "fake-ruff"],
+        "late-installed server must spawn and sort into registry priority order"
+    );
+    assert_eq!(
+        state.clients[&key][1].pid, ruff_pid,
+        "already-running sibling server must not be restarted"
+    );
+    crate::test_budget::await_spawned(Duration::from_secs(5), "ty didOpen", || {
+        std::fs::read_to_string(&ty_log).is_ok_and(|s| s.contains("textDocument/didOpen"))
+    });
+    let ruff_contents = std::fs::read_to_string(&ruff_log).unwrap_or_default();
+    assert_eq!(
+        ruff_contents.matches("textDocument/didOpen").count(),
+        1,
+        "already-running sibling must not receive a duplicate didOpen: {ruff_contents:?}"
+    );
+    {
+        let support = state.capability_support.lock().unwrap();
+        assert_eq!(
+            support.references.get(&Language::PYTHON),
+            Some(&true),
+            "merged capabilities must reflect the newly spawned server"
+        );
+        assert_eq!(
+            support.document_clients.get(&file).map(Vec::as_slice),
+            Some(["fake-ty".to_string(), "fake-ruff".to_string()].as_slice())
+        );
+    }
+    assert!(state.semantic_refresh.load(Ordering::Relaxed));
+    assert!(state.inlay_refresh.load(Ordering::Relaxed));
+    assert!(state.diagnostic_refresh.load(Ordering::Relaxed));
+
+    handle.block_on(state.shutdown_all());
+}

@@ -409,12 +409,19 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
         }
         None => false,
     };
-    // When a managed install finishes, forget the LSP sync state for the
-    // docs that language serves so the next `sync_lsp` re-opens them. That
-    // re-open makes the manager re-probe and spawn the just-installed
-    // server, so "installed" becomes "working" without a further action.
+    // When a managed install finishes, re-probe any missing servers for that
+    // language on its live roots (#1119) — including when a sibling server
+    // (such as ruff alongside ty) is already running — and forget sync state
+    // for open docs of that language so tabs that opened while zero servers
+    // were running get `didOpen` too.
     let just_installed = crate::lsp::install::take_just_installed();
-    if !just_installed.is_empty() {
+    let installed_changed = !just_installed.is_empty();
+    if installed_changed {
+        if let Some(lsp) = app.lsp.manager.as_ref() {
+            for &lang in &just_installed {
+                lsp.probe_installed_servers(lang);
+            }
+        }
         app.lsp
             .last_seen
             .retain(|path, _| !just_installed_covers_path(&just_installed, path));
@@ -425,6 +432,7 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
         || screencast_changed
         || zoxide_changed
         || install_status_changed
+        || installed_changed
 }
 
 impl App {

@@ -82,6 +82,12 @@ impl LspManager {
         gone
     }
 
+    /// Re-probe and start any newly installed servers for `lang` on its live
+    /// roots (#1119), leaving already-running sibling servers untouched.
+    pub fn probe_installed_servers(&self, lang: Language) {
+        let _ = self.cmd_tx.send(Cmd::ProbeInstalledServers { lang });
+    }
+
     /// Pop the next server progress update or `window/*` message, if any.
     /// The app keeps a per-server progress map so the status bar can show or
     /// clear "Indexing…", and shows the messages.
@@ -551,6 +557,277 @@ impl WorkerState {
         self.restarts.restarted.store(true, Ordering::Relaxed);
     }
 
+    /// Spawn `resolved` server configs concurrently against `root` and return
+    /// the successfully initialized clients.
+    async fn spawn_resolved_clients(
+        &self,
+        root: &Path,
+        resolved: Vec<(ServerConfig, Vec<PathBuf>)>,
+    ) -> Vec<ManagedClient> {
+        let outcomes =
+            futures::future::join_all(resolved.into_iter().map(|(config, extra_path)| {
+                let caps = build_client_capabilities();
+                let refresh = self.semantic_refresh.clone();
+                let inlay_refresh = self.inlay_refresh.clone();
+                let diagnostic_refresh = self.diagnostic_refresh.clone();
+                let diagnostics = self.diagnostics_tx.clone();
+                let progress = self.progress_tx.clone();
+                async move {
+                    let result = LspClient::spawn(
+                        &config,
+                        root,
+                        caps,
+                        &extra_path,
+                        refresh,
+                        inlay_refresh,
+                        diagnostic_refresh,
+                        diagnostics,
+                        progress,
+                    )
+                    .await;
+                    (config, result)
+                }
+            }))
+            .await;
+        let mut spawned: Vec<ManagedClient> = Vec::new();
+        for (config, result) in outcomes {
+            match result {
+                Ok(client) => {
+                    let support =
+                        server_support(client.capabilities(), client.supports_type_hierarchy());
+                    log_file::log(&format!(
+                        "lsp[{}] spawned, root={} supports_completion={} supports_signature_help={} supports_hover={} supports_definition={} supports_declaration={} supports_type_definition={} supports_implementation={} supports_references={} supports_rename={}",
+                        config.name,
+                        root.display(),
+                        support.supports_completion,
+                        support.supports_signature_help,
+                        support.supports_hover,
+                        support.supports_definition,
+                        support.supports_declaration,
+                        support.supports_type_definition,
+                        support.supports_implementation,
+                        support.supports_references,
+                        support.supports_rename,
+                    ));
+                    spawned.push(ManagedClient::new(config.name.to_string(), client, support));
+                }
+                Err(e) => {
+                    log_file::log(&format!("lsp[{}] spawn failed: {e}", config.name));
+                }
+            }
+        }
+        spawned
+    }
+
+    /// Publish per-language and per-root capability flags from `self.clients`
+    /// for `key`, so adding a sibling server merges its capabilities with
+    /// already-running servers instead of overwriting them.
+    fn publish_capabilities_for_key(&self, key: &ClientKey) {
+        let lang = key.0;
+        let key_clients: &[ManagedClient] = self.clients.get(key).map(Vec::as_slice).unwrap_or(&[]);
+        let lang_clients: Vec<&ManagedClient> = self
+            .clients
+            .iter()
+            .filter(|((l, _), _)| *l == lang)
+            .flat_map(|(_, cs)| cs.iter())
+            .collect();
+        let supports_declaration = lang_clients.iter().any(|c| c.supports_declaration);
+        let supports_type_definition = lang_clients.iter().any(|c| c.supports_type_definition);
+        let supports_implementation = lang_clients.iter().any(|c| c.supports_implementation);
+        let supports_references = lang_clients.iter().any(|c| c.supports_references);
+        let supports_formatting = lang_clients.iter().any(|c| c.supports_formatting);
+        let supports_code_action = lang_clients.iter().any(|c| c.supports_code_action);
+        let supports_call_hierarchy = lang_clients.iter().any(|c| c.supports_call_hierarchy);
+        if let Ok(mut support) = self.capability_support.lock() {
+            support.declaration.insert(lang, supports_declaration);
+            support
+                .type_definition
+                .insert(lang, supports_type_definition);
+            support.implementation.insert(lang, supports_implementation);
+            support.references.insert(lang, supports_references);
+            support.formatting.insert(lang, supports_formatting);
+            let triggers: String = lang_clients
+                .iter()
+                .filter_map(|c| c.on_type_triggers.as_deref())
+                .collect();
+            // No entry when nothing advertises the provider — a missing
+            // entry is the documented "no server carries it" answer.
+            // Removed (not skipped) on the empty case so a re-probe of
+            // the same language overwrites last-write-wins, like every
+            // sibling capability map above.
+            if triggers.is_empty() {
+                support.on_type_triggers.remove(&lang);
+            } else {
+                support.on_type_triggers.insert(lang, triggers);
+            }
+            // The server `request_completion` picks: the first that
+            // completes.
+            match key_clients.iter().find(|c| c.supports_completion) {
+                Some(c) => support
+                    .completion_triggers
+                    .insert(key.clone(), c.completion_triggers.clone()),
+                None => support.completion_triggers.remove(key),
+            };
+            support.code_action.insert(lang, supports_code_action);
+            support.call_hierarchy.insert(lang, supports_call_hierarchy);
+            if key_clients.iter().any(|c| c.supports_inline_completion) {
+                support.inline_completion.insert(key.clone());
+            } else {
+                support.inline_completion.remove(key);
+            }
+            support
+                .will_rename
+                .insert(lang, lang_clients.iter().any(|c| c.will_rename.is_some()));
+        }
+    }
+
+    /// Re-probe every live root for `lang` after a managed server install
+    /// completes (#1119), spawning only servers that are not already running
+    /// and sending `didOpen` for currently open documents only to those newly
+    /// spawned clients. Ordinary opens still skip re-probing non-empty lists.
+    pub(super) async fn probe_installed_servers(&mut self, lang: Language) {
+        let keys: Vec<ClientKey> = self
+            .clients
+            .keys()
+            .filter(|(l, _)| *l == lang)
+            .filter(|k| !self.restarts.gave_up.contains(*k))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        crate::startup_gate::wait_async().await;
+        let registry_order: Vec<&'static str> = self
+            .registry
+            .for_language(lang)
+            .iter()
+            .map(|c| c.name)
+            .collect();
+        let mut any_spawned = false;
+        for key in keys {
+            let root = key.1.clone();
+            let was_empty = self
+                .clients
+                .get(&key)
+                .is_none_or(|clients| clients.is_empty());
+            let running_names: std::collections::HashSet<String> = self
+                .clients
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(|c| c.name.clone())
+                .collect();
+            let missing_configs: Vec<ServerConfig> = self
+                .registry
+                .for_language(lang)
+                .iter()
+                .filter(|c| !running_names.contains(c.name))
+                .cloned()
+                .map(ServerConfig::with_user_args)
+                .collect();
+            if missing_configs.is_empty() {
+                continue;
+            }
+            let resolved: Vec<(ServerConfig, Vec<PathBuf>)> = futures::future::join_all(
+                missing_configs
+                    .iter()
+                    .map(|config| resolve_for_root(config, &root, false)),
+            )
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+            if resolved.is_empty() {
+                continue;
+            }
+            let spawned = self.spawn_resolved_clients(&root, resolved).await;
+            if spawned.is_empty() {
+                continue;
+            }
+            any_spawned = true;
+            spawn_workspace_pull(
+                workspace_pull_targets(spawned.iter()),
+                self.diagnostics_tx.clone(),
+            );
+            // Send `didOpen` and initial pull diagnostics for open documents
+            // under `(lang, root)` ONLY to the newly spawned sibling servers,
+            // never re-opening documents on already-running servers.
+            let open_docs: Vec<(PathBuf, i32, String)> = self
+                .docs
+                .iter()
+                .filter(|(_, d)| d.language == lang && d.project_root == root)
+                .map(|(p, d)| (p.clone(), d.version, d.text.clone()))
+                .collect();
+            for (path, version, text) in &open_docs {
+                let Ok(uri) = Url::from_file_path(path) else {
+                    continue;
+                };
+                for c in &spawned {
+                    let mut client = c.client.lock().await;
+                    if let Err(e) =
+                        client.did_open(uri.clone(), lang.lsp_id(), *version, text.clone())
+                    {
+                        log_file::log(&format!("lsp[{}] did_open failed: {e}", c.name));
+                    }
+                }
+                let pulls =
+                    document_pull_targets(spawned.iter(), path, &uri, &self.capability_support);
+                spawn_document_pulls(
+                    pulls,
+                    self.diagnostics_tx.clone(),
+                    std::time::Duration::ZERO,
+                );
+            }
+            let list = self.clients.entry(key.clone()).or_default();
+            list.extend(spawned);
+            // Preserve registry priority order so mid-session late installs
+            // behave identically to a fresh launch (e.g. ty before ruff).
+            list.sort_by_key(|c| {
+                registry_order
+                    .iter()
+                    .position(|&name| name == c.name)
+                    .unwrap_or(usize::MAX)
+            });
+            if let Some(expected) = self.restarts.incomplete.get(&key)
+                && expected
+                    .iter()
+                    .all(|name| list.iter().any(|c| &c.name == name))
+            {
+                self.restarts.incomplete.remove(&key);
+            }
+            self.publish_capabilities_for_key(&key);
+            if !open_docs.is_empty()
+                && let Some(clients) = self.clients.get(&key)
+            {
+                let reporting: Vec<String> = clients
+                    .iter()
+                    .filter(|c| !c.document_pull_stalled.load(Ordering::Relaxed))
+                    .map(|c| c.name.clone())
+                    .collect();
+                let open_on: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
+                if let Ok(mut support) = self.capability_support.lock() {
+                    for (path, _, _) in &open_docs {
+                        support
+                            .document_servers
+                            .insert(path.clone(), reporting.clone());
+                        support
+                            .document_clients
+                            .insert(path.clone(), open_on.clone());
+                    }
+                }
+            }
+            if was_empty {
+                self.restarts.restarted.store(true, Ordering::Relaxed);
+            }
+        }
+        if any_spawned {
+            self.semantic_refresh.store(true, Ordering::Relaxed);
+            self.inlay_refresh.store(true, Ordering::Relaxed);
+            self.diagnostic_refresh.store(true, Ordering::Relaxed);
+            self.publish_running_servers();
+        }
+    }
+
     pub(super) async fn ensure_clients(&mut self, lang: Language, root: &Path) -> &[ManagedClient] {
         // Re-probe when the cached list is empty: a server (e.g. the managed
         // vtsls) may have finished its background install since the first
@@ -619,110 +896,7 @@ impl WorkerState {
             {
                 report_missing_servers_once(lang, &note);
             }
-            let outcomes =
-                futures::future::join_all(resolved.into_iter().map(|(config, extra_path)| {
-                    let caps = build_client_capabilities();
-                    let refresh = self.semantic_refresh.clone();
-                    let inlay_refresh = self.inlay_refresh.clone();
-                    let diagnostic_refresh = self.diagnostic_refresh.clone();
-                    let diagnostics = self.diagnostics_tx.clone();
-                    let progress = self.progress_tx.clone();
-                    async move {
-                        let result = LspClient::spawn(
-                            &config,
-                            root,
-                            caps,
-                            &extra_path,
-                            refresh,
-                            inlay_refresh,
-                            diagnostic_refresh,
-                            diagnostics,
-                            progress,
-                        )
-                        .await;
-                        (config, result)
-                    }
-                }))
-                .await;
-            let mut spawned: Vec<ManagedClient> = Vec::new();
-            for (config, result) in outcomes {
-                match result {
-                    Ok(client) => {
-                        let support =
-                            server_support(client.capabilities(), client.supports_type_hierarchy());
-                        log_file::log(&format!(
-                            "lsp[{}] spawned, root={} supports_completion={} supports_signature_help={} supports_hover={} supports_definition={} supports_declaration={} supports_type_definition={} supports_implementation={} supports_references={} supports_rename={}",
-                            config.name,
-                            root.display(),
-                            support.supports_completion,
-                            support.supports_signature_help,
-                            support.supports_hover,
-                            support.supports_definition,
-                            support.supports_declaration,
-                            support.supports_type_definition,
-                            support.supports_implementation,
-                            support.supports_references,
-                            support.supports_rename,
-                        ));
-                        spawned.push(ManagedClient::new(config.name.to_string(), client, support));
-                    }
-                    Err(e) => {
-                        log_file::log(&format!("lsp[{}] spawn failed: {e}", config.name));
-                    }
-                }
-            }
-            // Publish declaration / type-definition / implementation support for
-            // this language so the app can show or hide the matching "Go to ..."
-            // menu items synchronously. Written even when empty (value false) so
-            // a missing entry means "not probed yet" rather than "unsupported".
-            let supports_declaration = spawned.iter().any(|c| c.supports_declaration);
-            let supports_type_definition = spawned.iter().any(|c| c.supports_type_definition);
-            let supports_implementation = spawned.iter().any(|c| c.supports_implementation);
-            let supports_references = spawned.iter().any(|c| c.supports_references);
-            let supports_formatting = spawned.iter().any(|c| c.supports_formatting);
-            let supports_code_action = spawned.iter().any(|c| c.supports_code_action);
-            let supports_call_hierarchy = spawned.iter().any(|c| c.supports_call_hierarchy);
-            if let Ok(mut support) = self.capability_support.lock() {
-                support.declaration.insert(lang, supports_declaration);
-                support
-                    .type_definition
-                    .insert(lang, supports_type_definition);
-                support.implementation.insert(lang, supports_implementation);
-                support.references.insert(lang, supports_references);
-                support.formatting.insert(lang, supports_formatting);
-                let triggers: String = spawned
-                    .iter()
-                    .filter_map(|c| c.on_type_triggers.as_deref())
-                    .collect();
-                // No entry when nothing advertises the provider — a missing
-                // entry is the documented "no server carries it" answer.
-                // Removed (not skipped) on the empty case so a re-probe of
-                // the same language overwrites last-write-wins, like every
-                // sibling capability map above.
-                if triggers.is_empty() {
-                    support.on_type_triggers.remove(&lang);
-                } else {
-                    support.on_type_triggers.insert(lang, triggers);
-                }
-                // The server `request_completion` picks: the first that
-                // completes.
-                match spawned.iter().find(|c| c.supports_completion) {
-                    Some(c) => support
-                        .completion_triggers
-                        .insert(key.clone(), c.completion_triggers.clone()),
-                    None => support.completion_triggers.remove(&key),
-                };
-                support.code_action.insert(lang, supports_code_action);
-                support.call_hierarchy.insert(lang, supports_call_hierarchy);
-                if spawned.iter().any(|c| c.supports_inline_completion) {
-                    support.inline_completion.insert(key.clone());
-                } else {
-                    support.inline_completion.remove(&key);
-                }
-                support
-                    .will_rename
-                    .insert(lang, spawned.iter().any(|c| c.will_rename.is_some()));
-            }
+            let spawned = self.spawn_resolved_clients(root, resolved).await;
             // The first pull (#533). A server that answers workspace
             // diagnostics reports on files no editor has opened, and firing
             // here is what puts them in PROBLEMS without a manual command -
@@ -756,6 +930,7 @@ impl WorkerState {
                 }
             }
             self.clients.insert(key.clone(), spawned);
+            self.publish_capabilities_for_key(&key);
             self.publish_running_servers();
         }
         self.clients.get(&key).map(Vec::as_slice).unwrap_or(&[])

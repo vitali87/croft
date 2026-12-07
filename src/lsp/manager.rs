@@ -183,6 +183,12 @@ enum Cmd {
     ReplaceRegistry {
         registry: ServerRegistry,
     },
+    /// A managed server for `lang` just finished installing in the background
+    /// (#1119): probe and spawn any registered servers for `lang` that are not
+    /// already running on its live roots, without touching existing clients.
+    ProbeInstalledServers {
+        lang: Language,
+    },
     /// Spawn the servers for every language whose project-root marker sits
     /// in the workspace root, before any file of theirs is opened (#27):
     /// rust-analyzer's cold indexing then overlaps with the user browsing
@@ -927,6 +933,10 @@ struct DocState {
     language: Language,
     project_root: PathBuf,
     version: i32,
+    /// Last synced full document text, so a late-installed sibling server
+    /// (#1119) can receive an accurate `didOpen` without re-opening on
+    /// already-running servers.
+    text: String,
 }
 
 /// The reply channels the worker sends results back on, bundled so

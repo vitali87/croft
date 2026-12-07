@@ -127,6 +127,7 @@ impl WorkerState {
                 language: lang,
                 project_root,
                 version: 0,
+                text,
             },
         );
     }
@@ -136,6 +137,7 @@ impl WorkerState {
             return;
         };
         doc.version += 1;
+        doc.text = text.clone();
         let version = doc.version;
         let key: ClientKey = (doc.language, doc.project_root.clone());
         let Ok(uri) = Url::from_file_path(&path) else {
