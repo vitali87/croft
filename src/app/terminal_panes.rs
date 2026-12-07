@@ -1638,35 +1638,59 @@ impl App {
             for f in t.drain_finished_commands() {
                 // Empty output included (#1488): see the scan loop below.
                 build_scans.push((t.uid(), f.cwd.clone(), f.cmd.clone(), f.output.clone()));
-                // Durable command history: every finished command with a
-                // known text is recorded (cwd, exit, duration, timestamp)
-                // for the Ctrl+Shift+R cross-session search.
-                if !f.cmd.trim().is_empty() {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    self.command_history
-                        .append(crate::command_history::HistoryEntry {
-                            // The durable history is on disk and cross-
-                            // session: a typed `export KEY=…` is masked
-                            // like any other persisted text (#360).
-                            cmd: crate::triggers::mask_text(f.cmd.trim(), &self.triggers, false),
-                            cwd: f
-                                .cwd
-                                .as_deref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default(),
-                            host: f.host.clone().unwrap_or_default(),
-                            exit: f.exit,
-                            dur_ms: f.dur.as_millis() as u64,
-                            ts,
-                        });
-                }
-                if let Some(p) = self.pending_debug_launch.as_ref()
-                    && finished_settles_pending(t.uid(), &f.cmd, p.pane, &p.command)
-                {
-                    settled_launch = Some(f.exit);
+                // Durable command history and debug-launch settlement require
+                // OSC 133 marks authenticated by this pane's per-spawn nonce,
+                // so untrusted program output cannot poison cross-session
+                // history, hijack autosuggestions, or forge build success.
+                if f.authenticated {
+                    let clean_cmd = crate::command_history::sanitize_history_command(&f.cmd);
+                    if !clean_cmd.is_empty() {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        // Prefer kernel-verified local shell cwd over untrusted OSC 7.
+                        let (cwd, host) = match t.local_shell_cwd() {
+                            Some(local_cwd) => (local_cwd.display().to_string(), String::new()),
+                            None => {
+                                let raw_host = f.host.as_deref().unwrap_or("");
+                                if crate::command_history::is_local_host(raw_host) {
+                                    // Local OSC 7 disagreed with the kernel (or no OSC 7 was
+                                    // emitted): trust the kernel cwd, never a forged local path.
+                                    let real = t
+                                        .kernel_shell_cwd()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default();
+                                    (real, String::new())
+                                } else {
+                                    (
+                                        f.cwd
+                                            .as_deref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_default(),
+                                        raw_host.to_string(),
+                                    )
+                                }
+                            }
+                        };
+                        self.command_history
+                            .append(crate::command_history::HistoryEntry {
+                                // The durable history is on disk and cross-
+                                // session: a typed `export KEY=…` is masked
+                                // like any other persisted text (#360).
+                                cmd: crate::triggers::mask_text(&clean_cmd, &self.triggers, false),
+                                cwd,
+                                host,
+                                exit: f.exit,
+                                dur_ms: f.dur.as_millis() as u64,
+                                ts,
+                            });
+                    }
+                    if let Some(p) = self.pending_debug_launch.as_ref()
+                        && finished_settles_pending(t.uid(), &f.cmd, p.pane, &p.command)
+                    {
+                        settled_launch = Some(f.exit);
+                    }
                 }
                 // The first command the pane finishes after the run was
                 // typed is the run's, as for a block's output capture.

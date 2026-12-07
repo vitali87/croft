@@ -541,6 +541,8 @@ struct StoredMark {
     /// For `CommandEnd` marks: how long the command ran (CommandStart →
     /// CommandEnd, measured in the reader thread). `None` elsewhere.
     dur: Option<std::time::Duration>,
+    /// Whether this OSC 133 mark authenticated against this pane's per-spawn nonce.
+    authenticated: bool,
 }
 
 /// The command a pane is running, from its `133;C` mark to its `133;D`, as
@@ -559,6 +561,9 @@ struct RunningCommand {
     /// of the screen once a wipe erases that row.
     out_line: i32,
     out_clock: i64,
+    /// True only when both `CommandStart` and the preceding `PromptEnd` (if any)
+    /// authenticated against this pane's per-spawn nonce.
+    authenticated: bool,
 }
 
 /// Where each line a `capture` trigger caught starts in its pane (#1450),

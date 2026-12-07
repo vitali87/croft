@@ -1101,7 +1101,20 @@ impl App {
             return Ok(());
         }
         // The confirms answer in the order they are drawn, topmost first
-        // (#1584): the run block over a terminal paste over broadcast.
+        // (#1584): command re-run over run block over a terminal paste over
+        // broadcast.
+        if self.pending_rerun_command.is_some() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.confirm_pending_rerun_command();
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.cancel_pending_rerun_command();
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         if self.pending_run_block.is_some() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {

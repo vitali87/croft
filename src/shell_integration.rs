@@ -61,6 +61,22 @@ pub enum OscEvent {
     ProgramStatus(crate::program_status::Report),
 }
 
+/// Environment variable passing a per-pane CSPRNG nonce to croft's shell
+/// integration shim at spawn time. The shim stores it in a non-exported shell
+/// variable and unsets this variable before any user command runs, so child
+/// processes cannot read it to forge OSC 133 marks.
+pub const OSC133_TOKEN_ENV: &str = "CROFT_OSC133_TOKEN";
+
+/// Generate a fresh 128-bit hex nonce for authenticating a pane's OSC 133 marks.
+pub fn new_osc133_token() -> String {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; 16];
+    match ring::rand::SystemRandom::new().fill(&mut bytes) {
+        Ok(()) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        Err(_) => String::new(),
+    }
+}
+
 /// Incremental scanner for the OSC sequences croft cares about. Feed it
 /// every raw PTY chunk in order; it carries partial sequences across chunk
 /// boundaries. Unrelated bytes and unrelated escape sequences are ignored.
@@ -72,6 +88,8 @@ pub struct OscSniffer {
     /// A kitty notification whose earlier chunks (`d=0`) arrived and whose
     /// last one has not.
     kitty: Option<KittyNote>,
+    /// Per-pane secret nonce expected on `croft=<token>` OSC 133 parameters.
+    expected_token: Option<String>,
 }
 
 /// The chunks of one kitty OSC 99 notification gathered so far.
@@ -148,7 +166,17 @@ impl KittyField {
 /// coordinates of the chunk passed to `scan`. The reader thread advances
 /// the VT parser up to `end` before recording the event, so the grid
 /// cursor is sampled exactly where the mark landed.
+#[cfg(test)]
 pub type SniffedEvent = (usize, OscEvent);
+
+/// A sniffed event carrying its chunk end offset and whether an OSC 133 mark
+/// authenticated against this pane's per-spawn nonce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SniffedOsc {
+    pub end: usize,
+    pub event: OscEvent,
+    pub authenticated: bool,
+}
 
 /// Longest partial sequence carried across chunks before giving up (a
 /// legitimate OSC 133/7/9 is far shorter; this bounds a hostile stream).
@@ -279,20 +307,54 @@ pub(crate) fn percent_decode(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+fn verify_osc133_token(provided: Option<&[u8]>, expected: Option<&str>) -> bool {
+    let (Some(got), Some(want)) = (provided, expected) else {
+        return false;
+    };
+    let want_bytes = want.as_bytes();
+    if want_bytes.is_empty() || got.len() != want_bytes.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in got.iter().zip(want_bytes.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn parse_semantic_prompt(body: &[u8], expected_token: Option<&str>) -> Option<(OscEvent, bool)> {
+    let mut parts = body.split(|&b| b == b';');
+    let tag = parts.next()?;
+    let (ev, rest_params): (OscEvent, Vec<&[u8]>) = match tag {
+        b"A" => (OscEvent::PromptStart, parts.collect()),
+        b"B" => (OscEvent::PromptEnd, parts.collect()),
+        b"C" => (OscEvent::CommandStart, parts.collect()),
+        b"D" => {
+            let mut rest: Vec<&[u8]> = parts.collect();
+            let exit = match rest.first() {
+                Some(first) if !first.contains(&b'=') => {
+                    let parsed = std::str::from_utf8(first)
+                        .ok()
+                        .and_then(|s| s.parse::<i32>().ok());
+                    rest.remove(0);
+                    parsed
+                }
+                _ => None,
+            };
+            (OscEvent::CommandEnd(exit), rest)
+        }
+        _ => return None,
+    };
+    let provided = rest_params
+        .into_iter()
+        .find_map(|p| p.strip_prefix(b"croft="));
+    let authenticated = verify_osc133_token(provided, expected_token);
+    Some((ev, authenticated))
+}
+
 fn parse_event(kind: OscKind, body: &[u8]) -> Option<OscEvent> {
     match kind {
-        OscKind::SemanticPrompt => match body.first()? {
-            b'A' => Some(OscEvent::PromptStart),
-            b'B' => Some(OscEvent::PromptEnd),
-            b'C' => Some(OscEvent::CommandStart),
-            b'D' => {
-                let exit = (body.len() > 2 && body[1] == b';')
-                    .then(|| std::str::from_utf8(&body[2..]).ok()?.parse::<i32>().ok())
-                    .flatten();
-                Some(OscEvent::CommandEnd(exit))
-            }
-            _ => None,
-        },
+        OscKind::SemanticPrompt => parse_semantic_prompt(body, None).map(|(ev, _)| ev),
         OscKind::Cwd => {
             // file://host/path — strip the scheme, keep the authority as the
             // reporting host; a bare absolute path (some shells emit that)
@@ -370,7 +432,22 @@ fn parse_event(kind: OscKind, body: &[u8]) -> Option<OscEvent> {
 }
 
 impl OscSniffer {
+    pub fn with_token(expected_token: Option<String>) -> Self {
+        Self {
+            expected_token,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub fn scan(&mut self, chunk: &[u8]) -> Vec<SniffedEvent> {
+        self.scan_with_auth(chunk)
+            .into_iter()
+            .map(|item| (item.end, item.event))
+            .collect()
+    }
+
+    pub fn scan_with_auth(&mut self, chunk: &[u8]) -> Vec<SniffedOsc> {
         let mut out = Vec::new();
         // Prepend any carried partial sequence; `base` converts combined
         // offsets back into chunk coordinates.
@@ -400,8 +477,13 @@ impl OscSniffer {
                     match find_terminator(&buf[esc..], body_start) {
                         Terminator::Done(body_end, seq_end) => {
                             let body = &buf[esc + body_start..esc + body_end];
-                            let ev = match kind {
-                                OscKind::KittyNotify => self.kitty_chunk(body),
+                            let parsed = match kind {
+                                OscKind::SemanticPrompt => {
+                                    parse_semantic_prompt(body, self.expected_token.as_deref())
+                                }
+                                OscKind::KittyNotify => {
+                                    self.kitty_chunk(body).map(|ev| (ev, false))
+                                }
                                 // Past the spec's limit the report is
                                 // ignored whole. One split across reads
                                 // is bounded by the carry, of that size.
@@ -410,10 +492,14 @@ impl OscSniffer {
                                 {
                                     None
                                 }
-                                _ => parse_event(kind, body),
+                                _ => parse_event(kind, body).map(|ev| (ev, false)),
                             };
-                            if let Some(ev) = ev {
-                                out.push((esc + seq_end - base, ev));
+                            if let Some((event, authenticated)) = parsed {
+                                out.push(SniffedOsc {
+                                    end: esc + seq_end - base,
+                                    event,
+                                    authenticated,
+                                });
                             }
                             i = esc + seq_end;
                         }
@@ -562,22 +648,25 @@ fi
 # Code, Ghostty, iTerm2 and WezTerm build command navigation on.
 if [[ -o interactive ]] && (( ! ${+_croft_si_installed} )); then
   typeset -g _croft_si_installed=1
-  typeset -g _croft_b_mark=$'%{\e]133;B\a%}'
+  typeset -g _croft_tok="${CROFT_OSC133_TOKEN:-}"
+  builtin unset CROFT_OSC133_TOKEN
+  typeset -g _croft_tok_param="${_croft_tok:+;croft=$_croft_tok}"
+  typeset -g _croft_b_mark=$'%{\e]133;B'"${_croft_tok_param}"$'\a%}'
   builtin autoload -Uz add-zsh-hook
   _croft_preexec() {
     typeset -g _croft_cmd_inflight=1
-    builtin printf '\033]133;C\007'
+    builtin printf '\033]133;C%s\007' "$_croft_tok_param"
   }
   _croft_precmd() {
     local _croft_ec=$?
     if (( ${+_croft_cmd_inflight} )); then
       builtin unset _croft_cmd_inflight
-      builtin printf '\033]133;D;%d\007' "$_croft_ec"
+      builtin printf '\033]133;D;%d%s\007' "$_croft_ec" "$_croft_tok_param"
     fi
     # `%` percent-escaped: the sniffer percent-decodes every OSC 7 path,
     # so a raw `%41` in a real directory name would decode to `A`.
     builtin printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "${PWD//\%/%25}"
-    builtin printf '\033]133;A\007'
+    builtin printf '\033]133;A%s\007' "$_croft_tok_param"
     # Mark where the typed command starts (133;B). Themes rebuild PS1 from
     # their own precmd (which ran before this one), so the zero-width
     # suffix is re-asserted at every prompt.
@@ -588,6 +677,7 @@ if [[ -o interactive ]] && (( ! ${+_croft_si_installed} )); then
   add-zsh-hook preexec _croft_preexec
   add-zsh-hook precmd _croft_precmd
 fi
+builtin unset CROFT_OSC133_TOKEN 2>/dev/null || true
 
 # Restore the user's ZDOTDIR so nested shells and tools see their own.
 if [[ -n "$CROFT_USER_ZDOTDIR" && "$CROFT_USER_ZDOTDIR" != "$HOME" ]]; then
@@ -683,20 +773,23 @@ fi
 # Code, Ghostty, iTerm2 and WezTerm build command navigation on.
 if [[ -z "$_croft_si_installed" ]]; then
   _croft_si_installed=1
-  _croft_b_mark='\[\e]133;B\a\]'
+  _croft_tok="${CROFT_OSC133_TOKEN:-}"
+  builtin unset CROFT_OSC133_TOKEN
+  _croft_tok_param="${_croft_tok:+;croft=$_croft_tok}"
+  _croft_b_mark='\[\e]133;B'"${_croft_tok_param}"'\a\]'
   _croft_preexec() {
     _croft_cmd_inflight=1
-    builtin printf '\033]133;C\007'
+    builtin printf '\033]133;C%s\007' "$_croft_tok_param"
   }
   _croft_precmd() {
     local _croft_ec=$?
     if [[ -n "$_croft_cmd_inflight" ]]; then
       builtin unset _croft_cmd_inflight
-      builtin printf '\033]133;D;%d\007' "$_croft_ec"
+      builtin printf '\033]133;D;%d%s\007' "$_croft_ec" "$_croft_tok_param"
     fi
     # `%` percent-escaped: the sniffer percent-decodes every OSC 7 path.
     builtin printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "${PWD//%/%25}"
-    builtin printf '\033]133;A\007'
+    builtin printf '\033]133;A%s\007' "$_croft_tok_param"
     # Prompt themes rewrite PS1 from their own PROMPT_COMMAND entries, so
     # the zero-width input-start mark is re-asserted at every prompt.
     if [[ "$PS1" != *"$_croft_b_mark" ]]; then
@@ -755,6 +848,7 @@ if [[ -z "$_croft_si_installed" ]]; then
     fi
   fi
 fi
+builtin unset CROFT_OSC133_TOKEN 2>/dev/null || true
 "#;
 
 /// Write croft's bash `$ENV` shim (idempotently) and return the file path.
@@ -796,6 +890,15 @@ if set -q CROFT_FISH_XDG_DATA_DIR
 end
 
 if status is-interactive
+    set --global _croft_tok_param ""
+    if set -q CROFT_OSC133_TOKEN
+        set --local _croft_tok "$CROFT_OSC133_TOKEN"
+        set --erase CROFT_OSC133_TOKEN
+        if test -n "$_croft_tok"
+            set --global _croft_tok_param ";croft=$_croft_tok"
+        end
+    end
+
     # The croft running this pane first on PATH (#1854). croft put it there,
     # but config.fish can put another install's croft ahead of it (`brew
     # shellenv` does). This file runs before config.fish, so the first
@@ -817,11 +920,11 @@ if status is-interactive
         function _croft_mark_prompt --on-event fish_prompt --on-event fish_cancel --on-event fish_posterror
             if test "$_croft_prompt_state" = command
                 # the started command never reported back: close the cycle
-                printf '\e]133;D\a'
+                printf '\e]133;D%s\a' "$_croft_tok_param"
             end
             set --global _croft_prompt_state prompt
             printf '\e]7;file://%s%s\a' "$hostname" (string escape --style=url -- "$PWD")
-            printf '\e]133;A\a'
+            printf '\e]133;A%s\a' "$_croft_tok_param"
             _croft_wrap_prompt
         end
         # The end of the prompt (133;B) is where the typed command starts;
@@ -832,7 +935,7 @@ if status is-interactive
         # wrap happens on each fish_prompt event, which fires just before
         # fish draws the prompt, whenever fish_prompt is not croft's wrapper.
         function _croft_prompt_end
-            printf '\e]133;B\a'
+            printf '\e]133;B%s\a' "$_croft_tok_param"
         end
         function _croft_wrap_prompt
             functions -q fish_prompt; or return
@@ -871,12 +974,12 @@ if status is-interactive
         end
         function _croft_mark_output_start --on-event fish_preexec
             set --global _croft_prompt_state command
-            printf '\e]133;C\a'
+            printf '\e]133;C%s\a' "$_croft_tok_param"
         end
         function _croft_mark_output_end --on-event fish_postexec
             set --local _croft_s $status
             set --global _croft_prompt_state finished
-            printf '\e]133;D;%s\a' $_croft_s
+            printf '\e]133;D;%s%s\a' $_croft_s "$_croft_tok_param"
         end
     end
 end
@@ -1535,5 +1638,27 @@ mod tests {
         std::os::unix::fs::symlink(&stranger, dir.join("croft")).unwrap();
         ensure_pane_bin(cache.path(), &exe).unwrap();
         assert_eq!(std::fs::read_link(dir.join("croft")).unwrap(), exe);
+    }
+
+    #[test]
+    fn osc133_sniffer_authenticates_matching_croft_token_and_rejects_forgeries() {
+        let tok = new_osc133_token();
+        assert_eq!(tok.len(), 32);
+        let mut s = OscSniffer::with_token(Some(tok.clone()));
+
+        // Matching token on A, B, C, D authenticates every mark.
+        let stream = format!(
+            "\x1b]133;A;croft={tok}\x07\x1b]133;B;croft={tok}\x07\x1b]133;C;croft={tok}\x07\x1b]133;D;0;croft={tok}\x07"
+        );
+        let evs = s.scan_with_auth(stream.as_bytes());
+        assert_eq!(evs.len(), 4);
+        assert!(evs.iter().all(|e| e.authenticated));
+        assert_eq!(evs[3].event, OscEvent::CommandEnd(Some(0)));
+
+        // Missing or wrong token parses as unauthenticated.
+        let forged = b"\x1b]133;A\x07\x1b]133;B;croft=deadbeef\x07\x1b]133;C\x07\x1b]133;D;0;croft=wrong\x07";
+        let bad = s.scan_with_auth(forged);
+        assert_eq!(bad.len(), 4);
+        assert!(bad.iter().all(|e| !e.authenticated));
     }
 }
