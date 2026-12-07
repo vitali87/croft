@@ -1,1 +1,0 @@
-- Capped rendered notebook cell text, stream, traceback, and rich outputs (per output, per line, and per notebook) with a truncation notice so saved notebooks with huge outputs no longer peg a CPU core while idle.

@@ -1,1 +1,0 @@
-- Search results disambiguate colliding filenames with their shortest unique parent path (such as `lsp/mod.rs` vs `dap/mod.rs`), and prefix hits and status messages with the owning folder name in multi-root workspaces (`api/config.py` vs `web/config.py`).

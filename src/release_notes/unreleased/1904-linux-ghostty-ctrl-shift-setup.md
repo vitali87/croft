@@ -1,1 +1,0 @@
-fix: `croft setup-ghostty` now supports Linux with opt-in `csi:` forwards for the `Ctrl+Shift` chords Ghostty binds by default (listing the Ghostty actions given up and mapping `Ctrl+Alt+V` to `Ctrl+Shift+V` so Ghostty keeps clipboard paste), and `docs/LINUX.md` documents Ghostty/kitty/WezTerm `Ctrl+Shift` conflicts and `Super+Shift+<key>`.
