@@ -968,18 +968,31 @@ fn parse_pair_provider_ollama_with_base_url() {
 /// The default caret name follows the backend; a chosen name is kept.
 #[test]
 fn the_default_seat_name_follows_the_backend() {
-    assert_eq!(pair_seat_name(None, None, None), "claude");
-    assert_eq!(pair_seat_name(None, None, Some("ollama")), "local");
+    assert_eq!(pair_seat_name(None, None, None, None), "claude");
+    assert_eq!(pair_seat_name(None, None, Some("ollama"), None), "local");
     // A claude record switched to a local endpoint, and back.
     assert_eq!(
-        pair_seat_name(None, Some("claude"), Some("ollama")),
+        pair_seat_name(None, Some("claude"), Some("ollama"), None),
         "local"
     );
-    assert_eq!(pair_seat_name(None, Some("local"), None), "claude");
-    // Names the user chose survive a provider switch, and --name wins.
-    assert_eq!(pair_seat_name(None, Some("ada"), Some("ollama")), "ada");
+    assert_eq!(pair_seat_name(None, Some("local"), None, None), "claude");
+    // The same kind of backend keeps its recorded name (its saved conversation
+    // is keyed by it): a local record named `claude` stays `claude`.
     assert_eq!(
-        pair_seat_name(Some("claude".into()), Some("local"), Some("ollama")),
+        pair_seat_name(None, Some("claude"), Some("local"), Some("ollama")),
+        "claude"
+    );
+    assert_eq!(
+        pair_seat_name(None, Some("local"), None, Some("claude")),
+        "local"
+    );
+    // Names the user chose survive a provider switch, and --name wins.
+    assert_eq!(
+        pair_seat_name(None, Some("ada"), Some("ollama"), None),
+        "ada"
+    );
+    assert_eq!(
+        pair_seat_name(Some("claude".into()), Some("local"), Some("ollama"), None),
         "claude"
     );
 }

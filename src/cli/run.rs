@@ -416,6 +416,7 @@ impl Cli {
                     name,
                     current.as_ref().map(|r| r.name.as_str()),
                     provider.as_deref(),
+                    current.as_ref().and_then(|r| r.provider.as_deref()),
                 );
                 if off {
                     crate::session::write_pair_record(

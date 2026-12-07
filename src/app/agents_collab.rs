@@ -116,11 +116,34 @@ impl CollabState {
 /// The AI navigator's own state (docs/MULTIPLAYER.md): its seat and the
 /// workspace's pair record, the single-host lock, the turn being streamed
 /// and the notes it left, and the proactive looks.
+/// A pair record's seat-defining fields: provider, server address, model and
+/// context window.
+pub(super) type SeatKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<usize>,
+);
+
+fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
+    (
+        r.provider.clone(),
+        r.base_url.clone(),
+        r.model.clone(),
+        r.context,
+    )
+}
+
 pub(super) struct PairState {
     /// The resident navigator (docs/MULTIPLAYER.md): the in-process pilot
     /// host, seated while the workspace's pair record is enabled. Dropping
     /// it tears the seat down (revert, hang up, grace-kill).
     pub(super) host: Option<crate::pair_host::PairHost>,
+    /// What the seated host was built from (provider, server, model, window):
+    /// a record rewritten by ANOTHER window, or by `croft pair --context`,
+    /// changes it, and the window that hosts the navigator then replaces its
+    /// host.
+    pub(super) seated_for: Option<SeatKey>,
     /// The model list a "Navigator: Choose Model" fetch is bringing back (the
     /// request runs off the UI thread; the tick opens the picker).
     pub(super) models_rx:
@@ -207,6 +230,7 @@ impl PairState {
     pub(super) fn new(root: &Path, proactive_navigator_enabled: bool) -> Self {
         Self {
             host: None,
+            seated_for: None,
             models_rx: None,
             record_path: crate::session::pair_record_path(root),
             socket: crate::session::collab_socket_path(root),
@@ -1212,7 +1236,21 @@ impl App {
             return false;
         }
         if self.pair.host.is_some() {
-            return false;
+            // Another window may have chosen a different model or server in
+            // the shared record, or a new context window was saved: this one
+            // hosts the navigator, so it replaces its host (the single-host
+            // lock stays held).
+            let changed = record_changed
+                && record
+                    .as_ref()
+                    .is_some_and(|r| self.pair.seated_for.as_ref() != Some(&seat_key(r)));
+            if !changed {
+                return false;
+            }
+            if let Some(host) = self.pair.host.take() {
+                self.drop_navigator_host(host);
+            }
+            self.pair.navigator_down = false;
         }
         // The pilot died or failed to seat: do not respawn it every second.
         // The user re-activates (off/on) to try again; a fresh croft retries.
@@ -1316,6 +1354,7 @@ impl App {
                     host.title()
                 );
                 self.pair.host = Some(host);
+                self.pair.seated_for = Some(seat_key(&record));
             }
             Err(e) => {
                 self.status = format!("Navigator failed to seat: {e}");

@@ -1042,6 +1042,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
 
     let crate::app::agents_collab::PairState {
         host,
+        seated_for: _,
         models_rx,
         record_path,
         socket,
