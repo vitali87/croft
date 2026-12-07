@@ -2873,3 +2873,16 @@ done
     drop(phone);
     drop(server);
 }
+
+#[test]
+fn host_command_is_ephemeral_detects_flag_before_inner_separator() {
+    assert!(host_command_is_ephemeral(
+        "/usr/local/bin/croft session-host --serve --socket /tmp/a-12345678.mux.sock --workspace /w --ephemeral -- /usr/local/bin/croft --inner-hosted /w"
+    ));
+    assert!(!host_command_is_ephemeral(
+        "/usr/local/bin/croft session-host --serve --socket /tmp/a-12345678.mux.sock --workspace /w -- /usr/local/bin/croft --inner-hosted /w"
+    ));
+    assert!(!host_command_is_ephemeral(
+        "/usr/local/bin/croft session-host --serve --socket /tmp/a.mux.sock -- /usr/local/bin/croft /w --ephemeral"
+    ));
+}

@@ -22,9 +22,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::session::{
-    collab_socket_path, display_session_id, is_alive, is_session_socket, is_window_session_socket,
-    meta_path, mux_socket_path, now_unix, read_meta, sessions_dir, socket_path,
-    write_meta_preserving_created,
+    collab_socket_path, display_session_id, is_alive, is_session_socket, meta_path,
+    mux_socket_path, now_unix, read_meta, sessions_dir, socket_path, write_meta_preserving_created,
 };
 
 /// The dtach argv that runs `inner` (the real croft TUI) under an
@@ -148,27 +147,9 @@ fn attach_existing_socket(socket: &Path) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.ends_with(".mux.sock"));
-    let workspace = read_meta(socket).map(|m| m.workspace);
-    let ephemeral = is_window_session_socket(socket);
     if is_mux {
-        // Capture launch parameters before attaching so choosing `[R] restart`
-        // on a version-skewed host can cleanly respawn and reattach.
-        let inner = workspace.as_ref().and_then(|ws| {
-            let croft = std::env::current_exe().ok()?;
-            let mut argv = vec![croft.to_string_lossy().into_owned()];
-            if ephemeral {
-                argv.push(String::from("--inner-hosted"));
-            }
-            argv.push(ws.to_string_lossy().into_owned());
-            Some(argv)
-        });
         crate::cloud::daemon::ensure_daemon_running();
-        let code = crate::session_host::attach_existing(
-            socket,
-            workspace.as_deref(),
-            inner.as_deref(),
-            ephemeral,
-        )?;
+        let code = crate::session_host::attach_existing(socket)?;
         if code != 0 {
             std::process::exit(code);
         }
@@ -180,8 +161,9 @@ fn attach_existing_socket(socket: &Path) -> Result<()> {
             display_session_id(socket)
         );
     }
-    let workspace =
-        workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace = read_meta(socket)
+        .map(|m| m.workspace)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let croft = std::env::current_exe().context("resolving croft binary path")?;
     let inner = vec![
         croft.to_string_lossy().into_owned(),
