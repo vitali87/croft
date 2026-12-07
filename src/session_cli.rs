@@ -22,8 +22,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::session::{
-    collab_socket_path, display_session_id, is_alive, is_session_socket, meta_path,
-    mux_socket_path, now_unix, read_meta, sessions_dir, socket_path, write_meta_preserving_created,
+    collab_socket_path, display_session_id, is_alive, is_session_socket, is_window_session_socket,
+    meta_path, mux_socket_path, now_unix, read_meta, sessions_dir, socket_path,
+    write_meta_preserving_created,
 };
 
 /// The dtach argv that runs `inner` (the real croft TUI) under an
@@ -83,13 +84,15 @@ fn exec_dtach(_socket: &Path, _inner: &[String]) -> Result<()> {
 
 /// Look up a live session socket under `dir` by its `croft ls` ID (e.g.
 /// `0db7-a1b2` or `0db75869`), full socket stem, or unique prefix.
+/// Matches socket names before probing `is_alive` so unrelated sessions never
+/// add connect latency before attaching.
 fn resolve_session_socket(dir: &Path, query: &str) -> Result<Option<PathBuf>> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return Ok(None);
     }
-    let mut exact = Vec::new();
-    let mut prefix = Vec::new();
+    let mut exact_candidates = Vec::new();
+    let mut prefix_candidates = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let socket = entry.path();
@@ -97,7 +100,6 @@ fn resolve_session_socket(dir: &Path, query: &str) -> Result<Option<PathBuf>> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(is_session_socket)
-                || !is_alive(&socket)
             {
                 continue;
             }
@@ -110,14 +112,24 @@ fn resolve_session_socket(dir: &Path, query: &str) -> Result<Option<PathBuf>> {
                 .to_ascii_lowercase();
             let id = display_session_id(&socket).to_ascii_lowercase();
             if id == q || stem == q {
-                exact.push((id, socket));
+                exact_candidates.push((id, socket));
             } else if id.starts_with(&q) || stem.starts_with(&q) {
-                prefix.push((id, socket));
+                prefix_candidates.push((id, socket));
             }
         }
     }
-    let mut matches = if !exact.is_empty() { exact } else { prefix };
-    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    let pick_live = |candidates: Vec<(String, PathBuf)>| -> Vec<(String, PathBuf)> {
+        let mut live: Vec<(String, PathBuf)> = candidates
+            .into_iter()
+            .filter(|(_, sock)| is_alive(sock))
+            .collect();
+        live.sort_by(|a, b| a.0.cmp(&b.0));
+        live
+    };
+    let mut matches = pick_live(exact_candidates);
+    if matches.is_empty() {
+        matches = pick_live(prefix_candidates);
+    }
     match matches.len() {
         0 => Ok(None),
         1 => Ok(Some(matches.remove(0).1)),
@@ -136,9 +148,27 @@ fn attach_existing_socket(socket: &Path) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.ends_with(".mux.sock"));
+    let workspace = read_meta(socket).map(|m| m.workspace);
+    let ephemeral = is_window_session_socket(socket);
     if is_mux {
+        // Capture launch parameters before attaching so choosing `[R] restart`
+        // on a version-skewed host can cleanly respawn and reattach.
+        let inner = workspace.as_ref().and_then(|ws| {
+            let croft = std::env::current_exe().ok()?;
+            let mut argv = vec![croft.to_string_lossy().into_owned()];
+            if ephemeral {
+                argv.push(String::from("--inner-hosted"));
+            }
+            argv.push(ws.to_string_lossy().into_owned());
+            Some(argv)
+        });
         crate::cloud::daemon::ensure_daemon_running();
-        let code = crate::session_host::attach_existing(socket)?;
+        let code = crate::session_host::attach_existing(
+            socket,
+            workspace.as_deref(),
+            inner.as_deref(),
+            ephemeral,
+        )?;
         if code != 0 {
             std::process::exit(code);
         }
@@ -150,9 +180,8 @@ fn attach_existing_socket(socket: &Path) -> Result<()> {
             display_session_id(socket)
         );
     }
-    let workspace = read_meta(socket)
-        .map(|m| m.workspace)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace =
+        workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let croft = std::env::current_exe().context("resolving croft binary path")?;
     let inner = vec![
         croft.to_string_lossy().into_owned(),
@@ -495,6 +524,15 @@ mod tests {
         assert_eq!(
             resolve_session_socket(dir.path(), "0db75869").unwrap(),
             Some(ws_mux)
+        );
+        // A dead exact-match socket must not block a live prefix match.
+        let dead_exact = dir.path().join("cafebabe00000000.mux.sock");
+        drop(bind_socket_0600(&dead_exact).unwrap());
+        let live_prefix = dir.path().join("cafebabe11111111-12345678.mux.sock");
+        let _lp_listener = bind_socket_0600(&live_prefix).unwrap();
+        assert_eq!(
+            resolve_session_socket(dir.path(), "cafebabe").unwrap(),
+            Some(live_prefix)
         );
         // Unknown ID returns None.
         assert_eq!(

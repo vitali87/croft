@@ -282,10 +282,16 @@ pub fn ensure_daemon_running_sync() {
 /// to `timeout` for the lock to be released. Returns true when no daemon holds
 /// the lock.
 pub fn stop_daemon_and_wait(timeout: Duration) -> bool {
-    let path = daemon_lock_path();
+    stop_daemon_at_lock_and_wait(&daemon_lock_path(), timeout)
+}
+
+/// Same as [`stop_daemon_and_wait`], targeting an explicit lock path captured
+/// before deleting a profile file or symlink (so symlink deletion cannot shift
+/// the canonical lock identity during `croft logout`).
+pub fn stop_daemon_at_lock_and_wait(path: &Path, timeout: Duration) -> bool {
     // If we can acquire the flock right now, no daemon is running — do not read
     // or signal any stale PID that may have been left behind on disk.
-    match try_acquire_daemon_lock(&path) {
+    match try_acquire_daemon_lock(path) {
         Ok(Some(_lock)) => return true,
         Ok(None) => {}
         Err(_) => return false,
@@ -294,11 +300,11 @@ pub fn stop_daemon_and_wait(timeout: Duration) -> bool {
     let mut signaled_pid: Option<libc::pid_t> = None;
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(Some(_lock)) = try_acquire_daemon_lock(&path) {
+        if let Ok(Some(_lock)) = try_acquire_daemon_lock(path) {
             return true;
         }
         if signaled_pid.is_none()
-            && let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(raw) = std::fs::read_to_string(path)
             && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
             && pid > 0
             && pid != my_pid
@@ -313,7 +319,7 @@ pub fn stop_daemon_and_wait(timeout: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    matches!(try_acquire_daemon_lock(&path), Ok(Some(_)))
+    matches!(try_acquire_daemon_lock(path), Ok(Some(_)))
 }
 
 /// Foreground entry point for `croft daemon`.

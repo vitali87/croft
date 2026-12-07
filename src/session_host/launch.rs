@@ -22,7 +22,15 @@ pub fn attach_or_create_ephemeral(
 
 /// Attach directly to an already-running session host (used by `croft attach
 /// --session <id>` to reattach to detached per-window or workspace sessions).
-pub fn attach_existing(socket: &Path) -> Result<i32> {
+/// If the user chooses `[R] restart session` on a version-mismatch banner and
+/// `inner` is available, kills the stale server and respawns + reattaches on
+/// the same socket.
+pub fn attach_existing(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: Option<&[String]>,
+    ephemeral: bool,
+) -> Result<i32> {
     if !crate::session::is_alive(socket) {
         anyhow::bail!("session on {} is no longer running", socket.display());
     }
@@ -30,7 +38,14 @@ pub fn attach_existing(socket: &Path) -> Result<i32> {
         PumpOutcome::Exit(code) => Ok(code),
         PumpOutcome::RestartRequested => {
             kill_stale_server(socket);
-            Ok(0)
+            if let Some(cmd) = inner.filter(|c| !c.is_empty()) {
+                attach_or_create_with_mode(socket, workspace, cmd, ephemeral)
+            } else {
+                anyhow::bail!(
+                    "stopped stale session on {}, but its workspace metadata was missing so it could not be respawned automatically",
+                    socket.display()
+                );
+            }
         }
         PumpOutcome::HostSwapped | PumpOutcome::Detached | PumpOutcome::Disconnected => Ok(0),
     }

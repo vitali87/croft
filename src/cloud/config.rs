@@ -389,5 +389,17 @@ mod tests {
             lock_abs,
             daemon_lock_path_for(Some(&other), &default_cfg, &cache)
         );
+
+        // Symlinked profile resolves to the same lock as its target before removal.
+        #[cfg(unix)]
+        {
+            std::fs::write(&profile, "{}").unwrap();
+            let link = dir.path().join("alias.json");
+            std::os::unix::fs::symlink(&profile, &link).unwrap();
+            assert_eq!(
+                lock_abs,
+                daemon_lock_path_for(Some(&link), &default_cfg, &cache)
+            );
+        }
     }
 }

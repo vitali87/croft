@@ -10,11 +10,14 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cloud::config::{
-    CloudConfig, DEFAULT_SERVER_URL, config_path, default_machine_name, load, remove_from, save,
-    validate_server_url,
+    CloudConfig, DEFAULT_SERVER_URL, config_path, daemon_lock_path, default_machine_name, load,
+    remove_from, save, validate_server_url,
 };
 use crate::cloud::crypto::{compute_machine_attest, derive_vault_key, generate_ed25519_keypair};
-use crate::cloud::daemon::{ensure_daemon_running_sync, is_daemon_running, stop_daemon_and_wait};
+use crate::cloud::daemon::{
+    ensure_daemon_running_sync, is_daemon_running, stop_daemon_and_wait,
+    stop_daemon_at_lock_and_wait,
+};
 
 #[derive(Debug, Deserialize)]
 struct DeviceCodeResponse {
@@ -244,11 +247,14 @@ pub fn logout() -> Result<()> {
         .delete(&revoke_url)
         .set("Authorization", &format!("Bearer {}", cfg.device_token))
         .call();
-    // Remove local credentials BEFORE checking/stopping the daemon so a
-    // concurrently starting daemon that acquires the profile lock after us
-    // observes no config and exits instead of reconnecting.
-    remove_from(&config_path())?;
-    let stopped = stop_daemon_and_wait(Duration::from_secs(2));
+    // Capture the canonical daemon lock path BEFORE removing the config file
+    // (which may be a symlink whose target can no longer be resolved once
+    // unlinked), then delete credentials before stopping the daemon so a
+    // concurrently starting daemon cannot reconnect after we finish.
+    let cfg_path = config_path();
+    let lock_path = daemon_lock_path();
+    remove_from(&cfg_path)?;
+    let stopped = stop_daemon_at_lock_and_wait(&lock_path, Duration::from_secs(2));
     if !stopped {
         eprintln!(
             "Warning: croft daemon did not stop within 2s; stop it manually to terminate any active relay connection."
