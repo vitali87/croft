@@ -46,8 +46,8 @@ pub(crate) enum Fit {
 /// Drop the oldest messages (always in whole exchanges, so the conversation
 /// still opens on a user message) until the request fits `limit` minus the
 /// answer reserve. The LAST message (the new user turn) is never dropped.
-pub(crate) fn fit(system: &str, messages: &mut Vec<Value>, limit: usize) -> Fit {
-    let budget = limit.saturating_sub(reserve(limit));
+pub(crate) fn fit(system: &str, messages: &mut Vec<Value>, limit: usize, reserve: usize) -> Fit {
+    let budget = limit.saturating_sub(reserve);
     let mut dropped = 0;
     while estimate(system, messages) > budget && messages.len() > 1 {
         let n = if messages.len() >= 3 { 2 } else { 1 };

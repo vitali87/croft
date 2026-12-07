@@ -3225,18 +3225,18 @@ fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
         mk("user", "now"),
     ];
     assert!(matches!(
-        fit("sys", &mut m.clone(), 100_000),
+        fit("sys", &mut m.clone(), 100_000, 8192),
         Fit::Ok { .. }
     ));
     // 24k window: reserve is a quarter (6k) -> 18k budget: one big turn fits.
-    let r = fit("sys", &mut m, 24_000);
+    let r = fit("sys", &mut m, 24_000, 6_000);
     assert!(matches!(r, Fit::Trimmed { .. }), "{r:?}");
     assert_eq!(m.last().unwrap()["content"], "now");
     assert_eq!(m[0]["role"], "user");
     assert!(estimate("sys", &m) <= 18_000);
     // A single turn bigger than the whole window is refused, and kept.
     let mut one = vec![mk("user", &"y".repeat(300_000))];
-    assert!(matches!(fit("sys", &mut one, 24_000), Fit::TooBig { .. }));
+    assert!(matches!(fit("sys", &mut one, 24_000, 6_000), Fit::TooBig { .. }));
     assert_eq!(one.len(), 1);
     assert!(too_big_message(100_000, 24_000).contains("--context"));
 }

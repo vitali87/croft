@@ -1040,7 +1040,12 @@ impl App {
         // observable transition. The record's BYTES are the signal (every
         // write stamps them, and mtime misses a same-grain rewrite on a
         // coarse-timestamp filesystem).
-        let raw = std::fs::read(&self.pair.record_path).ok();
+        // An older croft's record moves over here, before the first read:
+        // only a missing record is worth the extra look.
+        let raw = std::fs::read(&self.pair.record_path).ok().or_else(|| {
+            crate::session::migrate_legacy_pair_record(&self.pair.record_path);
+            std::fs::read(&self.pair.record_path).ok()
+        });
         let record_changed = self.pair.last_record_raw != raw;
         if record_changed {
             if self.pair.last_record_raw.is_some() {
