@@ -11,16 +11,54 @@
 #   scripts/build_release_small.sh [output_binary]
 #
 # Environment overrides:
-#   WORK_DIR   Scratch directory for intermediate PGO/relink artifacts (default: /tmp/croft-release-small)
+#   WORK_DIR   Scratch directory for intermediate PGO/relink artifacts
+#              (default: private mktemp directory under ${TMPDIR:-/tmp}, removed on exit)
 #   JOBS       Cargo parallelism cap (default: min(nproc, 2))
 #   ROUNDS     Max convergence rounds for scripts/converge_tiers.py (default: 10)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_BIN="${1:-$REPO_ROOT/target/release/croft}"
-WORK_DIR="${WORK_DIR:-/tmp/croft-release-small}"
+AUTO_WORK_DIR=0
+if [ -z "${WORK_DIR:-}" ]; then
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/croft-release-small.XXXXXX")"
+  AUTO_WORK_DIR=1
+else
+  mkdir -p "$WORK_DIR"
+fi
+WORK_DIR="$(cd "$WORK_DIR" && pwd)"
 JOBS="${JOBS:-2}"
 ROUNDS="${ROUNDS:-10}"
+
+LOCK_DIR=""
+STAGING_BIN=""
+cleanup() {
+  if [ -n "$STAGING_BIN" ] && [ -e "$STAGING_BIN" ]; then
+    rm -f "$STAGING_BIN"
+  fi
+  if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
+    rm -rf "$LOCK_DIR"
+  fi
+  if [ "$AUTO_WORK_DIR" -eq 1 ] && [ -d "$WORK_DIR" ]; then
+    rm -rf "$WORK_DIR"
+  fi
+}
+trap cleanup EXIT
+
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$WORK_DIR/.lock"
+  if ! flock -n 9; then
+    echo "error: another build is already using WORK_DIR=$WORK_DIR" >&2
+    exit 1
+  fi
+else
+  LOCK_DIR="$WORK_DIR/.lock.d"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "error: another build is already using WORK_DIR=$WORK_DIR" >&2
+    LOCK_DIR=""
+    exit 1
+  fi
+fi
 
 SYSROOT="$(rustc --print sysroot)"
 TARGET="x86_64-unknown-linux-gnu"
@@ -177,11 +215,13 @@ python3 "$REPO_ROOT/scripts/converge_tiers.py" \
   --rounds "$ROUNDS"
 
 echo "==> [5/6] Packing hybrid 8-region demand-paged ELF..."
-mkdir -p "$(dirname "$OUT_BIN")"
+OUT_DIR="$(dirname "$OUT_BIN")"
+mkdir -p "$OUT_DIR"
+STAGING_BIN="$(mktemp "$OUT_DIR/.$(basename "$OUT_BIN").tmp.XXXXXX")"
 python3 "$REPO_ROOT/scripts/pack_cold_elf.py" \
   --unstripped "$WORK_DIR/conv/g8_unstripped" \
   --stripped "$WORK_DIR/conv/g8_stripped" \
-  --output "$OUT_BIN" \
+  --output "$STAGING_BIN" \
   --section-tiers \
   --split-ro-tiers \
   --warm-ro-chunk-kb 0 --warm-ro-codec zstd \
@@ -194,19 +234,27 @@ python3 "$REPO_ROOT/scripts/pack_cold_elf.py" \
   --chunk-kb 0 --text-codec lzma1 --ice-bcj pie \
   --zstd-level 22 --lz4-level 12 --lzma-preset 6 --dict-kb 0 \
   --prewarm
+chmod +x "$STAGING_BIN"
 
 echo "==> [6/6] Verifying packed binary size and zero-fault CLI paths..."
-FINAL_SIZE="$(stat -c %s "$OUT_BIN")"
+FINAL_SIZE="$(stat -c %s "$STAGING_BIN")"
 printf "Final binary: %s (%'d bytes, %.3f MiB)\n" \
   "$OUT_BIN" "$FINAL_SIZE" "$(python3 -c "print($FINAL_SIZE / 1048576.0)")"
 
 for cmd in "--version" "--build-info" "--help" "session-host --probe"; do
   # shellcheck disable=SC2086
-  STATS="$(CROFT_PAGER_STATS=1 "$OUT_BIN" $cmd 2>&1 >/dev/null || true)"
+  if ! STATS="$(CROFT_PAGER_STATS=1 "$STAGING_BIN" $cmd 2>&1 >/dev/null)"; then
+    echo "error: CLI verification command failed: $cmd" >&2
+    echo "  output: $STATS" >&2
+    exit 1
+  fi
   echo "  CLI [$cmd]: $STATS"
-  if echo "$STATS" | grep -q 'faults=' && ! echo "$STATS" | grep -q 'faults=0 '; then
-    echo "error: non-zero pager faults on CLI command: $cmd" >&2
+  if ! printf '%s\n' "$STATS" | grep -Eq 'faults=0([[:space:]]|$)'; then
+    echo "error: missing or non-zero pager faults=0 stats on CLI command: $cmd" >&2
     exit 1
   fi
 done
+
+mv -f "$STAGING_BIN" "$OUT_BIN"
+STAGING_BIN=""
 echo "Done."

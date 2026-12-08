@@ -353,6 +353,15 @@ def trace_tui(
                 proc.wait()
         finally:
             os.close(master_fd)
+        if first_frame_t is None and os.path.exists(trace_file):
+            trace_txt = Path(trace_file).read_text(errors="replace")
+            if "First frame" in trace_txt:
+                first_frame_t = time.perf_counter()
+        if first_frame_t is None:
+            raise RuntimeError(
+                f"TUI probe for {target_path} failed to record 'First frame' marker "
+                f"(exit={proc.returncode})"
+            )
         txt = (
             Path(log_path).read_text(encoding="utf-8", errors="replace")
             if os.path.exists(log_path)
@@ -520,28 +529,35 @@ def relink_with_lds(
     out_unstripped: str,
     out_stripped: str,
 ) -> dict[str, set[str]]:
-    dst_lds = os.path.join(repro_dir, "tmp/cur_tiers.lds")
+    repro_abs = os.path.abspath(repro_dir)
+    lds_abs = os.path.abspath(lds_path)
+    map_abs = os.path.abspath(map_path)
+    out_unstripped_abs = os.path.abspath(out_unstripped)
+    out_stripped_abs = os.path.abspath(out_stripped)
+    rsp_abs = os.path.join(repro_abs, "relink_base.rsp")
+
+    dst_lds = os.path.join(repro_abs, "tmp/cur_tiers.lds")
     os.makedirs(os.path.dirname(dst_lds), exist_ok=True)
-    Path(dst_lds).write_bytes(Path(lds_path).read_bytes())
+    Path(dst_lds).write_bytes(Path(lds_abs).read_bytes())
     res = subprocess.run(
         [
             lld,
-            f"@{repro_dir}/relink_base.rsp",
+            f"@{rsp_abs}",
             "--script",
             "tmp/cur_tiers.lds",
             "--print-icf-sections",
-            f"-Map={map_path}",
+            f"-Map={map_abs}",
             "-o",
-            out_unstripped,
+            out_unstripped_abs,
         ],
-        cwd=repro_dir,
+        cwd=repro_abs,
         capture_output=True,
         text=True,
         check=True,
     )
-    Path(out_stripped).write_bytes(Path(out_unstripped).read_bytes())
-    os.chmod(out_stripped, 0o755)
-    subprocess.run(["strip", "--strip-all", out_stripped], check=True)
+    Path(out_stripped_abs).write_bytes(Path(out_unstripped_abs).read_bytes())
+    os.chmod(out_stripped_abs, 0o755)
+    subprocess.run(["strip", "--strip-all", out_stripped_abs], check=True)
     groups: dict[str, set[str]] = {}
     cur: set[str] | None = None
     sec_re = re.compile(r":\(([^)]+)\)\s*$")
@@ -890,6 +906,8 @@ def main() -> None:
                 for m in u:
                     icf_all[m] = u
 
+        converged = False
+        last_counts = (0, 0, 0, 0, 0)
         for rd in range(1, args.rounds + 1):
             cli_ro = expand_icf(list(dict.fromkeys(cli_ro)), icf_all)
             cli_ro_set = set(cli_ro)
@@ -1233,6 +1251,7 @@ def main() -> None:
                             post_t.append(in_sec)
                             a_pt += 1
 
+            last_counts = (cli_f, emp_pre_nf, tui_pre_nf, ice_ro_f, ice_tx_f)
             print(
                 f"Rd {rd:2d}: cli={cli_f:2d} emp_pre={emp_pre_nf:3d}({len(emp_nf_pages)}p) "
                 f"tui_pre={tui_pre_nf:3d}({len(tui_pre_ro_pages)}r/{len(tui_pre_tx_pages)}t) "
@@ -1249,13 +1268,21 @@ def main() -> None:
                 and ice_ro_f == 0
                 and ice_tx_f == 0
             ):
+                converged = True
                 print(
                     ">>> CONVERGED TO LITERAL ZERO CLI, ZERO PRE-FIRST-FRAME SPILL, ZERO ICE_RO, AND ZERO ICE_TEXT FAULTS! <<<",
                     flush=True,
                 )
                 break
 
-    # Final ICF-expanded workload-clustered relink
+    if converged:
+        # Preserve the exact linker script and relinked binaries that passed
+        # convergence verification above rather than re-clustering untraced.
+        print("\n=== FINAL 8-TIER CONVERGED SECTIONS ===", flush=True)
+        print_secs(stripped)
+        return
+
+    # Save updated intermediate linker script so callers can continue with --resume-lds.
     cli_ro = expand_icf(list(dict.fromkeys(cli_ro)), icf_all)
     cli_ro_set = set(cli_ro)
     warm_ro = [s for s in expand_icf(list(dict.fromkeys(warm_ro)), icf_all) if s not in cli_ro_set]
@@ -1279,9 +1306,15 @@ def main() -> None:
     ]
 
     write_lds(lds_path, cli_ro, warm_ro, post_ro, cli_t, fast_t, warm_t, post_t)
-    relink_with_lds(lld, repro, lds_path, map_path, unstripped, stripped)
-    print("\n=== FINAL 8-TIER CONVERGED SECTIONS ===", flush=True)
-    print_secs(stripped)
+    cli_f, emp_pre_nf, tui_pre_nf, ice_ro_f, ice_tx_f = last_counts
+    print(
+        f"error: failed to converge within {args.rounds} round(s) "
+        f"(cli={cli_f}, emp_pre={emp_pre_nf}, tui_pre={tui_pre_nf}, "
+        f"ice_ro={ice_ro_f}, ice_tx={ice_tx_f}); saved intermediate linker script at {lds_path}",
+        file=sys.stderr,
+        flush=True,
+    )
+    sys.exit(1)
 
 
 if __name__ == "__main__":
