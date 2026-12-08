@@ -216,6 +216,15 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("gh workflow run release.yml --ref", self.text)
         self.assertRegex(RELEASE.read_text(), r"(?m)^\s*workflow_dispatch:")
 
+    def test_inflight_deduplication_ignores_branch_only_validation_runs(self):
+        # Branch-only dispatches of release.yml build the matrix without
+        # creating a GitHub release, so they must never defer or suppress a
+        # real release in either decide or publish.
+        _, rest = re.split(r"(?m)^jobs:$", self.text)
+        decide, publish = re.split(r"(?m)^  publish:$", rest)
+        self.assertIn(EXPECTED_INFLIGHT_JQ, decide)
+        self.assertIn(EXPECTED_INFLIGHT_JQ, publish)
+
 
 # Stands in for the runner's `gh` in tag.yml's step: serves Cargo.toml and
 # first parents per commit and the tag refs from a JSON state file, and
@@ -372,21 +381,49 @@ class TagRun(unittest.TestCase):
         self.assertEqual(self.tags(), {"v0.2.11": "B"})
 
 
-# Stand-ins for `gh` and `curl` in publish-crate.yml's async release step,
-# sharing one JSON state file. `curl` returns `code` for the release lookup,
-# `gh run list` reports any in-flight `active` runs, and `gh workflow run`
-# records dispatches.
+EXPECTED_INFLIGHT_JQ = (
+    '[.[] | select(.status != "completed" and ((.headBranch // "") | '
+    'test("^v[0-9]+\\\\.[0-9]+\\\\.[0-9]+$")))] | '
+    'map("\\(.databaseId)(\\(.headBranch):\\(.status))") | join(", ")'
+)
+
+# Stand-ins for `gh` and `curl` in publish-crate.yml's async release and
+# in-flight deferral steps, sharing one JSON state file. `curl` returns `code`
+# for the release lookup, `gh run list` filters `runs` through the workflow's
+# actual `--jq` expression (via real `jq` when installed), and `gh workflow
+# run` records dispatches.
 FAKE_RELEASE_GH = """\
-import json, os, sys
+import json, os, re, shutil, subprocess, sys
 
 path = os.environ["FAKE_STATE"]
 with open(path) as f:
     state = json.load(f)
-tag = "v" + os.environ["VERSION"]
 args = sys.argv[1:]
 if args[:4] == ["run", "list", "--workflow", "release.yml"] and "--jq" in args:
-    print(state["active"])
-elif args == ["workflow", "run", "release.yml", "--ref", tag]:
+    jq_expr = args[args.index("--jq") + 1]
+    runs = state.get("runs", [])
+    jq_bin = shutil.which("jq")
+    if jq_bin:
+        res = subprocess.run(
+            [jq_bin, "-r", jq_expr],
+            input=json.dumps(runs),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        sys.stdout.write(res.stdout)
+    else:
+        assert jq_expr == os.environ["EXPECTED_INFLIGHT_JQ"], jq_expr
+        matches = [
+            f'{r["databaseId"]}({r["headBranch"]}:{r["status"]})'
+            for r in runs
+            if r.get("status") != "completed"
+            and re.fullmatch(r"v[0-9]+\\.[0-9]+\\.[0-9]+", r.get("headBranch") or "")
+        ]
+        print(", ".join(matches))
+elif args[:3] == ["workflow", "run", "release.yml"]:
+    tag = "v" + os.environ["VERSION"]
+    assert args == ["workflow", "run", "release.yml", "--ref", tag], args
     state["dispatches"] += 1
 else:
     sys.exit("unexpected gh call: " + repr(args))
@@ -436,9 +473,9 @@ class ReleaseFirstRun(unittest.TestCase):
         self.summary.write_text("")
         self.output.write_text("")
 
-    def run_step(self, code=404, active=""):
+    def run_step(self, code=404, runs=()):
         self.state.write_text(json.dumps({
-            "code": code, "active": active, "dispatches": 0,
+            "code": code, "runs": list(runs), "dispatches": 0,
         }))
         self.summary.write_text("")
         self.output.write_text("")
@@ -448,6 +485,7 @@ class ReleaseFirstRun(unittest.TestCase):
                 **os.environ,
                 "PATH": self.path,
                 "FAKE_STATE": str(self.state),
+                "EXPECTED_INFLIGHT_JQ": EXPECTED_INFLIGHT_JQ,
                 "GITHUB_API_URL": "https://api.github.com",
                 "GITHUB_REPOSITORY": "vitali87/croft",
                 "GITHUB_STEP_SUMMARY": str(self.summary),
@@ -478,11 +516,29 @@ class ReleaseFirstRun(unittest.TestCase):
         self.assertIn("released=true\n", self.output.read_text())
 
     def test_skips_dispatch_when_another_release_run_is_already_in_flight(self):
-        out = self.run_step(code=404, active="48094907425(v0.2.257:queued)")
+        out = self.run_step(
+            code=404,
+            runs=[{"databaseId": 48094907425, "status": "queued", "headBranch": "v0.2.257"}],
+        )
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(self.result()["dispatches"], 0)
         self.assertIn("released=false\n", self.output.read_text())
-        self.assertIn("already has an in-flight run", out.stdout)
+        self.assertIn("already has an in-flight release run", out.stdout)
+
+    def test_branch_only_validation_run_does_not_suppress_release_dispatch(self):
+        out = self.run_step(
+            code=404,
+            runs=[
+                {"databaseId": 40641631767, "status": "in_progress", "headBranch": "ccr-57885072-vfmuje"},
+                {"databaseId": 40641631768, "status": "queued", "headBranch": "main"},
+                {"databaseId": 40641631769, "status": "queued", "headBranch": None},
+                {"databaseId": 48094907425, "status": "completed", "headBranch": "v0.2.257"},
+            ],
+        )
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.result()["dispatches"], 1)
+        self.assertIn("released=false\n", self.output.read_text())
+        self.assertIn("dispatched **release.yml** for `v0.2.82`", self.summary.read_text())
 
     def test_a_failed_release_lookup_dispatches_nothing(self):
         out = self.run_step(code=502)
@@ -490,6 +546,70 @@ class ReleaseFirstRun(unittest.TestCase):
         self.assertIn("HTTP 502", out.stdout)
         self.assertEqual(self.result()["dispatches"], 0)
         self.assertEqual(self.output.read_text(), "")
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class InflightDeferRun(unittest.TestCase):
+    """publish-crate.yml's decide-side in-flight check defers only when a
+    release tag run (vX.Y.Z) is active, never for branch-only validations."""
+
+    STEP = "Defer a new release while release.yml already has one in flight"
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        bin_dir = self.dir / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text(f"#!{sys.executable}\n{FAKE_RELEASE_GH}")
+        gh.chmod(0o755)
+        self.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        self.state = self.dir / "state.json"
+        self.output = self.dir / "output.txt"
+
+    def run_step(self, runs):
+        self.state.write_text(json.dumps({"runs": list(runs), "dispatches": 0}))
+        self.output.write_text("")
+        return subprocess.run(
+            ["bash", "-c", publish_step(self.STEP)],
+            env={
+                **os.environ,
+                "PATH": self.path,
+                "FAKE_STATE": str(self.state),
+                "EXPECTED_INFLIGHT_JQ": EXPECTED_INFLIGHT_JQ,
+                "GITHUB_OUTPUT": str(self.output),
+                "GH_TOKEN": "unused",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+
+    def test_branch_only_validation_and_completed_releases_do_not_defer(self):
+        out = self.run_step(
+            [
+                {"databaseId": 40641631767, "status": "in_progress", "headBranch": "ccr-57885072-vfmuje"},
+                {"databaseId": 40641631768, "status": "queued", "headBranch": "main"},
+                {"databaseId": 40641631769, "status": "waiting", "headBranch": "v0.2.999-validate"},
+                {"databaseId": 40641631770, "status": "queued", "headBranch": None},
+                {"databaseId": 48094907425, "status": "completed", "headBranch": "v0.2.257"},
+            ]
+        )
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.output.read_text(), "defer=false\n")
+
+    def test_inflight_release_tag_run_defers(self):
+        out = self.run_step(
+            [
+                {"databaseId": 40641631767, "status": "in_progress", "headBranch": "ccr-57885072-vfmuje"},
+                {"databaseId": 48179959819, "status": "queued", "headBranch": "v0.2.258"},
+            ]
+        )
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.output.read_text(), "defer=true\n")
+        self.assertIn("48179959819(v0.2.258:queued)", out.stdout)
+        self.assertNotIn("ccr-57885072-vfmuje", out.stdout)
 
 
 if __name__ == "__main__":

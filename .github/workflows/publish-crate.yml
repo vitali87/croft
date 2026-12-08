@@ -164,11 +164,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Only count release tag runs (vX.Y.Z): branch-only validation
+          # dispatches of release.yml do not publish a GitHub release and must
+          # never defer a real release.
           active="$(gh run list --workflow release.yml --limit 20 \
             --json databaseId,status,headBranch \
-            --jq '[.[] | select(.status != "completed")] | map("\(.databaseId)(\(.headBranch):\(.status))") | join(", ")')"
+            --jq '[.[] | select(.status != "completed" and ((.headBranch // "") | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))] | map("\(.databaseId)(\(.headBranch):\(.status))") | join(", ")')"
           if [ -n "$active" ]; then
-            echo "release.yml already has an in-flight run ($active); deferring new release until it finishes"
+            echo "release.yml already has an in-flight release run ($active); deferring new release until it finishes"
             echo "defer=true" >> "$GITHUB_OUTPUT"
           else
             echo "defer=false" >> "$GITHUB_OUTPUT"
@@ -321,11 +324,13 @@ jobs:
               exit 1
               ;;
           esac
+          # Only count release tag runs (vX.Y.Z): branch-only validation
+          # dispatches of release.yml do not publish a GitHub release.
           active="$(gh run list --workflow release.yml --limit 20 \
             --json databaseId,status,headBranch \
-            --jq '[.[] | select(.status != "completed")] | map("\(.databaseId)(\(.headBranch):\(.status))") | join(", ")')"
+            --jq '[.[] | select(.status != "completed" and ((.headBranch // "") | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))] | map("\(.databaseId)(\(.headBranch):\(.status))") | join(", ")')"
           if [ -n "$active" ]; then
-            echo "release.yml already has an in-flight run ($active); waiting for workflow_run handoff"
+            echo "release.yml already has an in-flight release run ($active); waiting for workflow_run handoff"
             echo "released=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
