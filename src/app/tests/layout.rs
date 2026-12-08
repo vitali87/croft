@@ -764,6 +764,134 @@ fn croft_loch_leaves_the_sponsor_hearts_rows_to_its_baked_image() {
     );
 }
 
+/// Croft Presentability bathes every pane's resting background (activity bar,
+/// side bar, editor, bottom panel, status bar) in a continuous top-left teal
+/// to bottom-right warm amber radial glow, keeps hairline seams legible over
+/// the glow, and floats modals crisply on their raised surface.
+#[test]
+fn croft_presentability_paints_ambient_glow_across_all_panes_and_keeps_modals_crisp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("demo.rs");
+    std::fs::write(&sample, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    assert!(app.open_file_at_launch(&sample));
+    app.show_terminal = true;
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|frame| app.render(frame)).unwrap();
+    let buf = term.backend().buffer().clone();
+
+    let rgb = |x: u16, y: u16| match buf[(x, y)].bg {
+        Color::Rgb(r, g, b) => (r, g, b),
+        other => panic!("expected Rgb bg at ({x},{y}), got {other:?}"),
+    };
+    let s = app.theme.surfaces().unwrap();
+
+    // Activity bar & Explorer top-left catch the cool teal glow (G, B > R).
+    let act_tl = rgb(1, 0);
+    let side_tl = rgb(10, 0);
+    assert!(
+        act_tl.1 > s.chrome.1 && act_tl.1 > act_tl.0,
+        "activity bar TL glows teal: {act_tl:?}"
+    );
+    assert!(
+        side_tl.1 > s.chrome.1 && side_tl.1 > side_tl.0,
+        "sidebar TL glows teal: {side_tl:?}"
+    );
+
+    // Hairline seam in the top-left corner lifts with the glow so it stays
+    // lighter than the glowing chrome beside it.
+    let seam_cell = &buf[(4, 0)];
+    let Color::Rgb(sr, sg, sb) = seam_cell.fg else {
+        panic!("expected Rgb seam fg");
+    };
+    assert!(
+        sg > side_tl.1 && sb > side_tl.2 && sr > side_tl.0,
+        "TL seam ({sr},{sg},{sb}) stays brighter than glowing chrome {side_tl:?}"
+    );
+
+    // Editor top-left catches the teal spillover; editor center stays obsidian.
+    let ed_tl = rgb(38, 4);
+    let ed_mid = rgb(85, 14);
+    assert!(
+        ed_tl.1 > ed_tl.0 && ed_tl.1 > 4,
+        "editor TL glows teal: {ed_tl:?}"
+    );
+    assert!(
+        ed_mid.0 <= 2 && ed_mid.1 <= 2 && ed_mid.2 <= 2,
+        "editor center stays calm obsidian: {ed_mid:?}"
+    );
+
+    // Bottom-right panel and status bar catch the warm amber glow (R > G > B).
+    let panel_br = rgb(110, 36);
+    let status_br = rgb(110, 39);
+    assert!(
+        panel_br.0 > panel_br.1 && panel_br.1 > panel_br.2 && panel_br.0 > 14,
+        "panel BR glows warm amber: {panel_br:?}"
+    );
+    assert!(
+        status_br.0 > status_br.1 && status_br.0 > s.chrome.0 + 10,
+        "status bar BR glows warm amber: {status_br:?}"
+    );
+
+    // Opening Command Palette floats on its raised card and dims the glowing
+    // panes behind it.
+    app.open_command_palette();
+    term.draw(|frame| app.render(frame)).unwrap();
+    let modal_buf = term.backend().buffer();
+    let dimmed_panel_br = match modal_buf[(110, 36)].bg {
+        Color::Rgb(r, g, b) => (r, g, b),
+        other => panic!("expected dimmed Rgb, got {other:?}"),
+    };
+    assert!(
+        dimmed_panel_br.0 < panel_br.0,
+        "scrim dims glowing backdrop: {dimmed_panel_br:?} < {panel_br:?}"
+    );
+    assert!(
+        (0..120)
+            .flat_map(|x| (0..40).map(move |y| (x, y)))
+            .any(|(x, y)| modal_buf[(x, y)].bg == s.raised()),
+        "Command Palette card keeps its raised fill"
+    );
+}
+
+/// Under Kitty graphics protocol, Croft Presentability bakes inline chrome and
+/// canvas PNGs with transparent backgrounds and paints every activity-bar row
+/// so icons composite seamlessly over the ambient glow. On iTerm2 it keeps
+/// opaque icon canvases.
+#[test]
+fn croft_presentability_uses_transparent_kitty_icons_and_fills_activity_bar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    assert_eq!(app.chrome_bg_pixel(), ::image::Rgba([0, 0, 0, 0]));
+    assert_eq!(app.theme_bg_pixel(), ::image::Rgba([0, 0, 0, 0]));
+
+    app.overlays
+        .activity
+        .set_images(ActivityBarImages::default());
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|frame| app.render(frame)).unwrap();
+    let buf = term.backend().buffer();
+    let explorer = app.sidebar_areas.activity_icons[ActivityIcon::Explorer];
+    let Color::Rgb(r, g, b) = buf[(explorer.x, explorer.y)].bg else {
+        panic!("expected glowing chrome behind transparent Kitty icon");
+    };
+    assert!(
+        g > r && g > 0x10,
+        "icon cell carries TL teal glow: ({r},{g},{b})"
+    );
+
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::ITerm2;
+    assert_eq!(app.chrome_bg_pixel().0[3], 0xff);
+    assert_eq!(app.theme_bg_pixel().0[3], 0xff);
+}
+
 #[test]
 fn cmd_b_and_ctrl_b_toggle_the_primary_side_bar() {
     // VS Code's "Toggle Primary Side Bar" is Cmd+B on macOS (Ctrl+B on

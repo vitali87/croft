@@ -2381,6 +2381,21 @@ impl App {
         // The shell's grey history suggestion is part of its typed line, so
         // it is drawn with the panes, under every pop-up (#2667).
         self.paint_terminal_suggestion(frame);
+        // Ambient radial backdrop pass (Croft Presentability): washes every
+        // pane's resting background across the workbench before pop-ups draw
+        // (so modal scrims dim the glowing panes and picture occlusion notes
+        // see the final pane cells). Opaque non-Kitty activity-bar image cells
+        // keep their untouched `Color::Reset` so iTerm2/Sixel icons stay put.
+        if self.theme.ambient_glow().is_some() {
+            let skip: &[Rect] = if self.overlays.activity.has_images()
+                && self.inline_protocol != crate::iterm2_inline::InlineImageProtocol::Kitty
+            {
+                self.sidebar_areas.activity_icons.all()
+            } else {
+                &[]
+            };
+            crate::widgets::surface::paint_ambient_backdrop(frame.buffer_mut(), self.theme, skip);
+        }
         // Every picture's place is known now and nothing is drawn over the
         // panes yet: what lies under each picture is noted, to compare with
         // the finished frame (#2663).

@@ -698,9 +698,8 @@ pub fn paint_seam(buf: &mut Buffer, rect: Rect, edge: Edge, color: Color) {
 }
 
 /// The brand gradient's colour at cell `i` of `n` (teal to orange), or the
-/// flat accent on a theme without the gradient. Kept for the boxed brand
-/// theme's callers; a `surfaces` theme draws its rules with [`lip_color`].
-#[allow(dead_code)]
+/// flat accent on a theme without the gradient. Used by `ambient_glow` brand
+/// themes (Croft Presentability) along the focused pane's top edge.
 fn rule_color(theme: Theme, i: u16, n: u16) -> Color {
     if theme.gradient() {
         let t = if n > 1 {
@@ -727,12 +726,20 @@ fn lip_color(accent: (u8, u8, u8), rest: (u8, u8, u8), i: u16, n: u16) -> Color 
 }
 
 /// The focused pane's marker under a `surfaces` theme: a rule along the top
-/// edge of its frame row, the accent easing into the hairline, broken
-/// wherever the pane painted a title or a button there. It stands where VS
-/// Code puts `tab.activeBorderTop`, and replaces the whole-pane focus box.
+/// edge of its frame row, the accent easing into the hairline (or the teal-to-
+/// orange brand gradient on an `ambient_glow` brand theme like Croft
+/// Presentability), broken wherever the pane painted a title or a button
+/// there. It stands where VS Code puts `tab.activeBorderTop`, and replaces
+/// the whole-pane focus box.
 pub fn paint_focus_rule(buf: &mut Buffer, area: Rect, theme: Theme) {
     let area = area.intersection(buf.area);
     if area.height < 2 {
+        return;
+    }
+    if theme.ambient_glow().is_some() && theme.gradient() {
+        paint_edge_row(buf, area.x, area.y, area.width, Edge::Top.glyph(), |i| {
+            rule_color(theme, i, area.width)
+        });
         return;
     }
     let Some(t) = tones(theme) else {
@@ -744,6 +751,111 @@ pub fn paint_focus_rule(buf: &mut Buffer, area: Rect, theme: Theme) {
     paint_edge_row(buf, area.x, area.y, area.width, Edge::Top.glyph(), |i| {
         lip_color(t.accent, t.hairline, i, area.width)
     });
+}
+
+/// How strongly the ambient glow tints elevated chrome surfaces relative to
+/// the obsidian canvas (`1.0`). Attenuating slightly preserves the layered
+/// contrast between chrome (side bars, tab strips, status bar, current line)
+/// and canvas everywhere across the frame.
+const CHROME_GLOW_STRENGTH: f32 = 0.78;
+
+/// Wash every pane's resting background in `buf` with `theme`'s dual-corner
+/// radial [`AmbientGlow`](crate::theme::AmbientGlow) (Croft Presentability).
+///
+/// Runs once per frame after all panes and the status bar have painted and
+/// before modals/overlays draw, so:
+/// - Every pane (activity bar, side bars, editor, welcome screen, bottom panel
+///   / terminal, status bar) shares one seamless ambient lighting field across
+///   the workbench.
+/// - Semantic fills (selections, diff bands, find matches, buttons, pills,
+///   explicit terminal ANSI backgrounds, and raised popups) keep their exact
+///   colours untouched.
+/// - Modal scrims ([`dim_backdrop`]) naturally dim the glowing panes behind
+///   floating cards.
+///
+/// Any `Color::Reset` cell inside `skip_reset_rects` (used by opaque
+/// iTerm2/Sixel inline icon placements) is left untouched. Zero heap
+/// allocations; immediate no-op on every theme without `ambient_glow`.
+pub fn paint_ambient_backdrop(buf: &mut Buffer, theme: Theme, skip_reset_rects: &[Rect]) {
+    let Some(glow) = theme.ambient_glow() else {
+        return;
+    };
+    let area = buf.area;
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let canvas = theme.editor_bg_rgb();
+    let search = match theme.search_bg() {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => canvas,
+    };
+    // Collect the theme's neutral pane-surface backgrounds once per frame on
+    // the stack: chrome, search well, hovered rows, inactive selection rows.
+    // Every other RGB fill (selections, diff bands, find matches, buttons,
+    // raised cards, terminal ANSI fills) is left alone.
+    let mut neutral_surfaces: [(u8, u8, u8); 6] = [search; 6];
+    let mut neutral_len = 1usize;
+    let mut hairline_rgb: Option<(u8, u8, u8)> = None;
+    if let Some(t) = tones(theme) {
+        let lift_color = |c: Color| match c {
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => t.chrome,
+        };
+        neutral_surfaces[1] = t.chrome;
+        neutral_surfaces[2] = lift_color(t.hover_on(t.chrome));
+        neutral_surfaces[3] = lift_color(t.hover_on(t.canvas));
+        neutral_surfaces[4] = selected_row_fill(t, t.chrome, false);
+        neutral_surfaces[5] = selected_row_fill(t, t.canvas, false);
+        neutral_len = 6;
+        hairline_rgb = Some(t.hairline);
+    }
+    let neutrals = &neutral_surfaces[..neutral_len];
+    let max_x = f32::from(area.width.saturating_sub(1)).max(1.0);
+    let max_y = f32::from(area.height.saturating_sub(1)).max(1.0);
+    for row in 0..area.height {
+        let y = area.y + row;
+        let v = f32::from(row) / max_y;
+        for col in 0..area.width {
+            let x = area.x + col;
+            let cell = &mut buf[(x, y)];
+            let bg_target = match cell.bg {
+                Color::Reset => {
+                    if skip_reset_rects
+                        .iter()
+                        .any(|r| r.contains(ratatui::layout::Position { x, y }))
+                    {
+                        None
+                    } else {
+                        Some((canvas, 1.0))
+                    }
+                }
+                Color::Rgb(r, g, b) if (r, g, b) == canvas => Some((canvas, 1.0)),
+                Color::Rgb(r, g, b) if neutrals.contains(&(r, g, b)) => {
+                    Some(((r, g, b), CHROME_GLOW_STRENGTH))
+                }
+                _ => None,
+            };
+            let fg_hairline = match (hairline_rgb, cell.fg) {
+                (Some(h), Color::Rgb(r, g, b)) if (r, g, b) == h => Some(h),
+                _ => None,
+            };
+            if bg_target.is_none() && fg_hairline.is_none() {
+                continue;
+            }
+            let u = f32::from(col) / max_x;
+            if let Some((base, strength)) = bg_target {
+                cell.set_bg(rgb_color(glow.apply_to_surface(base, u, v, strength)));
+            }
+            if let Some(h) = fg_hairline {
+                cell.set_fg(rgb_color(glow.apply_to_surface(
+                    h,
+                    u,
+                    v,
+                    CHROME_GLOW_STRENGTH,
+                )));
+            }
+        }
+    }
 }
 
 /// A pane's top edge under a `surfaces` theme, focused or not: the focus
@@ -1515,5 +1627,77 @@ mod tests {
         assert_eq!(pane_fill(loch(), true), s.chrome());
         assert_eq!(pane_fill(loch(), false), loch().editor_bg());
         assert_eq!(pane_fill(Theme::BLACK, true), Theme::BLACK.editor_bg());
+    }
+
+    #[test]
+    fn presentability_focus_rule_sweeps_the_teal_to_orange_brand_gradient() {
+        let pres = Theme::from_id("presentability");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 24, 3));
+        let area = buf.area;
+        paint_focus_rule(&mut buf, area, pres);
+        assert_eq!(buf[(0, 0)].symbol(), "\u{2594}");
+        assert_eq!(
+            buf[(0, 0)].fg,
+            rgb_color(GRAD_TL),
+            "left end starts at brand teal"
+        );
+        assert_eq!(
+            buf[(23, 0)].fg,
+            rgb_color(GRAD_TR),
+            "right end settles on brand orange"
+        );
+    }
+
+    #[test]
+    fn ambient_backdrop_tints_pane_surfaces_spares_semantic_fills_and_allocates_nothing() {
+        let pres = Theme::from_id("presentability");
+        let t = tones(pres).unwrap();
+        let area = Rect::new(0, 0, 40, 20);
+        let mut buf = Buffer::empty(area);
+        // Simulate sidebar chrome on the left, obsidian canvas on the right,
+        // and explicit semantic fills (selection, diff, raised card) inside.
+        buf.set_style(Rect::new(0, 0, 10, 20), Style::default().bg(t.chrome()));
+        buf.set_style(Rect::new(10, 0, 30, 20), Style::default().bg(t.canvas()));
+        let selection_cell = (6, 2);
+        let diff_cell = (35, 18);
+        let raised_cell = (4, 1);
+        let skip_rect = Rect::new(0, 0, 4, 2);
+        buf[(0, 0)].set_bg(Color::Reset);
+        buf[selection_cell].set_bg(pres.selection());
+        buf[diff_cell].set_bg(Color::Rgb(0x1f, 0x42, 0x2a));
+        buf[raised_cell].set_bg(t.raised());
+
+        let ((), made) = crate::alloc_count::allocations_in(|| {
+            paint_ambient_backdrop(&mut buf, pres, &[skip_rect]);
+        });
+        assert_eq!(made, 0, "ambient backdrop must paint without allocating");
+
+        // Skipped Reset rect (opaque iTerm2/Sixel icon cell) stays untouched.
+        assert_eq!(buf[(0, 0)].bg, Color::Reset);
+        // Semantic fills stay untouched.
+        assert_eq!(buf[selection_cell].bg, pres.selection());
+        assert_eq!(buf[diff_cell].bg, Color::Rgb(0x1f, 0x42, 0x2a));
+        assert_eq!(buf[raised_cell].bg, t.raised());
+
+        // Top-left chrome glows cool teal (G, B clearly elevated above R).
+        let Color::Rgb(tr, tg, tb) = buf[(6, 1)].bg else {
+            panic!("expected Rgb chrome glow");
+        };
+        assert!(tg > t.chrome.1 && tb > t.chrome.2 && tg > tr);
+
+        // Bottom-right canvas glows warm amber (R > G > B > 0).
+        let Color::Rgb(br, bg, bb) = buf[(36, 19)].bg else {
+            panic!("expected Rgb canvas glow");
+        };
+        assert!(br > bg && bg > bb && br > 10);
+
+        // Top-right corner stays calm obsidian black.
+        assert_eq!(buf[(39, 0)].bg, t.canvas());
+
+        // Non-glow themes are a strict no-op.
+        let mut loch_buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let before = loch_buf.clone();
+        paint_ambient_backdrop(&mut loch_buf, loch(), &[]);
+        assert_eq!(loch_buf, before);
     }
 }
