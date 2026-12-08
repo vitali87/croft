@@ -510,7 +510,10 @@ mod tests {
 
     #[test]
     fn metadata_round_trip_and_aad_binding() {
-        let uvk = derive_vault_key("correct horse battery staple", b"user-salt-123456");
+        let mut salt = [0u8; 16];
+        SystemRandom::new().fill(&mut salt).unwrap();
+        let uvk = derive_vault_key("correct horse battery staple", &salt);
+        assert_eq!(uvk, derive_vault_key("correct horse battery staple", &salt));
         let blob = encrypt_metadata(&uvk, "inst-a", br#"{"name":"croft-4"}"#).unwrap();
         let back = decrypt_metadata(&uvk, "inst-a", &blob).unwrap();
         assert_eq!(back, br#"{"name":"croft-4"}"#);

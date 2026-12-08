@@ -16,16 +16,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alacritty_terminal::Term;
-use alacritty_terminal::term::Config;
-use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use serde::{Deserialize, Serialize};
 
+use crate::pane_host::HeadlessTerm;
 use crate::session_host::{
     Control, Frame, FrameReader, encode_control_frame, read_instance_meta, read_presence,
 };
-use crate::widgets::terminal::{VoidListener, resize_term};
 
 /// Decoded snapshot payload encrypted and sent on `snapshot_res` or Frame 0.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,8 +47,7 @@ fn valid_mirror_size(cols: u16, rows: u16) -> bool {
 }
 
 struct MirrorState {
-    term: Term<VoidListener>,
-    parser: Processor<StdSyncHandler>,
+    term: HeadlessTerm,
     cols: u16,
     rows: u16,
     has_bytes: bool,
@@ -65,14 +60,8 @@ impl MirrorState {
         } else {
             (120, 36)
         };
-        let cfg = Config {
-            scrolling_history: 0,
-            ..Config::default()
-        };
-        let size = TermSize::new(cols as usize, rows as usize);
         Self {
-            term: Term::new(cfg, &size, VoidListener::default()),
-            parser: Processor::new(),
+            term: HeadlessTerm::new(cols, rows, 0),
             cols,
             rows,
             has_bytes: false,
@@ -83,7 +72,7 @@ impl MirrorState {
         if valid_mirror_size(cols, rows) && (cols != self.cols || rows != self.rows) {
             self.cols = cols;
             self.rows = rows;
-            resize_term(&mut self.term, TermSize::new(cols as usize, rows as usize));
+            self.term.resize(cols, rows);
         }
     }
 }
@@ -123,7 +112,7 @@ impl SessionMirror {
         use base64::Engine as _;
         let state = self.state.lock().unwrap();
         let bytes = if state.has_bytes {
-            let mut b = crate::pane_host::redraw(&state.term);
+            let mut b = state.term.redraw();
             // Croft always runs with Kitty keyboard protocol enabled; assert it
             // so a newly attached browser immediately emits CSI-u chords.
             b.extend_from_slice(b"\x1b[=1;1u");
@@ -142,7 +131,7 @@ impl SessionMirror {
     pub fn redraw_bytes(&self) -> (u16, u16, Vec<u8>) {
         let state = self.state.lock().unwrap();
         let bytes = if state.has_bytes {
-            let mut b = crate::pane_host::redraw(&state.term);
+            let mut b = state.term.redraw();
             b.extend_from_slice(b"\x1b[=1;1u");
             b
         } else {
@@ -218,8 +207,7 @@ fn run_mirror_loop(
                                         s.sync_size(meta.cols, meta.rows);
                                     }
                                 }
-                                let MirrorState { term, parser, .. } = &mut *s;
-                                parser.advance(term, &bytes);
+                                s.term.advance(&bytes);
                                 s.has_bytes = true;
                             }
                             Frame::Control(Control::PtySize { cols, rows }) => {

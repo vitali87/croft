@@ -202,6 +202,43 @@ impl Model {
     }
 }
 
+/// Headless terminal emulator wrapper exposed to non-UI callers (such as the
+/// cloud screen mirror) so they can advance PTY bytes, resize, and capture
+/// redraw sequences without depending on UI widget modules.
+pub(crate) struct HeadlessTerm {
+    term: Term<VoidListener>,
+    parser: Processor<StdSyncHandler>,
+}
+
+impl HeadlessTerm {
+    pub(crate) fn new(cols: u16, rows: u16, scrolling_history: usize) -> Self {
+        let cfg = Config {
+            scrolling_history,
+            ..Config::default()
+        };
+        let size = TermSize::new(cols as usize, rows as usize);
+        Self {
+            term: Term::new(cfg, &size, VoidListener::default()),
+            parser: Processor::new(),
+        }
+    }
+
+    pub(crate) fn advance(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+    }
+
+    pub(crate) fn resize(&mut self, cols: u16, rows: u16) {
+        crate::widgets::terminal::resize_term(
+            &mut self.term,
+            TermSize::new(cols as usize, rows as usize),
+        );
+    }
+
+    pub(crate) fn redraw(&self) -> Vec<u8> {
+        redraw(&self.term)
+    }
+}
+
 /// The currently attached client's outbound half: frames are queued into
 /// `outbox` and written by its own writer thread so the PTY pump and
 /// replacement attaches never block on a wedged socket (#2968).

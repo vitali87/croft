@@ -64,7 +64,7 @@ pub(super) fn host_command_is_ephemeral(cmd: &str) -> bool {
 fn running_host_ephemeral(socket: &Path) -> bool {
     let me = std::process::id();
     let socket_str = socket.to_string_lossy();
-    let Ok(out) = std::process::Command::new("ps")
+    let Ok(out) = crate::proc::command("ps")
         .args(["-eo", "pid=,command="])
         .output()
     else {

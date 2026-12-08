@@ -261,7 +261,7 @@ pub fn ensure_daemon_running_sync() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = crate::proc::command(&exe.to_string_lossy());
     cmd.arg("daemon")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

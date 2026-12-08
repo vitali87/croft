@@ -1244,7 +1244,7 @@ fn the_end_note_says_whether_the_session_is_still_running() {
     let win_note = attach_end_note_for_socket(win_sock, &PumpOutcome::Detached, true);
     assert!(
         win_note.contains("croft attach --session 0db7-a1b2"),
-        "detached window note must tell the user the exact reattach command: {win_note}"
+        "detached window note must tell the user the exact reattach command"
     );
 }
 
@@ -2531,30 +2531,23 @@ fn owner_claim_grants_control_to_observer_and_rejects_wrong_token() {
 fn set_size_mode_active_overrides_min_winsize_and_restores_when_other_client_types() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("s.mux.sock");
-    // Report terminal size on WINCH and whenever input arrives.
-    let script = r#"
-stty -echo
-trap 'printf "SZ=%s\n" "$(stty size)"' WINCH
-printf "SZ=%s\n" "$(stty size)"
-while IFS= read -r line; do
-  printf "IN=%s SZ=%s\n" "$line" "$(stty size)"
-done
-"#;
-    let server = spawn_test_server_with(
-        socket.clone(),
-        vec![
-            String::from("/bin/sh"),
-            String::from("-c"),
-            String::from(script),
-        ],
-    );
+    // Use /bin/cat instead of `/bin/sh` (`dash` on Linux exits a `read` loop on SIGWINCH).
+    let server = spawn_test_server_with(socket.clone(), vec![String::from("/bin/cat")]);
     wait_alive(&socket);
 
     let mut desktop = TestClient::connect(&socket, "desktop", 160, 45);
-    desktop.read_until(|f| matches!(f, Frame::Bytes(b) if b.windows(9).any(|w| w == b"SZ=45 160")));
+    desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
     let token = wait_owner_token(&socket).expect("owner token sidecar");
 
-    // Remote joins at 0x0 (observer): desktop stays 45x160.
+    // Remote joins at 0x0 (observer): desktop stays 160x45.
     let mut remote = TestClient::connect(&socket, "remote", 0, 0);
     remote.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 2));
     remote.send(&encode_control_frame(&Control::OwnerClaim { token }));
@@ -2566,7 +2559,7 @@ done
         )
     });
 
-    // Remote switches to Reflow mode at 70x30 (narrower, or even wider like 200x60!).
+    // Remote switches to Reflow mode at 200x60: overrides min_winsize and updates PTY.
     remote.send(&encode_control_frame(&Control::Resize {
         cols: 200,
         rows: 60,
@@ -2574,11 +2567,33 @@ done
     remote.send(&encode_control_frame(&Control::SetSizeMode {
         active: true,
     }));
-    desktop.read_until(|f| matches!(f, Frame::Bytes(b) if b.windows(9).any(|w| w == b"SZ=60 200")));
+    desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 200,
+                rows: 60
+            })
+        )
+    });
 
-    // Desktop types: remote's active_size clears and PTY restores to min(160x45, 200x60) = 160x45.
+    // Desktop types: remote's active_size clears, input reaches cat, and PTY restores to 160x45.
     desktop.send(&encode_bytes_frame(b"back\n"));
-    desktop.read_until(|f| matches!(f, Frame::Bytes(b) if b.windows(9).any(|w| w == b"SZ=45 160")));
+    let frames = desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
+    if !frames
+        .iter()
+        .any(|f| matches!(f, Frame::Bytes(b) if b.windows(4).any(|w| w == b"back")))
+    {
+        desktop.read_until(|f| matches!(f, Frame::Bytes(b) if b.windows(4).any(|w| w == b"back")));
+    }
 
     drop(remote);
     drop(desktop);
@@ -2705,22 +2720,7 @@ fn ephemeral_host_exits_when_local_window_closes_but_survives_explicit_detach() 
 fn pty_size_tracks_reflow_mobile_override_and_detached_fit() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("ptysize.mux.sock");
-    let script = r#"
-stty -echo
-trap 'printf "SZ=%s\n" "$(stty size)"' WINCH
-printf "SZ=%s\n" "$(stty size)"
-while IFS= read -r line; do
-  printf "IN=%s SZ=%s\n" "$line" "$(stty size)"
-done
-"#;
-    let server = spawn_test_server_with(
-        socket.clone(),
-        vec![
-            String::from("/bin/sh"),
-            String::from("-c"),
-            String::from(script),
-        ],
-    );
+    let server = spawn_test_server_with(socket.clone(), vec![String::from("/bin/cat")]);
     wait_alive(&socket);
 
     // Local desktop attaches at 160x45.
