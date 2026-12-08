@@ -691,105 +691,374 @@ fn cargo_home_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".cargo"))
 }
 
-/// Extract `[source.*]` `directory = "..."` paths from a Cargo `config.toml`,
-/// resolving relative paths against `base_dir`.
-fn parse_cargo_config_vendor_dirs(config_text: &str, base_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut in_source_table = false;
-    for line in config_text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let header = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
-            in_source_table = header.starts_with("source.");
-            continue;
-        }
-        if !in_source_table {
-            continue;
-        }
-        let Some((key, raw_val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "directory" {
-            continue;
-        }
-        let val = raw_val.trim();
-        let parsed = if let Some(rest) = val.strip_prefix('"') {
-            let mut out = String::new();
-            let mut chars = rest.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    '"' => break,
-                    '\\' => {
-                        if let Some(esc) = chars.next() {
-                            out.push(esc);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            Some(out)
-        } else if let Some(rest) = val.strip_prefix('\'') {
-            rest.split_once('\'').map(|(s, _)| s.to_string())
-        } else {
-            None
-        };
-        if let Some(dir_str) = parsed
-            && !dir_str.is_empty()
-        {
-            let p = PathBuf::from(dir_str);
-            dirs.push(if p.is_absolute() { p } else { base_dir.join(p) });
-        }
-    }
-    dirs
+#[derive(Default, Clone)]
+struct CargoSourceEntry {
+    replace_with: Option<String>,
+    directory: Option<PathBuf>,
 }
 
-/// Collect candidate vendored source directories from `CARGO_VENDOR_DIR`,
-/// `.cargo/config(.toml)` `[source.*] directory = ...`, and local `vendor/`.
-fn collect_vendor_dirs(manifest_dir: &Path, cargo_home: Option<&Path>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !out.contains(&p) {
-            out.push(p);
+/// Strip a trailing TOML `#` comment outside single/double quotes.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, c) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else {
+            match c {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
         }
-    };
-
-    if let Some(v) = std::env::var_os("CARGO_VENDOR_DIR").filter(|v| !v.is_empty()) {
-        push_unique(PathBuf::from(v));
     }
+    line
+}
 
-    for ancestor in manifest_dir.ancestors() {
-        for cfg_name in ["config.toml", "config"] {
-            let cfg_path = ancestor.join(".cargo").join(cfg_name);
-            if let Ok(text) = fs::read_to_string(&cfg_path) {
-                for dir in parse_cargo_config_vendor_dirs(&text, ancestor) {
-                    push_unique(dir);
+/// Parse a single basic (`"..."`) or literal (`'...'`) TOML string value.
+fn parse_toml_string(val: &str) -> Option<String> {
+    let val = val.trim();
+    if let Some(rest) = val.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out),
+                '\\' => match chars.next()? {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    other => out.push(other),
+                },
+                other => out.push(other),
+            }
+        }
+        None
+    } else if let Some(rest) = val.strip_prefix('\'') {
+        rest.split_once('\'').map(|(s, _)| s.to_string())
+    } else {
+        None
+    }
+}
+
+/// Parse a TOML dotted key (`source.crates-io`, `source."crates-io"`, etc.)
+/// into its unquoted path segments.
+fn split_toml_dotted_keys(raw: &str) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    loop {
+        rest = rest.trim_start();
+        if let Some(after_q) = rest.strip_prefix('"') {
+            let mut key = String::new();
+            let mut escaped = false;
+            let mut end_idx = None;
+            for (idx, c) in after_q.char_indices() {
+                if escaped {
+                    key.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    end_idx = Some(idx);
+                    break;
+                } else {
+                    key.push(c);
+                }
+            }
+            let idx = end_idx?;
+            keys.push(key);
+            rest = &after_q[idx + 1..];
+        } else if let Some(after_q) = rest.strip_prefix('\'') {
+            let (key, tail) = after_q.split_once('\'')?;
+            keys.push(key.to_string());
+            rest = tail;
+        } else {
+            let end = rest
+                .find(|c: char| c == '.' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let bare = &rest[..end];
+            if bare.is_empty() {
+                return None;
+            }
+            keys.push(bare.to_string());
+            rest = &rest[end..];
+        }
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(keys);
+        }
+        rest = rest.strip_prefix('.')?;
+    }
+}
+
+/// Split a TOML `key = value` line on the first `=` outside quotes.
+fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, c) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else {
+            match c {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '=' => return Some((&line[..idx], &line[idx + 1..])),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Split comma-separated entries inside a single-line TOML inline table `{ ... }`
+/// without breaking on commas inside quotes.
+fn split_toml_inline_entries(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (idx, c) in inner.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else {
+            match c {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ',' => {
+                    parts.push(&inner[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    parts.push(&inner[start..]);
+    parts
+}
+
+fn record_source_field(
+    sources: &mut HashMap<String, CargoSourceEntry>,
+    source_name: &str,
+    field: &str,
+    raw_val: &str,
+    base_dir: &Path,
+) {
+    match field {
+        "replace-with" => {
+            if let Some(target) = parse_toml_string(raw_val)
+                && !target.is_empty()
+            {
+                sources
+                    .entry(source_name.to_string())
+                    .or_default()
+                    .replace_with
+                    .get_or_insert(target);
+            }
+        }
+        "directory" => {
+            if let Some(dir_str) = parse_toml_string(raw_val)
+                && !dir_str.is_empty()
+            {
+                let p = PathBuf::from(dir_str);
+                let resolved = if p.is_absolute() { p } else { base_dir.join(p) };
+                sources
+                    .entry(source_name.to_string())
+                    .or_default()
+                    .directory
+                    .get_or_insert(resolved);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Merge `[source.*]` definitions (`replace-with` and `directory`) from a Cargo
+/// `config(.toml)` into `sources`, keeping earlier higher-precedence values and
+/// resolving relative `directory` paths against `base_dir`.
+fn parse_cargo_config_sources(
+    config_text: &str,
+    base_dir: &Path,
+    sources: &mut HashMap<String, CargoSourceEntry>,
+) {
+    let mut cur_table: Vec<String> = Vec::new();
+    for raw_line in config_text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if line.starts_with("[[") {
+                cur_table.clear();
+            } else {
+                cur_table = split_toml_dotted_keys(&line[1..line.len() - 1]).unwrap_or_default();
+            }
+            continue;
+        }
+        let Some((lhs, rhs)) = split_toml_key_value(line) else {
+            continue;
+        };
+        let Some(lhs_keys) = split_toml_dotted_keys(lhs) else {
+            continue;
+        };
+        let mut full_path = cur_table.clone();
+        full_path.extend(lhs_keys);
+
+        if full_path.first().map(String::as_str) != Some("source") {
+            continue;
+        }
+        if full_path.len() == 3 {
+            record_source_field(sources, &full_path[1], &full_path[2], rhs, base_dir);
+        } else if full_path.len() == 2 {
+            let rhs_trim = rhs.trim();
+            if let Some(inner) = rhs_trim.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                for item in split_toml_inline_entries(inner) {
+                    if let Some((ik, iv)) = split_toml_key_value(item)
+                        && let Some(ikeys) = split_toml_dotted_keys(ik)
+                        && ikeys.len() == 1
+                    {
+                        record_source_field(sources, &full_path[1], &ikeys[0], iv, base_dir);
+                    }
                 }
             }
         }
     }
+}
 
-    if let Some(home) = cargo_home {
-        for cfg_name in ["config.toml", "config"] {
-            let cfg_path = home.join(cfg_name);
-            if let Ok(text) = fs::read_to_string(&cfg_path) {
-                for dir in parse_cargo_config_vendor_dirs(&text, home) {
-                    push_unique(dir);
-                }
-            }
+/// Read the active Cargo config file (`config` before `config.toml`, matching
+/// Cargo's precedence within a single directory) if either exists.
+fn read_cargo_config_in_dir(cfg_dir: &Path) -> Option<String> {
+    for cfg_name in ["config", "config.toml"] {
+        let cfg_path = cfg_dir.join(cfg_name);
+        if cfg_path.is_file() {
+            return fs::read_to_string(&cfg_path).ok();
         }
     }
+    None
+}
+
+/// Convert a `[source.<source_name>] <field>` pair into Cargo's environment
+/// variable name (`CARGO_SOURCE_<NAME>_<FIELD>`).
+fn cargo_source_env_key(source_name: &str, field: &str) -> String {
+    let mut key = String::from("CARGO_SOURCE_");
+    for c in source_name.chars() {
+        if c == '-' {
+            key.push('_');
+        } else {
+            key.push(c.to_ascii_uppercase());
+        }
+    }
+    key.push('_');
+    for c in field.chars() {
+        if c == '-' {
+            key.push('_');
+        } else {
+            key.push(c.to_ascii_uppercase());
+        }
+    }
+    key
+}
+
+/// Resolve the active directory source replacing `crates-io`, following Cargo's
+/// config precedence (env overrides, nearest ancestor `.cargo/config(.toml)`,
+/// then `$CARGO_HOME/config(.toml)` with relative paths anchored at the parent
+/// of the config's containing directory).
+fn resolve_active_vendor_dir(
+    manifest_dir: &Path,
+    cargo_home: Option<&Path>,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let mut sources: HashMap<String, CargoSourceEntry> = HashMap::new();
 
     for ancestor in manifest_dir.ancestors() {
-        let vendor = ancestor.join("vendor");
-        if vendor.is_dir() {
-            push_unique(vendor);
+        if let Some(text) = read_cargo_config_in_dir(&ancestor.join(".cargo")) {
+            parse_cargo_config_sources(&text, ancestor, &mut sources);
         }
     }
 
-    out
+    if let Some(home) = cargo_home
+        && let Some(text) = read_cargo_config_in_dir(home)
+    {
+        let abs_home = if home.is_absolute() {
+            home.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(home))
+                .unwrap_or_else(|_| home.to_path_buf())
+        };
+        let base_dir = abs_home.parent().unwrap_or(&abs_home);
+        parse_cargo_config_sources(&text, base_dir, &mut sources);
+    }
+
+    let mut current = String::from("crates-io");
+    let mut visited = HashSet::new();
+    while visited.insert(current.clone()) {
+        let env_key = cargo_source_env_key(&current, "replace-with");
+        let next = env_lookup(&env_key).filter(|v| !v.is_empty()).or_else(|| {
+            sources
+                .get(&current)
+                .and_then(|entry| entry.replace_with.clone())
+        });
+        match next {
+            Some(target) if !target.is_empty() => current = target,
+            _ => break,
+        }
+    }
+
+    if current == "crates-io" {
+        return None;
+    }
+
+    let dir_env_key = cargo_source_env_key(&current, "directory");
+    if let Some(dir_str) = env_lookup(&dir_env_key).filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(dir_str);
+        return Some(if p.is_absolute() {
+            p
+        } else {
+            manifest_dir.join(p)
+        });
+    }
+    sources
+        .get(&current)
+        .and_then(|entry| entry.directory.clone())
 }
 
 /// Return `true` when `dir/Cargo.toml` belongs to `crate_name` at `version`
@@ -801,8 +1070,8 @@ fn vendored_dir_matches(dir: &Path, crate_name: &str, version: &str) -> bool {
     let mut in_pkg = false;
     let mut name_ok = false;
     let mut ver_ok = false;
-    for line in toml.lines() {
-        let trimmed = line.trim();
+    for raw_line in toml.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_pkg = trimmed == "[package]";
             continue;
@@ -810,12 +1079,13 @@ fn vendored_dir_matches(dir: &Path, crate_name: &str, version: &str) -> bool {
         if !in_pkg {
             continue;
         }
-        if let Some((k, v)) = trimmed.split_once('=') {
+        if let Some((k, v)) = trimmed.split_once('=')
+            && let Some(val) = parse_toml_string(v)
+        {
             let k = k.trim();
-            let v = v.trim().trim_matches('"');
-            if k == "name" && v == crate_name {
+            if k == "name" && val == crate_name {
                 name_ok = true;
-            } else if k == "version" && v == version {
+            } else if k == "version" && val == version {
                 ver_ok = true;
             }
         }
@@ -823,27 +1093,68 @@ fn vendored_dir_matches(dir: &Path, crate_name: &str, version: &str) -> bool {
     name_ok && ver_ok
 }
 
-/// Locate the unpacked source directory for `crate_name` at `version`, checking
-/// vendored/offline source trees (`CARGO_VENDOR_DIR`, `.cargo/config(.toml)`
-/// `[source.*] directory`, local `vendor/`) before falling back to Cargo's
-/// registry cache (`$CARGO_HOME/registry/src/*`).
+fn find_crate_in_vendor_dir(vdir: &Path, crate_name: &str, version: &str) -> Option<PathBuf> {
+    let folder = format!("{crate_name}-{version}");
+    let versioned = vdir.join(&folder);
+    if versioned.is_dir() {
+        return Some(versioned);
+    }
+    let unversioned = vdir.join(crate_name);
+    if unversioned.is_dir() && vendored_dir_matches(&unversioned, crate_name, version) {
+        return Some(unversioned);
+    }
+    None
+}
+
+/// Locate the unpacked source directory for `crate_name` at `version`, matching
+/// Cargo's active source selection (`CARGO_VENDOR_DIR`, active `[source.crates-io]`
+/// `replace-with` directory, then `$CARGO_HOME/registry/src/*`, with local
+/// `vendor/` only as a last-resort fallback when the registry cache is empty).
 fn find_crate_dir(manifest_dir: &Path, crate_name: &str, version: &str) -> PathBuf {
     let cargo_home = cargo_home_dir();
+    find_crate_dir_with_env(
+        manifest_dir,
+        cargo_home.as_deref(),
+        crate_name,
+        version,
+        &|k| std::env::var(k).ok(),
+    )
+}
+
+fn find_crate_dir_with_env(
+    manifest_dir: &Path,
+    cargo_home: Option<&Path>,
+    crate_name: &str,
+    version: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> PathBuf {
     let folder = format!("{crate_name}-{version}");
     let mut searched = Vec::new();
 
-    for vdir in collect_vendor_dirs(manifest_dir, cargo_home.as_deref()) {
-        let versioned = vdir.join(&folder);
-        if versioned.is_dir() {
-            return versioned;
-        }
-        let unversioned = vdir.join(crate_name);
-        if unversioned.is_dir() && vendored_dir_matches(&unversioned, crate_name, version) {
-            return unversioned;
+    // 1. Explicit override for vendored/offline builds.
+    if let Some(v) = env_lookup("CARGO_VENDOR_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(v);
+        let vdir = if p.is_absolute() {
+            p
+        } else {
+            manifest_dir.join(p)
+        };
+        if let Some(found) = find_crate_in_vendor_dir(&vdir, crate_name, version) {
+            return found;
         }
         searched.push(vdir);
     }
 
+    // 2. Active Cargo `[source.crates-io]` `replace-with` directory source.
+    let active_vendor_dir = resolve_active_vendor_dir(manifest_dir, cargo_home, env_lookup);
+    if let Some(ref vdir) = active_vendor_dir {
+        if let Some(found) = find_crate_in_vendor_dir(vdir, crate_name, version) {
+            return found;
+        }
+        searched.push(vdir.clone());
+    }
+
+    // 3. Cargo's unpacked registry cache (`$CARGO_HOME/registry/src/*`).
     if let Some(home) = cargo_home {
         let reg_src = home.join("registry").join("src");
         if let Ok(entries) = fs::read_dir(&reg_src) {
@@ -855,6 +1166,20 @@ fn find_crate_dir(manifest_dir: &Path, crate_name: &str, version: &str) -> PathB
             }
         }
         searched.push(reg_src);
+    }
+
+    // 4. Last-resort fallback for CLI `--config` vendored builds where no
+    //    config file records `replace-with` and the registry cache is empty.
+    if active_vendor_dir.is_none() {
+        for ancestor in manifest_dir.ancestors() {
+            let vendor = ancestor.join("vendor");
+            if vendor.is_dir() {
+                if let Some(found) = find_crate_in_vendor_dir(&vendor, crate_name, version) {
+                    return found;
+                }
+                searched.push(vendor);
+            }
+        }
     }
 
     let places: Vec<String> = searched.iter().map(|p| p.display().to_string()).collect();
