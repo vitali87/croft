@@ -3247,11 +3247,15 @@ pub(crate) mod tests {
             "no orphaned si=0 shared reference may remain:\n{out}"
         );
         assert!(
-            out.contains(r#"<c r="B3"><f>IF(A3&lt;100, $A$1 + A3*2, "A2")</f><v>40</v></c>"#),
+            out.contains(
+                r#"<c r="B3"><f>IF(A3&lt;100, $A$1 + A3*2, &quot;A2&quot;)</f><v>40</v></c>"#
+            ),
             "B3 formula was not materialized accurately:\n{out}"
         );
         assert!(
-            out.contains(r#"<c r="B4"><f>IF(A4&lt;100, $A$1 + A4*2, "A2")</f><v>60</v></c>"#),
+            out.contains(
+                r#"<c r="B4"><f>IF(A4&lt;100, $A$1 + A4*2, &quot;A2&quot;)</f><v>60</v></c>"#
+            ),
             "B4 formula was not materialized accurately:\n{out}"
         );
         assert!(
