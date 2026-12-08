@@ -1384,6 +1384,7 @@ fn blend(fg: (u8, u8, u8), alpha: f32, bg: (u8, u8, u8)) -> (u8, u8, u8) {
 fn parse_hex(s: &str) -> (u8, u8, u8) {
     let h = s.strip_prefix('#').unwrap_or(s);
     if h.len() == 6
+        && h.is_ascii()
         && let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&h[0..2], 16),
             u8::from_str_radix(&h[2..4], 16),
@@ -1465,6 +1466,10 @@ mod tests {
         assert_eq!(parse_hex("#1e222e"), (0x1e, 0x22, 0x2e));
         assert_eq!(parse_hex("000000"), (0, 0, 0));
         assert_eq!(parse_hex("nonsense"), (0, 0, 0));
+        // Six UTF-8 bytes whose byte offset 2 falls mid-character must degrade
+        // safely instead of panicking on slice indexing.
+        assert_eq!(parse_hex("a€ab"), (0, 0, 0));
+        assert_eq!(parse_hex("#a€ab"), (0, 0, 0));
     }
 
     #[test]
@@ -2293,6 +2298,21 @@ glow_bottom_right = "#331122"
 osk_key = "#202020"
 osk_special = "#181818"
 osk_armed = "#3355aa"
+
+[[themes]]
+id = "aurora-malformed"
+label = "Aurora Malformed"
+background = "#050508"
+accent = "#88aaff"
+selection = "#223344"
+search = "#101218"
+button = "#3355aa"
+ambient_glow = true
+glow_top_left = "a€ab"
+glow_bottom_right = "#a€ab"
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#3355aa"
 "##;
         let m = crate::lsp::manifest::parse(manifest).expect("parses");
         let default_glow = Theme::from_decl(&m.themes[0]);
@@ -2303,6 +2323,14 @@ osk_armed = "#3355aa"
             Some(AmbientGlow {
                 top_left: (0x11, 0x22, 0x33),
                 bottom_right: (0x33, 0x11, 0x22),
+            })
+        );
+        let malformed_glow = Theme::from_decl(&m.themes[2]);
+        assert_eq!(
+            malformed_glow.ambient_glow(),
+            Some(AmbientGlow {
+                top_left: (0, 0, 0),
+                bottom_right: (0, 0, 0),
             })
         );
     }

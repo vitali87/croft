@@ -60,6 +60,10 @@ pub(super) struct MinimapState {
     /// is waiting for the next bake (see [`MINIMAP_EDIT_REBAKE`]).
     pub(super) baked_at: Option<std::time::Instant>,
     pub(super) edit_pending: bool,
+    /// The first frame skipped the full-canvas ambient glow pass while
+    /// [`crate::startup_gate::first_frame_pending`] held; `tick_minimap`
+    /// requests one redraw as soon as the gate opens so the glow lands.
+    pub(super) glow_deferred: bool,
     /// The strip was last drawn as braille text, where the terminal cannot
     /// draw images (#1231); `content_h` then counts dot rows.
     pub(super) as_text: bool,
@@ -83,6 +87,7 @@ impl MinimapState {
             content_h: 0,
             baked_at: None,
             edit_pending: false,
+            glow_deferred: false,
             as_text: false,
             text_cache: None,
             room: true,
@@ -282,19 +287,27 @@ impl App {
     /// SSH PTYs often report only rows/columns and leave pixel dimensions
     /// as zero, so fall back to a sane 10×20 cell estimate; OSC-1337 still
     /// scales the image to the requested cell rectangle.
-    /// The active theme's background as an image pixel. Used to fill the
-    /// inline icon/hero canvases so baked PNGs sit on the same color as the
-    /// surrounding panes, with no visible seam. On Kitty with an `ambient_glow`
-    /// theme (Croft Presentability), returns transparent so the PNG composites
-    /// cleanly over the glowing cell backgrounds.
+    /// The active theme's background as an opaque image pixel. Used to letterbox
+    /// deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`) images (editor previews, terminal
+    /// images, Markdown images, sidebar hero) whose cells stay `Color::Reset` on
+    /// Kitty so a non-black host terminal default background never bleeds into
+    /// letterbox bars.
     pub(super) fn theme_bg_pixel(&self) -> image::Rgba<u8> {
+        let (r, g, b) = self.theme.editor_bg_rgb();
+        image::Rgba([r, g, b, 0xff])
+    }
+
+    /// The canvas fill for the welcome wordmark (`z=0`, painted above cell
+    /// backgrounds): transparent on Kitty under an `ambient_glow` theme so the
+    /// logo composites cleanly over the glowing canvas, opaque theme background
+    /// everywhere else.
+    pub(super) fn welcome_bg_pixel(&self) -> image::Rgba<u8> {
         if self.theme.ambient_glow().is_some()
             && self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty
         {
             return image::Rgba([0, 0, 0, 0]);
         }
-        let (r, g, b) = self.theme.editor_bg_rgb();
-        image::Rgba([r, g, b, 0xff])
+        self.theme_bg_pixel()
     }
 
     /// The canvas fill for images that sit on chrome (the activity-bar icons
@@ -1830,6 +1843,15 @@ impl App {
     /// raster and just recomposites the viewport box. The per-frame hot path
     /// early-returns at `layout_matches` before any allocation.
     pub(super) fn update_minimap_overlay(&mut self, strip: Rect) {
+        self.update_minimap_overlay_deferring(strip, crate::startup_gate::first_frame_pending());
+    }
+
+    /// Inner implementation of [`Self::update_minimap_overlay`]. When
+    /// `defer_glow` holds (during a launch's first frame), skips the
+    /// full-canvas ambient glow pixel pass and records `glow_deferred` so
+    /// [`Self::tick_minimap`] requests one redraw as soon as the first frame
+    /// finishes.
+    pub(super) fn update_minimap_overlay_deferring(&mut self, strip: Rect, defer_glow: bool) {
         if !self.minimap.visible || !self.inline_images_enabled() {
             self.disable_minimap_image();
             return;
@@ -1876,10 +1898,15 @@ impl App {
             self.editor.path.hash(&mut h);
             (h.finish(), span)
         };
-        let glow_layout = self
-            .theme
-            .ambient_glow()
-            .map(|g| (g, self.last_frame_area.width, self.last_frame_area.height));
+        let deferred_glow = defer_glow && self.theme.ambient_glow().is_some();
+        self.minimap.glow_deferred = deferred_glow;
+        let glow_layout = if deferred_glow {
+            None
+        } else {
+            self.theme
+                .ambient_glow()
+                .map(|g| (g, self.last_frame_area.width, self.last_frame_area.height))
+        };
         let desired = MinimapLayout {
             cell_x: strip.x,
             cell_y: strip.y,
@@ -1963,15 +1990,19 @@ impl App {
         // Luminance picks the default text color and the viewport tint so the
         // box reads on either theme.
         let light = 0.299 * bg.0 as f32 + 0.587 * bg.1 as f32 + 0.114 * bg.2 as f32 > 140.0;
-        let glow_sig = self.theme.ambient_glow().map(|g| {
-            (
-                g,
-                strip.x,
-                strip.y,
-                self.last_frame_area.width,
-                self.last_frame_area.height,
-            )
-        });
+        let glow_sig = if deferred_glow {
+            None
+        } else {
+            self.theme.ambient_glow().map(|g| {
+                (
+                    g,
+                    strip.x,
+                    strip.y,
+                    self.last_frame_area.width,
+                    self.last_frame_area.height,
+                )
+            })
+        };
         let sig = (
             self.editor.path.clone(),
             edit_seq,
@@ -2059,6 +2090,18 @@ impl App {
     /// bakes (the wait is over), and if the minimap was hidden meanwhile
     /// nothing is left pending to redraw for, forever.
     pub fn tick_minimap(&mut self) -> bool {
+        self.tick_minimap_with_pending(crate::startup_gate::first_frame_pending())
+    }
+
+    /// Inner implementation of [`Self::tick_minimap`], parameterised on
+    /// `first_frame_pending` so tests can exercise deferred ambient-glow
+    /// rebakes without mutating the process-global startup gate.
+    pub(super) fn tick_minimap_with_pending(&mut self, first_frame_pending: bool) -> bool {
+        if self.minimap.glow_deferred && !first_frame_pending {
+            self.minimap.glow_deferred = false;
+            self.minimap.edit_pending = false;
+            return true;
+        }
         let due = self.minimap.edit_pending
             && self
                 .minimap
@@ -2074,6 +2117,7 @@ impl App {
         self.overlays.minimap.disable();
         self.minimap.img_rect = Rect::default();
         self.minimap.as_text = false;
+        self.minimap.glow_deferred = false;
     }
 
     /// Draw the minimap into `strip`: the raster where the terminal draws
@@ -2095,6 +2139,7 @@ impl App {
     pub(super) fn render_text_minimap(&mut self, buf: &mut ratatui::buffer::Buffer, strip: Rect) {
         self.minimap.img_rect = strip;
         self.minimap.as_text = true;
+        self.minimap.glow_deferred = false;
         if strip.width == 0 || strip.height == 0 {
             return;
         }

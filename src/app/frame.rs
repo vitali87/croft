@@ -2384,17 +2384,84 @@ impl App {
         // Ambient radial backdrop pass (Croft Presentability): washes every
         // pane's resting background across the workbench before pop-ups draw
         // (so modal scrims dim the glowing panes and picture occlusion notes
-        // see the final pane cells). Opaque non-Kitty activity-bar image cells
-        // keep their untouched `Color::Reset` so iTerm2/Sixel icons stay put.
+        // see the final pane cells). On Kitty, deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`)
+        // image placements keep `Color::Reset` so Kitty shows them beneath text
+        // and pop-ups; on non-Kitty protocols, opaque activity-bar icon cells
+        // keep their untouched `Color::Reset`.
         if self.theme.ambient_glow().is_some() {
-            let skip: &[Rect] = if self.overlays.activity.has_images()
-                && self.inline_protocol != crate::iterm2_inline::InlineImageProtocol::Kitty
-            {
-                self.sidebar_areas.activity_icons.all()
+            if self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty {
+                let mut reset_buf = [Rect::default(); 6];
+                let mut reset_len = 0usize;
+                let mut push_rect = |r: Rect| {
+                    if r.width > 0 && r.height > 0 && reset_len < reset_buf.len() {
+                        reset_buf[reset_len] = r;
+                        reset_len += 1;
+                    }
+                };
+                for side in 0..2 {
+                    if self.overlays.editor[side].has_image()
+                        && let Some(l) = self.overlays.editor[side].layout()
+                    {
+                        push_rect(Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h));
+                    }
+                }
+                if self.overlays.terminal_image.has_image()
+                    && let Some(l) = self.overlays.terminal_image.layout()
+                {
+                    push_rect(Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h));
+                }
+                if self.overlays.markdown_image.has_image()
+                    && let Some(l) = self.overlays.markdown_image.layout()
+                {
+                    push_rect(Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h));
+                }
+                if self.show_tree
+                    && self.sidebar_view == SidebarView::SourceControl
+                    && !self.source_control.status.in_repo
+                    && self.source_control.inline_hero_image_active
+                    && self.cell_pixel.is_some()
+                    && !self.theme.is_light()
+                {
+                    push_rect(self.source_control.last_hero_area);
+                }
+                if self.show_tree
+                    && self.sidebar_view == SidebarView::Remote
+                    && self.remote.targets.is_empty()
+                    && self.overlays.ssh.has_image()
+                    && let Some((cx, cy)) = self.remote.last_image_cell
+                {
+                    push_rect(Rect::new(
+                        cx,
+                        cy,
+                        crate::widgets::remote::SSH_EMPTY_STATE_CELLS_W,
+                        crate::widgets::remote::SSH_EMPTY_STATE_CELLS_H,
+                    ));
+                }
+                crate::widgets::surface::paint_ambient_backdrop(
+                    frame.buffer_mut(),
+                    self.theme,
+                    crate::widgets::surface::AmbientBackdropMasks {
+                        preserve_reset: true,
+                        skip_reset: &[],
+                        reset_resting: &reset_buf[..reset_len],
+                    },
+                );
             } else {
-                &[]
-            };
-            crate::widgets::surface::paint_ambient_backdrop(frame.buffer_mut(), self.theme, skip);
+                let skip_reset: &[Rect] = if self.overlays.activity.has_images() {
+                    self.sidebar_areas.activity_icons.all()
+                } else {
+                    &[]
+                };
+                crate::widgets::surface::paint_ambient_backdrop(
+                    frame.buffer_mut(),
+                    self.theme,
+                    crate::widgets::surface::AmbientBackdropMasks {
+                        preserve_reset: false,
+                        skip_reset,
+                        reset_resting: &[],
+                    },
+                );
+            }
         }
         // Every picture's place is known now and nothing is drawn over the
         // panes yet: what lies under each picture is noted, to compare with

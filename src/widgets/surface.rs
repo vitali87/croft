@@ -759,6 +759,23 @@ pub fn paint_focus_rule(buf: &mut Buffer, area: Rect, theme: Theme) {
 /// and canvas everywhere across the frame.
 const CHROME_GLOW_STRENGTH: f32 = 0.78;
 
+/// Which cells [`paint_ambient_backdrop`] leaves on the terminal's default
+/// background (`Color::Reset`) for inline-image compositing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AmbientBackdropMasks<'a> {
+    /// Leave every existing `Color::Reset` cell untouched (Kitty graphics
+    /// protocol, where deep-z image canvases such as `image_canvas_bg`
+    /// explicitly clear to `Color::Reset`).
+    pub preserve_reset: bool,
+    /// Leave `Color::Reset` cells inside these rects untouched even when
+    /// `preserve_reset` is `false` (opaque iTerm2/Sixel activity-bar icons).
+    pub skip_reset: &'a [Rect],
+    /// Reset resting pane-surface backgrounds inside these rects back to
+    /// `Color::Reset` instead of painting an explicit glowing RGB fill
+    /// (active `KITTY_Z_BELOW_TEXT_AND_BG` placements on Kitty).
+    pub reset_resting: &'a [Rect],
+}
+
 /// Wash every pane's resting background in `buf` with `theme`'s dual-corner
 /// radial [`AmbientGlow`](crate::theme::AmbientGlow) (Croft Presentability).
 ///
@@ -772,11 +789,13 @@ const CHROME_GLOW_STRENGTH: f32 = 0.78;
 ///   colours untouched.
 /// - Modal scrims ([`dim_backdrop`]) naturally dim the glowing panes behind
 ///   floating cards.
+/// - Inline-image canvases masked via [`AmbientBackdropMasks`] stay on
+///   `Color::Reset` so Kitty `KITTY_Z_BELOW_TEXT_AND_BG` images and opaque
+///   iTerm2/Sixel icons remain visible while popups painted later still draw
+///   on top.
 ///
-/// Any `Color::Reset` cell inside `skip_reset_rects` (used by opaque
-/// iTerm2/Sixel inline icon placements) is left untouched. Zero heap
-/// allocations; immediate no-op on every theme without `ambient_glow`.
-pub fn paint_ambient_backdrop(buf: &mut Buffer, theme: Theme, skip_reset_rects: &[Rect]) {
+/// Zero heap allocations; immediate no-op on every theme without `ambient_glow`.
+pub fn paint_ambient_backdrop(buf: &mut Buffer, theme: Theme, masks: AmbientBackdropMasks<'_>) {
     let Some(glow) = theme.ambient_glow() else {
         return;
     };
@@ -817,12 +836,22 @@ pub fn paint_ambient_backdrop(buf: &mut Buffer, theme: Theme, skip_reset_rects: 
         let v = f32::from(row) / max_y;
         for col in 0..area.width {
             let x = area.x + col;
+            let pos = ratatui::layout::Position { x, y };
             let cell = &mut buf[(x, y)];
+            let in_reset_resting = !masks.reset_resting.is_empty()
+                && masks.reset_resting.iter().any(|r| r.contains(pos));
+            if in_reset_resting
+                && let Color::Rgb(r, g, b) = cell.bg
+                && ((r, g, b) == canvas || neutrals.contains(&(r, g, b)))
+            {
+                cell.set_bg(Color::Reset);
+                continue;
+            }
             let bg_target = match cell.bg {
                 Color::Reset => {
-                    if skip_reset_rects
-                        .iter()
-                        .any(|r| r.contains(ratatui::layout::Position { x, y }))
+                    if masks.preserve_reset
+                        || in_reset_resting
+                        || masks.skip_reset.iter().any(|r| r.contains(pos))
                     {
                         None
                     } else {
@@ -1668,7 +1697,14 @@ mod tests {
         buf[raised_cell].set_bg(t.raised());
 
         let ((), made) = crate::alloc_count::allocations_in(|| {
-            paint_ambient_backdrop(&mut buf, pres, &[skip_rect]);
+            paint_ambient_backdrop(
+                &mut buf,
+                pres,
+                AmbientBackdropMasks {
+                    skip_reset: &[skip_rect],
+                    ..AmbientBackdropMasks::default()
+                },
+            );
         });
         assert_eq!(made, 0, "ambient backdrop must paint without allocating");
 
@@ -1697,7 +1733,50 @@ mod tests {
         // Non-glow themes are a strict no-op.
         let mut loch_buf = Buffer::empty(Rect::new(0, 0, 10, 6));
         let before = loch_buf.clone();
-        paint_ambient_backdrop(&mut loch_buf, loch(), &[]);
+        paint_ambient_backdrop(&mut loch_buf, loch(), AmbientBackdropMasks::default());
         assert_eq!(loch_buf, before);
+    }
+
+    #[test]
+    fn ambient_backdrop_preserves_kitty_reset_and_clears_deep_z_image_rects() {
+        let pres = Theme::from_id("presentability");
+        let t = tones(pres).unwrap();
+        let area = Rect::new(0, 0, 40, 20);
+        let mut buf = Buffer::empty(area);
+        buf.set_style(area, Style::default().bg(t.canvas()));
+        // Editor image canvas already cleared to Color::Reset via image_canvas_bg.
+        let editor_img = Rect::new(2, 2, 10, 6);
+        buf.set_style(editor_img, Style::default().bg(Color::Reset));
+        // Terminal/markdown/sidebar deep-z image area painted with resting canvas/chrome,
+        // plus one explicit ANSI highlight cell inside it.
+        let deep_z_rect = Rect::new(24, 10, 12, 6);
+        buf.set_style(deep_z_rect, Style::default().bg(t.chrome()));
+        let ansi_cell = (26, 12);
+        buf[ansi_cell].set_bg(Color::Rgb(0x1f, 0x42, 0x2a));
+
+        let ((), made) = crate::alloc_count::allocations_in(|| {
+            paint_ambient_backdrop(
+                &mut buf,
+                pres,
+                AmbientBackdropMasks {
+                    preserve_reset: true,
+                    skip_reset: &[],
+                    reset_resting: &[deep_z_rect],
+                },
+            );
+        });
+        assert_eq!(made, 0, "masked Kitty backdrop pass must not allocate");
+
+        // Pre-existing Color::Reset stays Reset so Kitty deep-z images show through.
+        assert_eq!(buf[(4, 4)].bg, Color::Reset);
+        // Resting chrome inside deep_z_rect resets to Color::Reset for Kitty visibility.
+        assert_eq!(buf[(25, 11)].bg, Color::Reset);
+        // Explicit ANSI/semantic highlight inside the rect keeps its color.
+        assert_eq!(buf[ansi_cell].bg, Color::Rgb(0x1f, 0x42, 0x2a));
+        // Cells outside both masks still receive the corner glow.
+        let Color::Rgb(tr, tg, tb) = buf[(1, 1)].bg else {
+            panic!("expected glowing RGB outside image rects");
+        };
+        assert!(tg > tr && tb > tr && tg > 10);
     }
 }

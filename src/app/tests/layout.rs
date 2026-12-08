@@ -858,10 +858,11 @@ fn croft_presentability_paints_ambient_glow_across_all_panes_and_keeps_modals_cr
     );
 }
 
-/// Under Kitty graphics protocol, Croft Presentability bakes inline chrome and
-/// canvas PNGs with transparent backgrounds and paints every activity-bar row
-/// so icons composite seamlessly over the ambient glow. On iTerm2 it keeps
-/// opaque icon canvases.
+/// Under Kitty graphics protocol, Croft Presentability bakes above-background
+/// chrome icons and the welcome wordmark with transparent backgrounds (so they
+/// composite over the ambient glow), keeps opaque letterbox fills for deep-z
+/// images over `Color::Reset`, and paints every activity-bar row. On iTerm2 it
+/// keeps opaque icon canvases.
 #[test]
 fn croft_presentability_uses_transparent_kitty_icons_and_fills_activity_bar() {
     let tmp = tempfile::tempdir().unwrap();
@@ -869,7 +870,8 @@ fn croft_presentability_uses_transparent_kitty_icons_and_fills_activity_bar() {
     app.apply_theme(crate::theme::Theme::from_id("presentability"));
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     assert_eq!(app.chrome_bg_pixel(), ::image::Rgba([0, 0, 0, 0]));
-    assert_eq!(app.theme_bg_pixel(), ::image::Rgba([0, 0, 0, 0]));
+    assert_eq!(app.welcome_bg_pixel(), ::image::Rgba([0, 0, 0, 0]));
+    assert_eq!(app.theme_bg_pixel(), ::image::Rgba([0, 0, 0, 0xff]));
 
     app.overlays
         .activity
@@ -889,7 +891,78 @@ fn croft_presentability_uses_transparent_kitty_icons_and_fills_activity_bar() {
 
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::ITerm2;
     assert_eq!(app.chrome_bg_pixel().0[3], 0xff);
+    assert_eq!(app.welcome_bg_pixel().0[3], 0xff);
     assert_eq!(app.theme_bg_pixel().0[3], 0xff);
+}
+
+/// On Kitty with Croft Presentability active, an open PNG preview placed at
+/// `KITTY_Z_BELOW_TEXT_AND_BG` must keep `Color::Reset` across its image band
+/// so Kitty displays the image, while surrounding panes keep the ambient glow
+/// and an overlapping popup still paints explicit RGB cells on top.
+#[test]
+fn croft_presentability_preserves_kitty_image_canvas_and_popup_occlusion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let png_path = tmp.path().join("sample.png");
+    let mut png = Vec::new();
+    ::image::RgbaImage::from_pixel(16, 16, ::image::Rgba([20, 180, 140, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png),
+            ::image::ImageFormat::Png,
+        )
+        .expect("encode test png");
+    std::fs::write(&png_path, &png).unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((8, 16));
+    app.open_file_at_launch(&png_path);
+
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|frame| app.render(frame)).unwrap();
+
+    let (_, layout) = app
+        .editor_image_payload(0)
+        .expect("editor PNG preview must bake on Kitty");
+    let img_rect = Rect::new(layout.cell_x, layout.cell_y, layout.cell_w, layout.cell_h);
+    let buf = term.backend().buffer();
+    for y in img_rect.y..img_rect.bottom() {
+        for x in img_rect.x..img_rect.right() {
+            assert_eq!(
+                buf[(x, y)].bg,
+                Color::Reset,
+                "Kitty deep-z image cell ({x}, {y}) must stay Color::Reset"
+            );
+        }
+    }
+    // Surrounding sidebar chrome still receives the top-left teal ambient glow.
+    let Color::Rgb(sr, sg, sb) = buf[(10, 2)].bg else {
+        panic!("expected glowing chrome in sidebar");
+    };
+    assert!(
+        sg > sr && sb > sr && sg > 0x10,
+        "sidebar keeps TL teal glow alongside Kitty image: ({sr},{sg},{sb})"
+    );
+
+    // Opening a modal paints explicit RGB backgrounds (scrim + card) over the
+    // image rect, so Kitty draws the popup on top of the deep-z picture.
+    app.open_command_palette();
+    term.draw(|frame| app.render(frame)).unwrap();
+    let modal_buf = term.backend().buffer();
+    let center = (
+        img_rect.x + img_rect.width / 2,
+        img_rect.y + img_rect.height / 2,
+    );
+    assert!(
+        matches!(modal_buf[center].bg, Color::Rgb(_, _, _)),
+        "popup + scrim must paint explicit RGB over the image rect, got {:?}",
+        modal_buf[center].bg
+    );
+    assert!(
+        app.editor_image_payload(0).is_none(),
+        "modal holds back emitting the picture while open"
+    );
 }
 
 #[test]
