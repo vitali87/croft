@@ -1630,6 +1630,7 @@ fn patch_worksheet_xml(
     let mut in_sheet_data = false;
     let mut ns_prefix = String::new();
     let mut current_row_num = 0u32;
+    let mut current_col = 0u32;
     let mut current_row_edits: Option<std::collections::BTreeMap<u32, String>> = None;
 
     loop {
@@ -1677,6 +1678,7 @@ fn patch_worksheet_xml(
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(current_row_num + 1);
                 current_row_num = row_num;
+                current_col = 0;
                 // Emit any new rows that sort before this row.
                 let earlier: Vec<u32> = pending_rows.range(..row_num).map(|(&k, _)| k).collect();
                 for r in earlier {
@@ -1740,120 +1742,72 @@ fn patch_worksheet_xml(
                     && current_row_edits.is_some()
                     && e.local_name().as_ref() == b"c" =>
             {
-                let cell_coords = e
+                let (c_col, c_row) = match e
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
                     .and_then(|a| a.unescape_value().ok())
-                    .and_then(|s| parse_cell_ref(&s));
+                    .and_then(|s| parse_cell_ref(&s))
+                {
+                    Some((col, row)) => {
+                        current_col = col;
+                        (col, row)
+                    }
+                    None => {
+                        current_col += 1;
+                        (current_col, current_row_num)
+                    }
+                };
                 let style = e
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"s")
                     .and_then(|a| a.unescape_value().ok())
                     .map(|s| s.into_owned());
-                if let Some((c_col, c_row)) = cell_coords {
-                    let row_map = current_row_edits.as_mut().unwrap();
-                    let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
-                    for col in earlier_cols {
-                        if let Some(val) = row_map.remove(&col) {
-                            write_xlsx_cell(
-                                &mut writer,
-                                &ns_prefix,
-                                col,
-                                current_row_num,
-                                None,
-                                &val,
-                            )?;
-                            written += 1;
-                        }
-                    }
-                    if let Some(new_val) = row_map.remove(&c_col) {
-                        // Buffer inner events of `<c>...</c>` to check for `<f>` (formula).
-                        let mut captured: Vec<Event<'static>> = vec![ev.into_owned()];
-                        let mut depth = 1usize;
-                        let mut is_formula = false;
-                        let mut inner_buf = Vec::new();
-                        while depth > 0 {
-                            let inner = reader
-                                .read_event_into(&mut inner_buf)
-                                .map_err(|e| e.to_string())?;
-                            match &inner {
-                                Event::Start(tag) => {
-                                    if depth == 1 && tag.local_name().as_ref() == b"f" {
-                                        is_formula = true;
-                                    }
-                                    depth += 1;
-                                }
-                                Event::Empty(tag) => {
-                                    if depth == 1 && tag.local_name().as_ref() == b"f" {
-                                        is_formula = true;
-                                    }
-                                }
-                                Event::End(_) => depth -= 1,
-                                Event::Eof => break,
-                                _ => {}
-                            }
-                            captured.push(inner.into_owned());
-                            inner_buf.clear();
-                        }
-                        if is_formula && !overwrite_formulas {
-                            formula_skipped
-                                .push(format!("{sheet_name}!{}{c_row}", column_letters(c_col)));
-                            for cev in captured {
-                                writer.write_event(cev).map_err(|e| e.to_string())?;
-                            }
-                        } else {
-                            write_xlsx_cell(
-                                &mut writer,
-                                &ns_prefix,
-                                c_col,
-                                c_row,
-                                style.as_deref(),
-                                &new_val,
-                            )?;
-                            written += 1;
-                        }
-                        buf.clear();
-                        continue;
+                let row_map = current_row_edits.as_mut().unwrap();
+                let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
+                for col in earlier_cols {
+                    if let Some(val) = row_map.remove(&col) {
+                        write_xlsx_cell(&mut writer, &ns_prefix, col, current_row_num, None, &val)?;
+                        written += 1;
                     }
                 }
-                writer.write_event(ev).map_err(|e| e.to_string())?;
-            }
-            Event::Empty(ref e)
-                if in_sheet_data
-                    && current_row_edits.is_some()
-                    && e.local_name().as_ref() == b"c" =>
-            {
-                let cell_coords = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
-                    .and_then(|s| parse_cell_ref(&s));
-                let style = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.as_ref() == b"s")
-                    .and_then(|a| a.unescape_value().ok())
-                    .map(|s| s.into_owned());
-                if let Some((c_col, c_row)) = cell_coords {
-                    let row_map = current_row_edits.as_mut().unwrap();
-                    let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
-                    for col in earlier_cols {
-                        if let Some(val) = row_map.remove(&col) {
-                            write_xlsx_cell(
-                                &mut writer,
-                                &ns_prefix,
-                                col,
-                                current_row_num,
-                                None,
-                                &val,
-                            )?;
-                            written += 1;
+                if let Some(new_val) = row_map.remove(&c_col) {
+                    // Buffer inner events of `<c>...</c>` to check for `<f>` (formula).
+                    let mut captured: Vec<Event<'static>> = vec![ev.into_owned()];
+                    let mut depth = 1usize;
+                    let mut is_formula = false;
+                    let mut inner_buf = Vec::new();
+                    while depth > 0 {
+                        let inner = reader
+                            .read_event_into(&mut inner_buf)
+                            .map_err(|e| e.to_string())?;
+                        match &inner {
+                            Event::Start(tag) => {
+                                if depth == 1 && tag.local_name().as_ref() == b"f" {
+                                    is_formula = true;
+                                }
+                                depth += 1;
+                            }
+                            Event::Empty(tag) => {
+                                if depth == 1 && tag.local_name().as_ref() == b"f" {
+                                    is_formula = true;
+                                }
+                            }
+                            Event::End(_) => depth -= 1,
+                            Event::Eof => break,
+                            _ => {}
                         }
+                        captured.push(inner.into_owned());
+                        inner_buf.clear();
                     }
-                    if let Some(new_val) = row_map.remove(&c_col) {
+                    if is_formula && !overwrite_formulas {
+                        formula_skipped
+                            .push(format!("{sheet_name}!{}{c_row}", column_letters(c_col)));
+                        for cev in captured {
+                            writer.write_event(cev).map_err(|e| e.to_string())?;
+                        }
+                    } else {
                         write_xlsx_cell(
                             &mut writer,
                             &ns_prefix,
@@ -1863,9 +1817,59 @@ fn patch_worksheet_xml(
                             &new_val,
                         )?;
                         written += 1;
-                        buf.clear();
-                        continue;
                     }
+                    buf.clear();
+                    continue;
+                }
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Empty(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_some()
+                    && e.local_name().as_ref() == b"c" =>
+            {
+                let (c_col, c_row) = match e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| parse_cell_ref(&s))
+                {
+                    Some((col, row)) => {
+                        current_col = col;
+                        (col, row)
+                    }
+                    None => {
+                        current_col += 1;
+                        (current_col, current_row_num)
+                    }
+                };
+                let style = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"s")
+                    .and_then(|a| a.unescape_value().ok())
+                    .map(|s| s.into_owned());
+                let row_map = current_row_edits.as_mut().unwrap();
+                let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
+                for col in earlier_cols {
+                    if let Some(val) = row_map.remove(&col) {
+                        write_xlsx_cell(&mut writer, &ns_prefix, col, current_row_num, None, &val)?;
+                        written += 1;
+                    }
+                }
+                if let Some(new_val) = row_map.remove(&c_col) {
+                    write_xlsx_cell(
+                        &mut writer,
+                        &ns_prefix,
+                        c_col,
+                        c_row,
+                        style.as_deref(),
+                        &new_val,
+                    )?;
+                    written += 1;
+                    buf.clear();
+                    continue;
                 }
                 writer.write_event(ev).map_err(|e| e.to_string())?;
             }
@@ -2849,6 +2853,49 @@ pub(crate) mod tests {
         assert!(
             out2_str.contains("<x:row r=\"1\"><x:c r=\"A1\""),
             "{out2_str}"
+        );
+    }
+
+    /// OOXML allows `<c>` elements to omit the `r` attribute, assigning columns
+    /// sequentially from the previous cell (ECMA-376 §18.3.1.4). Patching must
+    /// replace such cells in place rather than appending duplicate `<c>` nodes
+    /// out of order, while preserving styles and formula protection.
+    #[test]
+    fn xlsx_patch_handles_cells_without_r_attribute() {
+        use std::collections::BTreeMap;
+
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c t="inlineStr"><is><t>Name</t></is></c><c t="inlineStr"><is><t>Val</t></is></c><c t="inlineStr"><is><t>Formula</t></is></c></row>
+    <row r="2"><c s="3" t="inlineStr"><is><t>Alice</t></is></c><c><v>10</v></c><c><f>B2*2</f><v>20</v></c><c s="4"/></row>
+  </sheetData>
+</worksheet>"#;
+        let mut edits = BTreeMap::new();
+        edits.insert(
+            2,
+            BTreeMap::from([
+                (1, String::from("Bob")),
+                (3, String::from("99")),
+                (4, String::from("filled")),
+            ]),
+        );
+
+        let (out, written, skipped) =
+            super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        assert_eq!(written, 2, "A2 and D2 written; formula C2 skipped");
+        assert_eq!(skipped, vec![String::from("Sheet1!C2")]);
+        assert_strict_xml_valid(&out);
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains("Alice"),
+            "old implicit-ref A2 must be replaced in place: {out_str}"
+        );
+        assert!(
+            out_str.contains(
+                "<c r=\"A2\" s=\"3\" t=\"inlineStr\"><is><t>Bob</t></is></c><c><v>10</v></c><c><f>B2*2</f><v>20</v></c><c r=\"D2\" s=\"4\" t=\"inlineStr\"><is><t>filled</t></is></c>"
+            ),
+            "exact in-place replacement in column order preserving styles: {out_str}"
         );
     }
 
