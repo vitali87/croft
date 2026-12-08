@@ -550,41 +550,41 @@ impl FileFinder {
             }
             (heap, matched)
         };
-        let threads = std::thread::available_parallelism()
+        let available = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let (merged, matched): (BinaryHeap<RankedSlot>, usize) =
-            if threads <= 1 || entries.len() < 4096 {
-                score_chunk(0, entries)
-            } else {
-                let chunk_size = entries.len().div_ceil(threads);
-                let partials: Vec<(BinaryHeap<RankedSlot>, usize)> = std::thread::scope(|s| {
-                    let mut handles = Vec::new();
-                    let mut out = Vec::new();
-                    for (ci, chunk) in entries.chunks(chunk_size).enumerate() {
-                        let base = ci * chunk_size;
-                        match std::thread::Builder::new()
-                            .spawn_scoped(s, move || score_chunk(base, chunk))
-                        {
-                            Ok(handle) => handles.push(handle),
-                            Err(_) => out.push(score_chunk(base, chunk)),
-                        }
+        let threads = scoring_worker_count(entries.len(), available);
+        let (merged, matched): (BinaryHeap<RankedSlot>, usize) = if threads <= 1 {
+            score_chunk(0, entries)
+        } else {
+            let chunk_size = entries.len().div_ceil(threads);
+            let partials: Vec<(BinaryHeap<RankedSlot>, usize)> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let mut out = Vec::new();
+                for (ci, chunk) in entries.chunks(chunk_size).enumerate() {
+                    let base = ci * chunk_size;
+                    match std::thread::Builder::new()
+                        .spawn_scoped(s, move || score_chunk(base, chunk))
+                    {
+                        Ok(handle) => handles.push(handle),
+                        Err(_) => out.push(score_chunk(base, chunk)),
                     }
-                    for handle in handles {
-                        out.push(handle.join().unwrap());
-                    }
-                    out
-                });
-                let mut total_heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
-                let mut total_matched = 0usize;
-                for (heap, n) in partials {
-                    for slot in heap {
-                        push_topk(&mut total_heap, slot, keep);
-                    }
-                    total_matched += n;
                 }
-                (total_heap, total_matched)
-            };
+                for handle in handles {
+                    out.push(handle.join().unwrap());
+                }
+                out
+            });
+            let mut total_heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
+            let mut total_matched = 0usize;
+            for (heap, n) in partials {
+                for slot in heap {
+                    push_topk(&mut total_heap, slot, keep);
+                }
+                total_matched += n;
+            }
+            (total_heap, total_matched)
+        };
         // Our Ord orders BEST as LEAST (so the max-heap root is the
         // worst-of-top-K, evictable in O(log K)). into_sorted_vec
         // therefore returns ascending = best-first already.
@@ -1000,6 +1000,21 @@ fn parse_line_hint(s: &str) -> Option<LineHint> {
         end: None,
         col: None,
     })
+}
+
+/// Worker count for parallel fuzzy scoring: stay inline on small indexes,
+/// give each thread at least `MIN_ENTRIES_PER_WORKER` entries, and cap at 8
+/// threads (matching [`entries_have_filename`]) so high-core machines do not
+/// spawn dozens of OS threads per keystroke.
+fn scoring_worker_count(entries_len: usize, available: usize) -> usize {
+    const MIN_ENTRIES_PER_WORKER: usize = 4096;
+    const MAX_SCORING_THREADS: usize = 8;
+    if available <= 1 || entries_len < MIN_ENTRIES_PER_WORKER * 2 {
+        return 1;
+    }
+    (entries_len / MIN_ENTRIES_PER_WORKER)
+        .min(available)
+        .min(MAX_SCORING_THREADS)
 }
 
 /// Whether some entry's file name is exactly `name` (already lower-cased).
@@ -2685,5 +2700,36 @@ mod tests {
         let filename_start = rel.rfind('/').map(|i| i + 1).unwrap_or(0);
         let score = fuzzy_score("beta", &rel_lower, filename_start);
         assert!(score.is_some());
+    }
+
+    #[test]
+    fn scoring_worker_count_scales_and_caps_at_eight() {
+        assert_eq!(scoring_worker_count(0, 64), 1);
+        assert_eq!(scoring_worker_count(5000, 64), 1);
+        assert_eq!(scoring_worker_count(8192, 64), 2);
+        assert_eq!(scoring_worker_count(16_384, 64), 4);
+        assert_eq!(scoring_worker_count(100_000, 64), 8);
+        assert_eq!(scoring_worker_count(100_000, 4), 4);
+        assert_eq!(scoring_worker_count(100_000, 1), 1);
+    }
+
+    #[test]
+    fn parallel_scoring_ranks_large_index_deterministically() {
+        let mut entries: Vec<FileEntry> = (0..10_000)
+            .map(|i| entry(&format!("dir_{:02}/file_{i:05}.rs", i % 50)))
+            .collect();
+        entries.push(entry("dir_42/needle.rs"));
+        entries.push(entry("a/needle.rs"));
+        entries.push(entry("dir_10/sub_needle_extra.rs"));
+
+        let mut finder = FileFinder::new(Arc::new(entries));
+        finder.set_query("needle.rs");
+        let rels: Vec<&str> = finder
+            .visible_results()
+            .iter()
+            .map(|r| r.entry.rel.as_str())
+            .collect();
+        assert_eq!(rels.first().copied(), Some("a/needle.rs"));
+        assert_eq!(rels.get(1).copied(), Some("dir_42/needle.rs"));
     }
 }
