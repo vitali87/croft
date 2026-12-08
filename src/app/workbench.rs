@@ -1582,21 +1582,33 @@ impl App {
         blocks[ActivityIcon::Sponsor] = activity_sponsor_block(area, codeql_shown);
         // The baked icons cover their own rows in the chrome tone; Croft
         // Loch paints only the rows between them, so no icon cell is ever
-        // rewritten under its image.
+        // rewritten under its image. On Kitty with an `ambient_glow` theme
+        // (Croft Presentability), the icon PNGs are baked transparent so every
+        // row of the bar takes the chrome fill and receives the ambient glow.
         if self.overlays.activity.has_images()
             && let Some(s) = self.theme.surfaces()
         {
-            for y in area.top()..area.bottom() {
-                if !blocks.all().iter().any(|b| y >= b.top() && y < b.bottom()) {
-                    frame.render_widget(
-                        ratatui::widgets::Block::default().style(Style::default().bg(s.chrome())),
-                        Rect {
-                            x: area.x,
-                            y,
-                            width: area.width,
-                            height: 1,
-                        },
-                    );
+            if self.theme.ambient_glow().is_some()
+                && self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty
+            {
+                frame.render_widget(
+                    ratatui::widgets::Block::default().style(Style::default().bg(s.chrome())),
+                    area,
+                );
+            } else {
+                for y in area.top()..area.bottom() {
+                    if !blocks.all().iter().any(|b| y >= b.top() && y < b.bottom()) {
+                        frame.render_widget(
+                            ratatui::widgets::Block::default()
+                                .style(Style::default().bg(s.chrome())),
+                            Rect {
+                                x: area.x,
+                                y,
+                                width: area.width,
+                                height: 1,
+                            },
+                        );
+                    }
                 }
             }
         }
