@@ -241,34 +241,13 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Write a scratch image with no-follow semantics (#199 review): the
-/// hash-named file is reused only when it already exists as a REGULAR
-/// file; otherwise it is created with create_new, so a planted symlink
-/// at a predicted name is refused, never followed. On unix the scratch
-/// dir is created owner-only.
+/// Write a scratch image with no-follow semantics (#199 review): the scratch
+/// directory must be a private (`0o700`), owner-owned real directory (never
+/// adopting a symlink or another user's directory, and treating any
+/// `set_permissions` failure as fatal), and the hash-named file is created
+/// with `create_new` (`0o600`), refusing planted symlinks.
 fn write_scratch_no_follow(scratch: &Path, path: &Path, bytes: &[u8]) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => return true,
-        Ok(_) => return false,
-        Err(_) => {}
-    }
-    if std::fs::create_dir_all(scratch).is_err() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(scratch, std::fs::Permissions::from_mode(0o700));
-    }
-    use std::io::Write as _;
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    else {
-        return false;
-    };
-    f.write_all(bytes).is_ok()
+    crate::paths::write_private_no_follow(scratch, path, bytes).is_ok()
 }
 
 /// Join a notebook "multiline string" (either a JSON string or a list
@@ -1844,6 +1823,43 @@ mod tests {
         assert_eq!(
             notice_count, 1,
             "exhausted notebook budget must emit exactly one shared notice, got {notice_count}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_scratch_no_follow_refuses_symlinked_dir_and_sets_private_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let sym = tmp.path().join("sym");
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+        assert!(!write_scratch_no_follow(
+            &sym,
+            &sym.join("nb-1.png"),
+            b"png"
+        ));
+        assert!(!real.join("nb-1.png").exists());
+
+        let clean = tmp.path().join("clean");
+        let out = clean.join("nb-2.png");
+        assert!(write_scratch_no_follow(&clean, &out, b"png"));
+        assert_eq!(
+            std::fs::symlink_metadata(&clean)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&out)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
     }
 }

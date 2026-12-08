@@ -186,5 +186,7 @@ fn main() -> Result<()> {
         err.exit();
     }
     let cli = Cli::parse_from(args);
-    cli.run()
+    let res = cli.run();
+    paths::cleanup_session_scratch_dirs();
+    res
 }
