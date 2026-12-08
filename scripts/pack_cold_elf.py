@@ -354,7 +354,7 @@ def main() -> None:
     ap.add_argument("--warm-bcj", choices=("none", "e8", "pie"), default="e8")
     ap.add_argument("--post-chunk-kb", type=int, default=512,
                     help="POST_TEXT chunk size in KiB (0 = whole region)")
-    ap.add_argument("--post-codec", choices=("lz4", "zstd", "lzma1"), default="lzma1")
+    ap.add_argument("--post-codec", dest="post_text_codec", choices=("lz4", "zstd", "lzma1"), default="lzma1")
     ap.add_argument("--post-bcj", choices=("none", "e8", "pie"), default="pie")
     ap.add_argument("--warm-end-kb", type=int, default=0,
                     help="If > fast-end-kb, split .text into FAST/WARM/ICE")
@@ -612,7 +612,7 @@ def main() -> None:
         if hname == "WARM_TEXT":
             return args.warm_codec, args.warm_bcj
         if hname == "POST_TEXT":
-            return args.post_codec, args.post_bcj
+            return args.post_text_codec, args.post_bcj
         return args.text_codec, args.ice_bcj
 
     with tempfile.TemporaryDirectory() as td:
