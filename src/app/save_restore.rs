@@ -841,6 +841,8 @@ impl App {
     /// does the same. A `Cmd+K` leader waiting for its second key stops
     /// waiting, as VS Code's does when its window loses focus. Returns true
     /// when anything changed on screen.
+    #[cold]
+    #[inline(never)]
     pub fn on_window_focus_lost(&mut self) -> bool {
         let left_chord = self.cmd_k_leader.take().is_some();
         if !self.auto_save_on_focus_change {

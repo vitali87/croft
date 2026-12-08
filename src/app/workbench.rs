@@ -1427,6 +1427,8 @@ impl App {
     /// Screencast Mode's keys, over everything else, in the workspace above
     /// the status bar and the on-screen keyboard, and above the Zen hint
     /// while that shows; clear of the caret being typed at.
+    #[cold]
+    #[inline(never)]
     pub(super) fn render_screencast(&self, frame: &mut ratatui::Frame, main_area: Rect) {
         if !self.screencast.is_on() {
             return;

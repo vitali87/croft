@@ -1058,6 +1058,8 @@ impl App {
     /// ghost). Re-mark the icons dirty so they re-emit, and — in images mode,
     /// the only state the stale layer can exist in — arm a one-shot
     /// `terminal.clear()` so iTerm2 drops the cached bitmaps first.
+    #[cold]
+    #[inline(never)]
     pub fn on_resize(&mut self) {
         self.overlays.activity.mark_dirty();
         if self.overlays.activity.has_images() {

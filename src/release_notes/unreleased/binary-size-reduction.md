@@ -1,0 +1,1 @@
+feature: Reduce Linux release binary size by over 80% through build-time tree-sitter parse-table compression, asset optimization, dependency consolidation, PGO/PGSO tuning, and demand-paged cold ELF segments with no loss of functionality or runtime performance.

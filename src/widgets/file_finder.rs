@@ -8,7 +8,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
-use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
@@ -525,43 +524,61 @@ impl FileFinder {
         } else {
             MAX_RESULTS
         };
-        // Score in parallel with rayon and accumulate per-thread top-K
-        // bounded heaps, then merge. With N=1.5M entries on a typical
-        // home dir, this drops keystroke latency from ~300 ms (serial,
-        // full sort) to single-digit ms (multi-core, heap of K=40).
-        let (merged, matched): (BinaryHeap<RankedSlot>, usize) = entries
-            .par_iter()
-            .enumerate()
-            .fold(
-                || (BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1), 0),
-                |(mut heap, matched), (idx, entry)| {
-                    let Some((tier, score)) =
-                        score_entry(&needle, &entry.rel_lower, entry.filename_start_lower)
-                    else {
-                        return (heap, matched);
-                    };
-                    push_topk(
-                        &mut heap,
-                        RankedSlot {
-                            tier,
-                            rel_len: entry.rel.len() as u32,
-                            score,
-                            idx,
-                        },
-                        keep,
-                    );
-                    (heap, matched + 1)
-                },
-            )
-            .reduce(
-                || (BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1), 0),
-                |(mut a, n), (b, m)| {
-                    for slot in b {
-                        push_topk(&mut a, slot, keep);
+        // Score in parallel across available cores with per-thread top-K
+        // bounded heaps, then merge. Small workspaces stay inline to avoid
+        // thread-spawn overhead; huge trees fan out across `available_parallelism`.
+        let score_chunk = |base: usize, chunk: &[FileEntry]| -> (BinaryHeap<RankedSlot>, usize) {
+            let mut heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
+            let mut matched = 0usize;
+            for (off, entry) in chunk.iter().enumerate() {
+                let Some((tier, score)) =
+                    score_entry(&needle, &entry.rel_lower, entry.filename_start_lower)
+                else {
+                    continue;
+                };
+                push_topk(
+                    &mut heap,
+                    RankedSlot {
+                        tier,
+                        rel_len: entry.rel.len() as u32,
+                        score,
+                        idx: base + off,
+                    },
+                    keep,
+                );
+                matched += 1;
+            }
+            (heap, matched)
+        };
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let (merged, matched): (BinaryHeap<RankedSlot>, usize) =
+            if threads <= 1 || entries.len() < 4096 {
+                score_chunk(0, entries)
+            } else {
+                let chunk_size = entries.len().div_ceil(threads);
+                let partials: Vec<(BinaryHeap<RankedSlot>, usize)> = std::thread::scope(|s| {
+                    let handles: Vec<_> = entries
+                        .chunks(chunk_size)
+                        .enumerate()
+                        .map(|(ci, chunk)| {
+                            let base = ci * chunk_size;
+                            s.spawn(move || score_chunk(base, chunk))
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let mut total_heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
+                let mut total_matched = 0usize;
+                for (heap, n) in partials {
+                    for slot in heap {
+                        push_topk(&mut total_heap, slot, keep);
                     }
-                    (a, n + m)
-                },
-            );
+                    total_matched += n;
+                }
+                (total_heap, total_matched)
+            };
         // Our Ord orders BEST as LEAST (so the max-heap root is the
         // worst-of-top-K, evictable in O(log K)). into_sorted_vec
         // therefore returns ascending = best-first already.
@@ -981,9 +998,34 @@ fn parse_line_hint(s: &str) -> Option<LineHint> {
 
 /// Whether some entry's file name is exactly `name` (already lower-cased).
 fn entries_have_filename(entries: &[FileEntry], name: &str) -> bool {
-    entries
-        .par_iter()
-        .any(|e| &e.rel_lower[e.filename_start_lower..] == name)
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if entries.len() < 32_768 || threads <= 1 {
+        return entries
+            .iter()
+            .any(|e| &e.rel_lower[e.filename_start_lower..] == name);
+    }
+    let found = std::sync::atomic::AtomicBool::new(false);
+    let chunk_size = entries.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        for chunk in entries.chunks(chunk_size) {
+            let found = &found;
+            s.spawn(move || {
+                for e in chunk {
+                    if found.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    if &e.rel_lower[e.filename_start_lower..] == name {
+                        found.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    found.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn score_entry(

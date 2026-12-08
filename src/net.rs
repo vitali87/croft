@@ -8,26 +8,212 @@
 //! platform store knows, so each download failed with "UnknownIssuer" while
 //! curl, pip and cargo on the same machine worked.
 
+use std::fmt;
+use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, ServerName};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
+    TcpConnector, Transport, TransportAdapter,
+};
+
+/// Builder for a [`ureq::Agent`] wired with croft's proxy selection and
+/// combined Mozilla + platform CA trust store.
+pub struct AgentBuilder {
+    proxy: Option<ureq::Proxy>,
+    timeout_global: Option<Duration>,
+    timeout_connect: Option<Duration>,
+    timeout_read: Option<Duration>,
+    max_redirects: Option<u32>,
+    http_status_as_error: Option<bool>,
+    allow_non_standard_methods: Option<bool>,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl AgentBuilder {
+    fn new(proxy: Option<ureq::Proxy>, tls: Arc<rustls::ClientConfig>) -> Self {
+        Self {
+            proxy,
+            timeout_global: None,
+            timeout_connect: None,
+            timeout_read: None,
+            max_redirects: None,
+            http_status_as_error: None,
+            allow_non_standard_methods: None,
+            tls,
+        }
+    }
+
+    /// Set a global end-to-end timeout for each request made on the agent.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout_global = Some(timeout);
+        self
+    }
+
+    /// Set the connection establishment (TCP + TLS handshake) timeout.
+    pub fn timeout_connect(mut self, timeout: Duration) -> Self {
+        self.timeout_connect = Some(timeout);
+        self
+    }
+
+    /// Set the timeout for receiving response headers and body chunks.
+    pub fn timeout_read(mut self, timeout: Duration) -> Self {
+        self.timeout_read = Some(timeout);
+        self
+    }
+
+    /// Set the maximum number of HTTP redirects to follow (`0` returns 3xx as a response).
+    pub fn redirects(mut self, max: u32) -> Self {
+        self.max_redirects = Some(max);
+        self
+    }
+
+    /// Whether 4xx/5xx HTTP status codes are returned as `Err(ureq::Error::StatusCode(_))`.
+    pub fn http_status_as_error(mut self, flag: bool) -> Self {
+        self.http_status_as_error = Some(flag);
+        self
+    }
+
+    /// Whether custom/non-standard HTTP methods are permitted.
+    pub fn allow_non_standard_methods(mut self, flag: bool) -> Self {
+        self.allow_non_standard_methods = Some(flag);
+        self
+    }
+
+    /// Finalize the [`ureq::Agent`] using croft's TLS connector chain.
+    pub fn build(self) -> ureq::Agent {
+        let mut cfg = ureq::Agent::config_builder().proxy(self.proxy);
+        if let Some(d) = self.timeout_global {
+            cfg = cfg.timeout_global(Some(d));
+        }
+        if let Some(d) = self.timeout_connect {
+            cfg = cfg.timeout_connect(Some(d));
+        }
+        if let Some(d) = self.timeout_read {
+            cfg = cfg
+                .timeout_recv_response(Some(d))
+                .timeout_recv_body(Some(d));
+        }
+        if let Some(n) = self.max_redirects {
+            cfg = cfg.max_redirects(n);
+        }
+        if let Some(b) = self.http_status_as_error {
+            cfg = cfg.http_status_as_error(b);
+        }
+        if let Some(b) = self.allow_non_standard_methods {
+            cfg = cfg.allow_non_standard_methods(b);
+        }
+        let connector =
+            ().chain(ConnectProxyConnector::default())
+                .chain(TcpConnector::default())
+                .chain(CroftRustlsConnector { config: self.tls });
+        ureq::Agent::with_parts(cfg.build(), connector, DefaultResolver::default())
+    }
+}
+
+/// A ureq 3 connector that wraps HTTPS transports with a prebuilt
+/// [`rustls::ClientConfig`] (trusting both the Mozilla roots and the OS CA store).
+struct CroftRustlsConnector {
+    config: Arc<rustls::ClientConfig>,
+}
+
+impl fmt::Debug for CroftRustlsConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CroftRustlsConnector").finish()
+    }
+}
+
+struct CroftRustlsTransport {
+    buffers: LazyBuffers,
+    stream: rustls::StreamOwned<rustls::ClientConnection, TransportAdapter>,
+}
+
+impl fmt::Debug for CroftRustlsTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CroftRustlsTransport").finish()
+    }
+}
+
+impl Transport for CroftRustlsTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let output = &self.buffers.output()[..amount];
+        self.stream.write_all(output)?;
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let input = self.buffers.input_append_buf();
+        let amount = self.stream.read(input)?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.stream.get_mut().get_mut().is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        true
+    }
+}
+
+impl<In: Transport> Connector<In> for CroftRustlsConnector {
+    type Out = Either<In, CroftRustlsTransport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let Some(transport) = chained else {
+            return Err(ureq::Error::ConnectionFailed);
+        };
+        if !details.needs_tls() || transport.is_tls() {
+            return Ok(Some(Either::A(transport)));
+        }
+        let host = details
+            .uri
+            .authority()
+            .ok_or(ureq::Error::Tls("missing URI authority for TLS"))?
+            .host();
+        let name: ServerName<'static> = ServerName::try_from(host)
+            .map_err(|_| ureq::Error::Tls("invalid DNS name for TLS"))?
+            .to_owned();
+        let conn = rustls::ClientConnection::new(Arc::clone(&self.config), name)?;
+        let stream = rustls::StreamOwned {
+            conn,
+            sock: TransportAdapter::new(transport.boxed()),
+        };
+        let buffers = LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        Ok(Some(Either::B(CroftRustlsTransport { buffers, stream })))
+    }
+}
 
 /// An agent builder for a request to `url`: through the proxy the environment
 /// names for its scheme unless `no_proxy` exempts the host, and trusting the
 /// platform CA store (or `SSL_CERT_FILE` / `SSL_CERT_DIR` when set) on top of
 /// the Mozilla roots. Callers add their own timeouts and redirect policy.
-pub fn builder(url: &str) -> ureq::AgentBuilder {
-    let builder = ureq::AgentBuilder::new().tls_config(tls_config());
+pub fn builder(url: &str) -> AgentBuilder {
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
-    match proxy_for(url, &env).and_then(|p| ureq::Proxy::new(p).ok()) {
-        Some(proxy) => builder.proxy(proxy),
-        None => builder,
-    }
+    let proxy = proxy_for(url, &env).and_then(|p| ureq::Proxy::new(&p).ok());
+    AgentBuilder::new(proxy, tls_config())
 }
 
 /// A GET of `url` on a [`builder`] agent with ureq's default timeouts.
-pub fn get(url: &str) -> ureq::Request {
+pub fn get(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
     builder(url).build().get(url)
 }
 
@@ -36,7 +222,6 @@ pub fn get(url: &str) -> ureq::Request {
 /// unpacked or run is worse than a failed download. A body over the cap is
 /// an `io::ErrorKind::FileTooLarge` error naming the limit.
 pub fn read_capped(reader: impl std::io::Read, max: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
     let mut bytes = Vec::new();
     reader.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
@@ -78,34 +263,64 @@ fn size_label(max: u64) -> String {
     }
 }
 
+/// Short error category without ever echoing the request URL (used when the
+/// URL may hold substituted credentials or tokens).
+pub fn error_kind(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+        ureq::Error::Http(_) => String::from("Invalid HTTP request"),
+        ureq::Error::BadUri(_) => String::from("Invalid URL"),
+        ureq::Error::Protocol(_) => String::from("Protocol error"),
+        ureq::Error::Io(e) => format!("Connection failed: {}", e.kind()),
+        ureq::Error::Timeout(_) => String::from("Timeout"),
+        ureq::Error::HostNotFound => String::from("DNS Failed"),
+        ureq::Error::RedirectFailed => String::from("Redirect failed"),
+        ureq::Error::InvalidProxyUrl => String::from("Invalid proxy URL"),
+        ureq::Error::ConnectionFailed => String::from("Connection failed"),
+        ureq::Error::BodyExceedsLimit(_) => String::from("Body exceeds limit"),
+        ureq::Error::TooManyRedirects => String::from("Too many redirects"),
+        ureq::Error::Tls(s) => format!("TLS error: {s}"),
+        ureq::Error::Pem(_) => String::from("TLS PEM error"),
+        ureq::Error::Rustls(_) => String::from("TLS error"),
+        ureq::Error::RequireHttpsOnly(_) => String::from("HTTPS required"),
+        ureq::Error::LargeResponseHeader(_, _) => String::from("Response header too large"),
+        ureq::Error::ConnectProxyFailed(_) => String::from("Proxy failed"),
+        ureq::Error::TlsRequired => String::from("TLS required"),
+        _ => String::from("Transport error"),
+    }
+}
+
 /// Why a request failed, short enough for a status line: the HTTP status, or
 /// the transport failure and its cause (DNS, refused, timeout, TLS), without
 /// the URL ureq's own message opens with. A certificate nothing in the trust
 /// store vouches for gets a pointer at the usual reason.
 pub fn describe(err: &ureq::Error) -> String {
-    let t = match err {
-        ureq::Error::Status(code, _) => return format!("HTTP {code}"),
-        ureq::Error::Transport(t) => t,
-    };
-    let mut why = t.kind().to_string();
-    if let Some(message) = t.message() {
-        why.push_str(&format!(": {message}"));
+    const CERT_HINT: &str =
+        " (behind a TLS-inspecting proxy? add its CA to the system store or SSL_CERT_FILE)";
+    match err {
+        ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+        ureq::Error::Rustls(e) => {
+            let mut why = format!("TLS: {e}");
+            if matches!(e, rustls::Error::InvalidCertificate(_)) {
+                why.push_str(CERT_HINT);
+            }
+            why
+        }
+        ureq::Error::Io(e) => {
+            let mut why = format!("io: {e}");
+            let bad_cert = e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)));
+            if bad_cert {
+                why.push_str(CERT_HINT);
+            }
+            why
+        }
+        ureq::Error::BadUri(_) => String::from("bad uri"),
+        ureq::Error::RequireHttpsOnly(_) => String::from("https required"),
+        other => other.to_string(),
     }
-    let source = std::error::Error::source(t);
-    if let Some(source) = source {
-        why.push_str(&format!(": {source}"));
-    }
-    let bad_cert = source
-        .and_then(|e| e.downcast_ref::<std::io::Error>())
-        .and_then(|e| e.get_ref())
-        .and_then(|e| e.downcast_ref::<rustls::Error>())
-        .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)));
-    if bad_cert {
-        why.push_str(
-            " (behind a TLS-inspecting proxy? add its CA to the system store or SSL_CERT_FILE)",
-        );
-    }
-    why
 }
 
 /// The client TLS config every request shares, built on first use.
@@ -294,17 +509,13 @@ pub(crate) mod tests {
     #[test]
     fn a_ca_from_the_platform_store_is_trusted_alongside_the_mozilla_roots() {
         let url = https_server();
-        let with_platform = ureq::AgentBuilder::new().tls_config(client_config(test_cert()));
-        let body = with_platform
-            .build()
-            .get(&url)
-            .call()
-            .unwrap()
-            .into_string();
+        let with_platform = AgentBuilder::new(None, client_config(test_cert()));
+        let mut resp = with_platform.build().get(&url).call().unwrap();
+        let body = resp.body_mut().read_to_string();
         assert_eq!(body.unwrap(), "ok");
         // The Mozilla roots alone (ureq's own default) cannot place it, and
         // the reason names the certificate rather than vanishing.
-        let without = ureq::AgentBuilder::new().tls_config(client_config(Vec::new()));
+        let without = AgentBuilder::new(None, client_config(Vec::new()));
         let err = without.build().get(&url).call().unwrap_err();
         let why = describe(&err);
         assert!(why.contains("UnknownIssuer"), "{why}");

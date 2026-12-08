@@ -745,59 +745,541 @@ pub struct XlsxSaveReport {
     pub formula_skipped: Vec<String>,
 }
 
-/// Write grid cell edits back into the workbook through umya (#178):
-/// the file is re-read (styles, widths, and untouched cells preserved),
-/// each edited cell's grid value is applied (numbers as numbers, all
-/// else as strings), and the workbook is written in place. A cell that
-/// holds a FORMULA is skipped unless `overwrite_formulas`, since the
-/// grid shows calamine's cached value and writing it back would destroy
-/// the formula silently.
+/// Write grid cell edits back into the workbook by patching only the edited
+/// worksheet XML entries inside the `.xlsx` zip (#178): every untouched part
+/// (styles, column widths, charts, drawings, shared strings, untouched cells)
+/// is copied byte-for-byte, each edited cell's grid value is applied (booleans
+/// as booleans, numbers as numbers, all else as inline strings), and the
+/// workbook is written in place. A cell that holds a FORMULA (`<f>`) is
+/// skipped unless `overwrite_formulas`, since the grid shows calamine's cached
+/// value and writing it back would destroy the formula silently.
 pub fn save_xlsx_edits(
     path: &Path,
     sheets: &[SheetData],
     edits: &[(usize, usize, usize)],
     overwrite_formulas: bool,
 ) -> Result<XlsxSaveReport, String> {
-    let mut book = umya_spreadsheet::reader::xlsx::read(path).map_err(|e| e.to_string())?;
-    let mut written = 0usize;
-    let mut formula_skipped: Vec<String> = Vec::new();
+    use std::collections::{BTreeMap, HashMap};
+    use std::io::{Read, Write};
+
+    let raw_zip = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(&raw_zip)).map_err(|e| e.to_string())?;
+
+    let sheet_paths = resolve_xlsx_sheet_paths(&mut archive)?;
+
+    // Group edits by target worksheet zip entry path -> row (1-based) -> col (1-based) -> value.
+    type RowCellEdits = BTreeMap<u32, BTreeMap<u32, String>>;
+    let mut edits_by_entry: HashMap<String, (String, RowCellEdits)> = HashMap::new();
     for &(si, r, c) in edits {
         let Some(data) = sheets.get(si) else {
             continue;
         };
-        let value = data.cell(r, c).to_string();
-        let Ok(ws) = book.sheet_by_name_mut(&data.name) else {
+        let Some(entry_path) = sheet_paths.get(&data.name) else {
             continue;
         };
-        // Grid body row r sits below the header (one range row) inside
-        // the used range at `origin`; umya coordinates are 1-based.
         let col = data.origin.1 + c as u32 + 1;
         let row = data.origin.0 + r as u32 + 2;
-        let cell = ws.cell_mut((col, row));
-        if cell.is_formula() && !overwrite_formulas {
-            // Sheet-QUALIFIED (#194 review): a bare A1 key would pin an
-            // ordinary edit at the same coordinates on another sheet.
-            formula_skipped.push(format!("{}!{}{row}", data.name, column_letters(col)));
-            continue;
-        }
-        // Typed writes (#194 review): calamine formats booleans as
-        // lowercase true/false, which set_value would store as STRINGS.
-        if value.eq_ignore_ascii_case("true") {
-            cell.set_value_bool(true);
-        } else if value.eq_ignore_ascii_case("false") {
-            cell.set_value_bool(false);
-        } else if let Some(n) = xlsx_number(&value) {
-            cell.set_value_number(n);
-        } else {
-            cell.set_value_string(value);
-        }
-        written += 1;
+        let value = data.cell(r, c).to_string();
+        edits_by_entry
+            .entry(entry_path.clone())
+            .or_insert_with(|| (data.name.clone(), BTreeMap::new()))
+            .1
+            .entry(row)
+            .or_default()
+            .insert(col, value);
     }
-    umya_spreadsheet::writer::xlsx::write(&book, path).map_err(|e| e.to_string())?;
+
+    let mut written = 0usize;
+    let mut formula_skipped: Vec<String> = Vec::new();
+    let mut patched_xml: HashMap<String, Vec<u8>> = HashMap::new();
+
+    for (entry_path, (sheet_name, row_edits)) in edits_by_entry {
+        let mut xml_bytes = Vec::new();
+        {
+            let mut file = archive.by_name(&entry_path).map_err(|e| e.to_string())?;
+            file.read_to_end(&mut xml_bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        let (out_xml, sheet_written, sheet_skipped) =
+            patch_worksheet_xml(&xml_bytes, &sheet_name, row_edits, overwrite_formulas)?;
+        written += sheet_written;
+        formula_skipped.extend(sheet_skipped);
+        patched_xml.insert(entry_path, out_xml);
+    }
+
+    let mut out_buf = std::io::Cursor::new(Vec::with_capacity(raw_zip.len()));
+    {
+        let mut writer = zip::ZipWriter::new(&mut out_buf);
+        for i in 0..archive.len() {
+            let file = archive.by_index(i).map_err(|e| e.to_string())?;
+            let name = file.name().map_err(|e| e.to_string())?.into_owned();
+            if let Some(new_bytes) = patched_xml.get(&name) {
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                writer.start_file(&name, opts).map_err(|e| e.to_string())?;
+                writer.write_all(new_bytes).map_err(|e| e.to_string())?;
+            } else {
+                writer.raw_copy_file(file).map_err(|e| e.to_string())?;
+            }
+        }
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+
+    std::fs::write(path, out_buf.into_inner()).map_err(|e| e.to_string())?;
     Ok(XlsxSaveReport {
         written,
         formula_skipped,
     })
+}
+
+/// Map worksheet display names from `xl/workbook.xml` to their zip member paths
+/// via `xl/_rels/workbook.xml.rels`.
+fn resolve_xlsx_sheet_paths<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    use quick_xml::events::Event;
+    use std::collections::HashMap;
+    use std::io::Read;
+
+    let mut wb_xml = Vec::new();
+    archive
+        .by_name("xl/workbook.xml")
+        .map_err(|e| e.to_string())?
+        .read_to_end(&mut wb_xml)
+        .map_err(|e| e.to_string())?;
+    let mut rels_xml = Vec::new();
+    archive
+        .by_name("xl/_rels/workbook.xml.rels")
+        .map_err(|e| e.to_string())?
+        .read_to_end(&mut rels_xml)
+        .map_err(|e| e.to_string())?;
+
+    let mut rel_targets: HashMap<String, String> = HashMap::new();
+    let mut reader = quick_xml::Reader::from_reader(rels_xml.as_slice());
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e))
+                if e.local_name().as_ref() == b"Relationship" =>
+            {
+                let mut id = None;
+                let mut target = None;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        b"Id" => id = attr.unescape_value().ok().map(|s| s.into_owned()),
+                        b"Target" => target = attr.unescape_value().ok().map(|s| s.into_owned()),
+                        _ => {}
+                    }
+                }
+                if let (Some(id), Some(target)) = (id, target) {
+                    let norm = if let Some(stripped) = target.strip_prefix('/') {
+                        stripped.to_string()
+                    } else if target.starts_with("xl/") {
+                        target
+                    } else {
+                        format!("xl/{target}")
+                    };
+                    rel_targets.insert(id, norm);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(e.to_string()),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let mut sheets = HashMap::new();
+    let mut reader = quick_xml::Reader::from_reader(wb_xml.as_slice());
+    buf.clear();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == b"sheet" => {
+                let mut name = None;
+                let mut rid = None;
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"name" {
+                        name = attr.unescape_value().ok().map(|s| s.into_owned());
+                    } else if attr.key.as_ref() == b"r:id"
+                        || attr.key.local_name().as_ref() == b"id"
+                    {
+                        rid = attr.unescape_value().ok().map(|s| s.into_owned());
+                    }
+                }
+                if let (Some(name), Some(rid)) = (name, rid)
+                    && let Some(path) = rel_targets.get(&rid)
+                {
+                    sheets.insert(name, path.clone());
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(e.to_string()),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(sheets)
+}
+
+/// Parse an A1-style cell reference (e.g. `"B3"`, `"AA12"`) into 1-based `(col, row)`.
+fn parse_cell_ref(s: &str) -> Option<(u32, u32)> {
+    let split = s.bytes().position(|b| b.is_ascii_digit())?;
+    if split == 0 {
+        return None;
+    }
+    let mut col: u32 = 0;
+    for b in s[..split].bytes() {
+        let up = b.to_ascii_uppercase();
+        if !up.is_ascii_uppercase() {
+            return None;
+        }
+        col = col.checked_mul(26)?.checked_add((up - b'A') as u32 + 1)?;
+    }
+    let row: u32 = s[split..].parse().ok()?;
+    Some((col, row))
+}
+
+fn write_xlsx_cell(
+    writer: &mut quick_xml::Writer<Vec<u8>>,
+    col: u32,
+    row: u32,
+    style: Option<&str>,
+    value: &str,
+) -> Result<(), String> {
+    use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+
+    let cell_ref = format!("{}{row}", column_letters(col));
+    let mut c_start = BytesStart::new("c");
+    c_start.push_attribute(("r", cell_ref.as_str()));
+    if let Some(s) = style {
+        c_start.push_attribute(("s", s));
+    }
+
+    if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
+        c_start.push_attribute(("t", "b"));
+        writer
+            .write_event(Event::Start(c_start))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Start(BytesStart::new("v")))
+            .map_err(|e| e.to_string())?;
+        let bit = if value.eq_ignore_ascii_case("true") {
+            "1"
+        } else {
+            "0"
+        };
+        writer
+            .write_event(Event::Text(BytesText::new(bit)))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new("v")))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new("c")))
+            .map_err(|e| e.to_string())?;
+    } else if let Some(n) = xlsx_number(value) {
+        writer
+            .write_event(Event::Start(c_start))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Start(BytesStart::new("v")))
+            .map_err(|e| e.to_string())?;
+        let num_str = n.to_string();
+        writer
+            .write_event(Event::Text(BytesText::new(&num_str)))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new("v")))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new("c")))
+            .map_err(|e| e.to_string())?;
+    } else {
+        c_start.push_attribute(("t", "inlineStr"));
+        writer
+            .write_event(Event::Start(c_start))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Start(BytesStart::new("is")))
+            .map_err(|e| e.to_string())?;
+        let mut t_start = BytesStart::new("t");
+        if value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace) {
+            t_start.push_attribute(("xml:space", "preserve"));
+        }
+        writer
+            .write_event(Event::Start(t_start))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Text(BytesText::new(value)))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new("t")))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new("is")))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new("c")))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_new_xlsx_row(
+    writer: &mut quick_xml::Writer<Vec<u8>>,
+    row: u32,
+    cols: &std::collections::BTreeMap<u32, String>,
+) -> Result<usize, String> {
+    use quick_xml::events::{BytesEnd, BytesStart, Event};
+
+    let mut r_start = BytesStart::new("row");
+    let r_str = row.to_string();
+    r_start.push_attribute(("r", r_str.as_str()));
+    writer
+        .write_event(Event::Start(r_start))
+        .map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+    for (&col, val) in cols {
+        write_xlsx_cell(writer, col, row, None, val)?;
+        written += 1;
+    }
+    writer
+        .write_event(Event::End(BytesEnd::new("row")))
+        .map_err(|e| e.to_string())?;
+    Ok(written)
+}
+
+fn patch_worksheet_xml(
+    xml: &[u8],
+    sheet_name: &str,
+    mut pending_rows: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, String>>,
+    overwrite_formulas: bool,
+) -> Result<(Vec<u8>, usize, Vec<String>), String> {
+    use quick_xml::events::{BytesEnd, Event};
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut writer = quick_xml::Writer::new(Vec::with_capacity(xml.len() + 256));
+    let mut buf = Vec::new();
+    let mut written = 0usize;
+    let mut formula_skipped = Vec::new();
+    let mut in_sheet_data = false;
+    let mut current_row_num = 0u32;
+    let mut current_row_edits: Option<std::collections::BTreeMap<u32, String>> = None;
+
+    loop {
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| e.to_string())?;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if !in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                in_sheet_data = true;
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Empty(ref e) if !in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                let start = e.to_owned();
+                writer
+                    .write_event(Event::Start(start))
+                    .map_err(|e| e.to_string())?;
+                for (r, cols) in std::mem::take(&mut pending_rows) {
+                    written += write_new_xlsx_row(&mut writer, r, &cols)?;
+                }
+                writer
+                    .write_event(Event::End(BytesEnd::new("sheetData")))
+                    .map_err(|e| e.to_string())?;
+            }
+            Event::End(ref e) if in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                for (r, cols) in std::mem::take(&mut pending_rows) {
+                    written += write_new_xlsx_row(&mut writer, r, &cols)?;
+                }
+                in_sheet_data = false;
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Start(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_none()
+                    && e.local_name().as_ref() == b"row" =>
+            {
+                let row_num = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(current_row_num + 1);
+                current_row_num = row_num;
+                // Emit any new rows that sort before this row.
+                let earlier: Vec<u32> = pending_rows.range(..row_num).map(|(&k, _)| k).collect();
+                for r in earlier {
+                    if let Some(cols) = pending_rows.remove(&r) {
+                        written += write_new_xlsx_row(&mut writer, r, &cols)?;
+                    }
+                }
+                current_row_edits = pending_rows.remove(&row_num);
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Empty(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_none()
+                    && e.local_name().as_ref() == b"row" =>
+            {
+                let row_num = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(current_row_num + 1);
+                current_row_num = row_num;
+                let earlier: Vec<u32> = pending_rows.range(..row_num).map(|(&k, _)| k).collect();
+                for r in earlier {
+                    if let Some(cols) = pending_rows.remove(&r) {
+                        written += write_new_xlsx_row(&mut writer, r, &cols)?;
+                    }
+                }
+                if let Some(cols) = pending_rows.remove(&row_num) {
+                    writer
+                        .write_event(Event::Start(e.to_owned()))
+                        .map_err(|e| e.to_string())?;
+                    for (col, val) in cols {
+                        write_xlsx_cell(&mut writer, col, row_num, None, &val)?;
+                        written += 1;
+                    }
+                    writer
+                        .write_event(Event::End(BytesEnd::new("row")))
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    writer.write_event(ev).map_err(|e| e.to_string())?;
+                }
+            }
+            Event::End(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_some()
+                    && e.local_name().as_ref() == b"row" =>
+            {
+                if let Some(rem_cols) = current_row_edits.take() {
+                    for (col, val) in rem_cols {
+                        write_xlsx_cell(&mut writer, col, current_row_num, None, &val)?;
+                        written += 1;
+                    }
+                }
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Start(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_some()
+                    && e.local_name().as_ref() == b"c" =>
+            {
+                let cell_coords = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| parse_cell_ref(&s));
+                let style = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"s")
+                    .and_then(|a| a.unescape_value().ok())
+                    .map(|s| s.into_owned());
+                if let Some((c_col, c_row)) = cell_coords {
+                    let row_map = current_row_edits.as_mut().unwrap();
+                    let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
+                    for col in earlier_cols {
+                        if let Some(val) = row_map.remove(&col) {
+                            write_xlsx_cell(&mut writer, col, current_row_num, None, &val)?;
+                            written += 1;
+                        }
+                    }
+                    if let Some(new_val) = row_map.remove(&c_col) {
+                        // Buffer inner events of `<c>...</c>` to check for `<f>` (formula).
+                        let mut captured: Vec<Event<'static>> = vec![ev.into_owned()];
+                        let mut depth = 1usize;
+                        let mut is_formula = false;
+                        let mut inner_buf = Vec::new();
+                        while depth > 0 {
+                            let inner = reader
+                                .read_event_into(&mut inner_buf)
+                                .map_err(|e| e.to_string())?;
+                            match &inner {
+                                Event::Start(tag) => {
+                                    if depth == 1 && tag.local_name().as_ref() == b"f" {
+                                        is_formula = true;
+                                    }
+                                    depth += 1;
+                                }
+                                Event::Empty(tag) => {
+                                    if depth == 1 && tag.local_name().as_ref() == b"f" {
+                                        is_formula = true;
+                                    }
+                                }
+                                Event::End(_) => depth -= 1,
+                                Event::Eof => break,
+                                _ => {}
+                            }
+                            captured.push(inner.into_owned());
+                            inner_buf.clear();
+                        }
+                        if is_formula && !overwrite_formulas {
+                            formula_skipped
+                                .push(format!("{sheet_name}!{}{c_row}", column_letters(c_col)));
+                            for cev in captured {
+                                writer.write_event(cev).map_err(|e| e.to_string())?;
+                            }
+                        } else {
+                            write_xlsx_cell(&mut writer, c_col, c_row, style.as_deref(), &new_val)?;
+                            written += 1;
+                        }
+                        buf.clear();
+                        continue;
+                    }
+                }
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Empty(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_some()
+                    && e.local_name().as_ref() == b"c" =>
+            {
+                let cell_coords = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| parse_cell_ref(&s));
+                let style = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"s")
+                    .and_then(|a| a.unescape_value().ok())
+                    .map(|s| s.into_owned());
+                if let Some((c_col, c_row)) = cell_coords {
+                    let row_map = current_row_edits.as_mut().unwrap();
+                    let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
+                    for col in earlier_cols {
+                        if let Some(val) = row_map.remove(&col) {
+                            write_xlsx_cell(&mut writer, col, current_row_num, None, &val)?;
+                            written += 1;
+                        }
+                    }
+                    if let Some(new_val) = row_map.remove(&c_col) {
+                        write_xlsx_cell(&mut writer, c_col, c_row, style.as_deref(), &new_val)?;
+                        written += 1;
+                        buf.clear();
+                        continue;
+                    }
+                }
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            _ => {
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+        }
+        buf.clear();
+    }
+
+    Ok((writer.into_inner(), written, formula_skipped))
 }
 
 /// The number an edited cell's text is stored as, or None to store it as
