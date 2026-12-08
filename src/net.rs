@@ -109,7 +109,7 @@ pub fn describe(err: &ureq::Error) -> String {
 }
 
 /// The client TLS config every request shares, built on first use.
-fn tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let config = CONFIG.get_or_init(|| {
         let native = rustls_native_certs::load_native_certs();
@@ -144,14 +144,21 @@ fn root_store(platform: Vec<CertificateDer<'static>>) -> rustls::RootCertStore {
     roots
 }
 
+/// The proxy URL configured in the process environment for `url` (respecting
+/// `https_proxy`, `http_proxy`, `all_proxy`, and `no_proxy` bypass rules).
+pub(crate) fn proxy_for_url(url: &str) -> Option<String> {
+    let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+    proxy_for(url, &env)
+}
+
 /// The proxy for `url`, read from `env` as curl reads it: `https_proxy` for
-/// https and `http_proxy` for http (either case), then `all_proxy`. `None`
-/// when none is set, and for a host `no_proxy` exempts.
+/// https/wss and `http_proxy` for http/ws (either case), then `all_proxy`.
+/// `None` when none is set, and for a host `no_proxy` exempts.
 fn proxy_for(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
     let keys = match url.scheme() {
-        "https" => ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"],
-        "http" => ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"],
+        "https" | "wss" => ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"],
+        "http" | "ws" => ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"],
         _ => return None,
     };
     let proxy = keys.iter().find_map(|k| env(k))?;
@@ -392,7 +399,14 @@ pub(crate) mod tests {
         ]);
         let proxy = |url: &str| proxy_for(url, &corp).unwrap_or_default();
         assert_eq!(proxy("https://github.com/x"), "http://gw:8080");
+        assert_eq!(
+            proxy("wss://app.croft.software/ws/machine"),
+            "http://gw:8080"
+        );
         assert_eq!(proxy("http://example.com/"), "http://plain:3128");
+        assert_eq!(proxy("ws://example.com/ws"), "http://plain:3128");
+        assert_eq!(proxy("wss://internal.corp/ws"), "");
+        assert_eq!(proxy("ws://127.0.0.1:8080/ws"), "");
         for exempt in [
             "https://internal.corp/",
             "https://git.internal.corp/",

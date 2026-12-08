@@ -109,6 +109,32 @@ pub enum Control {
     /// Client to pane host: end the shell (the pane is being closed, or
     /// croft is quitting). Disconnecting instead leaves it running.
     Kill,
+    /// Internal silent observer (e.g. local daemon mirror): receives the PTY
+    /// byte stream and host lifecycle events (`ServerHello`, `HostSwap`,
+    /// `Exit`), never takes write control, never affects PTY sizing, and is
+    /// omitted from the user-visible participant roster.
+    SilentObserve {
+        #[serde(default)]
+        client_id: String,
+        /// Ask the host to trigger a same-size repaint so the observer's
+        /// headless terminal mirror catches the live screen immediately.
+        #[serde(default)]
+        repaint: bool,
+    },
+    /// Same-owner authenticated write-control claim: lets a local/paired
+    /// owner device (holding the `0600` owner sidecar token) claim write
+    /// control immediately without waiting for another client to grant it.
+    OwnerClaim { token: String },
+    /// Toggle whether this client drives the PTY size (`active: true`) or
+    /// falls back to the normal `min_winsize` / observer rules (`active: false`).
+    /// Honored only for an owner or control-holding client.
+    SetSizeMode { active: bool },
+    /// Host to clients (including silent observers): the ground-truth PTY
+    /// dimensions currently applied to the inner terminal. Sent right after
+    /// [`Control::ServerHello`], broadcast whenever the PTY size changes, and
+    /// echoed back on [`Control::SetSizeMode`] so remote clients stay locked
+    /// 1:1 with the real PTY grid.
+    PtySize { cols: u16, rows: u16 },
 }
 
 /// One attached client as reported in [`Control::Presence`].
