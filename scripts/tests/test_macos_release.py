@@ -144,5 +144,14 @@ class BuildReleaseMacosScript(unittest.TestCase):
         self.assertIn("unsupported macOS target", r.stderr)
 
 
+class ReleaseWorkflowMacosIntegration(unittest.TestCase):
+    def test_release_workflow_wires_macos_pgo_pipeline_and_codesign_checks(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("rustup component add llvm-tools", workflow)
+        self.assertIn("scripts/build_release_macos.sh", workflow)
+        self.assertIn('codesign --verify --deep --strict --verbose=2 "$bin"', workflow)
+        self.assertIn("grep -q 'runtime'", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()
