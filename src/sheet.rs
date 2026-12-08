@@ -3464,4 +3464,41 @@ pub(crate) mod tests {
             r#"LOG10(S1!B4) + SUM(B$1:B4) + $B$3 + "B2" + 'Sheet 1'!D4"#
         );
     }
+
+    #[test]
+    fn forced_edit_on_implicit_shared_formula_master_after_self_closing_row() {
+        let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c></row>
+    <row r="2"/>
+    <row>
+      <c><f t="shared" ref="A3:A4" si="0">B3*2</f><v>10</v></c>
+    </row>
+    <row>
+      <c><f t="shared" si="0"/><v>20</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+        let mut edits = std::collections::BTreeMap::new();
+        let mut row3 = std::collections::BTreeMap::new();
+        row3.insert(1u32, "777".to_string()); // A3 = implicit master after self-closing <row r="2"/>
+        edits.insert(3u32, row3);
+
+        let (out_bytes, written, skipped) =
+            patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
+        assert_eq!(written, 1);
+        assert!(skipped.is_empty());
+        let out = String::from_utf8(out_bytes).unwrap();
+        assert!(out.contains(r#"<c r="A3"><v>777</v></c>"#), "{out}");
+        assert!(
+            !out.contains(r#"si="0""#),
+            "no orphaned si=0 shared reference may remain:\n{out}"
+        );
+        assert!(
+            out.contains(r#"<c><f>B4*2</f><v>20</v></c>"#),
+            "A4 dependent formula was not materialized accurately:\n{out}"
+        );
+    }
 }
