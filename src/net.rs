@@ -60,7 +60,9 @@ impl AgentBuilder {
         self
     }
 
-    /// Set the timeout for receiving response headers and body chunks.
+    /// Set a per-read idle timeout for receiving response headers and body
+    /// chunks (never a cumulative ceiling across a slow, actively-progressing
+    /// streaming download).
     pub fn timeout_read(mut self, timeout: Duration) -> Self {
         self.timeout_read = Some(timeout);
         self
@@ -93,11 +95,6 @@ impl AgentBuilder {
         if let Some(d) = self.timeout_connect {
             cfg = cfg.timeout_connect(Some(d));
         }
-        if let Some(d) = self.timeout_read {
-            cfg = cfg
-                .timeout_recv_response(Some(d))
-                .timeout_recv_body(Some(d));
-        }
         if let Some(n) = self.max_redirects {
             cfg = cfg.max_redirects(n);
         }
@@ -107,10 +104,13 @@ impl AgentBuilder {
         if let Some(b) = self.allow_non_standard_methods {
             cfg = cfg.allow_non_standard_methods(b);
         }
-        let connector =
-            ().chain(CroftProxyConnector)
-                .chain(TcpConnector::default())
-                .chain(CroftRustlsConnector { config: self.tls });
+        let connector = ()
+            .chain(CroftProxyConnector)
+            .chain(TcpConnector::default())
+            .chain(ReadTimeoutConnector {
+                timeout: self.timeout_read,
+            })
+            .chain(CroftRustlsConnector { config: self.tls });
         ureq::Agent::with_parts(cfg.build(), connector, DefaultResolver::default())
     }
 }
@@ -376,6 +376,95 @@ impl<In: Transport> Connector<In> for CroftProxyConnector {
             header_buf: Vec::new(),
             request_line_sent: false,
         }))))
+    }
+}
+
+/// A ureq 3 connector that enforces a per-read idle timeout on every socket
+/// read without imposing a cumulative body-duration ceiling.
+///
+/// In ureq 3, setting `timeout_recv_response` alongside `timeout_recv_body`
+/// makes `CallTimings::next_timeout(Timeout::RecvBody)` check
+/// `time_of(RecvResponse) + timeout_recv_response` on every body read, which
+/// aborts actively streaming large downloads at the timeout boundary. Wrapping
+/// the underlying transport directly applies a fresh per-read idle budget to
+/// both header and body reads while still honoring any tighter global timeout.
+struct ReadTimeoutConnector {
+    timeout: Option<Duration>,
+}
+
+impl fmt::Debug for ReadTimeoutConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadTimeoutConnector")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+/// Transport wrapper that caps each `await_input` call to a per-read idle
+/// duration while preserving any tighter deadline supplied by ureq.
+struct ReadTimeoutTransport<In> {
+    inner: In,
+    timeout: Duration,
+}
+
+impl<In: fmt::Debug> fmt::Debug for ReadTimeoutTransport<In> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadTimeoutTransport")
+            .field("timeout", &self.timeout)
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl<In: Transport> Transport for ReadTimeoutTransport<In> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let read_limit = ureq::unversioned::transport::time::Duration::from(self.timeout);
+        let effective = if read_limit < timeout.after {
+            NextTimeout {
+                after: read_limit,
+                reason: ureq::Timeout::RecvBody,
+            }
+        } else {
+            timeout
+        };
+        self.inner.await_input(effective)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+impl<In: Transport> Connector<In> for ReadTimeoutConnector {
+    type Out = Either<In, ReadTimeoutTransport<In>>;
+
+    fn connect(
+        &self,
+        _details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let Some(transport) = chained else {
+            return Ok(None);
+        };
+        match self.timeout {
+            Some(timeout) => Ok(Some(Either::B(ReadTimeoutTransport {
+                inner: transport,
+                timeout,
+            }))),
+            None => Ok(Some(Either::A(transport))),
+        }
     }
 }
 
@@ -1079,6 +1168,100 @@ pub(crate) mod tests {
                 ureq::Error::Rustls(_) | ureq::Error::Io(_) | ureq::Error::Tls(_)
             ),
             "expected TLS error from unauthenticated origin, got: {err:?}"
+        );
+    }
+
+    /// `timeout_read` must act as a per-read idle timeout: a streaming body
+    /// whose total transfer exceeds `timeout_read` still completes as long as
+    /// each chunk arrives within the read budget, while a peer that stalls
+    /// before headers or mid-body times out.
+    #[test]
+    fn timeout_read_allows_active_streams_and_aborts_stalls() {
+        use std::net::TcpListener;
+
+        // 1. Active slow stream: 6 chunks * 120ms = 720ms total > 350ms read timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\n");
+            let _ = s.flush();
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(120));
+                if s.write_all(b"abcd").is_err() {
+                    break;
+                }
+                let _ = s.flush();
+            }
+        });
+        let url = format!("http://{addr}/stream");
+        let resp = builder(&url)
+            .timeout_read(Duration::from_millis(350))
+            .build()
+            .get(&url)
+            .call()
+            .expect("headers arrive immediately");
+        let mut body = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .read_to_end(&mut body)
+            .expect("active slow stream must not abort past timeout_read");
+        assert_eq!(body, b"abcd".repeat(6));
+
+        // 2. Mid-body stall > timeout_read must time out.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart");
+            let _ = s.flush();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let url = format!("http://{addr}/stall-body");
+        let resp = builder(&url)
+            .timeout_read(Duration::from_millis(200))
+            .build()
+            .get(&url)
+            .call()
+            .expect("headers arrive immediately");
+        let mut buf = Vec::new();
+        let err = resp
+            .into_body()
+            .into_reader()
+            .read_to_end(&mut buf)
+            .expect_err("stalled body must time out");
+        let _ = done_tx.send(());
+        assert!(
+            err.to_string().contains("timeout"),
+            "expected timeout error, got: {err}"
+        );
+
+        // 3. Silent peer stalling before response headers must time out.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let url = format!("http://{addr}/stall-headers");
+        let err = builder(&url)
+            .timeout_read(Duration::from_millis(200))
+            .build()
+            .get(&url)
+            .call()
+            .expect_err("silent peer before headers must time out");
+        let _ = done_tx.send(());
+        assert!(
+            matches!(err, ureq::Error::Timeout(_)),
+            "expected ureq::Error::Timeout, got: {err:?}"
         );
     }
 }
