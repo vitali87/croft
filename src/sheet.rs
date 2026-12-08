@@ -792,6 +792,7 @@ pub fn save_xlsx_edits(
 
     let mut written = 0usize;
     let mut formula_skipped: Vec<String> = Vec::new();
+    let mut any_formula_overwritten = false;
     let mut patched_xml: HashMap<String, Vec<u8>> = HashMap::new();
 
     for (entry_path, (sheet_name, row_edits)) in edits_by_entry {
@@ -801,11 +802,46 @@ pub fn save_xlsx_edits(
             file.read_to_end(&mut xml_bytes)
                 .map_err(|e| e.to_string())?;
         }
-        let (out_xml, sheet_written, sheet_skipped) =
-            patch_worksheet_xml(&xml_bytes, &sheet_name, row_edits, overwrite_formulas)?;
-        written += sheet_written;
-        formula_skipped.extend(sheet_skipped);
-        patched_xml.insert(entry_path, out_xml);
+        let patch = patch_worksheet_xml(&xml_bytes, &sheet_name, row_edits, overwrite_formulas)?;
+        written += patch.written;
+        formula_skipped.extend(patch.formula_skipped);
+        any_formula_overwritten |= patch.formula_overwritten;
+        patched_xml.insert(entry_path, patch.xml);
+    }
+
+    // Overwriting a formula cell leaves any existing `xl/calcChain.xml`
+    // pointing at a non-formula cell, which triggers Excel's corrupt-content
+    // repair prompt. Drop the calculation chain (and its manifest/rel links)
+    // when a formula was replaced so Excel rebuilds it cleanly on open.
+    let mut dropped_entries: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if any_formula_overwritten {
+        for i in 0..archive.len() {
+            let file = archive.by_index(i).map_err(|e| e.to_string())?;
+            let name = file.name().map_err(|e| e.to_string())?.into_owned();
+            if name.eq_ignore_ascii_case("xl/calcChain.xml") {
+                dropped_entries.insert(name);
+            }
+        }
+        if !dropped_entries.is_empty() {
+            if let Some(rels_name) = resolve_zip_entry_name(&archive, "xl/_rels/workbook.xml.rels")
+                && let Ok(mut rels_file) = archive.by_name(&rels_name)
+            {
+                let mut rels_bytes = Vec::new();
+                rels_file
+                    .read_to_end(&mut rels_bytes)
+                    .map_err(|e| e.to_string())?;
+                patched_xml.insert(rels_name, strip_calc_chain_rels(&rels_bytes)?);
+            }
+            if let Some(ct_name) = resolve_zip_entry_name(&archive, "[Content_Types].xml")
+                && let Ok(mut ct_file) = archive.by_name(&ct_name)
+            {
+                let mut ct_bytes = Vec::new();
+                ct_file
+                    .read_to_end(&mut ct_bytes)
+                    .map_err(|e| e.to_string())?;
+                patched_xml.insert(ct_name, strip_calc_chain_content_type(&ct_bytes)?);
+            }
+        }
     }
 
     let mut out_buf = std::io::Cursor::new(Vec::with_capacity(raw_zip.len()));
@@ -814,6 +850,9 @@ pub fn save_xlsx_edits(
         for i in 0..archive.len() {
             let file = archive.by_index(i).map_err(|e| e.to_string())?;
             let name = file.name().map_err(|e| e.to_string())?.into_owned();
+            if dropped_entries.contains(&name) {
+                continue;
+            }
             if let Some(new_bytes) = patched_xml.get(&name) {
                 let opts = zip::write::SimpleFileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated);
@@ -914,6 +953,99 @@ fn resolve_zip_entry_name<R: std::io::Read + std::io::Seek>(
         .map(|name| name.into_owned())
 }
 
+/// Normalize a workbook relationship `Target` from `xl/_rels/workbook.xml.rels`
+/// into an archive entry path (forward slashes, `.` and `..` segments resolved).
+fn normalize_xlsx_rel_target(target: &str) -> String {
+    let clean = target.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    let is_abs = clean.starts_with('/');
+    let is_xl_rooted = !is_abs && clean.to_ascii_lowercase().starts_with("xl/");
+    if !is_abs && !is_xl_rooted {
+        parts.push("xl");
+    }
+    for seg in clean.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Remove `<Relationship>` entries referencing `calcChain.xml` from
+/// `xl/_rels/workbook.xml.rels`.
+fn strip_calc_chain_rels(xml: &[u8]) -> Result<Vec<u8>, String> {
+    strip_xml_elements(xml, b"Relationship", |e| {
+        e.attributes().flatten().any(|a| match a.key.as_ref() {
+            b"Type" => a
+                .unescape_value()
+                .ok()
+                .is_some_and(|v| v.ends_with("/calcChain")),
+            b"Target" => a.unescape_value().ok().is_some_and(|v| {
+                normalize_xlsx_rel_target(&v).eq_ignore_ascii_case("xl/calcChain.xml")
+            }),
+            _ => false,
+        })
+    })
+}
+
+/// Remove `<Override>` entries referencing `/xl/calcChain.xml` from
+/// `[Content_Types].xml`.
+fn strip_calc_chain_content_type(xml: &[u8]) -> Result<Vec<u8>, String> {
+    strip_xml_elements(xml, b"Override", |e| {
+        e.attributes().flatten().any(|a| {
+            a.key.as_ref() == b"PartName"
+                && a.unescape_value().ok().is_some_and(|v| {
+                    v.trim_start_matches('/')
+                        .eq_ignore_ascii_case("xl/calcChain.xml")
+                })
+        })
+    })
+}
+
+/// Stream `xml` through `quick_xml`, omitting every element whose local name is
+/// `local_name` and for which `should_drop` returns `true`.
+fn strip_xml_elements(
+    xml: &[u8],
+    local_name: &[u8],
+    should_drop: impl Fn(&quick_xml::events::BytesStart<'_>) -> bool,
+) -> Result<Vec<u8>, String> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut writer = quick_xml::Writer::new(Vec::with_capacity(xml.len()));
+    let mut buf = Vec::new();
+    let mut skip_depth = 0usize;
+    loop {
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if skip_depth > 0 {
+            match ev {
+                Event::Start(_) => skip_depth += 1,
+                Event::End(_) => skip_depth -= 1,
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+            continue;
+        }
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) if e.local_name().as_ref() == local_name && should_drop(e) => {}
+            Event::Start(ref e) if e.local_name().as_ref() == local_name && should_drop(e) => {
+                skip_depth = 1;
+            }
+            _ => writer.write_event(ev).map_err(|e| e.to_string())?,
+        }
+        buf.clear();
+    }
+    Ok(writer.into_inner())
+}
+
 /// Map worksheet display names from `xl/workbook.xml` to their zip member paths
 /// via `xl/_rels/workbook.xml.rels`.
 fn resolve_xlsx_sheet_paths<R: std::io::Read + std::io::Seek>(
@@ -959,13 +1091,7 @@ fn resolve_xlsx_sheet_paths<R: std::io::Read + std::io::Seek>(
                     }
                 }
                 if let (Some(id), Some(target)) = (id, target) {
-                    let norm = if let Some(stripped) = target.strip_prefix('/') {
-                        stripped.to_string()
-                    } else if target.to_ascii_lowercase().starts_with("xl/") {
-                        target
-                    } else {
-                        format!("xl/{target}")
-                    };
+                    let norm = normalize_xlsx_rel_target(&target);
                     let resolved = resolve_zip_entry_name(archive, &norm).unwrap_or(norm);
                     rel_targets.insert(id, resolved);
                 }
@@ -1608,12 +1734,20 @@ fn materialize_orphaned_shared_formulas(
     Ok(writer.into_inner())
 }
 
+/// Result of patching one `.xlsx` worksheet XML part.
+struct WorksheetPatch {
+    xml: Vec<u8>,
+    written: usize,
+    formula_skipped: Vec<String>,
+    formula_overwritten: bool,
+}
+
 fn patch_worksheet_xml(
     xml: &[u8],
     sheet_name: &str,
     mut pending_rows: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, String>>,
     overwrite_formulas: bool,
-) -> Result<(Vec<u8>, usize, Vec<String>), String> {
+) -> Result<WorksheetPatch, String> {
     use quick_xml::events::{BytesEnd, Event};
 
     let replaced_masters = if overwrite_formulas {
@@ -1627,6 +1761,7 @@ fn patch_worksheet_xml(
     let mut buf = Vec::new();
     let mut written = 0usize;
     let mut formula_skipped = Vec::new();
+    let mut formula_overwritten = false;
     let mut in_sheet_data = false;
     let mut ns_prefix = String::new();
     let mut current_row_num = 0u32;
@@ -1808,6 +1943,9 @@ fn patch_worksheet_xml(
                             writer.write_event(cev).map_err(|e| e.to_string())?;
                         }
                     } else {
+                        if is_formula {
+                            formula_overwritten = true;
+                        }
                         write_xlsx_cell(
                             &mut writer,
                             &ns_prefix,
@@ -1880,11 +2018,16 @@ fn patch_worksheet_xml(
         buf.clear();
     }
 
-    let mut out_xml = writer.into_inner();
+    let mut xml = writer.into_inner();
     if !replaced_masters.is_empty() {
-        out_xml = materialize_orphaned_shared_formulas(&out_xml, &replaced_masters)?;
+        xml = materialize_orphaned_shared_formulas(&xml, &replaced_masters)?;
     }
-    Ok((out_xml, written, formula_skipped))
+    Ok(WorksheetPatch {
+        xml,
+        written,
+        formula_skipped,
+        formula_overwritten,
+    })
 }
 
 /// The number an edited cell's text is stored as, or None to store it as
@@ -2818,12 +2961,11 @@ pub(crate) mod tests {
         edits.insert(3, BTreeMap::from([(1, String::from("42"))]));
         edits.insert(4, BTreeMap::from([(1, String::from("true"))]));
 
-        let (out, written, skipped) =
-            super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
-        assert_eq!(written, 3);
-        assert!(skipped.is_empty());
-        assert_strict_xml_valid(&out);
-        let out_str = String::from_utf8(out).unwrap();
+        let patch = super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        assert_eq!(patch.written, 3);
+        assert!(patch.formula_skipped.is_empty());
+        assert_strict_xml_valid(&patch.xml);
+        let out_str = String::from_utf8(patch.xml).unwrap();
         assert!(out_str.contains("<x:row r=\"2\"><x:c r=\"A2\" t=\"inlineStr\"><x:is><x:t>Filled</x:t></x:is></x:c></x:row>"), "{out_str}");
         assert!(
             out_str.contains("<x:c r=\"A3\"><x:v>42</x:v></x:c>"),
@@ -2844,11 +2986,10 @@ pub(crate) mod tests {
 <x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#;
         let mut sd_edits = BTreeMap::new();
         sd_edits.insert(1, BTreeMap::from([(1, String::from("Hi"))]));
-        let (out2, written2, _) =
-            super::patch_worksheet_xml(empty_sd, "Sheet1", sd_edits, false).unwrap();
-        assert_eq!(written2, 1);
-        assert_strict_xml_valid(&out2);
-        let out2_str = String::from_utf8(out2).unwrap();
+        let patch2 = super::patch_worksheet_xml(empty_sd, "Sheet1", sd_edits, false).unwrap();
+        assert_eq!(patch2.written, 1);
+        assert_strict_xml_valid(&patch2.xml);
+        let out2_str = String::from_utf8(patch2.xml).unwrap();
         assert!(out2_str.contains("</x:sheetData>"), "{out2_str}");
         assert!(
             out2_str.contains("<x:row r=\"1\"><x:c r=\"A1\""),
@@ -2881,12 +3022,12 @@ pub(crate) mod tests {
             ]),
         );
 
-        let (out, written, skipped) =
-            super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
-        assert_eq!(written, 2, "A2 and D2 written; formula C2 skipped");
-        assert_eq!(skipped, vec![String::from("Sheet1!C2")]);
-        assert_strict_xml_valid(&out);
-        let out_str = String::from_utf8(out).unwrap();
+        let patch = super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        assert_eq!(patch.written, 2, "A2 and D2 written; formula C2 skipped");
+        assert_eq!(patch.formula_skipped, vec![String::from("Sheet1!C2")]);
+        assert!(!patch.formula_overwritten);
+        assert_strict_xml_valid(&patch.xml);
+        let out_str = String::from_utf8(patch.xml).unwrap();
         assert!(
             !out_str.contains("Alice"),
             "old implicit-ref A2 must be replaced in place: {out_str}"
@@ -2896,6 +3037,161 @@ pub(crate) mod tests {
                 "<c r=\"A2\" s=\"3\" t=\"inlineStr\"><is><t>Bob</t></is></c><c><v>10</v></c><c><f>B2*2</f><v>20</v></c><c r=\"D2\" s=\"4\" t=\"inlineStr\"><is><t>filled</t></is></c>"
             ),
             "exact in-place replacement in column order preserving styles: {out_str}"
+        );
+    }
+
+    /// Overwriting a formula cell must drop stale `xl/calcChain.xml` and its
+    /// manifest/relationship links so Excel does not flag a repair error;
+    /// non-formula edits leave `xl/calcChain.xml` untouched.
+    #[test]
+    fn xlsx_formula_overwrite_drops_stale_calc_chain() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("with_calc_chain.xlsx");
+        {
+            let file = std::fs::File::create(&p).unwrap();
+            let mut z = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in [
+                (
+                    "[Content_Types].xml",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>
+</Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+                ),
+                (
+                    "xl/workbook.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>
+</Relationships>"#,
+                ),
+                (
+                    "xl/calcChain.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="B2" i="1"/></calcChain>"#,
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c><c r="B1" t="inlineStr"><is><t>Double</t></is></c></row>
+    <row r="2"><c r="A2"><v>5</v></c><c r="B2"><f>A2*2</f><v>10</v></c></row>
+  </sheetData>
+</worksheet>"#,
+                ),
+            ] {
+                z.start_file(name, opts).unwrap();
+                z.write_all(body.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+
+        // 1. Editing only plain cell A2 keeps xl/calcChain.xml intact.
+        let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        view.sheets[0].set_cell(0, 0, String::from("7"));
+        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false).unwrap();
+        {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
+            assert!(
+                z.by_name("xl/calcChain.xml").is_ok(),
+                "non-formula edit preserves calcChain.xml"
+            );
+        }
+
+        // 2. Overwriting formula cell B2 drops xl/calcChain.xml and cleans its
+        //    [Content_Types].xml override and workbook.xml.rels relationship.
+        view.sheets[0].set_cell(0, 1, String::from("14"));
+        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], true).unwrap();
+        {
+            use std::io::Read;
+            let mut z = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
+            assert!(
+                z.by_name("xl/calcChain.xml").is_err(),
+                "stale calcChain.xml must be omitted after formula overwrite"
+            );
+            let mut rels = String::new();
+            z.by_name("xl/_rels/workbook.xml.rels")
+                .unwrap()
+                .read_to_string(&mut rels)
+                .unwrap();
+            assert_strict_xml_valid(rels.as_bytes());
+            assert!(!rels.contains("calcChain"), "rels cleaned: {rels}");
+            assert!(rels.contains("worksheets/sheet1.xml"), "{rels}");
+
+            let mut ct = String::new();
+            z.by_name("[Content_Types].xml")
+                .unwrap()
+                .read_to_string(&mut ct)
+                .unwrap();
+            assert_strict_xml_valid(ct.as_bytes());
+            assert!(!ct.contains("calcChain"), "content types cleaned: {ct}");
+            assert!(ct.contains("/xl/worksheets/sheet1.xml"), "{ct}");
+        }
+        // Workbook still opens cleanly in both calamine and umya.
+        let reopened = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        assert_eq!(reopened.sheets[0].cell(0, 0), "7");
+        assert_eq!(reopened.sheets[0].cell(0, 1), "14");
+        let book = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+        assert_eq!(
+            book.sheet_by_name("Sheet1")
+                .unwrap()
+                .cell((2u32, 2u32))
+                .unwrap()
+                .get_value(),
+            "14"
+        );
+    }
+
+    /// Relationship targets in `xl/_rels/workbook.xml.rels` can use `./`, `../`,
+    /// leading `/`, or Windows backslashes; all resolve to canonical zip paths.
+    #[test]
+    fn normalize_xlsx_rel_target_resolves_relative_and_backslash_paths() {
+        assert_eq!(
+            super::normalize_xlsx_rel_target("worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target("./worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target("../xl/worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target("/xl/worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target("xl/worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target(r"worksheets\sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
         );
     }
 
@@ -3424,11 +3720,11 @@ pub(crate) mod tests {
         row2.insert(2u32, "999".to_string());
         edits.insert(2u32, row2);
 
-        let (out_bytes, written, skipped) =
-            patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
-        assert_eq!(written, 1);
-        assert!(skipped.is_empty());
-        let out = String::from_utf8(out_bytes).unwrap();
+        let patch = patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
+        assert_eq!(patch.written, 1);
+        assert!(patch.formula_skipped.is_empty());
+        assert!(patch.formula_overwritten);
+        let out = String::from_utf8(patch.xml).unwrap();
         assert!(out.contains(r#"<c r="B2"><v>999</v></c>"#), "{out}");
         assert!(
             !out.contains(r#"si="0""#),
