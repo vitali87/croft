@@ -582,7 +582,9 @@ fn find_crate_dir(crate_name: &str, version: &str) -> PathBuf {
         }
     }
     panic!(
-        "could not locate crate source {folder} under {}",
+        "could not locate locked crate source {folder} under {}. \
+         If you ran `cargo install` without `--locked`, rerun with `cargo install --locked` \
+         so Cargo resolves the exact versions pinned in Cargo.lock.",
         reg_src.display()
     );
 }

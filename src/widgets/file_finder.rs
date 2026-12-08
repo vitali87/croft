@@ -559,15 +559,21 @@ impl FileFinder {
             } else {
                 let chunk_size = entries.len().div_ceil(threads);
                 let partials: Vec<(BinaryHeap<RankedSlot>, usize)> = std::thread::scope(|s| {
-                    let handles: Vec<_> = entries
-                        .chunks(chunk_size)
-                        .enumerate()
-                        .map(|(ci, chunk)| {
-                            let base = ci * chunk_size;
-                            s.spawn(move || score_chunk(base, chunk))
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    let mut handles = Vec::new();
+                    let mut out = Vec::new();
+                    for (ci, chunk) in entries.chunks(chunk_size).enumerate() {
+                        let base = ci * chunk_size;
+                        match std::thread::Builder::new()
+                            .spawn_scoped(s, move || score_chunk(base, chunk))
+                        {
+                            Ok(handle) => handles.push(handle),
+                            Err(_) => out.push(score_chunk(base, chunk)),
+                        }
+                    }
+                    for handle in handles {
+                        out.push(handle.join().unwrap());
+                    }
+                    out
                 });
                 let mut total_heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
                 let mut total_matched = 0usize;
@@ -1009,20 +1015,27 @@ fn entries_have_filename(entries: &[FileEntry], name: &str) -> bool {
     }
     let found = std::sync::atomic::AtomicBool::new(false);
     let chunk_size = entries.len().div_ceil(threads);
+    let scan_chunk = |chunk: &[FileEntry]| {
+        for e in chunk {
+            if found.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if &e.rel_lower[e.filename_start_lower..] == name {
+                found.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+    };
     std::thread::scope(|s| {
+        let mut handles = Vec::new();
         for chunk in entries.chunks(chunk_size) {
-            let found = &found;
-            s.spawn(move || {
-                for e in chunk {
-                    if found.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
-                    }
-                    if &e.rel_lower[e.filename_start_lower..] == name {
-                        found.store(true, std::sync::atomic::Ordering::Relaxed);
-                        return;
-                    }
-                }
-            });
+            match std::thread::Builder::new().spawn_scoped(s, move || scan_chunk(chunk)) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => scan_chunk(chunk),
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
         }
     });
     found.load(std::sync::atomic::Ordering::Relaxed)
