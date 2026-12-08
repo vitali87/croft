@@ -2433,6 +2433,7 @@ impl App {
         self.render_broadcast_confirm(frame);
         self.render_terminal_paste_confirm(frame);
         self.render_run_block_confirm(frame);
+        self.render_rerun_command_confirm(frame);
         self.render_unsaved_confirm(frame);
         self.render_lossy_save_confirm(frame);
         self.render_editor_find(frame);
@@ -2956,6 +2957,23 @@ impl App {
                     format!("D, {}", tr(&format!("D{discard}"))),
                     tr("Escape, cancel"),
                 ],
+            ));
+        }
+        if let Some(pending) = &self.pending_rerun_command {
+            let title = if !pending.authenticated {
+                "Re-run unverified command?"
+            } else if pending.destructive {
+                "Re-run command? It looks destructive"
+            } else {
+                "Re-run command?"
+            };
+            return Some(said(
+                title,
+                &[
+                    format!("{} {}", tr("in pane"), pending.pane_name),
+                    pending.cmd.lines().collect::<Vec<_>>().join("; "),
+                ],
+                &[yes_no("Y, yes, run")],
             ));
         }
         if let Some(block) = &self.pending_run_block {

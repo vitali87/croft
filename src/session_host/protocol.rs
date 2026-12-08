@@ -97,8 +97,15 @@ pub enum Control {
     HostSwap,
     /// Pane host to its client, after [`Control::ServerHello`] (#694): the
     /// pid of the shell it holds, for the cwd, foreground-process and port
-    /// lookups a pane makes on its shell. Session hosts never send it.
-    PaneInfo { pid: u32 },
+    /// lookups a pane makes on its shell, plus the pane's per-spawn OSC 133
+    /// authentication token (sent only over the 0600 host socket) so a
+    /// reattached client continues authenticating marks. Session hosts never
+    /// send it.
+    PaneInfo {
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        osc_token: Option<String>,
+    },
     /// Client to pane host: end the shell (the pane is being closed, or
     /// croft is quitting). Disconnecting instead leaves it running.
     Kill,

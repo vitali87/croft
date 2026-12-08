@@ -207,6 +207,7 @@ impl App {
             || self.pending_stash_drop.is_some()
             || self.pending_discard_all
             || self.pending_run_block.is_some()
+            || self.pending_rerun_command.is_some()
         {
             return true;
         }

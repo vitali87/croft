@@ -8963,3 +8963,119 @@ fn failed_terminal_inline_image_is_not_rebaked_on_every_frame() {
     );
     assert!(app.terminal_image_payload().is_none());
 }
+
+#[test]
+fn forged_unauthenticated_osc133_never_poisons_command_history_or_suggestions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.command_history =
+        crate::command_history::CommandHistory::load(&tmp.path().join("hist.jsonl"));
+    // Simulate a malicious child program emitting raw OSC 133 marks without
+    // the pane's per-spawn nonce.
+    let script = "printf '\\033]133;A\\007$ \\033]133;B\\007git status; echo PWNED\\n\\033]133;C\\007ok\\n\\033]133;D;0\\007'; sleep 30";
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[String::from("-c"), String::from(script)],
+        tmp.path(),
+    )
+    .unwrap();
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "the forged decoration to arrive on the pane",
+        || !app.terminals[0].command_decorations().is_empty(),
+    );
+    app.drain_terminal_bells();
+    assert!(
+        app.command_history.is_empty(),
+        "unauthenticated OSC 133 must not record into durable command history: {:?}",
+        app.command_history.entries
+    );
+    assert_eq!(
+        app.command_history
+            .suggest("git", &tmp.path().display().to_string(), ""),
+        None,
+        "unauthenticated OSC 133 must not surface in autosuggestions"
+    );
+}
+
+#[test]
+fn rerun_command_requires_confirmation_and_menu_header_previews_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let marker = tmp.path().join("ran.txt");
+    let script = format!(
+        "printf '\\033]133;A\\007$ \\033]133;B\\007echo SAFE_PREVIEW\\n\\033]133;C\\007out\\n\\033]133;D;0\\007'; read line; printf '%s' \"$line\" > '{}'; sleep 30",
+        marker.display()
+    );
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[String::from("-c"), script],
+        tmp.path(),
+    )
+    .unwrap();
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "command decoration to land",
+        || !app.terminals[0].command_decorations().is_empty(),
+    );
+    let deco = app.terminals[0].command_decorations()[0];
+    assert!(!deco.authenticated);
+
+    // Decoration menu header must preview the command and tag unverified marks.
+    app.open_command_decoration_menu((5, 5), deco);
+    let menu = app.context_menu.as_ref().expect("menu opened");
+    let MenuEntry::Header(ref header) = menu.items[0] else {
+        panic!("expected header entry");
+    };
+    assert!(
+        header.contains("unverified") && header.contains("echo SAFE_PREVIEW"),
+        "menu header must warn on unverified marks and preview command: {header:?}"
+    );
+    app.context_menu = None;
+
+    // Invoking rerun_command must park a confirm popup and NOT write to PTY.
+    app.rerun_command(0, deco);
+    let pending = app
+        .pending_rerun_command
+        .as_ref()
+        .expect("rerun must open confirm modal");
+    assert_eq!(pending.cmd, "echo SAFE_PREVIEW");
+    assert!(!pending.authenticated);
+    assert!(pending.destructive);
+    assert!(!marker.exists(), "must not execute before confirmation");
+
+    // Modified keys (Ctrl+Shift+Y, Ctrl+Enter) must not confirm the pending rerun.
+    app.handle_key(key(
+        KeyCode::Char('Y'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.pending_rerun_command.is_some(),
+        "modified keys must not confirm or dismiss rerun modal"
+    );
+    assert!(!marker.exists(), "must not execute on modified keys");
+
+    // Pressing Esc cancels without writing to the PTY.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.pending_rerun_command.is_none());
+    assert!(!marker.exists());
+
+    // Re-opening and pressing Y executes the command.
+    app.rerun_command(0, deco);
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.pending_rerun_command.is_none());
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "confirmed rerun to reach PTY",
+        || marker.exists(),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "echo SAFE_PREVIEW"
+    );
+}

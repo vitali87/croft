@@ -614,6 +614,22 @@ struct PendingRunBlock {
     capture_timeout: Option<std::time::Duration>,
 }
 
+/// A recorded shell command about to be re-run from a decoration menu or
+/// `Cmd+K Shift+R`, parked behind a confirm popup so forged or visually
+/// spoofed OSC 133 marks cannot execute commands without explicit review.
+#[derive(Clone, Debug)]
+struct PendingRerunCommand {
+    pane_uid: u64,
+    pane_name: String,
+    /// The visible, control-stripped command that will be written to the PTY.
+    cmd: String,
+    /// Whether the OSC 133 mark pair that produced this decoration carried
+    /// this pane's shell-integration authentication token.
+    authenticated: bool,
+    /// Turns the popup red when the command looks destructive or unverified.
+    destructive: bool,
+}
+
 /// A block whose output croft is waiting for (#354).
 ///
 /// Armed when the block is typed into its pane and settled by
@@ -3043,6 +3059,9 @@ pub struct App {
     /// A runnable fence waiting on the confirm popup (#353): destructive-
     /// looking blocks and `{confirm}` fences ask before they type.
     pending_run_block: Option<PendingRunBlock>,
+    /// A command re-run waiting on explicit user confirmation before typing
+    /// into the terminal pane.
+    pending_rerun_command: Option<PendingRerunCommand>,
     /// Blocks whose output croft is still waiting for (#354).
     pending_captures: Vec<PendingCapture>,
     /// Captured output per fence, keyed by the pane name (which already
@@ -4290,6 +4309,7 @@ impl App {
             pending_terminal_paste_target: None,
             multiline_paste_warning: built.terminal_multiline_paste_warning,
             pending_run_block: None,
+            pending_rerun_command: None,
             pending_captures: Vec::new(),
             block_outputs: std::collections::HashMap::new(),
             show_terminal_timestamps: false,
