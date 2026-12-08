@@ -1300,7 +1300,9 @@ fn collect_replaced_shared_masters(
             Event::End(ref e) if in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
                 in_sheet_data = false;
             }
-            Event::Start(ref e) if in_sheet_data && e.local_name().as_ref() == b"row" => {
+            Event::Start(ref e) | Event::Empty(ref e)
+                if in_sheet_data && e.local_name().as_ref() == b"row" =>
+            {
                 current_row_num = e
                     .attributes()
                     .flatten()
@@ -1461,7 +1463,9 @@ fn materialize_orphaned_shared_formulas(
                 in_sheet_data = false;
                 writer.write_event(ev).map_err(|e| e.to_string())?;
             }
-            Event::Start(ref e) if in_sheet_data && e.local_name().as_ref() == b"row" => {
+            Event::Start(ref e) | Event::Empty(ref e)
+                if in_sheet_data && e.local_name().as_ref() == b"row" =>
+            {
                 current_row_num = e
                     .attributes()
                     .flatten()
