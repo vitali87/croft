@@ -909,8 +909,9 @@ fn resolve_zip_entry_name<R: std::io::Read + std::io::Seek>(
     }
     archive
         .file_names()
+        .flatten()
         .find(|name| name.eq_ignore_ascii_case(norm))
-        .map(str::to_string)
+        .map(|name| name.into_owned())
 }
 
 /// Map worksheet display names from `xl/workbook.xml` to their zip member paths
