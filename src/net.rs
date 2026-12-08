@@ -108,10 +108,274 @@ impl AgentBuilder {
             cfg = cfg.allow_non_standard_methods(b);
         }
         let connector =
-            ().chain(ConnectProxyConnector::default())
+            ().chain(CroftProxyConnector)
                 .chain(TcpConnector::default())
                 .chain(CroftRustlsConnector { config: self.tls });
         ureq::Agent::with_parts(cfg.build(), connector, DefaultResolver::default())
+    }
+}
+
+/// Proxy connector that uses HTTP forward-proxy requests (absolute-form URI)
+/// for plaintext `http://` targets and HTTP `CONNECT` tunnels for `https://`
+/// targets, resetting `is_tls()` on established tunnels so downstream
+/// [`CroftRustlsConnector`] always authenticates the target origin even when
+/// the proxy itself is reached over HTTPS.
+#[derive(Debug)]
+struct CroftProxyConnector;
+
+/// Wrapper around an established CONNECT tunnel whose `is_tls()` reports
+/// `false` because TLS to the target origin has not yet been negotiated inside
+/// the tunnel (even if the outer hop to the proxy used TLS).
+struct ConnectTunnelTransport(Box<dyn Transport>);
+
+impl fmt::Debug for ConnectTunnelTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ConnectTunnelTransport")
+            .field(&self.0)
+            .finish()
+    }
+}
+
+impl Transport for ConnectTunnelTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        false
+    }
+}
+
+/// Transport wrapper for plaintext `http://` requests sent through an HTTP or
+/// HTTPS forward proxy: rewrites the origin-form request line into
+/// absolute-form (`METHOD http://host[:port]/path HTTP/1.1`), injects
+/// `Proxy-Authorization` when configured, and disables pool reuse so each
+/// request cleanly frames its own target.
+struct ForwardProxyTransport {
+    inner: Box<dyn Transport>,
+    buffers: LazyBuffers,
+    origin_prefix: String,
+    proxy_auth: Option<String>,
+    header_buf: Vec<u8>,
+    request_line_sent: bool,
+}
+
+impl fmt::Debug for ForwardProxyTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForwardProxyTransport")
+            .field("origin_prefix", &self.origin_prefix)
+            .finish()
+    }
+}
+
+fn write_all_to_transport(
+    inner: &mut dyn Transport,
+    mut data: &[u8],
+    timeout: NextTimeout,
+) -> Result<(), ureq::Error> {
+    while !data.is_empty() {
+        let out = inner.buffers().output();
+        let n = data.len().min(out.len());
+        out[..n].copy_from_slice(&data[..n]);
+        inner.transmit_output(n, timeout)?;
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+fn rewrite_forward_proxy_request_line(
+    header_buf: &[u8],
+    crlf_pos: usize,
+    origin_prefix: &str,
+    proxy_auth: Option<&str>,
+) -> Vec<u8> {
+    let line = &header_buf[..crlf_pos];
+    let mut out = Vec::with_capacity(
+        header_buf.len() + origin_prefix.len() + proxy_auth.map_or(0, str::len) + 1,
+    );
+    if let Some(sp1) = line.iter().position(|&b| b == b' ')
+        && let Some(rel_sp2) = line[sp1 + 1..].iter().rposition(|&b| b == b' ')
+    {
+        let sp2 = sp1 + 1 + rel_sp2;
+        let target = &line[sp1 + 1..sp2];
+        out.extend_from_slice(&line[..=sp1]);
+        if target.starts_with(b"http://") || target.starts_with(b"https://") || target == b"*" {
+            out.extend_from_slice(target);
+        } else {
+            out.extend_from_slice(origin_prefix.as_bytes());
+            if !target.starts_with(b"/") {
+                out.push(b'/');
+            }
+            out.extend_from_slice(target);
+        }
+        out.extend_from_slice(&line[sp2..]);
+    } else {
+        out.extend_from_slice(line);
+    }
+    out.extend_from_slice(b"\r\n");
+    if let Some(auth) = proxy_auth {
+        out.extend_from_slice(auth.as_bytes());
+    }
+    out.extend_from_slice(&header_buf[crlf_pos + 2..]);
+    out
+}
+
+impl Transport for ForwardProxyTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        let chunk = &self.buffers.output()[..amount];
+        if self.request_line_sent {
+            return write_all_to_transport(&mut *self.inner, chunk, timeout);
+        }
+        self.header_buf.extend_from_slice(chunk);
+        let Some(crlf_pos) = self.header_buf.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(());
+        };
+        let rewritten = rewrite_forward_proxy_request_line(
+            &self.header_buf,
+            crlf_pos,
+            &self.origin_prefix,
+            self.proxy_auth.as_deref(),
+        );
+        self.header_buf.clear();
+        self.request_line_sent = true;
+        write_all_to_transport(&mut *self.inner, &rewritten, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        if self.inner.buffers().input().is_empty() {
+            let made_progress = self.inner.await_input(timeout)?;
+            if !made_progress {
+                return Ok(false);
+            }
+        }
+        let dst = self.buffers.input_append_buf();
+        if dst.is_empty() {
+            return Ok(false);
+        }
+        let n = {
+            let src = self.inner.buffers().input();
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+        self.inner.buffers().input_consume(n);
+        self.buffers.input_appended(n);
+        Ok(n > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        // Never pool forward-proxy transports so every HTTP request rewrites
+        // its own absolute-form request line on a fresh connection.
+        false
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+impl<In: Transport> Connector<In> for CroftProxyConnector {
+    type Out = Either<In, Box<dyn Transport>>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(transport) = chained {
+            return Ok(Some(Either::A(transport)));
+        }
+        let Some(proxy) = details.config.proxy() else {
+            return Ok(None);
+        };
+        if !matches!(
+            proxy.protocol(),
+            ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+        ) || proxy.is_no_proxy(details.uri)
+        {
+            return Ok(None);
+        }
+        if details.needs_tls() {
+            return match ConnectProxyConnector::default().connect(details, None::<In>)? {
+                Some(Either::B(tunnel)) => {
+                    Ok(Some(Either::B(Box::new(ConnectTunnelTransport(tunnel)))))
+                }
+                Some(Either::A(other)) => Ok(Some(Either::A(other))),
+                None => Ok(None),
+            };
+        }
+
+        let proxy_uri = proxy.uri();
+        let proxy_config = ureq::config::Config::builder()
+            .proxy(None)
+            .no_delay(details.config.no_delay())
+            .ip_family(details.config.ip_family())
+            .input_buffer_size(details.config.input_buffer_size())
+            .output_buffer_size(details.config.output_buffer_size())
+            .build();
+        let proxy_addrs = details
+            .resolver
+            .resolve(proxy_uri, &proxy_config, details.timeout)?;
+        let proxy_details = ConnectionDetails {
+            uri: proxy_uri,
+            addrs: proxy_addrs,
+            config: &proxy_config,
+            request_level: details.request_level,
+            resolver: details.resolver,
+            now: details.now,
+            timeout: details.timeout,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+        };
+        let inner = (details.run_connector)(&proxy_details)?;
+
+        let scheme = details.uri.scheme_str().unwrap_or("http");
+        let authority = details
+            .uri
+            .authority()
+            .ok_or_else(|| ureq::Error::BadUri("missing URI authority".to_string()))?;
+        let origin_prefix = match authority.port_u16() {
+            Some(port) => format!("{scheme}://{}:{port}", authority.host()),
+            None => format!("{scheme}://{}", authority.host()),
+        };
+        let proxy_auth = if proxy.username().is_some() || proxy.password().is_some() {
+            use base64::Engine;
+            let user = proxy.username().unwrap_or_default();
+            let pass = proxy.password().unwrap_or_default();
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+            Some(format!("Proxy-Authorization: Basic {encoded}\r\n"))
+        } else {
+            None
+        };
+        let buffers = LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        Ok(Some(Either::B(Box::new(ForwardProxyTransport {
+            inner,
+            buffers,
+            origin_prefix,
+            proxy_auth,
+            header_buf: Vec::new(),
+            request_line_sent: false,
+        }))))
     }
 }
 
@@ -671,6 +935,150 @@ pub(crate) mod tests {
         assert_eq!(
             over.to_string(),
             "the download is larger than its 1 MiB limit"
+        );
+    }
+
+    #[test]
+    fn http_targets_use_forward_proxy_with_absolute_form_uri() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && tcp.read(&mut b).unwrap_or(0) == 1 {
+                head.push(b[0]);
+            }
+            let req = String::from_utf8_lossy(&head).into_owned();
+            let _ = tx.send(req.clone());
+            let reply = if req.starts_with("CONNECT ") {
+                "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\ncontent-length: 12\r\nconnection: close\r\n\r\nforwarded-ok"
+            };
+            let _ = tcp.write_all(reply.as_bytes());
+        });
+
+        let proxy = ureq::Proxy::new(&format!("http://alice:secret@127.0.0.1:{port}")).unwrap();
+        let agent = AgentBuilder::new(Some(proxy), client_config(Vec::new())).build();
+        let mut resp = agent
+            .get("http://example.invalid:8080/hello?x=1")
+            .call()
+            .unwrap();
+        assert_eq!(resp.body_mut().read_to_string().unwrap(), "forwarded-ok");
+
+        let received = rx.recv().unwrap();
+        assert!(
+            received.starts_with("GET http://example.invalid:8080/hello?x=1 HTTP/1.1\r\n"),
+            "expected absolute-form forward-proxy request, got:\n{received}"
+        );
+        assert!(
+            received.contains("Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n"),
+            "missing Proxy-Authorization header:\n{received}"
+        );
+    }
+
+    #[test]
+    fn https_proxy_tunnel_still_authenticates_origin_tls() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web/testdata");
+        let tls_cfg = crate::web::tls::load(&here.join("cert.pem"), &here.join("key.pem")).unwrap();
+
+        // 1. Legitimate HTTPS CONNECT proxy forwarding to an HTTPS origin:
+        //    both proxy TLS and nested origin TLS must succeed.
+        let origin_url = https_server();
+        let origin_port: u16 = origin_url
+            .trim_start_matches("https://127.0.0.1:")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let cfg_clone = Arc::clone(&tls_cfg);
+        std::thread::spawn(move || {
+            let (tcp, _) = proxy_listener.accept().unwrap();
+            let mut proxy_tls = crate::web::tls::terminate(tcp, cfg_clone).unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && proxy_tls.read(&mut b).unwrap_or(0) == 1 {
+                head.push(b[0]);
+            }
+            let req = String::from_utf8_lossy(&head);
+            assert!(
+                req.starts_with(&format!("CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\n")),
+                "unexpected proxy request: {req}"
+            );
+            proxy_tls
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            proxy_tls.flush().unwrap();
+
+            // Relay bidirectionally between proxy_tls and the HTTPS origin.
+            let mut origin = std::net::TcpStream::connect(("127.0.0.1", origin_port)).unwrap();
+            let _ = origin.set_read_timeout(Some(Duration::from_millis(50)));
+            let _ = proxy_tls.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut buf = [0u8; 4096];
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match proxy_tls.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if origin.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {}
+                }
+                match origin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if proxy_tls.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        let _ = proxy_tls.flush();
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+
+        let proxy = ureq::Proxy::new(&format!("https://127.0.0.1:{proxy_port}")).unwrap();
+        let agent = AgentBuilder::new(Some(proxy), client_config(test_cert())).build();
+        let mut resp = agent.get(&origin_url).call().unwrap();
+        assert_eq!(resp.body_mut().read_to_string().unwrap(), "ok");
+
+        // 2. Malicious HTTPS proxy that answers CONNECT 200 and then serves a
+        //    plaintext HTTP response instead of negotiating origin TLS must be
+        //    rejected (proving origin TLS is enforced inside proxy TLS).
+        let mitm_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mitm_port = mitm_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (tcp, _) = mitm_listener.accept().unwrap();
+            let mut proxy_tls = crate::web::tls::terminate(tcp, tls_cfg).unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && proxy_tls.read(&mut b).unwrap_or(0) == 1 {
+                head.push(b[0]);
+            }
+            let _ = proxy_tls.write_all(
+                b"HTTP/1.1 200 Connection Established\r\n\r\n\
+                  HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\npwned",
+            );
+            let _ = proxy_tls.flush();
+        });
+
+        let mitm_proxy = ureq::Proxy::new(&format!("https://127.0.0.1:{mitm_port}")).unwrap();
+        let mitm_agent = AgentBuilder::new(Some(mitm_proxy), client_config(test_cert())).build();
+        let err = mitm_agent
+            .get("https://origin.invalid/")
+            .call()
+            .expect_err("plaintext origin response over HTTPS proxy must fail TLS");
+        assert!(
+            matches!(
+                err,
+                ureq::Error::Rustls(_) | ureq::Error::Io(_) | ureq::Error::Tls(_)
+            ),
+            "expected TLS error from unauthenticated origin, got: {err:?}"
         );
     }
 }
