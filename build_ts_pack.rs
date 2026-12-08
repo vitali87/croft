@@ -13,7 +13,7 @@
 //!    with `-Oz -fno-unwind-tables`, and emit `$OUT_DIR/ts_generated.rs` with
 //!    lazy `OnceLock` decompressors + all upstream query constants.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_uint, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -543,49 +543,326 @@ unsafe fn serialize_language(raw_ptr: *const ()) -> Vec<u8> {
     out
 }
 
+/// Walk upward from `root` to locate the workspace or crate `Cargo.lock`.
+fn locate_cargo_lock(root: &Path) -> PathBuf {
+    for dir in root.ancestors() {
+        let cand = dir.join("Cargo.lock");
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    panic!("could not locate Cargo.lock above {}", root.display());
+}
+
+/// Resolve the exact versions of `tree-sitter-*` and `zstd-sys` reachable from
+/// the `croft-software` package in `Cargo.lock`.
+///
+/// Walking dependency edges starting at `croft-software` ensures that if a
+/// lockfile ever pins multiple versions of the same crate (for example via a
+/// workspace member or dev-dependency), we always pick the version actually
+/// linked into croft rather than whichever stanza happens to appear last.
 fn parse_lock_versions(root: &Path) -> HashMap<String, String> {
-    let lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
-    let mut map = HashMap::new();
+    let lock_path = locate_cargo_lock(root);
+    let lock = fs::read_to_string(&lock_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", lock_path.display()));
+    parse_lock_versions_from_str(&lock)
+}
+
+/// Pure lockfile parser separated out so it can be exercised directly on
+/// synthetic multi-version lockfiles.
+fn parse_lock_versions_from_str(lock: &str) -> HashMap<String, String> {
+    struct Pkg {
+        name: String,
+        version: String,
+        deps: Vec<(String, Option<String>)>,
+    }
+
+    let mut pkgs: Vec<Pkg> = Vec::new();
     let mut cur_name: Option<String> = None;
+    let mut cur_ver: Option<String> = None;
+    let mut cur_deps: Vec<(String, Option<String>)> = Vec::new();
+    let mut in_deps = false;
+
+    let flush = |pkgs: &mut Vec<Pkg>,
+                 name: &mut Option<String>,
+                 ver: &mut Option<String>,
+                 deps: &mut Vec<(String, Option<String>)>| {
+        if let (Some(n), Some(v)) = (name.take(), ver.take()) {
+            pkgs.push(Pkg {
+                name: n,
+                version: v,
+                deps: std::mem::take(deps),
+            });
+        } else {
+            deps.clear();
+        }
+    };
+
     for line in lock.lines() {
         let trimmed = line.trim();
         if trimmed == "[[package]]" {
-            cur_name = None;
+            flush(&mut pkgs, &mut cur_name, &mut cur_ver, &mut cur_deps);
+            in_deps = false;
+        } else if in_deps {
+            if trimmed == "]" {
+                in_deps = false;
+            } else if let Some(quoted) = trimmed.strip_prefix('"')
+                && let Some(end) = quoted.find('"')
+            {
+                let spec = &quoted[..end];
+                let mut parts = spec.split_whitespace();
+                if let Some(dname) = parts.next() {
+                    let dver = parts.next().map(str::to_string);
+                    cur_deps.push((dname.to_string(), dver));
+                }
+            }
         } else if let Some(rest) = trimmed.strip_prefix("name = \"")
             && let Some(n) = rest.strip_suffix('"')
         {
             cur_name = Some(n.to_string());
         } else if let Some(rest) = trimmed.strip_prefix("version = \"")
-            && let (Some(n), Some(v)) = (cur_name.as_ref(), rest.strip_suffix('"'))
-            && (n.starts_with("tree-sitter-") || n == "zstd-sys")
+            && let Some(v) = rest.strip_suffix('"')
         {
-            map.insert(n.clone(), v.to_string());
+            cur_ver = Some(v.to_string());
+        } else if trimmed == "dependencies = [" {
+            in_deps = true;
+        }
+    }
+    flush(&mut pkgs, &mut cur_name, &mut cur_ver, &mut cur_deps);
+
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, pkg) in pkgs.iter().enumerate() {
+        by_name.entry(pkg.name.as_str()).or_default().push(idx);
+    }
+
+    let mut map = HashMap::new();
+    let root_name = env!("CARGO_PKG_NAME");
+    if let Some(root_indices) = by_name.get(root_name) {
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        for &idx in root_indices {
+            if visited.insert(idx) {
+                queue.push_back(idx);
+            }
+        }
+        while let Some(idx) = queue.pop_front() {
+            let pkg = &pkgs[idx];
+            if pkg.name.starts_with("tree-sitter-") || pkg.name == "zstd-sys" {
+                map.entry(pkg.name.clone())
+                    .or_insert_with(|| pkg.version.clone());
+            }
+            for (dname, dver) in &pkg.deps {
+                let Some(cands) = by_name.get(dname.as_str()) else {
+                    continue;
+                };
+                let target = match dver {
+                    Some(v) => cands.iter().copied().find(|&i| pkgs[i].version == *v),
+                    None if cands.len() == 1 => Some(cands[0]),
+                    None => cands.first().copied(),
+                };
+                if let Some(next) = target
+                    && visited.insert(next)
+                {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    // Fallback for any crate not reached via dependency edges.
+    for pkg in &pkgs {
+        if pkg.name.starts_with("tree-sitter-") || pkg.name == "zstd-sys" {
+            map.entry(pkg.name.clone())
+                .or_insert_with(|| pkg.version.clone());
         }
     }
     map
 }
 
-fn find_crate_dir(crate_name: &str, version: &str) -> PathBuf {
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").expect("HOME or CARGO_HOME")).join(".cargo")
-        });
-    let reg_src = cargo_home.join("registry").join("src");
-    let folder = format!("{crate_name}-{version}");
-    if let Ok(entries) = fs::read_dir(&reg_src) {
-        for entry in entries.flatten() {
-            let cand = entry.path().join(&folder);
-            if cand.is_dir() {
-                return cand;
+/// Resolve Cargo's home directory (`CARGO_HOME`, else `$HOME/.cargo` or
+/// `%USERPROFILE%\.cargo`).
+fn cargo_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cargo"))
+}
+
+/// Extract `[source.*]` `directory = "..."` paths from a Cargo `config.toml`,
+/// resolving relative paths against `base_dir`.
+fn parse_cargo_config_vendor_dirs(config_text: &str, base_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut in_source_table = false;
+    for line in config_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
+            in_source_table = header.starts_with("source.");
+            continue;
+        }
+        if !in_source_table {
+            continue;
+        }
+        let Some((key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "directory" {
+            continue;
+        }
+        let val = raw_val.trim();
+        let parsed = if let Some(rest) = val.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => {
+                        if let Some(esc) = chars.next() {
+                            out.push(esc);
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            Some(out)
+        } else if let Some(rest) = val.strip_prefix('\'') {
+            rest.split_once('\'').map(|(s, _)| s.to_string())
+        } else {
+            None
+        };
+        if let Some(dir_str) = parsed
+            && !dir_str.is_empty()
+        {
+            let p = PathBuf::from(dir_str);
+            dirs.push(if p.is_absolute() { p } else { base_dir.join(p) });
+        }
+    }
+    dirs
+}
+
+/// Collect candidate vendored source directories from `CARGO_VENDOR_DIR`,
+/// `.cargo/config(.toml)` `[source.*] directory = ...`, and local `vendor/`.
+fn collect_vendor_dirs(manifest_dir: &Path, cargo_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    if let Some(v) = std::env::var_os("CARGO_VENDOR_DIR").filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(v));
+    }
+
+    for ancestor in manifest_dir.ancestors() {
+        for cfg_name in ["config.toml", "config"] {
+            let cfg_path = ancestor.join(".cargo").join(cfg_name);
+            if let Ok(text) = fs::read_to_string(&cfg_path) {
+                for dir in parse_cargo_config_vendor_dirs(&text, ancestor) {
+                    push_unique(dir);
+                }
             }
         }
     }
+
+    if let Some(home) = cargo_home {
+        for cfg_name in ["config.toml", "config"] {
+            let cfg_path = home.join(cfg_name);
+            if let Ok(text) = fs::read_to_string(&cfg_path) {
+                for dir in parse_cargo_config_vendor_dirs(&text, home) {
+                    push_unique(dir);
+                }
+            }
+        }
+    }
+
+    for ancestor in manifest_dir.ancestors() {
+        let vendor = ancestor.join("vendor");
+        if vendor.is_dir() {
+            push_unique(vendor);
+        }
+    }
+
+    out
+}
+
+/// Return `true` when `dir/Cargo.toml` belongs to `crate_name` at `version`
+/// (used to disambiguate unversioned `vendor/<crate>` directories).
+fn vendored_dir_matches(dir: &Path, crate_name: &str, version: &str) -> bool {
+    let Ok(toml) = fs::read_to_string(dir.join("Cargo.toml")) else {
+        return false;
+    };
+    let mut in_pkg = false;
+    let mut name_ok = false;
+    let mut ver_ok = false;
+    for line in toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_pkg = trimmed == "[package]";
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"');
+            if k == "name" && v == crate_name {
+                name_ok = true;
+            } else if k == "version" && v == version {
+                ver_ok = true;
+            }
+        }
+    }
+    name_ok && ver_ok
+}
+
+/// Locate the unpacked source directory for `crate_name` at `version`, checking
+/// vendored/offline source trees (`CARGO_VENDOR_DIR`, `.cargo/config(.toml)`
+/// `[source.*] directory`, local `vendor/`) before falling back to Cargo's
+/// registry cache (`$CARGO_HOME/registry/src/*`).
+fn find_crate_dir(manifest_dir: &Path, crate_name: &str, version: &str) -> PathBuf {
+    let cargo_home = cargo_home_dir();
+    let folder = format!("{crate_name}-{version}");
+    let mut searched = Vec::new();
+
+    for vdir in collect_vendor_dirs(manifest_dir, cargo_home.as_deref()) {
+        let versioned = vdir.join(&folder);
+        if versioned.is_dir() {
+            return versioned;
+        }
+        let unversioned = vdir.join(crate_name);
+        if unversioned.is_dir() && vendored_dir_matches(&unversioned, crate_name, version) {
+            return unversioned;
+        }
+        searched.push(vdir);
+    }
+
+    if let Some(home) = cargo_home {
+        let reg_src = home.join("registry").join("src");
+        if let Ok(entries) = fs::read_dir(&reg_src) {
+            for entry in entries.flatten() {
+                let cand = entry.path().join(&folder);
+                if cand.is_dir() {
+                    return cand;
+                }
+            }
+        }
+        searched.push(reg_src);
+    }
+
+    let places: Vec<String> = searched.iter().map(|p| p.display().to_string()).collect();
     panic!(
-        "could not locate locked crate source {folder} under {}. \
+        "could not locate locked crate source {folder} (searched: {}). \
          If you ran `cargo install` without `--locked`, rerun with `cargo install --locked` \
          so Cargo resolves the exact versions pinned in Cargo.lock.",
-        reg_src.display()
+        places.join(", ")
     );
 }
 
@@ -873,7 +1150,7 @@ pub fn build_compressed_grammars(manifest_dir: &Path, out_dir: &Path) {
         let ver = versions
             .get(spec.crate_name)
             .unwrap_or_else(|| panic!("missing {} in Cargo.lock", spec.crate_name));
-        let crate_dir = find_crate_dir(spec.crate_name, ver);
+        let crate_dir = find_crate_dir(manifest_dir, spec.crate_name, ver);
         let src_dir = crate_dir.join(spec.src_subpath);
         let parser_path = src_dir.join("parser.c");
         let scanner_path = src_dir.join("scanner.c");
@@ -1224,7 +1501,7 @@ pub fn build_zstd_and_cold_pager(manifest_dir: &Path) {
     let zstd_ver = versions
         .get("zstd-sys")
         .expect("zstd-sys present in Cargo.lock");
-    let zstd_lib = find_crate_dir("zstd-sys", zstd_ver)
+    let zstd_lib = find_crate_dir(manifest_dir, "zstd-sys", zstd_ver)
         .join("zstd")
         .join("lib");
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
