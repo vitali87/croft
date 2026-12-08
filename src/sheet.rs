@@ -3160,7 +3160,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .cell((2u32, 2u32))
                 .unwrap()
-                .get_value(),
+                .value(),
             "14"
         );
     }
