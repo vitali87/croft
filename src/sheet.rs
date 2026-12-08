@@ -3782,11 +3782,11 @@ pub(crate) mod tests {
         row3.insert(1u32, "777".to_string()); // A3 = implicit master after self-closing <row r="2"/>
         edits.insert(3u32, row3);
 
-        let (out_bytes, written, skipped) =
-            patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
-        assert_eq!(written, 1);
-        assert!(skipped.is_empty());
-        let out = String::from_utf8(out_bytes).unwrap();
+        let patch = patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
+        assert_eq!(patch.written, 1);
+        assert!(patch.formula_skipped.is_empty());
+        assert!(patch.formula_overwritten);
+        let out = String::from_utf8(patch.xml).unwrap();
         assert!(out.contains(r#"<c r="A3"><v>777</v></c>"#), "{out}");
         assert!(
             !out.contains(r#"si="0""#),
