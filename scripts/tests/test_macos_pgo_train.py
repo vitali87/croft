@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -191,6 +193,122 @@ class Helpers(unittest.TestCase):
             os.environ.pop("LLVM_PROFDATA", None)
             with mock.patch.object(mpt.subprocess, "check_output", side_effect=fake_check_output):
                 self.assertEqual(mpt.find_llvm_profdata(), fake)
+
+
+class TrainValidation(unittest.TestCase):
+    def _make_train_env(self) -> tuple[str, argparse.Namespace, str]:
+        tmp = tempfile.mkdtemp(prefix="croft-train-val-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        fake_bin = os.path.join(tmp, "croft")
+        Path(fake_bin).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_bin, stat.S_IRWXU)
+        fake_profdata = os.path.join(tmp, "llvm-profdata")
+        Path(fake_profdata).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_profdata, stat.S_IRWXU)
+        out_path = os.path.join(tmp, "out", "merged.profdata")
+        args = argparse.Namespace(
+            binary=fake_bin,
+            output=out_path,
+            cli_output=None,
+            work_dir=os.path.join(tmp, "work"),
+            repo_root=str(ROOT),
+            llvm_profdata=fake_profdata,
+        )
+        return tmp, args, fake_profdata
+
+    def test_cmd_train_fails_on_nonzero_tui_exit_without_merging(self) -> None:
+        _, args, _ = self._make_train_env()
+        tui_calls = 0
+
+        def fake_cli(binary, argv, prof_dir, stdin_bytes=None):
+            Path(prof_dir, "cli-1-1.profraw").write_bytes(b"cli-prof")
+
+        def fake_tui(binary, target, extra_args, prof_dir, keys=None, timeout_s=12.0):
+            nonlocal tui_calls
+            tui_calls += 1
+            Path(prof_dir, f"tui-{tui_calls}.profraw").write_bytes(b"tui-prof")
+            # First workload succeeds; second fails with non-zero exit.
+            return 0 if tui_calls == 1 else -15
+
+        with (
+            mock.patch.object(mpt, "run_cli_workload", side_effect=fake_cli),
+            mock.patch.object(mpt, "run_tui_workload", side_effect=fake_tui),
+            mock.patch.object(mpt.subprocess, "run") as mock_run,
+        ):
+            rc = mpt.cmd_train(args)
+
+        self.assertEqual(rc, 1)
+        mock_run.assert_not_called()
+
+    def test_cmd_train_fails_when_any_tui_workload_misses_profraw(self) -> None:
+        _, args, _ = self._make_train_env()
+        tui_calls = 0
+
+        def fake_cli(binary, argv, prof_dir, stdin_bytes=None):
+            Path(prof_dir, "cli-1-1.profraw").write_bytes(b"cli-prof")
+
+        def fake_tui(binary, target, extra_args, prof_dir, keys=None, timeout_s=12.0):
+            nonlocal tui_calls
+            tui_calls += 1
+            if tui_calls == 1:
+                Path(prof_dir, "tui-1.profraw").write_bytes(b"tui-prof")
+            else:
+                # Second workload writes only an empty profraw file.
+                Path(prof_dir, "tui-2.profraw").write_bytes(b"")
+            return 0
+
+        with (
+            mock.patch.object(mpt, "run_cli_workload", side_effect=fake_cli),
+            mock.patch.object(mpt, "run_tui_workload", side_effect=fake_tui),
+            mock.patch.object(mpt.subprocess, "run") as mock_run,
+        ):
+            rc = mpt.cmd_train(args)
+
+        self.assertEqual(rc, 1)
+        mock_run.assert_not_called()
+
+    def test_cmd_train_fails_on_cli_error(self) -> None:
+        _, args, _ = self._make_train_env()
+
+        def fake_cli(binary, argv, prof_dir, stdin_bytes=None):
+            raise subprocess.CalledProcessError(2, [binary, *argv])
+
+        with (
+            mock.patch.object(mpt, "run_cli_workload", side_effect=fake_cli),
+            mock.patch.object(mpt.subprocess, "run") as mock_run,
+        ):
+            rc = mpt.cmd_train(args)
+
+        self.assertEqual(rc, 1)
+        mock_run.assert_not_called()
+
+    def test_cmd_train_succeeds_and_merges_all_workloads(self) -> None:
+        _, args, fake_profdata = self._make_train_env()
+
+        def fake_cli(binary, argv, prof_dir, stdin_bytes=None):
+            Path(prof_dir, "cli.profraw").write_bytes(b"cli-prof")
+
+        def fake_tui(binary, target, extra_args, prof_dir, keys=None, timeout_s=12.0):
+            Path(prof_dir, "tui.profraw").write_bytes(b"tui-prof")
+            return 0
+
+        def fake_merge(cmd, check=False):
+            self.assertEqual(cmd[0], fake_profdata)
+            self.assertEqual(cmd[1:3], ["merge", "-o"])
+            # 5 CLI + 10 TUI profraw inputs
+            self.assertEqual(len(cmd) - 4, 15)
+            Path(cmd[3]).write_bytes(b"merged-profdata")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            mock.patch.object(mpt, "run_cli_workload", side_effect=fake_cli),
+            mock.patch.object(mpt, "run_tui_workload", side_effect=fake_tui),
+            mock.patch.object(mpt.subprocess, "run", side_effect=fake_merge),
+        ):
+            rc = mpt.cmd_train(args)
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.isfile(args.output))
 
 
 if __name__ == "__main__":

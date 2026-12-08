@@ -244,7 +244,7 @@ def run_tui_workload(
     extra_args: list[str],
     prof_dir: str,
     keys: list[bytes] | None = None,
-    timeout_s: float = 6.0,
+    timeout_s: float = 12.0,
 ) -> int:
     """Launch `binary` inside a macOS PTY, answer DA1, optionally send
     navigation keys, and exit cleanly via Ctrl+Q so `.profraw` flushes."""
@@ -419,16 +419,39 @@ def cmd_train(args: argparse.Namespace) -> int:
     os.makedirs(tui_dir, exist_ok=True)
 
     plot_data = ("\n".join(str(i % 1000) for i in range(100_000)) + "\n").encode()
-    cli_cases: list[tuple[list[str], bytes | None]] = [
-        (["--version"], None),
-        (["--build-info"], None),
-        (["--help"], None),
-        (["session-host", "--probe"], None),
-        (["plot", "--text"], plot_data),
+    cli_cases: list[tuple[str, list[str], bytes | None]] = [
+        ("version", ["--version"], None),
+        ("build_info", ["--build-info"], None),
+        ("help", ["--help"], None),
+        ("session_probe", ["session-host", "--probe"], None),
+        ("plot_text", ["plot", "--text"], plot_data),
     ]
-    for argv, sin in cli_cases:
-        run_cli_workload(binary, argv, cli_dir, stdin_bytes=sin)
+    cli_raws: list[str] = []
+    for name, argv, sin in cli_cases:
+        case_dir = os.path.join(cli_dir, name)
+        os.makedirs(case_dir, exist_ok=True)
+        try:
+            run_cli_workload(binary, argv, case_dir, stdin_bytes=sin)
+        except subprocess.CalledProcessError as exc:
+            print(
+                f"error: CLI PGO workload {name!r} exited with status {exc.returncode}",
+                file=sys.stderr,
+            )
+            return 1
+        case_raws = sorted(
+            p
+            for p in glob.glob(os.path.join(case_dir, "*.profraw"))
+            if os.path.getsize(p) > 0
+        )
+        if not case_raws:
+            print(
+                f"error: CLI PGO workload {name!r} produced no non-empty .profraw files",
+                file=sys.stderr,
+            )
+            return 1
+        cli_raws.extend(case_raws)
 
+    tui_raws: list[str] = []
     fx_dir = tempfile.mkdtemp(prefix="croft-pgo-fx-")
     try:
         fx = make_fixtures(fx_dir, Path(args.repo_root).resolve())
@@ -445,21 +468,34 @@ def cmd_train(args: argparse.Namespace) -> int:
             ("tgz", fx["tgz"], ["--zen"], None),
         ]
         for name, target, extra, keys in tui_cases:
+            case_dir = os.path.join(tui_dir, name)
+            os.makedirs(case_dir, exist_ok=True)
             t0 = time.monotonic()
-            rc = run_tui_workload(binary, target, extra, tui_dir, keys=keys)
+            rc = run_tui_workload(binary, target, extra, case_dir, keys=keys)
             dt = time.monotonic() - t0
-            print(f"  [pgo-train] {name:12s} exit={rc} ({dt:.2f}s)")
+            case_raws = sorted(
+                p
+                for p in glob.glob(os.path.join(case_dir, "*.profraw"))
+                if os.path.getsize(p) > 0
+            )
+            print(
+                f"  [pgo-train] {name:12s} exit={rc} profiles={len(case_raws)} ({dt:.2f}s)"
+            )
+            if rc != 0:
+                print(
+                    f"error: TUI PGO workload {name!r} exited with status {rc}",
+                    file=sys.stderr,
+                )
+                return 1
+            if not case_raws:
+                print(
+                    f"error: TUI PGO workload {name!r} produced no non-empty .profraw files",
+                    file=sys.stderr,
+                )
+                return 1
+            tui_raws.extend(case_raws)
     finally:
         shutil.rmtree(fx_dir, ignore_errors=True)
-
-    cli_raws = sorted(glob.glob(os.path.join(cli_dir, "*.profraw")))
-    tui_raws = sorted(glob.glob(os.path.join(tui_dir, "*.profraw")))
-    if not cli_raws:
-        print("error: CLI PGO training produced no .profraw files", file=sys.stderr)
-        return 1
-    if not tui_raws:
-        print("error: TUI PGO training produced no .profraw files", file=sys.stderr)
-        return 1
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     subprocess.run(
