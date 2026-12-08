@@ -1027,8 +1027,29 @@ fn parse_cell_ref(s: &str) -> Option<(u32, u32)> {
     Some((col, row))
 }
 
+/// Extract the XML namespace prefix including its trailing colon (e.g. `"x:"`)
+/// from a qualified element name, or `""` when the element is unprefixed.
+fn xml_tag_prefix(name: &[u8]) -> String {
+    match name.iter().position(|&b| b == b':') {
+        Some(colon) => String::from_utf8_lossy(&name[..=colon]).into_owned(),
+        None => String::new(),
+    }
+}
+
+/// Qualify `local` with the worksheet's XML namespace `prefix` (e.g. `"x:"` + `"c"` -> `"x:c"`).
+fn prefixed_tag(prefix: &str, local: &str) -> String {
+    if prefix.is_empty() {
+        local.to_string()
+    } else {
+        format!("{prefix}{local}")
+    }
+}
+
+/// Emit a single `<c>` cell element, preserving the worksheet's XML namespace
+/// prefix (`ns_prefix`) so patched cells remain in the spreadsheetml namespace.
 fn write_xlsx_cell(
     writer: &mut quick_xml::Writer<Vec<u8>>,
+    ns_prefix: &str,
     col: u32,
     row: u32,
     style: Option<&str>,
@@ -1036,8 +1057,13 @@ fn write_xlsx_cell(
 ) -> Result<(), String> {
     use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 
+    let c_tag = prefixed_tag(ns_prefix, "c");
+    let v_tag = prefixed_tag(ns_prefix, "v");
+    let is_tag = prefixed_tag(ns_prefix, "is");
+    let t_tag = prefixed_tag(ns_prefix, "t");
+
     let cell_ref = format!("{}{row}", column_letters(col));
-    let mut c_start = BytesStart::new("c");
+    let mut c_start = BytesStart::new(c_tag.as_str());
     c_start.push_attribute(("r", cell_ref.as_str()));
     if let Some(s) = style {
         c_start.push_attribute(("s", s));
@@ -1049,7 +1075,7 @@ fn write_xlsx_cell(
             .write_event(Event::Start(c_start))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::Start(BytesStart::new("v")))
+            .write_event(Event::Start(BytesStart::new(v_tag.as_str())))
             .map_err(|e| e.to_string())?;
         let bit = if value.eq_ignore_ascii_case("true") {
             "1"
@@ -1060,27 +1086,27 @@ fn write_xlsx_cell(
             .write_event(Event::Text(BytesText::new(bit)))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::End(BytesEnd::new("v")))
+            .write_event(Event::End(BytesEnd::new(v_tag.as_str())))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::End(BytesEnd::new("c")))
+            .write_event(Event::End(BytesEnd::new(c_tag.as_str())))
             .map_err(|e| e.to_string())?;
     } else if let Some(n) = xlsx_number(value) {
         writer
             .write_event(Event::Start(c_start))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::Start(BytesStart::new("v")))
+            .write_event(Event::Start(BytesStart::new(v_tag.as_str())))
             .map_err(|e| e.to_string())?;
         let num_str = n.to_string();
         writer
             .write_event(Event::Text(BytesText::new(&num_str)))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::End(BytesEnd::new("v")))
+            .write_event(Event::End(BytesEnd::new(v_tag.as_str())))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::End(BytesEnd::new("c")))
+            .write_event(Event::End(BytesEnd::new(c_tag.as_str())))
             .map_err(|e| e.to_string())?;
     } else {
         c_start.push_attribute(("t", "inlineStr"));
@@ -1088,9 +1114,9 @@ fn write_xlsx_cell(
             .write_event(Event::Start(c_start))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::Start(BytesStart::new("is")))
+            .write_event(Event::Start(BytesStart::new(is_tag.as_str())))
             .map_err(|e| e.to_string())?;
-        let mut t_start = BytesStart::new("t");
+        let mut t_start = BytesStart::new(t_tag.as_str());
         if value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace) {
             t_start.push_attribute(("xml:space", "preserve"));
         }
@@ -1101,26 +1127,29 @@ fn write_xlsx_cell(
             .write_event(Event::Text(BytesText::new(value)))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::End(BytesEnd::new("t")))
+            .write_event(Event::End(BytesEnd::new(t_tag.as_str())))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::End(BytesEnd::new("is")))
+            .write_event(Event::End(BytesEnd::new(is_tag.as_str())))
             .map_err(|e| e.to_string())?;
         writer
-            .write_event(Event::End(BytesEnd::new("c")))
+            .write_event(Event::End(BytesEnd::new(c_tag.as_str())))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
+/// Emit a newly inserted `<row>` element with all pending cells for `row`.
 fn write_new_xlsx_row(
     writer: &mut quick_xml::Writer<Vec<u8>>,
+    ns_prefix: &str,
     row: u32,
     cols: &std::collections::BTreeMap<u32, String>,
 ) -> Result<usize, String> {
     use quick_xml::events::{BytesEnd, BytesStart, Event};
 
-    let mut r_start = BytesStart::new("row");
+    let row_tag = prefixed_tag(ns_prefix, "row");
+    let mut r_start = BytesStart::new(row_tag.as_str());
     let r_str = row.to_string();
     r_start.push_attribute(("r", r_str.as_str()));
     writer
@@ -1128,11 +1157,11 @@ fn write_new_xlsx_row(
         .map_err(|e| e.to_string())?;
     let mut written = 0usize;
     for (&col, val) in cols {
-        write_xlsx_cell(writer, col, row, None, val)?;
+        write_xlsx_cell(writer, ns_prefix, col, row, None, val)?;
         written += 1;
     }
     writer
-        .write_event(Event::End(BytesEnd::new("row")))
+        .write_event(Event::End(BytesEnd::new(row_tag.as_str())))
         .map_err(|e| e.to_string())?;
     Ok(written)
 }
@@ -1599,6 +1628,7 @@ fn patch_worksheet_xml(
     let mut written = 0usize;
     let mut formula_skipped = Vec::new();
     let mut in_sheet_data = false;
+    let mut ns_prefix = String::new();
     let mut current_row_num = 0u32;
     let mut current_row_edits: Option<std::collections::BTreeMap<u32, String>> = None;
 
@@ -1610,23 +1640,26 @@ fn patch_worksheet_xml(
             Event::Eof => break,
             Event::Start(ref e) if !in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
                 in_sheet_data = true;
+                ns_prefix = xml_tag_prefix(e.name().as_ref());
                 writer.write_event(ev).map_err(|e| e.to_string())?;
             }
             Event::Empty(ref e) if !in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                ns_prefix = xml_tag_prefix(e.name().as_ref());
+                let sd_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let start = e.to_owned();
                 writer
                     .write_event(Event::Start(start))
                     .map_err(|e| e.to_string())?;
                 for (r, cols) in std::mem::take(&mut pending_rows) {
-                    written += write_new_xlsx_row(&mut writer, r, &cols)?;
+                    written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
                 }
                 writer
-                    .write_event(Event::End(BytesEnd::new("sheetData")))
+                    .write_event(Event::End(BytesEnd::new(sd_tag.as_str())))
                     .map_err(|e| e.to_string())?;
             }
             Event::End(ref e) if in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
                 for (r, cols) in std::mem::take(&mut pending_rows) {
-                    written += write_new_xlsx_row(&mut writer, r, &cols)?;
+                    written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
                 }
                 in_sheet_data = false;
                 writer.write_event(ev).map_err(|e| e.to_string())?;
@@ -1648,7 +1681,7 @@ fn patch_worksheet_xml(
                 let earlier: Vec<u32> = pending_rows.range(..row_num).map(|(&k, _)| k).collect();
                 for r in earlier {
                     if let Some(cols) = pending_rows.remove(&r) {
-                        written += write_new_xlsx_row(&mut writer, r, &cols)?;
+                        written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
                     }
                 }
                 current_row_edits = pending_rows.remove(&row_num);
@@ -1670,19 +1703,20 @@ fn patch_worksheet_xml(
                 let earlier: Vec<u32> = pending_rows.range(..row_num).map(|(&k, _)| k).collect();
                 for r in earlier {
                     if let Some(cols) = pending_rows.remove(&r) {
-                        written += write_new_xlsx_row(&mut writer, r, &cols)?;
+                        written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
                     }
                 }
                 if let Some(cols) = pending_rows.remove(&row_num) {
+                    let row_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                     writer
                         .write_event(Event::Start(e.to_owned()))
                         .map_err(|e| e.to_string())?;
                     for (col, val) in cols {
-                        write_xlsx_cell(&mut writer, col, row_num, None, &val)?;
+                        write_xlsx_cell(&mut writer, &ns_prefix, col, row_num, None, &val)?;
                         written += 1;
                     }
                     writer
-                        .write_event(Event::End(BytesEnd::new("row")))
+                        .write_event(Event::End(BytesEnd::new(row_tag.as_str())))
                         .map_err(|e| e.to_string())?;
                 } else {
                     writer.write_event(ev).map_err(|e| e.to_string())?;
@@ -1695,7 +1729,7 @@ fn patch_worksheet_xml(
             {
                 if let Some(rem_cols) = current_row_edits.take() {
                     for (col, val) in rem_cols {
-                        write_xlsx_cell(&mut writer, col, current_row_num, None, &val)?;
+                        write_xlsx_cell(&mut writer, &ns_prefix, col, current_row_num, None, &val)?;
                         written += 1;
                     }
                 }
@@ -1723,7 +1757,14 @@ fn patch_worksheet_xml(
                     let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
                     for col in earlier_cols {
                         if let Some(val) = row_map.remove(&col) {
-                            write_xlsx_cell(&mut writer, col, current_row_num, None, &val)?;
+                            write_xlsx_cell(
+                                &mut writer,
+                                &ns_prefix,
+                                col,
+                                current_row_num,
+                                None,
+                                &val,
+                            )?;
                             written += 1;
                         }
                     }
@@ -1763,7 +1804,14 @@ fn patch_worksheet_xml(
                                 writer.write_event(cev).map_err(|e| e.to_string())?;
                             }
                         } else {
-                            write_xlsx_cell(&mut writer, c_col, c_row, style.as_deref(), &new_val)?;
+                            write_xlsx_cell(
+                                &mut writer,
+                                &ns_prefix,
+                                c_col,
+                                c_row,
+                                style.as_deref(),
+                                &new_val,
+                            )?;
                             written += 1;
                         }
                         buf.clear();
@@ -1794,12 +1842,26 @@ fn patch_worksheet_xml(
                     let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
                     for col in earlier_cols {
                         if let Some(val) = row_map.remove(&col) {
-                            write_xlsx_cell(&mut writer, col, current_row_num, None, &val)?;
+                            write_xlsx_cell(
+                                &mut writer,
+                                &ns_prefix,
+                                col,
+                                current_row_num,
+                                None,
+                                &val,
+                            )?;
                             written += 1;
                         }
                     }
                     if let Some(new_val) = row_map.remove(&c_col) {
-                        write_xlsx_cell(&mut writer, c_col, c_row, style.as_deref(), &new_val)?;
+                        write_xlsx_cell(
+                            &mut writer,
+                            &ns_prefix,
+                            c_col,
+                            c_row,
+                            style.as_deref(),
+                            &new_val,
+                        )?;
                         written += 1;
                         buf.clear();
                         continue;
@@ -2713,6 +2775,81 @@ pub(crate) mod tests {
         let book3 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
         let ws3 = book3.sheet_by_name("Sheet1").unwrap();
         assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
+    }
+
+    /// Strict XML well-formedness check (matching start/end tags, including prefixes).
+    fn assert_strict_xml_valid(xml: &[u8]) {
+        let mut reader = quick_xml::Reader::from_reader(xml);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => panic!("invalid XML: {e}\n{}", String::from_utf8_lossy(xml)),
+            }
+            buf.clear();
+        }
+    }
+
+    /// Prefixed OOXML worksheets (`<x:worksheet xmlns:x="...">`), including
+    /// self-closing `<x:row/>` and `<x:sheetData/>`, must keep their `x:`
+    /// prefix on every generated tag and closing tag so strict XML parsers
+    /// and Excel keep the edited cells in the spreadsheetml namespace.
+    #[test]
+    fn xlsx_patch_preserves_xml_namespace_prefix() {
+        use std::collections::BTreeMap;
+
+        // 1. Editing both an existing prefixed cell and a self-closing `<x:row r="2"/>`
+        //    plus inserting a brand-new row (`r="4"`).
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <x:sheetData>
+    <x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>ColA</x:t></x:is></x:c></x:row>
+    <x:row r="2"/>
+    <x:row r="3"><x:c r="A3" t="inlineStr"><x:is><x:t>Old</x:t></x:is></x:c></x:row>
+  </x:sheetData>
+</x:worksheet>"#;
+        let mut edits = BTreeMap::new();
+        edits.insert(2, BTreeMap::from([(1, String::from("Filled"))]));
+        edits.insert(3, BTreeMap::from([(1, String::from("42"))]));
+        edits.insert(4, BTreeMap::from([(1, String::from("true"))]));
+
+        let (out, written, skipped) =
+            super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        assert_eq!(written, 3);
+        assert!(skipped.is_empty());
+        assert_strict_xml_valid(&out);
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(out_str.contains("<x:row r=\"2\"><x:c r=\"A2\" t=\"inlineStr\"><x:is><x:t>Filled</x:t></x:is></x:c></x:row>"), "{out_str}");
+        assert!(
+            out_str.contains("<x:c r=\"A3\"><x:v>42</x:v></x:c>"),
+            "{out_str}"
+        );
+        assert!(
+            out_str.contains("<x:row r=\"4\"><x:c r=\"A4\" t=\"b\"><x:v>1</x:v></x:c></x:row>"),
+            "{out_str}"
+        );
+        assert!(!out_str.contains("<c "), "no unprefixed <c>: {out_str}");
+        assert!(
+            !out_str.contains("</row>"),
+            "no unprefixed </row>: {out_str}"
+        );
+
+        // 2. Self-closing `<x:sheetData/>` must close with `</x:sheetData>`.
+        let empty_sd = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#;
+        let mut sd_edits = BTreeMap::new();
+        sd_edits.insert(1, BTreeMap::from([(1, String::from("Hi"))]));
+        let (out2, written2, _) =
+            super::patch_worksheet_xml(empty_sd, "Sheet1", sd_edits, false).unwrap();
+        assert_eq!(written2, 1);
+        assert_strict_xml_valid(&out2);
+        let out2_str = String::from_utf8(out2).unwrap();
+        assert!(out2_str.contains("</x:sheetData>"), "{out2_str}");
+        assert!(
+            out2_str.contains("<x:row r=\"1\"><x:c r=\"A1\""),
+            "{out2_str}"
+        );
     }
 
     #[test]
