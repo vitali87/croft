@@ -237,6 +237,7 @@ impl App {
         menu.crumb = Some(i);
         self.crumb_filter = (String::new(), menu.items.clone());
         self.context_menu = Some(menu);
+        self.bind_context_menu_to_active_editor();
     }
 
     /// Re-derive a breadcrumb picker's rows from `crumb_filter`: the rows
