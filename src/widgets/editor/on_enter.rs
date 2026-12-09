@@ -669,13 +669,12 @@ fn opening_tag_at_end(before_trimmed: &str, lang: Option<LangKind>) -> Option<(u
     if inner.is_empty() {
         return jsx_like.then_some((start, ""));
     }
-    if before_trimmed[..start]
-        .chars()
-        .next_back()
-        .is_some_and(|p| p.is_alphanumeric() || p == '_')
-    {
-        return None;
-    }
+    // No "`<` may not follow a word character" rule here, unlike the `>`
+    // auto-close: a tag may follow text directly (`<p>Hello<strong>`), and
+    // neither caller needs it to rule out generics or comparisons. The
+    // pair split also needs the matching `</name>` right after the caret,
+    // which `foo<T>` or `a<b>` never has, and the bare-open indent runs
+    // only in markup, where a `<` in text is always a tag.
     let name_len = inner
         .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
         .unwrap_or(inner.len());

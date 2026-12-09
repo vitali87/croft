@@ -24257,3 +24257,41 @@ fn enter_splits_matching_markup_and_jsx_tag_pairs_onto_indented_lines() {
     open_eol.insert_newline();
     assert_eq!(open_eol.lines, vec!["  <body>", "      "]);
 }
+
+/// #1021 review: a tag may follow text with no space between them, in
+/// markup and in JSX alike, and Enter still splits the pair (or indents
+/// after a bare open tag in markup). A tag pair inside a script string
+/// is still text and stays flat.
+#[test]
+fn enter_splits_a_tag_pair_that_follows_text_directly() {
+    for lang in [
+        LangKind::Html,
+        LangKind::Xml,
+        LangKind::Vue,
+        LangKind::Svelte,
+        LangKind::Tsx,
+    ] {
+        let mut e = editor_with("<p>Hello<strong></strong></p>");
+        e.lang = Some(lang);
+        e.cursor_col = 16;
+        e.insert_newline();
+        assert_eq!(
+            e.lines,
+            vec!["<p>Hello<strong>", "    ", "</strong></p>"],
+            "tag pair after text failed for {lang:?}"
+        );
+        assert_eq!((e.cursor_row, e.cursor_col), (1, 4));
+    }
+
+    let mut open = editor_with("<p>Hello<strong>");
+    open.lang = Some(LangKind::Html);
+    open.cursor_col = open.line_char_len(0);
+    open.insert_newline();
+    assert_eq!(open.lines, vec!["<p>Hello<strong>", "    "]);
+
+    let mut in_string = editor_with("const s = \"Hello<b></b>\";");
+    in_string.lang = Some(LangKind::Tsx);
+    in_string.cursor_col = 19;
+    in_string.insert_newline();
+    assert_eq!(in_string.lines, vec!["const s = \"Hello<b>", "</b>\";"]);
+}
