@@ -112,9 +112,10 @@ fn codeql_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> {
 /// to the workspace root), the last segment the test name — its parametrize
 /// suffix (`[1]`) stripped, since the source `def` carries no bracket.
 fn pytest_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> {
-    let (file, rest) = full_name.split_once(".py::")?;
+    let (file, _) = full_name.split_once(".py::")?;
     let path = root.join(format!("{file}.py"));
-    let leaf = rest.rsplit("::").next()?.split('[').next()?;
+    let (_, leaf_full) = super::model::split_suite_and_leaf(full_name);
+    let leaf = leaf_full.split('[').next()?;
     let matcher =
         RegexMatcher::new(&format!(r"\bdef\s+{}\s*\(", super::regex_escape(leaf))).ok()?;
     let mut searcher = SearcherBuilder::new()
@@ -387,6 +388,12 @@ mod tests {
         // Parametrized IDs strip their bracket suffix before the lookup.
         let (_, line) = find_test_source(root, "tests/test_sample.py::test_passes[1]").unwrap();
         assert_eq!(line, 2);
+        let (_, line) =
+            find_test_source(root, "tests/test_sample.py::test_passes[food::12]").unwrap();
+        assert_eq!(line, 2);
+        let (_, line) =
+            find_test_source(root, "tests/test_sample.py::TestGroup::test_method[a::b-c]").unwrap();
+        assert_eq!(line, 6);
         // A node ID pointing at a missing file finds nothing.
         assert!(find_test_source(root, "tests/gone.py::test_x").is_none());
     }

@@ -54,7 +54,7 @@ fn looks_like_ttf(bytes: &[u8]) -> bool {
 /// sfnt-flavored font file.
 fn download_font() -> anyhow::Result<Vec<u8>> {
     let resp = crate::net::get(FONT_URL).call()?;
-    let bytes = crate::net::read_capped(resp.into_reader(), MAX_FONT_BYTES)?;
+    let bytes = crate::net::read_capped(resp.into_body().into_reader(), MAX_FONT_BYTES)?;
     anyhow::ensure!(
         looks_like_ttf(&bytes),
         "downloaded body is not a font file ({} bytes)",

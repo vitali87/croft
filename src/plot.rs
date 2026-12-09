@@ -399,9 +399,8 @@ pub fn histogram(ds: &Dataset, bins: usize) -> Dataset {
         let i = (((v - lo) / width) as usize).min(bins - 1);
         counts[i] += 1.0;
     }
-    let labels = (0..bins)
-        .map(|i| format_num(lo + width * i as f64))
-        .collect();
+    let edges: Vec<f64> = (0..bins).map(|i| lo + width * i as f64).collect();
+    let labels = format_axis(&edges);
     Dataset {
         labels: Some(labels),
         series: vec![Series {
@@ -411,17 +410,22 @@ pub fn histogram(ds: &Dataset, bins: usize) -> Dataset {
     }
 }
 
-/// A short human number: integers stay integers, the rest keep two
-/// decimals, and large magnitudes get a k/M suffix so axis labels fit.
+/// A short human number: integers stay integers, large magnitudes get a k/M/G
+/// or scientific suffix, and small magnitudes keep enough precision (or
+/// scientific notation below 1e-3) so values below 0.005 do not collapse to
+/// `"0.00"`, while staying within seven characters.
 pub fn format_num(v: f64) -> String {
     if !v.is_finite() {
         return String::from("-");
     }
     let a = v.abs();
+    if a == 0.0 {
+        return String::from("0");
+    }
     // Band edges sit where the rounded lower band would print the next
     // unit ("1000.0k"), so no label ever exceeds seven characters.
     if a >= 999_950_000_000.0 {
-        format!("{:.1e}", v)
+        format!("{v:.1e}")
     } else if a >= 999_950_000.0 {
         format!("{:.1}G", v / 1_000_000_000.0)
     } else if a >= 999_950.0 {
@@ -430,9 +434,72 @@ pub fn format_num(v: f64) -> String {
         format!("{:.1}k", v / 1_000.0)
     } else if v.fract() == 0.0 {
         format!("{v:.0}")
-    } else {
+    } else if a >= 0.1 {
         format!("{v:.2}")
+    } else if a >= 0.01 {
+        format!("{v:.3}")
+    } else if a >= 0.001 {
+        format!("{v:.4}")
+    } else {
+        format!("{v:.1e}")
     }
+}
+
+/// Format a sequence of axis ticks or histogram bin edges so adjacent distinct
+/// values never collapse to identical labels. Keeps [`format_num`] when it
+/// already separates every distinct adjacent pair; otherwise steps up decimal
+/// or scientific precision uniformly across the axis.
+fn format_axis(values: &[f64]) -> Vec<String> {
+    let initial: Vec<String> = values.iter().map(|&v| format_num(v)).collect();
+    let has_collision = |labels: &[String]| {
+        values.windows(2).zip(labels.windows(2)).any(|(vs, ls)| {
+            vs[0].is_finite() && vs[1].is_finite() && vs[0] != vs[1] && ls[0] == ls[1]
+        })
+    };
+    if !has_collision(&initial) {
+        return initial;
+    }
+    let max_abs = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .fold(0.0f64, f64::max);
+    let fmt_fixed = |v: f64, p: usize| {
+        if !v.is_finite() {
+            String::from("-")
+        } else if v == 0.0 {
+            String::from("0")
+        } else {
+            format!("{v:.p$}")
+        }
+    };
+    let fmt_sci = |v: f64, p: usize| {
+        if !v.is_finite() {
+            String::from("-")
+        } else if v == 0.0 {
+            String::from("0")
+        } else {
+            format!("{v:.p$e}")
+        }
+    };
+    if (0.001..1_000_000_000.0).contains(&max_abs) {
+        for p in 3..=6 {
+            let candidate: Vec<String> = values.iter().map(|&v| fmt_fixed(v, p)).collect();
+            if !has_collision(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    let mut best = initial;
+    for p in 2..=6 {
+        let candidate: Vec<String> = values.iter().map(|&v| fmt_sci(v, p)).collect();
+        best = candidate;
+        if !has_collision(&best) {
+            return best;
+        }
+    }
+    best
 }
 
 /// The dataset as drawn: a histogram bins the first series, a spark or
@@ -531,8 +598,23 @@ pub fn svg(
         _ => (lo, hi),
     };
     let span = if hi > lo { hi - lo } else { 1.0 };
-    let left = 48.0;
-    let right = w - 12.0;
+    let tick_vals: [f64; 5] = std::array::from_fn(|i| lo + span * i as f64 / 4.0);
+    let tick_labels = format_axis(&tick_vals);
+    let right = (w - 12.0).max(1.0);
+    let max_label_chars = tick_labels.iter().map(String::len).max().unwrap_or(0);
+    let desired_left = if max_label_chars > 7 {
+        (max_label_chars as f64 * 6.5 + 8.0).max(48.0)
+    } else {
+        48.0
+    };
+    // Keep a positive plotting width even on narrow SVGs with wide axis labels
+    // so polylines never invert or run outside the viewBox.
+    let max_left = if right > 20.0 {
+        right - 20.0
+    } else {
+        (right - 1.0).max(0.0)
+    };
+    let left = desired_left.min(max_left);
     let pad_b = if ds.labels.is_some() && kind != ChartKind::Spark {
         22.0
     } else {
@@ -545,8 +627,7 @@ pub fn svg(
     let plot_h = bottom - top;
     let y_of = |v: f64| bottom - (v - lo) / span * plot_h;
     // Gridlines and axis labels.
-    for i in 0..=4 {
-        let v = lo + span * i as f64 / 4.0;
+    for (v, label) in tick_vals.into_iter().zip(tick_labels.iter()) {
         let y = y_of(v);
         let _ = write!(
             out,
@@ -558,7 +639,7 @@ pub fn svg(
             r#"<text x="{}" y="{:.1}" text-anchor="end" fill="{fg}" font-size="10">{}</text>"#,
             left - 4.0,
             y + 3.5,
-            format_num(v)
+            label
         );
     }
     let n = ds.len();
@@ -780,7 +861,8 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
             out.push('\n');
         }
         ChartKind::Line => {
-            let label_w = format_num(hi).len().max(format_num(lo).len()) + 1;
+            let y_labels = format_axis(&[hi, lo]);
+            let label_w = y_labels[0].len().max(y_labels[1].len()) + 1;
             let plot_cols = cols.saturating_sub(label_w).max(4);
             let span = if hi > lo { hi - lo } else { 1.0 };
             let (dw, dh) = (plot_cols * 2, rows * 4);
@@ -806,11 +888,11 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
             }
             for (r, row) in grid.iter().enumerate() {
                 let label = if r == 0 {
-                    format_num(hi)
+                    y_labels[0].as_str()
                 } else if r + 1 == rows {
-                    format_num(lo)
+                    y_labels[1].as_str()
                 } else {
-                    String::new()
+                    ""
                 };
                 let _ = write!(out, "{label:>w$} ", w = label_w - 1);
                 for bits in row {
@@ -851,7 +933,8 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
             let span = if hi > lo { hi - lo } else { 1.0 };
             let s = &ds.series[0];
             let n = s.values.len().max(1);
-            let label_w = format_num(hi).len().max(format_num(lo).len()) + 1;
+            let y_labels = format_axis(&[hi, lo]);
+            let label_w = y_labels[0].len().max(y_labels[1].len()) + 1;
             let plot_cols = cols.saturating_sub(label_w).max(4);
             // Bar plus its gap must fit `n` times, or the labels row is
             // dropped for a partial view.
@@ -879,11 +962,11 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
                 .collect();
             for r in 0..rows {
                 let label = if r == 0 {
-                    format_num(hi)
+                    y_labels[0].as_str()
                 } else if r + 1 == rows {
-                    format_num(lo)
+                    y_labels[1].as_str()
                 } else {
-                    String::new()
+                    ""
                 };
                 let _ = write!(out, "{label:>w$} ", w = label_w - 1);
                 let floor = ((rows - 1 - r) * 8) as isize;
@@ -906,16 +989,42 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
             if let Some(labels) = &ds.labels
                 && shown == n
             {
+                let cell = bar_w + gap;
+                let budget = cell.saturating_sub(gap).max(1);
+                let hist_clipped = kind == ChartKind::Hist
+                    && labels
+                        .iter()
+                        .take(shown)
+                        .any(|l| l.chars().map(display_width).sum::<usize>() > budget);
                 let _ = write!(out, "{:>w$} ", "", w = label_w - 1);
-                for l in labels.iter().take(shown) {
-                    let cell = bar_w + gap;
-                    let budget = cell.saturating_sub(gap).max(1);
-                    // Wide glyphs (CJK, emoji) take two columns: truncate and
-                    // pad by display width so labels stay under their bars.
-                    let (short, width) = clip_to_width(l, budget);
-                    out.push_str(&short);
-                    for _ in width..cell {
+                if hist_clipped && let Some(first) = labels.first() {
+                    // Histogram x-axis labels are numeric bin edges: clipping
+                    // every narrow bin to 1-2 columns collapses small numbers
+                    // to `"0. 0. 0."`. When per-bar cells are too narrow, show
+                    // the untruncated range ends under the histogram instead.
+                    let axis_cols = (shown * cell).saturating_sub(gap).clamp(2, plot_cols);
+                    let last = labels.last().filter(|_| labels.len() > 1);
+                    let last_w = last.map_or(0, |l| clip_to_width(l, (axis_cols - 1) / 2).1);
+                    let (first, first_w) =
+                        clip_to_width(first, axis_cols - usize::from(last.is_some()) - last_w);
+                    let (last, last_w) = match last {
+                        Some(l) => clip_to_width(l, axis_cols - 1 - first_w),
+                        None => (String::new(), 0),
+                    };
+                    out.push_str(&first);
+                    for _ in first_w..axis_cols - last_w {
                         out.push(' ');
+                    }
+                    out.push_str(&last);
+                } else {
+                    for l in labels.iter().take(shown) {
+                        // Wide glyphs (CJK, emoji) take two columns: truncate and
+                        // pad by display width so labels stay under their bars.
+                        let (short, width) = clip_to_width(l, budget);
+                        out.push_str(&short);
+                        for _ in width..cell {
+                            out.push(' ');
+                        }
                     }
                 }
                 out.push('\n');
@@ -1496,6 +1605,99 @@ mod tests {
         assert_eq!(format_num(999_999.0), "1.0M");
         assert_eq!(format_num(2.5e9), "2.5G");
         assert!(format_num(1e20).len() <= 7, "{}", format_num(1e20));
+    }
+
+    #[test]
+    fn small_magnitudes_and_tight_axes_keep_distinct_labels() {
+        assert_eq!(format_num(0.0), "0");
+        assert_eq!(format_num(-0.0), "0");
+        assert_eq!(format_num(0.0012), "0.0012");
+        assert_eq!(format_num(0.0045), "0.0045");
+        assert_ne!(format_num(0.0012), format_num(0.0045));
+        assert_eq!(format_num(-0.0012), "-0.0012");
+        assert_eq!(format_num(0.00031), "3.1e-4");
+        assert_eq!(format_num(1.2e-6), "1.2e-6");
+        for v in [0.0012, 0.0045, -0.0012, 0.00031, -0.00031, 1.2e-6] {
+            assert!(format_num(v).len() <= 7, "v={v} -> {}", format_num(v));
+        }
+
+        // Line chart y-axis over small latencies shows distinct bounds.
+        let small = ds("0.0012\n0.0034\n0.0021\n0.0045\n0.0018\n");
+        let line = text(&small, ChartKind::Line, None, 40, 6);
+        let rows: Vec<&str> = line.lines().collect();
+        assert!(
+            rows[0].trim_start().starts_with("0.0045"),
+            "top y label should not collapse to 0.00: {rows:?}"
+        );
+        assert!(
+            rows[5].trim_start().starts_with("0.0012"),
+            "bottom y label should not collapse to 0.00: {rows:?}"
+        );
+
+        // Bar chart top label stays readable instead of 0.00.
+        let bar = text(&small, ChartKind::Bar, None, 40, 6);
+        let bar_top = bar.lines().next().unwrap();
+        assert!(
+            bar_top.trim_start().starts_with("0.0045"),
+            "bar top label: {bar_top:?}"
+        );
+
+        // Histogram over small values produces pairwise-distinct bin labels and
+        // never truncates narrow text bins to repeated `"0."`.
+        let lat_input: String = (0..200)
+            .map(|i| format!("{:.5}\n", 0.001 + (i as f64 / 199.0) * 0.004))
+            .collect();
+        let lat = ds(&lat_input);
+        let h = histogram(&lat, 15);
+        let h_labels = h.labels.as_ref().unwrap();
+        assert_eq!(h_labels.len(), 15);
+        assert!(
+            h_labels.windows(2).all(|w| w[0] != w[1]),
+            "histogram bin labels should be pairwise distinct: {h_labels:?}"
+        );
+        let hist_text = text(&lat, ChartKind::Hist, None, 50, 6);
+        let axis_line = hist_text.lines().last().unwrap();
+        assert!(
+            !axis_line.contains("0. 0."),
+            "narrow histogram must not truncate bin labels to repeated 0.: {axis_line:?}"
+        );
+        assert!(
+            axis_line.contains(&h_labels[0]) && axis_line.contains(h_labels.last().unwrap()),
+            "histogram axis should show distinct range ends ({} .. {}): {axis_line:?}",
+            h_labels[0],
+            h_labels.last().unwrap()
+        );
+
+        // Tight non-zero range steps up precision uniformly across the axis.
+        let tight = ds("1.0001\n1.0005\n1.0009\n");
+        let svg_out = svg(&tight, ChartKind::Line, None, 400, 200, &Palette::default());
+        assert!(
+            svg_out.contains(">1.0001<") && svg_out.contains(">1.0009<"),
+            "tight SVG axis should disambiguate ticks: {svg_out}"
+        );
+
+        // Narrow SVG with wide multi-digit ticks keeps a positive plot width
+        // and non-decreasing x coordinates inside the viewBox.
+        let wide_ticks = ds("123456.1\n123456.2\n");
+        let narrow_svg = svg(
+            &wide_ticks,
+            ChartKind::Line,
+            None,
+            80,
+            100,
+            &Palette::default(),
+        );
+        let pts_start = narrow_svg.find("points=\"").unwrap() + "points=\"".len();
+        let pts_end = pts_start + narrow_svg[pts_start..].find('"').unwrap();
+        let xs: Vec<f64> = narrow_svg[pts_start..pts_end]
+            .split_whitespace()
+            .map(|pair| pair.split(',').next().unwrap().parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(xs.len(), 2, "expected 2 plotted points: {xs:?}");
+        assert!(
+            xs[0] < xs[1] && xs[0] >= 0.0 && xs[1] <= 80.0,
+            "narrow SVG polyline must stay monotonic and inside viewBox: {xs:?}"
+        );
     }
 
     #[test]

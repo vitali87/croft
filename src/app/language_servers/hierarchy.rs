@@ -70,6 +70,7 @@ impl App {
         items: Vec<(String, MenuAction)>,
         noun: &str,
     ) {
+        self.dismiss_stale_context_menu();
         if self.context_menu.is_some() {
             self.status = String::from("Call hierarchy ready, but another menu is open");
             return;
@@ -85,6 +86,7 @@ impl App {
         self.without_auto_hide(|app| app.focus_pane(Pane::Editor));
         let root = self.tree.root.clone();
         self.context_menu = Some(ContextMenu::flat(origin, items, root));
+        self.bind_context_menu_to_active_editor();
     }
 
     /// Request the callers (`incoming`) or callees of the symbol at the
