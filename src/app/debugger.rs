@@ -55,6 +55,11 @@ pub(super) struct DebugState {
     /// Why the focused debug session last stopped, until the stop's
     /// location is known and the pause can be announced (#1547).
     pub(super) pause_reason: Option<String>,
+    /// The paused `(path, 1-based line)` already revealed in the editor for
+    /// the current stop (#1031): prevents subsequent ticks from yanking the
+    /// user back if they switch tabs while paused, and resets on every
+    /// resume, step, stop, or session switch.
+    pub(super) revealed_stop: Option<(PathBuf, usize)>,
     /// A breakpoint croft set itself at the assertion the last run failed
     /// on (#373), as `(file, 1-based line)`. It is NOT one of the user's
     /// breakpoints: it is added to the launch set, rendered hollow-red like
@@ -136,6 +141,7 @@ impl DebugState {
     pub(super) fn new() -> Self {
         Self {
             pause_reason: None,
+            revealed_stop: None,
             temp_breakpoint: None,
             temp_note: None,
             sessions: Default::default(),

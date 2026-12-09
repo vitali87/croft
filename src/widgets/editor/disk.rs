@@ -1451,6 +1451,14 @@ impl Editor {
         content
     }
 
+    /// Bytes matching what a save writes to disk (preserved EOLs, final
+    /// newline, encoding, and BOM) so `git blame --contents -` compares
+    /// untouched CRLF / non-UTF-8 lines accurately against HEAD (#1079).
+    pub fn disk_bytes_for_blame(&self) -> Vec<u8> {
+        let content = self.content_for_disk();
+        self.encode_for_disk(&content).0
+    }
+
     pub(super) fn write_buffer_to_disk(&mut self, reason: SaveReason) -> Result<SaveOutcome> {
         // Preview tabs (image/PDF, sheet, diff, hex) hold the whole-
         // buffer-swap PLACEHOLDER in `lines`, not the file's content:
