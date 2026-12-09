@@ -66,19 +66,23 @@ fn post_json<T: Serialize>(
     url: &str,
     bearer: Option<&str>,
     body: &T,
-) -> Result<ureq::Response> {
+) -> Result<ureq::http::Response<ureq::Body>> {
     let payload = serde_json::to_string(body)?;
-    let mut req = agent.post(url).set("Content-Type", "application/json");
+    let mut req = agent.post(url).header("Content-Type", "application/json");
     if let Some(tok) = bearer {
-        req = req.set("Authorization", &format!("Bearer {tok}"));
+        req = req.header("Authorization", &format!("Bearer {tok}"));
     }
-    req.send_string(&payload)
+    req.send(&payload)
         .map_err(|e| anyhow::anyhow!("POST {url}: {}", crate::net::describe(&e)))
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(resp: ureq::Response, what: &str) -> Result<T> {
+fn read_json<T: for<'de> Deserialize<'de>>(
+    mut resp: ureq::http::Response<ureq::Body>,
+    what: &str,
+) -> Result<T> {
     let raw = resp
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .with_context(|| format!("reading {what}"))?;
     serde_json::from_str(&raw).with_context(|| format!("parsing {what}"))
 }
@@ -245,7 +249,7 @@ pub fn logout() -> Result<()> {
         .timeout(Duration::from_secs(5))
         .build()
         .delete(&revoke_url)
-        .set("Authorization", &format!("Bearer {}", cfg.device_token))
+        .header("Authorization", &format!("Bearer {}", cfg.device_token))
         .call();
     // Capture the canonical daemon lock path BEFORE removing the config file
     // (which may be a symlink whose target can no longer be resolved once

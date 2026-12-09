@@ -1636,6 +1636,15 @@ impl App {
     /// edits into ops BEFORE applying inbound ones (the echo-storm
     /// invariant), then resolve inbound events against the open buffers.
     pub(super) fn poll_collab(&mut self) -> bool {
+        if self.collab.session.is_none() && self.collab.config.is_none() {
+            return false;
+        }
+        self.poll_collab_active()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poll_collab_active(&mut self) -> bool {
         use crate::collab::{CollabChannel, CollabEvent, CollabRole, CollabSession};
         if self.collab.session.is_none() {
             let Some((socket, role)) = self.collab.config.clone() else {

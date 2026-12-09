@@ -25,6 +25,9 @@ impl Cli {
         ) {
             return Ok(());
         }
+        if self.command.is_none() {
+            crate::cold_pager::trigger_prewarm();
+        }
         // macOS launchd starts croft with a 256-fd soft limit; the editor's
         // PTYs/watchers/LSPs and especially the spawned cross-link (~250
         // rlibs open at once) need far more. Children inherit the raise.

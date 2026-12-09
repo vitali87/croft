@@ -546,44 +546,65 @@ pub fn send(req: &ResolvedRequest, timeout: Duration) -> Result<HttpResponse, St
     let agent = crate::net::builder(&req.url)
         .timeout(timeout)
         .redirects(4)
+        .http_status_as_error(false)
+        .allow_non_standard_methods(true)
         .build();
-    let mut r = agent.request(&req.method, &req.url);
+    let method = ureq::http::Method::from_bytes(req.method.as_bytes())
+        .map_err(|e| format!("invalid HTTP method: {e}"))?;
+    let mut builder = ureq::http::Request::builder().method(method).uri(&req.url);
+    // Preserve ureq 2's `.set(k, v)` semantics (last duplicate header wins).
+    let mut deduped: Vec<(&str, &str)> = Vec::with_capacity(req.headers.len());
     for (k, v) in &req.headers {
-        r = r.set(k, v);
+        if let Some(slot) = deduped
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
+            slot.1 = v.as_str();
+        } else {
+            deduped.push((k.as_str(), v.as_str()));
+        }
+    }
+    for (k, v) in deduped {
+        builder = builder.header(k, v);
     }
     let started = std::time::Instant::now();
     let result = match &req.body {
-        Some(body) => r.send_string(body),
-        None => r.call(),
+        Some(body) => {
+            let http_req = builder
+                .body(body.as_str())
+                .map_err(|e| format!("invalid HTTP request: {e}"))?;
+            agent.run(http_req)
+        }
+        None => {
+            let http_req = builder
+                .body(())
+                .map_err(|e| format!("invalid HTTP request: {e}"))?;
+            agent.run(http_req)
+        }
     };
     let resp = match result {
         Ok(resp) => resp,
-        // A status error still carries the whole response; show it.
-        Err(ureq::Error::Status(_, resp)) => resp,
-        // The KIND only, never the Display: ureq's transport Display opens
-        // with the resolved URL, and a `?api_key={{token}}` request would
-        // print the substituted secret into the status line on exactly the
-        // failures (refused, DNS, timeout) a user reads it for.
-        Err(ureq::Error::Transport(t)) => return Err(t.kind().to_string()),
+        // The KIND only, never the Display: ureq's error Display may include
+        // the resolved URL, and a `?api_key={{token}}` request must never
+        // print the substituted secret into the status line on failure.
+        Err(e) => return Err(crate::net::error_kind(&e)),
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let status = resp.status();
-    let status_text = resp.status_text().to_string();
-    let http_version = resp.http_version().to_string();
-    // `headers_names` lists a repeated header once per line while `header`
-    // returns only its first value, so two `Set-Cookie`s showed the first
-    // one twice. Each name once, with every value it carries.
+    let status = resp.status().as_u16();
+    let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
+    let http_version = format!("{:?}", resp.version());
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for n in resp.headers_names() {
-        if seen.insert(n.clone()) {
-            for v in resp.all(&n) {
-                headers.push((n.clone(), v.to_string()));
-            }
-        }
+    for (name, value) in resp.headers() {
+        headers.push((
+            name.as_str().to_string(),
+            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+        ));
     }
     let mut body = Vec::new();
-    let mut reader = resp.into_reader().take(RESPONSE_CAP_BYTES as u64 + 1);
+    let mut reader = resp
+        .into_body()
+        .into_reader()
+        .take(RESPONSE_CAP_BYTES as u64 + 1);
     reader
         .read_to_end(&mut body)
         .map_err(|e| format!("reading the response body: {e}"))?;

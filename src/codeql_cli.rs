@@ -214,15 +214,18 @@ pub fn install_from_zip(zip: &Path, root: &Path, version: &str) -> Result<PathBu
 
 /// Fetch the newest release's version from [`RELEASES_LATEST_URL`].
 fn fetch_latest() -> Result<String, String> {
-    let resp = crate::net::builder(RELEASES_LATEST_URL)
+    let mut resp = crate::net::builder(RELEASES_LATEST_URL)
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .get(RELEASES_LATEST_URL)
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| e.to_string())?;
-    let body = resp.into_string().map_err(|e| e.to_string())?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
     crate::update_check::latest_from_release_json(&body)
         .ok_or_else(|| String::from("GitHub's answer named no release version"))
 }
@@ -237,10 +240,10 @@ fn download(url: &str, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<(),
         .timeout_read(std::time::Duration::from_secs(60))
         .build()
         .get(url)
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| e.to_string())?;
-    let mut reader = resp.into_reader();
+    let mut reader = resp.into_body().into_reader();
     let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 1 << 16];
     let mut total = 0u64;

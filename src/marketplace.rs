@@ -399,16 +399,17 @@ pub fn download_vsix(id: &ExtensionId, dir: &Path) -> Result<PathBuf> {
     };
     let resp = get_checked(&url).with_context(|| format!("downloading {url}"))?;
     let dest = dir.join(format!("{}.{}.vsix", id.publisher, id.name));
-    let bytes = crate::net::read_capped(resp.into_reader(), MAX_VSIX_BYTES).map_err(|e| {
-        if crate::net::too_large(&e) {
-            anyhow::anyhow!(
-                "refusing a .vsix larger than {} bytes — that is not a theme",
-                MAX_VSIX_BYTES
-            )
-        } else {
-            anyhow::Error::new(e).context("reading the .vsix body")
-        }
-    })?;
+    let bytes =
+        crate::net::read_capped(resp.into_body().into_reader(), MAX_VSIX_BYTES).map_err(|e| {
+            if crate::net::too_large(&e) {
+                anyhow::anyhow!(
+                    "refusing a .vsix larger than {} bytes — that is not a theme",
+                    MAX_VSIX_BYTES
+                )
+            } else {
+                anyhow::Error::new(e).context("reading the .vsix body")
+            }
+        })?;
     let bytes = gunzip_if_needed(bytes)?;
     std::fs::write(&dest, &bytes).with_context(|| format!("writing {}", dest.display()))?;
     Ok(dest)
@@ -611,7 +612,7 @@ const MAX_HOPS: usize = 4;
 /// allowlist on user input decides where a fetch may START; without this it
 /// would say nothing about where the bytes finally come from, and a single
 /// open redirect at either gallery would make the check decorative.
-fn get_checked(url: &str) -> Result<ureq::Response> {
+fn get_checked(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
     let mut current = parse_checked_url(url)?;
     for _ in 0..MAX_HOPS {
         let canonical = current.as_str().to_string();
@@ -619,11 +620,12 @@ fn get_checked(url: &str) -> Result<ureq::Response> {
             .get(&canonical)
             .call()
             .with_context(|| format!("fetching {canonical}"))?;
-        if !(300..400).contains(&resp.status()) {
+        let status = resp.status().as_u16();
+        if !(300..400).contains(&status) {
             return Ok(resp);
         }
-        let Some(next) = resp.header("location") else {
-            bail!("{canonical} answered {} with no location", resp.status());
+        let Some(next) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+            bail!("{canonical} answered {status} with no location");
         };
         let resolved = current
             .join(next)
@@ -645,7 +647,7 @@ fn get_checked(url: &str) -> Result<ureq::Response> {
 fn resolve_open_vsx_download(id: &ExtensionId) -> Result<String> {
     let meta_url = id.metadata_url();
     let resp = get_checked(&meta_url).with_context(|| format!("looking up {meta_url}"))?;
-    let body = crate::net::read_capped(resp.into_reader(), MAX_MEMBER_BYTES)
+    let body = crate::net::read_capped(resp.into_body().into_reader(), MAX_MEMBER_BYTES)
         .map_err(anyhow::Error::new)
         .and_then(|bytes| String::from_utf8(bytes).map_err(anyhow::Error::new))
         .context("reading the Open VSX metadata")?;

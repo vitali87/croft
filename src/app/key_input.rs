@@ -708,6 +708,7 @@ impl App {
     /// palette selections and user-rebound chords reach `run_command` — the
     /// built-in defaults call their app methods directly, so a command-level
     /// recorder would miss most of what a user does.
+    #[inline(never)]
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
         let _turn = crate::proc::UiTurn::enter();
         let key = if self.legacy_ctrl_punct {
@@ -805,6 +806,7 @@ impl App {
         result
     }
 
+    #[inline(never)]
     pub(super) fn handle_key_inner(&mut self, key: KeyEvent) -> Result<()> {
         // A message card owns every key while open, even over a peek popup,
         // an armed shortcut capture/conflict prompt, or a Cmd+K leader.
