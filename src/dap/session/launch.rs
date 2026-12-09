@@ -42,9 +42,19 @@ impl DapSession {
         let transport = DapTransport::spawn(adapter_program, adapter_args, cwd)?;
         transport.send(initialize_request(false))?;
         let attached = is_attach(&launch_request);
+        let pytest_test = is_pytest_module_launch(&launch_request);
         transport.send(launch_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = attached;
+        if pytest_test {
+            // #1397: pytest catches test assertions itself, so debugpy's
+            // `userUnhandled` filter is what pauses at the failing assertion
+            // in user code; `skip_pytest_system_exit` suppresses the trailing
+            // `SystemExit: 1` pause in pytest's own `__main__.py`.
+            session.exception_filters =
+                vec![String::from("uncaught"), String::from("userUnhandled")];
+            session.skip_pytest_system_exit = true;
+        }
         Ok(session)
     }
 
@@ -214,6 +224,8 @@ impl DapSession {
             data_breakpoints: Vec::new(),
             pending_data_info: std::collections::HashMap::new(),
             attached: false,
+            skip_pytest_system_exit: false,
+            pending_pytest_exception_stop: None,
             build_dir: None,
         }
     }
@@ -231,7 +243,13 @@ impl DapSession {
         let _ = self.transport.send(req);
         self.phase = SessionPhase::Terminated;
         self.exception_info_seq = None;
+        self.pending_pytest_exception_stop = None;
     }
+}
+
+/// Whether `launch_request` runs the `pytest` module under debugpy (#1397).
+fn is_pytest_module_launch(req: &Value) -> bool {
+    req.pointer("/arguments/module").and_then(Value::as_str) == Some("pytest")
 }
 
 /// Whether delve builds the program for this request: a `launch` in

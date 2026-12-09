@@ -491,6 +491,7 @@ impl App {
     /// the static command registry, so there is nothing to index — it opens
     /// instantly regardless of workspace size.
     pub(super) fn open_command_palette(&mut self) {
+        self.dismiss_context_menu();
         if self.command_palette.is_some() {
             return;
         }

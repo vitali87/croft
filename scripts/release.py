@@ -474,8 +474,12 @@ def release_notes(root, version: str, released: list[str]) -> str:
     return with_refactor_summary("\n".join(sections), dropped)
 
 
-def setting_commit(version: str, cwd=None) -> str:
-    """The commit that set Cargo.toml's version to `version`, which HEAD carries.
+def setting_commit(version: str, cwd=None, *, allow_ancestor: bool = False) -> str:
+    """The commit that set Cargo.toml's version to `version`.
+
+    By default HEAD itself must carry `version`; pass `allow_ancestor=True`
+    when completing a crates.io upload for an already-released GitHub version
+    after later commits have landed on main.
 
     That is the newest commit on HEAD's first-parent chain whose first parent
     carries another version: a later merge still carries the version but its
@@ -494,9 +498,19 @@ def setting_commit(version: str, cwd=None) -> str:
         return package_version(git("show", f"{commit}:Cargo.toml", cwd=cwd))
 
     head = version_at(chain[0])
+    start = 0
     if head != version:
-        raise ReleaseError(f"HEAD carries version {head}, not {version}")
-    for commit, parent in zip(chain, chain[1:]):
+        if not allow_ancestor:
+            raise ReleaseError(f"HEAD carries version {head}, not {version}")
+        for idx, commit in enumerate(chain):
+            if version_at(commit) == version:
+                start = idx
+                break
+        else:
+            raise ReleaseError(
+                f"HEAD's first-parent history carries no version {version}"
+            )
+    for commit, parent in zip(chain[start:], chain[start + 1 :]):
         if version_at(parent) != version:
             return commit
     # The walk reached a commit with no parent. In a shallow clone that is
@@ -639,9 +653,11 @@ def run_command(argv: list[str]) -> int:
             return 1
         sys.stdout.write(body)
         return 0
-    if len(argv) == 2 and argv[0] == "commit":
+    if argv and argv[0] == "commit" and (
+        len(argv) == 2 or (len(argv) == 3 and argv[2] == "--allow-ancestor")
+    ):
         try:
-            commit = setting_commit(argv[1])
+            commit = setting_commit(argv[1], allow_ancestor=len(argv) == 3)
         except ReleaseError as err:
             print(f"::error::{err}", file=sys.stderr)
             return 1

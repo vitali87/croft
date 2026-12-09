@@ -1658,3 +1658,145 @@ esac
         );
     });
 }
+
+/// #1093: on narrow terminals where the SARIF editor pane is under 90 inner
+/// columns (e.g. default 150-column layout with Explorer and Outline open),
+/// the details/preview pane stacks below the result list instead of vanishing;
+/// when the viewport is also too short to fit both panes, Space and `d` report
+/// why and the footer drops those entries.
+#[test]
+fn sarif_details_and_preview_stack_below_list_on_narrow_panes() {
+    let (tmp, log) = sarif_fixture();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&log).unwrap();
+    // Move selection off the group header onto the first result entry.
+    app.handle_sarif_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+    // At 100×36 with Explorer open the SARIF inner width is well below 90,
+    // so the details pane must stack vertically below the list.
+    let screen = draw_screen(&mut app, 100, 36);
+    {
+        let view = app.editor.sarif.as_ref().unwrap();
+        assert!(
+            view.list_width < 90,
+            "test must exercise the narrow (<90 cols) path, got {}",
+            view.list_width
+        );
+        assert!(
+            view.details_visible && view.details_rows_visible > 0,
+            "stacked details pane should be visible at 100x36"
+        );
+    }
+    assert!(
+        screen.contains("Info") && screen.contains("Steps"),
+        "details tab strip missing on narrow pane:\n{screen}"
+    );
+    assert!(
+        screen.contains("Space preview"),
+        "footer should keep Space preview when stacked pane fits:\n{screen}"
+    );
+
+    // Space opens the source preview in the stacked pane.
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.refresh_sarif_preview();
+    let preview_screen = draw_screen(&mut app, 100, 36);
+    assert!(
+        preview_screen.contains("Preview ·"),
+        "Space preview should render inside the stacked pane:\n{preview_screen}"
+    );
+    // Close preview before shrinking.
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.refresh_sarif_preview();
+
+    // When both narrow (<90 inner cols) AND very short (body_h < 9), the
+    // details pane cannot fit: hide it from the footer and explain on Space/d.
+    let tiny = draw_screen(&mut app, 100, 11);
+    assert!(
+        !app.editor.sarif.as_ref().unwrap().details_visible,
+        "details pane should hide on a very short narrow pane"
+    );
+    assert!(
+        !tiny.contains("Space preview"),
+        "footer must omit Space preview when details pane cannot fit:\n{tiny}"
+    );
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(
+        app.status.contains("Ctrl+B"),
+        "Space on hidden details pane should explain why, got: {}",
+        app.status
+    );
+    assert!(
+        !app.editor.sarif.as_ref().unwrap().previewing,
+        "Space must not silently enable preview when hidden"
+    );
+    app.status.clear();
+    app.handle_sarif_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(
+        app.status.contains("Ctrl+B"),
+        "d on hidden details pane should explain why, got: {}",
+        app.status
+    );
+}
+
+#[test]
+fn sarif_short_stacked_preview_keeps_target_line_and_run_tab_keeps_full_height() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let mut source = String::new();
+    for i in 1..=30 {
+        if i == 20 {
+            source.push_str("    let target_marker_line_20 = query(user_input);\n");
+        } else {
+            source.push_str(&format!("    let filler_line_{i} = {i};\n"));
+        }
+    }
+    std::fs::write(tmp.path().join("src/a.rs"), source).unwrap();
+    let log = tmp.path().join("deep.sarif");
+    std::fs::write(
+        &log,
+        r#"{"version":"2.1.0","runs":[{
+          "tool":{"driver":{"name":"CodeQL","semanticVersion":"2.19.3","informationUri":"https://codeql.github.com"}},
+          "invocations":[{"commandLine":"codeql database analyze db","executionSuccessful":true,"exitCode":0,
+            "startTimeUtc":"2026-09-24T10:00:00Z","endTimeUtc":"2026-09-24T10:03:12Z",
+            "toolExecutionNotifications":[{"level":"warning","message":{"text":"Skipped vendor/huge.js: too large"}}]}],
+          "results":[{"ruleId":"R1","level":"error","message":{"text":"Tainted sink on line 20."},
+            "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.rs"},"region":{"startLine":20,"startColumn":5}}}]}]}]}"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_terminal = false;
+    app.editor.open(&log).unwrap();
+    app.handle_sarif_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.refresh_sarif_preview();
+
+    // At 100x19 (terminal hidden, Explorer open -> narrow <90 cols), the
+    // stacked preview pane is ~6 rows tall (<= 8 source lines), which used to
+    // show lines 12-19 and hide target line 20.
+    let preview_screen = draw_screen(&mut app, 100, 19);
+    let details_rows = app.editor.sarif.as_ref().unwrap().details_rows_visible;
+    assert!(
+        (2..=9).contains(&details_rows),
+        "test must exercise a short stacked preview pane, got {details_rows} rows"
+    );
+    assert!(
+        preview_screen.contains("target_marker_line_20"),
+        "stacked preview must center on and display the reported target line 20:\n{preview_screen}"
+    );
+
+    // On a narrow 100x16 viewport, the Run tab must retain full body height so
+    // analyzer notifications (line 6+) stay visible instead of getting halved.
+    for _ in 0..3 {
+        app.handle_sarif_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        app.editor.sarif.as_ref().unwrap().tab,
+        crate::sarif::view::Tab::Run
+    );
+    let run_screen = draw_screen(&mut app, 100, 16);
+    assert!(
+        run_screen.contains("Skipped vendor/huge.js: too large"),
+        "Run tab must keep full body height on narrow viewports:\n{run_screen}"
+    );
+}

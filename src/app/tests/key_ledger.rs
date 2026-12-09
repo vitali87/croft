@@ -1034,6 +1034,7 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
             ("stash_drop", on(app.pending_stash_drop.is_some())),
             ("discard_all", on(app.pending_discard_all)),
             ("run_block", on(app.pending_run_block.is_some())),
+            ("rerun_command", on(app.pending_rerun_command.is_some())),
             ("terminal_paste", on(app.pending_terminal_paste.is_some())),
             ("terminal_warning", on(app.pending_terminal_warning)),
             ("broadcast", on(app.pending_broadcast_enable)),
