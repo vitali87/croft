@@ -58,6 +58,7 @@ pub use completion::CompletionResult;
 pub use completion::CompletionTrigger;
 pub use completion::InlineCompletionResult;
 pub use completion::InlineItem;
+pub use completion::ListedItem;
 pub use completion::SignatureInfo;
 use completion::*;
 pub use decorations::ColorItem;
@@ -265,7 +266,7 @@ enum Cmd {
     ResolveCompletion {
         request_id: u64,
         path: PathBuf,
-        item: Arc<lsp_types::CompletionItem>,
+        item: Arc<ListedItem>,
     },
     RequestSignatureHelp {
         request_id: u64,

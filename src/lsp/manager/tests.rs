@@ -146,15 +146,18 @@ fn a_bare_completion_item_has_no_documentation() {
 fn a_lazily_resolved_completion_item_is_kept_for_resolve() {
     let lazy = serde_json::json!({ "label": "total", "data": { "entryNames": ["total"] } });
     let item = serde_json::from_value(lazy.clone()).unwrap();
-    let kept = listed_item(item, true).resolve.expect("kept for resolve");
-    assert_eq!(serde_json::to_value(&*kept).unwrap(), lazy);
+    let kept = listed_item(item, "vtsls", true)
+        .resolve
+        .expect("kept for resolve");
+    assert_eq!(serde_json::to_value(&kept.item).unwrap(), lazy);
+    assert_eq!(kept.server, "vtsls", "the item remembers who listed it");
     let item = serde_json::from_value(lazy).unwrap();
     assert!(into_item(item).resolve.is_none());
     let at = serde_json::json!({ "line": 1, "character": 0 });
     let edit = serde_json::json!({ "range": { "start": at, "end": at }, "newText": "x" });
     let eager = serde_json::json!({ "label": "Session", "additionalTextEdits": [edit] });
     let eager = serde_json::from_value(eager).unwrap();
-    assert!(listed_item(eager, true).resolve.is_none());
+    assert!(listed_item(eager, "vtsls", true).resolve.is_none());
     let resolvable = build_client_capabilities()
         .text_document
         .and_then(|td| td.completion)
@@ -6343,6 +6346,131 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
     assert!(state.semantic_refresh.load(Ordering::Relaxed));
     assert!(state.inlay_refresh.load(Ordering::Relaxed));
     assert!(state.diagnostic_refresh.load(Ordering::Relaxed));
+
+    handle.block_on(state.shutdown_all());
+}
+
+/// #1119: an item listed by one server is resolved by that server, even
+/// after a sibling that also completes finished installing and sorted
+/// ahead of it. Resolving through whichever server completes first sent
+/// the listing server's `data` to the new one, which does not know it, and
+/// the accepted item lost its auto-import.
+#[cfg(unix)]
+#[test]
+fn a_listed_item_is_resolved_by_its_own_server_after_a_sibling_sorts_ahead() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("sessions.py");
+    std::fs::write(&file, "load\n").expect("write sessions.py");
+    let completes = "CAPABILITIES = {\"completionProvider\": {\"resolveProvider\": True}}\n";
+    let ruff_script = root.join("fake_ruff.py");
+    let ruff_log = root.join("ruff.log");
+    std::fs::write(&ruff_script, format!("{completes}{FAKE_LSP_RECORDER}"))
+        .expect("write fake_ruff");
+    let ty_script = root.join("fake_ty.py");
+    let ty_log = root.join("ty.log");
+    std::fs::write(&ty_script, format!("{completes}{FAKE_LSP_RECORDER}")).expect("write fake_ty");
+    // Not on disk until its install "finishes" below.
+    let ty_bin = root.join("fake-ty-bin");
+
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-ty",
+            command: ty_bin.display().to_string(),
+            args: vec![],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-ruff",
+            command: python.display().to_string(),
+            args: vec![
+                ruff_script.display().to_string(),
+                ruff_log.display().to_string(),
+            ],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let (diag_tx, _diag_rx) = std_mpsc::channel();
+    let (prog_tx, _prog_rx) = std_mpsc::channel();
+    let mut state = WorkerState {
+        workspace_root: root.clone(),
+        extra_roots: Vec::new(),
+        registry,
+        clients: HashMap::new(),
+        docs: HashMap::new(),
+        capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
+        semantic_refresh: Arc::new(AtomicBool::new(false)),
+        inlay_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostics_tx: diag_tx,
+        progress_tx: prog_tx,
+        restarts: ServerRestarts::reporting_to(Arc::new(AtomicBool::new(false))),
+    };
+    let key: ClientKey = (Language::PYTHON, root.clone());
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+    handle.block_on(state.open_doc(file.clone(), String::from("load\n")));
+    assert_eq!(state.clients[&key].len(), 1, "only fake-ruff is installed");
+
+    // fake-ruff lists an item it resolves lazily; the popup holds it.
+    let listed = listed_item(
+        serde_json::from_value(serde_json::json!({ "label": "load", "data": 7 })).unwrap(),
+        "fake-ruff",
+        true,
+    )
+    .resolve
+    .expect("kept for resolve");
+
+    // fake-ty finishes installing and sorts ahead of fake-ruff.
+    std::fs::write(
+        &ty_bin,
+        format!(
+            "#!/bin/sh\nexec '{}' '{}' '{}'\n",
+            python.display(),
+            ty_script.display(),
+            ty_log.display()
+        ),
+    )
+    .expect("write ty wrapper");
+    std::fs::set_permissions(&ty_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod ty wrapper");
+    handle.block_on(state.probe_installed_servers(Language::PYTHON));
+    let names: Vec<&str> = state.clients[&key]
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["fake-ty", "fake-ruff"]);
+
+    // Accepting the item resolves it with the server that listed it.
+    let (tx, rx) = std_mpsc::channel();
+    handle.block_on(state.resolve_completion(1, file.clone(), listed, &tx));
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("the resolve is answered");
+    let ruff = std::fs::read_to_string(&ruff_log).unwrap_or_default();
+    let ty = std::fs::read_to_string(&ty_log).unwrap_or_default();
+    assert!(
+        ruff.contains("completionItem/resolve"),
+        "fake-ruff listed the item and resolves it: {ruff:?}"
+    );
+    assert!(
+        !ty.contains("completionItem/resolve"),
+        "fake-ty never saw the item: {ty:?}"
+    );
 
     handle.block_on(state.shutdown_all());
 }
