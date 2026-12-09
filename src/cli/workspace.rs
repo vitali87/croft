@@ -68,109 +68,30 @@ pub(super) fn launch_root(path: &Path, cwd: &Path) -> Option<PathBuf> {
         .flatten()
 }
 
-const PROJECT_MARKERS: &[&str] = &[
-    "Cargo.toml",
-    "go.mod",
-    "go.work",
-    "pyproject.toml",
-    "package.json",
-    "pytest.ini",
-    "setup.py",
-    "setup.cfg",
-    "tox.ini",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "CMakeLists.txt",
-    "Makefile",
-    "meson.build",
-    "Gemfile",
-    "composer.json",
-    "mix.exs",
-    "Package.swift",
-    "deno.json",
-    "deno.jsonc",
-    "bunfig.toml",
-    "flake.nix",
-];
-
 /// True when `dir` is too broad to adopt automatically as a workspace root
-/// when opening a file (filesystem root, the user's home directory, or the
-/// system temporary directory).
-fn is_broad_dir(dir: &Path, home: Option<&Path>, temp_dirs: &[PathBuf]) -> bool {
-    dir.parent().is_none() || home == Some(dir) || temp_dirs.iter().any(|t| t == dir)
-}
-
-/// True when `dir` holds a git marker or a recognized project manifest.
-fn has_project_marker(dir: &Path) -> bool {
-    dir.join(".git").exists() || PROJECT_MARKERS.iter().any(|m| dir.join(m).exists())
-}
-
-/// Walk up from `start` (stopping before broad directories such as `$HOME`,
-/// `/` or `/tmp`) to find the enclosing git root, or else the nearest
-/// ancestor carrying a project manifest (#943).
-fn find_project_root(start: &Path, home: Option<&Path>, temp_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let mut marker_root = None;
-    for dir in start.ancestors() {
-        if is_broad_dir(dir, home, temp_dirs) {
-            break;
-        }
-        if dir.join(".git").exists() {
-            return Some(dir.to_path_buf());
-        }
-        if marker_root.is_none() && PROJECT_MARKERS.iter().any(|m| dir.join(m).exists()) {
-            marker_root = Some(dir.to_path_buf());
-        }
-    }
-    marker_root
+/// when opening a file: the filesystem root, the user's home directory, or
+/// the system temporary directory. Read from the paths and the environment
+/// alone, with no filesystem call: it runs before the first frame.
+fn is_broad_dir(dir: &Path) -> bool {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    dir.parent().is_none()
+        || home.is_some_and(|home| dir == Path::new(&home))
+        || dir == std::env::temp_dir()
+        || (cfg!(unix) && dir == Path::new("/tmp"))
 }
 
 /// Choose the workspace root for a file whose canonical parent is `parent`
-/// when croft was launched from `cwd` (#943):
-///
-/// 1. If `cwd` contains the file (and is not a broad directory like `/` or
-///    `$HOME`), root at `cwd` — unless `cwd` sits above the file's own
-///    project root without being a project root itself (e.g. `cd ~/projects`
-///    and `croft repo/store/store.go`).
-/// 2. Otherwise, root at the file's enclosing git repository or nearest
-///    ancestor project marker.
-/// 3. Fall back to `parent` for stray documents outside any project.
+/// when croft was launched from `cwd` (#943): `cwd` when it contains the
+/// file and is not a broad directory like `/` or `$HOME`, as Vim, Neovim and
+/// Helix root `vim src/main.rs`; otherwise `parent`, as for a stray document
+/// opened from elsewhere. Decided from the two paths alone, with no
+/// filesystem probe, because the launch waits for it before the first frame.
 fn file_workspace_root(parent: &Path, cwd: &Path) -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .and_then(|h| h.canonicalize().ok());
-    let mut temp_dirs = Vec::new();
-    if let Ok(t) = std::env::temp_dir().canonicalize() {
-        temp_dirs.push(t);
+    if parent.starts_with(cwd) && !is_broad_dir(cwd) {
+        cwd.to_path_buf()
+    } else {
+        parent.to_path_buf()
     }
-    #[cfg(unix)]
-    if let Ok(t) = Path::new("/tmp").canonicalize()
-        && !temp_dirs.contains(&t)
-    {
-        temp_dirs.push(t);
-    }
-    let canon_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let project_root = find_project_root(parent, home.as_deref(), &temp_dirs);
-
-    if parent.starts_with(&canon_cwd) && !is_broad_dir(&canon_cwd, home.as_deref(), &temp_dirs) {
-        if has_project_marker(&canon_cwd) {
-            return canon_cwd;
-        }
-        if let Some(ref root) = project_root
-            && root.starts_with(&canon_cwd)
-            && root != &canon_cwd
-        {
-            return root.clone();
-        }
-        return canon_cwd;
-    }
-
-    if let Some(root) = project_root {
-        return root;
-    }
-
-    parent.to_path_buf()
 }
 
 /// An `--open-file` path made absolute: a relative one names a file under
