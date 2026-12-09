@@ -54,6 +54,35 @@ pub fn detect_ecosystems(root: &Path) -> Vec<Ecosystem> {
     found
 }
 
+/// The manifests and lockfiles at the workspace root whose save or on-disk
+/// change refreshes the Explorer's Dependencies view (#1074). A `Cargo.toml`
+/// below the root counts too (a workspace member), see
+/// [`is_manifest_or_lockfile`].
+pub const ROOT_MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "pyproject.toml",
+    "requirements.txt",
+    "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "go.mod",
+    "go.sum",
+];
+
+/// [`ROOT_MANIFESTS`] as paths under `root`, present or not: the filesystem
+/// poll stamps them so a manifest written where no watch reaches still
+/// refreshes the Dependencies view (#1074).
+pub fn root_manifest_paths(root: &Path) -> Vec<PathBuf> {
+    ROOT_MANIFESTS.iter().map(|name| root.join(name)).collect()
+}
+
 /// Whether `path` is a dependency manifest or lockfile under `root` whose save
 /// or on-disk change should refresh the Explorer's Dependencies view (#1074).
 pub fn is_manifest_or_lockfile(root: &Path, path: &Path) -> bool {
@@ -86,24 +115,7 @@ pub fn is_manifest_or_lockfile(root: &Path, path: &Path) -> bool {
         // Workspace member Cargo.toml files also affect `cargo metadata`.
         return true;
     }
-    at_root
-        && matches!(
-            name,
-            "Cargo.lock"
-                | "pyproject.toml"
-                | "requirements.txt"
-                | "uv.lock"
-                | "poetry.lock"
-                | "pdm.lock"
-                | "package.json"
-                | "package-lock.json"
-                | "pnpm-lock.yaml"
-                | "yarn.lock"
-                | "bun.lock"
-                | "bun.lockb"
-                | "go.mod"
-                | "go.sum"
-        )
+    at_root && ROOT_MANIFESTS.contains(&name)
 }
 
 /// Resolve the workspace's dependency set off the render thread, across every

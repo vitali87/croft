@@ -2439,6 +2439,68 @@ fn dependencies_view_refreshes_on_manifest_save_and_debounced_external_change() 
     );
 }
 
+/// #1074: on macOS a repo root holding `.git`, `target/` or `node_modules/`
+/// gets no watch at all, so an in-place write to a root manifest (which does
+/// not move the root's mtime) reaches croft only through the poll. The poll
+/// stamps the root manifests and feeds a change into the same debounced
+/// Dependencies refresh as a watcher event.
+#[test]
+fn the_poll_refreshes_dependencies_when_a_root_manifest_changes_unwatched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let manifest = root.join("pyproject.toml");
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\"]\n",
+    )
+    .unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    // No watcher, as for a macOS boundary root: only the poll can see it.
+    app.fs_watch.disable();
+    if !app.explorer_views.is_visible(ExplorerView::Dependencies) {
+        app.explorer_views.toggle(ExplorerView::Dependencies);
+    }
+    app.dependencies.collapsed = false;
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "initial dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("requests")
+        },
+    );
+    // An idle poll reports nothing and schedules nothing.
+    app.fs_watch.force_poll_due();
+    app.poll_filesystem_changes();
+    assert!(app.deps_refresh_at.is_none());
+
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\", \"rich>=13.7\"]\n",
+    )
+    .unwrap();
+    app.fs_watch.force_poll_due();
+    app.poll_filesystem_changes();
+    assert!(
+        app.deps_refresh_at.is_some(),
+        "the poll must schedule a Dependencies refresh for a root manifest write"
+    );
+    app.deps_refresh_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_millis(10));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "polled dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("rich")
+        },
+    );
+    // The refresh restamped the manifests, so the change is not seen twice.
+    app.fs_watch.force_poll_due();
+    app.poll_filesystem_changes();
+    assert!(app.deps_refresh_at.is_none());
+}
+
 /// An app on a repo whose committed `seed.txt` is open, with the TIMELINE
 /// section shown and open.
 fn seed_timeline_app() -> (tempfile::TempDir, App, PathBuf) {

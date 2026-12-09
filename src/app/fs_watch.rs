@@ -39,6 +39,9 @@ pub struct FsPoll {
     pub open_file_changed: bool,
     pub dirs_changed: bool,
     pub finder_relevant: bool,
+    /// A dependency manifest or lockfile registered with
+    /// [`FsWatch::watch_manifests`] was written, created or removed (#1074).
+    pub manifest_changed: bool,
 }
 
 #[derive(Default)]
@@ -89,6 +92,13 @@ pub struct FsWatch {
     /// not move its parent dir's mtime, so this stat is the only thing that can
     /// see it change. Bounded by the number of open tabs, once per poll tick.
     poll_open_files: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+    /// Stamps of the workspace root's dependency manifests and lockfiles
+    /// (#1074), missing ones included so a new one is seen. They sit directly
+    /// in the root, which is a boundary dir on macOS (no watch at all), and an
+    /// in-place write does not move the root's mtime, so like
+    /// `poll_open_files` this stat is the only thing that sees them change
+    /// there. Empty until the Dependencies view registers them.
+    poll_manifests: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
     /// The root this instance watches. Multi-root workspaces (#147) run
     /// one `FsWatch` per workspace root, and `drain` must attribute each
     /// event against ITS root — attributing against the shared tree's
@@ -127,6 +137,7 @@ impl FsWatch {
             poll_interval: FS_POLL_INTERVAL,
             poll_dir_mtimes: Self::snapshot_expanded_dir_mtimes(tree),
             poll_open_files: BTreeMap::new(),
+            poll_manifests: BTreeMap::new(),
             watch_root: root.to_path_buf(),
             canon_watch_root: canon_of(root),
         }
@@ -147,6 +158,7 @@ impl FsWatch {
             poll_interval: FS_POLL_INTERVAL,
             poll_dir_mtimes: BTreeMap::new(),
             poll_open_files: BTreeMap::new(),
+            poll_manifests: BTreeMap::new(),
             watch_root: root.to_path_buf(),
             canon_watch_root: canon_of(root),
         }
@@ -202,6 +214,28 @@ impl FsWatch {
         for p in reloaded {
             self.poll_open_files.insert(p.clone(), Self::file_stamp(p));
         }
+    }
+
+    /// Stamp `paths` (the workspace root's dependency manifests) as they are
+    /// now, so the poll reports any later write, creation or removal of one
+    /// in [`FsPoll::manifest_changed`] (#1074). Called each time the
+    /// Dependencies view looks them up, so a change the lookup already read
+    /// is not reported again.
+    pub fn watch_manifests(&mut self, paths: &[PathBuf]) {
+        self.poll_manifests = Self::stamp_all(paths);
+    }
+
+    /// Restamp the registered manifests; true when any stamp moved.
+    fn poll_manifest_change(&mut self) -> bool {
+        let mut changed = false;
+        for (path, stamp) in &mut self.poll_manifests {
+            let now = Self::file_stamp(path);
+            if *stamp != now {
+                *stamp = now;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn stamp_all(paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<(SystemTime, u64)>> {
@@ -429,6 +463,7 @@ impl FsWatch {
         let poll_start = Instant::now();
         self.poll_last_check = poll_start;
         out.open_file_changed = self.poll_open_file_change(open_paths);
+        out.manifest_changed = self.poll_manifest_change();
         let current = Self::snapshot_expanded_dir_mtimes(tree);
         let changed_dirs: Vec<PathBuf> = current
             .iter()

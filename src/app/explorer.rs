@@ -583,6 +583,11 @@ impl App {
                 self.kick_file_finder_index_rebuild();
             }
         }
+        // A root manifest no watch covers (the root is a boundary dir on
+        // macOS) refreshes Dependencies through the same debounce (#1074).
+        if poll.manifest_changed {
+            self.schedule_dependencies_refresh();
+        }
         // Git used outside croft writes only to git's own folder, which the
         // watcher skips: a few stamps there, on the same cadence (#2577).
         // The status it asks for lands through `drain_git_responses`.
@@ -865,6 +870,10 @@ impl App {
             self.deps_refetch_queued = false;
             let root = self.tree.root.clone();
             self.deps_fetched = Some(root.clone());
+            // Stamped before detection reads them, so a write from here on
+            // is seen by the poll even where no watch covers the root (#1074).
+            self.fs_watch
+                .watch_manifests(&crate::dependencies::root_manifest_paths(&root));
             self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
             self.dependencies
                 .set_header(crate::widgets::dependencies::header_label(
