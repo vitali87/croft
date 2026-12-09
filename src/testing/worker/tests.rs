@@ -777,23 +777,8 @@ fn a_quiet_discovery_with_no_runner_ends_silently() {
     tx.send((0, TestResponse::QuietDiscovery { has_runner: false }))
         .unwrap();
     assert!(!w.drain(&mut panel));
-
-    // When rendered, the empty panel explains that no test runner matched.
-    let area = ratatui::layout::Rect::new(0, 0, 90, 8);
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    panel.draw(&crate::widgets::view_cx::ViewCx::default(), area, &mut buf);
-    let lines: Vec<String> = (0..area.height)
-        .map(|y| {
-            (0..area.width)
-                .map(|x| buf[(x, y)].symbol())
-                .collect::<String>()
-        })
-        .collect();
-    assert!(
-        lines.iter().any(|l| l.contains("No test runner detected")),
-        "{lines:?}"
-    );
-    assert!(lines.iter().any(|l| l.contains("conftest.py")), "{lines:?}");
+    // What the empty panel then draws is the view's own test:
+    // `widgets::testing::tests::an_empty_panel_with_no_runner_says_none_was_detected`.
 }
 
 /// #1841: only the quiet discovery's own marker clears the queued flag:

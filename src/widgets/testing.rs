@@ -1622,6 +1622,58 @@ mod tests {
         );
     }
 
+    /// #955: once a quiet discovery finds no runner, the empty panel says
+    /// so and names the files it looked for, instead of offering
+    /// "Run All Tests (Enter)"; a panel that already holds tests ignores it.
+    #[test]
+    fn an_empty_panel_with_no_runner_says_none_was_detected() {
+        let area = Rect::new(0, 0, 90, 8);
+        let lines = |p: &mut TestingPanel| {
+            let mut buf = Buffer::empty(area);
+            p.draw(&ViewCx::default(), area, &mut buf);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut p = TestingPanel::new();
+        let before = lines(&mut p);
+        assert!(
+            before.iter().any(|l| l.contains("Run All Tests (Enter)")),
+            "{before:?}"
+        );
+        assert!(p.on_no_runner(), "the first no-runner marker redraws");
+        assert!(!p.on_no_runner(), "a repeat changes nothing");
+        let after = lines(&mut p);
+        assert!(
+            after.iter().any(|l| l.contains("No test runner detected")),
+            "{after:?}"
+        );
+        assert!(after.iter().any(|l| l.contains("conftest.py")), "{after:?}");
+        assert!(
+            !after.iter().any(|l| l.contains("Run All Tests (Enter)")),
+            "{after:?}"
+        );
+
+        // Negative: a panel that already lists tests keeps them.
+        let mut with_cases = TestingPanel::new();
+        with_cases.on_busy_started(Activity::Running);
+        with_cases.apply_case(TestCase {
+            name: "m::a".into(),
+            status: TestStatus::Passed,
+        });
+        with_cases.on_finished(Some(true));
+        assert!(!with_cases.on_no_runner());
+        let kept = lines(&mut with_cases);
+        assert!(
+            !kept.iter().any(|l| l.contains("No test runner detected")),
+            "{kept:?}"
+        );
+    }
+
     /// #1534: a cancelled run puts back what a single run marked, marks a
     /// case that started but never reported as not run, ends with no
     /// verdict, and latches the cancel once.
