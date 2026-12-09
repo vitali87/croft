@@ -103,6 +103,14 @@ impl SyntaxPalette {
         tag: (0xf0, 0x8c, 0x8c),
         fg: (0xd3, 0xd9, 0xd8),
     };
+
+    /// Croft Presentability's code palette: Croft Loch's tones with a hair
+    /// brighter comment ink so every role clears 4.5:1 even over the brightest
+    /// top-left teal and bottom-right amber corners of the ambient glow.
+    pub const PRESENTABILITY: SyntaxPalette = SyntaxPalette {
+        comment: (0x7e, 0x90, 0x8e),
+        ..SyntaxPalette::LOCH
+    };
 }
 
 /// The layered surfaces a `surfaces` theme paints in place of pane boxes
@@ -143,10 +151,83 @@ impl Surfaces {
     }
 }
 
+/// Dual-corner radial ambient glow painted across pane backgrounds
+/// (Croft Presentability): a cool teal aura anchored at the top-left and a
+/// warm amber aura anchored at the bottom-right, settling to the obsidian
+/// canvas through the middle. Evaluated per cell with a C2-smooth polynomial
+/// radial kernel `(1 - d^2)^3` (zero `sqrt` calls, zero allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbientGlow {
+    /// Peak additive RGB of the top-left radial glow on pure black.
+    pub top_left: (u8, u8, u8),
+    /// Peak additive RGB of the bottom-right radial glow on pure black.
+    pub bottom_right: (u8, u8, u8),
+}
+
+impl AmbientGlow {
+    /// Croft's presentation glow: cool teal in the top-left and warm amber
+    /// (a low-intensity relative of [`BRAND_ORANGE`]) in the bottom-right.
+    pub const DEFAULT: AmbientGlow = AmbientGlow {
+        top_left: (0x10, 0x28, 0x26),
+        bottom_right: (0x24, 0x14, 0x0a),
+    };
+
+    /// Smooth C2 radial falloff in `0.0..=1.0` for normalized offset `(dx, dy)`
+    /// from a glow center (`0.0` outside the unit ellipse, `1.0` at center).
+    #[inline]
+    fn radial_weight(dx: f32, dy: f32) -> f32 {
+        let d2 = dx * dx + dy * dy;
+        if d2 >= 1.0 {
+            0.0
+        } else {
+            let w = 1.0 - d2;
+            w * w * w
+        }
+    }
+
+    /// Sample the additive glow RGB at normalized frame coordinates
+    /// `u, v in 0.0..=1.0` (top-left `(0, 0)` to bottom-right `(1, 1)`).
+    #[inline]
+    pub fn sample(self, u: f32, v: f32) -> (u8, u8, u8) {
+        let w_tl = Self::radial_weight((u - 0.14) / 0.62, (v - 0.06) / 0.68);
+        let w_br = Self::radial_weight((u - 0.88) / 0.66, (v - 0.94) / 0.68);
+        let ch = |tl: u8, br: u8| {
+            (f32::from(tl) * w_tl + f32::from(br) * w_br)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (
+            ch(self.top_left.0, self.bottom_right.0),
+            ch(self.top_left.1, self.bottom_right.1),
+            ch(self.top_left.2, self.bottom_right.2),
+        )
+    }
+
+    /// Apply the ambient glow at `(u, v)` onto a resting surface color `base`
+    /// scaled by `strength` (`1.0` on the obsidian canvas, attenuated on
+    /// elevated chrome so surface separation stays crisp everywhere).
+    #[inline]
+    pub fn apply_to_surface(
+        self,
+        base: (u8, u8, u8),
+        u: f32,
+        v: f32,
+        strength: f32,
+    ) -> (u8, u8, u8) {
+        let g = self.sample(u, v);
+        let add = |b: u8, d: u8| {
+            (f32::from(b) + f32::from(d) * strength)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (add(base.0, g.0), add(base.1, g.1), add(base.2, g.2))
+    }
+}
+
 /// A complete IDE color palette. `Copy` and cheap to pass by value: the strings
 /// are interned to `&'static` when loaded from a manifest, and the colors are
 /// plain bytes. Equality is by value, so a registry-loaded theme compares equal
-/// to the matching [`Theme::LOCH`]/[`Theme::BLACK`]/[`Theme::DARK_BLUE`] const.
+/// to the matching [`Theme::LOCH`]/[`Theme::PRESENTABILITY`]/[`Theme::BLACK`]/[`Theme::DARK_BLUE`] const.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     id: &'static str,
@@ -176,6 +257,9 @@ pub struct Theme {
     high_contrast: bool,
     /// Layered surfaces instead of boxed panes: see [`Theme::surfaces`].
     surfaces: Option<Surfaces>,
+    /// Dual-corner radial ambient glow across pane backgrounds: see
+    /// [`Theme::ambient_glow`].
+    ambient_glow: Option<AmbientGlow>,
 }
 
 impl Theme {
@@ -205,6 +289,7 @@ impl Theme {
         tab_pill: (0x3c, 0x8a, 0x7e),
         high_contrast: false,
         surfaces: None,
+        ambient_glow: None,
     };
 
     /// Croft Loch — the default: Croft Black's canvas and teal drawn as
@@ -239,6 +324,40 @@ impl Theme {
             hairline: (0x23, 0x28, 0x2a),
             muted: (0x7d, 0x87, 0x86),
         }),
+        ambient_glow: None,
+    };
+
+    /// Croft Presentability — Croft's presentation look: layered obsidian
+    /// surfaces bathed in a subtle teal-to-amber ambient radial glow across
+    /// every pane background, with the brand gradient along the focused pane's
+    /// top edge. Values mirror the bundled manifest.
+    pub const PRESENTABILITY: Theme = Theme {
+        id: "presentability",
+        label: "Croft Presentability",
+        bg: (0x00, 0x00, 0x00),
+        accent: (0x4f, 0xb1, 0xa6),
+        selection: (0x26, 0x4f, 0x4a),
+        search: (0x0b, 0x0d, 0x0e),
+        button: (0x0e, 0x7e, 0x76),
+        gradient: true,
+        osk_key: (0x20, 0x24, 0x2b),
+        osk_special: (0x14, 0x16, 0x1b),
+        osk_armed: (0x0e, 0x7e, 0x76),
+        ansi: VSCODE_ANSI,
+        syntax: SyntaxPalette::PRESENTABILITY,
+        tab_strip: (0x0e, 0x10, 0x11),
+        tab_inactive: (0x0e, 0x10, 0x11),
+        tab_active: (0x00, 0x00, 0x00),
+        tab_hover: (0x1b, 0x1d, 0x1e),
+        tab_pill: (0x2e, 0x30, 0x31),
+        high_contrast: false,
+        surfaces: Some(Surfaces {
+            chrome: (0x0e, 0x10, 0x11),
+            raised: (0x15, 0x18, 0x19),
+            hairline: (0x23, 0x28, 0x2a),
+            muted: (0x8a, 0x96, 0x95),
+        }),
+        ambient_glow: Some(AmbientGlow::DEFAULT),
     };
 
     /// Croft Dark (Blue) — the historical look. Const mirror of the manifest,
@@ -265,6 +384,7 @@ impl Theme {
         tab_pill: (0x4e, 0x9a, 0xff),
         high_contrast: false,
         surfaces: None,
+        ambient_glow: None,
     };
 
     /// Every available theme in pick-list order, loaded once from the bundled +
@@ -344,6 +464,7 @@ impl Theme {
             tab_pill: hex_or(&d.tab_close_pill, accent),
             high_contrast: d.high_contrast,
             surfaces: d.surfaces.then(|| surfaces_from_decl(d)),
+            ambient_glow: d.ambient_glow.then(|| ambient_glow_from_decl(d)),
             gradient: d.gradient,
             osk_key: parse_hex(&d.osk_key),
             osk_special: parse_hex(&d.osk_special),
@@ -444,6 +565,12 @@ impl Theme {
     /// rectangle, inset and hit target is the same either way.
     pub fn surfaces(self) -> Option<Surfaces> {
         self.surfaces
+    }
+
+    /// Dual-corner radial ambient glow painted across pane backgrounds (Croft
+    /// Presentability), or `None` for a flat background.
+    pub fn ambient_glow(self) -> Option<AmbientGlow> {
+        self.ambient_glow
     }
 
     /// Adapt a hardcoded dark-chrome color to the active theme. On every
@@ -1257,6 +1384,7 @@ fn blend(fg: (u8, u8, u8), alpha: f32, bg: (u8, u8, u8)) -> (u8, u8, u8) {
 fn parse_hex(s: &str) -> (u8, u8, u8) {
     let h = s.strip_prefix('#').unwrap_or(s);
     if h.len() == 6
+        && h.is_ascii()
         && let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&h[0..2], 16),
             u8::from_str_radix(&h[2..4], 16),
@@ -1297,6 +1425,15 @@ fn surfaces_from_decl(d: &crate::lsp::manifest::ThemeDecl) -> Surfaces {
     }
 }
 
+/// An `ambient_glow` theme's corner glow peaks, defaulting any omitted corner
+/// to Croft's presentation teal and warm amber ([`AmbientGlow::DEFAULT`]).
+fn ambient_glow_from_decl(d: &crate::lsp::manifest::ThemeDecl) -> AmbientGlow {
+    AmbientGlow {
+        top_left: hex_or(&d.glow_top_left, AmbientGlow::DEFAULT.top_left),
+        bottom_right: hex_or(&d.glow_bottom_right, AmbientGlow::DEFAULT.bottom_right),
+    }
+}
+
 /// Parse an optional `#rrggbb`, falling back to `default` when the string is
 /// empty (the field was omitted in the manifest) — lets a theme override only
 /// the syntax colors it cares about and inherit Base16 for the rest.
@@ -1329,6 +1466,10 @@ mod tests {
         assert_eq!(parse_hex("#1e222e"), (0x1e, 0x22, 0x2e));
         assert_eq!(parse_hex("000000"), (0, 0, 0));
         assert_eq!(parse_hex("nonsense"), (0, 0, 0));
+        // Six UTF-8 bytes whose byte offset 2 falls mid-character must degrade
+        // safely instead of panicking on slice indexing.
+        assert_eq!(parse_hex("a€ab"), (0, 0, 0));
+        assert_eq!(parse_hex("#a€ab"), (0, 0, 0));
     }
 
     #[test]
@@ -1349,6 +1490,11 @@ mod tests {
             Theme::from_id("loch"),
             Theme::LOCH,
             "manifest == const LOCH"
+        );
+        assert_eq!(
+            Theme::from_id("presentability"),
+            Theme::PRESENTABILITY,
+            "manifest == const PRESENTABILITY"
         );
     }
 
@@ -1417,9 +1563,9 @@ mod tests {
         }
         // These are imports of external editor palettes, not croft's own brand:
         // they must use the flat-accent look, never the teal gradient chrome.
-        // Croft Black and Croft Loch are the brand.
+        // Croft Black, Croft Loch, and Croft Presentability are the brand.
         for t in Theme::all() {
-            if !matches!(t.id(), "black" | "loch") {
+            if !matches!(t.id(), "black" | "loch" | "presentability") {
                 assert!(!t.gradient(), "`{}` must not use gradient chrome", t.id());
             }
         }
@@ -2023,11 +2169,170 @@ mod tests {
     }
 
     #[test]
-    fn only_croft_loch_draws_surfaces() {
+    fn only_croft_surface_themes_draw_surfaces() {
         for t in Theme::all() {
-            assert_eq!(t.surfaces().is_some(), t.id() == "loch", "{}", t.id());
+            assert_eq!(
+                t.surfaces().is_some(),
+                matches!(t.id(), "loch" | "presentability"),
+                "{}",
+                t.id()
+            );
         }
         assert_eq!(Theme::BLACK.surfaces(), None);
+    }
+
+    #[test]
+    fn only_croft_presentability_carries_ambient_glow() {
+        for t in Theme::all() {
+            assert_eq!(
+                t.ambient_glow().is_some(),
+                t.id() == "presentability",
+                "{}",
+                t.id()
+            );
+        }
+        assert_eq!(Theme::LOCH.ambient_glow(), None);
+        assert_eq!(Theme::BLACK.ambient_glow(), None);
+    }
+
+    #[test]
+    fn croft_presentability_carries_ambient_glow_and_readable_palette() {
+        let p = Theme::from_id("presentability");
+        assert_eq!(p.id(), "presentability");
+        assert_eq!(p.label(), "Croft Presentability");
+        assert_eq!(p.editor_bg_rgb(), (0x00, 0x00, 0x00));
+        assert!(p.gradient(), "the brand gradient marks focus");
+        let s = p.surfaces().expect("Croft Presentability draws surfaces");
+        let glow = p
+            .ambient_glow()
+            .expect("Croft Presentability carries ambient glow");
+        assert_eq!(glow, AmbientGlow::DEFAULT);
+        assert_eq!(p.tab_active_bg(), p.editor_bg());
+        assert_eq!(p.tab_strip_bg(), s.chrome());
+
+        // Every syntax role clears WCAG 4.5:1 on pure black AND on the
+        // brightest top-left teal and bottom-right amber glow corners.
+        let canvas_peaks = [
+            p.editor_bg_rgb(),
+            glow.apply_to_surface(p.editor_bg_rgb(), 0.14, 0.06, 1.0),
+            glow.apply_to_surface(p.editor_bg_rgb(), 0.88, 0.94, 1.0),
+        ];
+        let syn = p.syntax();
+        for (role, ink) in [
+            ("comment", syn.comment),
+            ("keyword", syn.keyword),
+            ("string", syn.string),
+            ("constant", syn.constant),
+            ("function", syn.function),
+            ("type", syn.type_),
+            ("tag", syn.tag),
+            ("fg", syn.fg),
+        ] {
+            for bg in canvas_peaks {
+                let ratio = contrast_ratio(ink, bg);
+                assert!(ratio >= 4.5, "{role} on {bg:?} reads at {ratio:.2}:1");
+            }
+        }
+        // Muted chrome text clears 4.5:1 even at the brightest chrome corners.
+        for bg in [
+            s.chrome,
+            glow.apply_to_surface(s.chrome, 0.14, 0.06, 0.78),
+            glow.apply_to_surface(s.chrome, 0.88, 0.94, 0.78),
+        ] {
+            let ratio = contrast_ratio(s.muted, bg);
+            assert!(ratio >= 4.5, "muted chrome on {bg:?} reads at {ratio:.2}:1");
+        }
+    }
+
+    #[test]
+    fn ambient_glow_peaks_at_corners_and_settles_in_center() {
+        let g = AmbientGlow::DEFAULT;
+        let tl = g.sample(0.14, 0.06);
+        let br = g.sample(0.88, 0.94);
+        let center = g.sample(0.50, 0.50);
+        let tr = g.sample(1.0, 0.0);
+        let bl = g.sample(0.0, 1.0);
+        // Top-left is cool teal (G, B > R); bottom-right is warm amber (R > G > B).
+        assert_eq!(tl, g.top_left);
+        assert!(tl.1 > tl.0 && tl.2 > tl.0, "TL reads teal: {tl:?}");
+        assert_eq!(br, g.bottom_right);
+        assert!(br.0 > br.1 && br.1 > br.2, "BR reads warm amber: {br:?}");
+        // Opposite corners and center stay near obsidian black.
+        assert_eq!(tr, (0, 0, 0));
+        assert_eq!(bl, (0, 0, 0));
+        assert!(luma(center) < 3.0, "center stays calm obsidian: {center:?}");
+    }
+
+    #[test]
+    fn third_party_theme_can_declare_ambient_glow_with_defaults_or_custom_peaks() {
+        let manifest = r##"
+id = "custom-glow"
+name = "Custom Glow"
+api_version = 1
+
+[[themes]]
+id = "aurora-default"
+label = "Aurora Default"
+background = "#000000"
+accent = "#4fb1a6"
+selection = "#264f4a"
+search = "#0b0d0e"
+button = "#0e7e76"
+surfaces = true
+ambient_glow = true
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#0e7e76"
+
+[[themes]]
+id = "aurora-custom"
+label = "Aurora Custom"
+background = "#050508"
+accent = "#88aaff"
+selection = "#223344"
+search = "#101218"
+button = "#3355aa"
+ambient_glow = true
+glow_top_left = "#112233"
+glow_bottom_right = "#331122"
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#3355aa"
+
+[[themes]]
+id = "aurora-malformed"
+label = "Aurora Malformed"
+background = "#050508"
+accent = "#88aaff"
+selection = "#223344"
+search = "#101218"
+button = "#3355aa"
+ambient_glow = true
+glow_top_left = "a€ab"
+glow_bottom_right = "#a€ab"
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#3355aa"
+"##;
+        let m = crate::lsp::manifest::parse(manifest).expect("parses");
+        let default_glow = Theme::from_decl(&m.themes[0]);
+        assert_eq!(default_glow.ambient_glow(), Some(AmbientGlow::DEFAULT));
+        let custom_glow = Theme::from_decl(&m.themes[1]);
+        assert_eq!(
+            custom_glow.ambient_glow(),
+            Some(AmbientGlow {
+                top_left: (0x11, 0x22, 0x33),
+                bottom_right: (0x33, 0x11, 0x22),
+            })
+        );
+        let malformed_glow = Theme::from_decl(&m.themes[2]);
+        assert_eq!(
+            malformed_glow.ambient_glow(),
+            Some(AmbientGlow {
+                top_left: (0, 0, 0),
+                bottom_right: (0, 0, 0),
+            })
+        );
     }
 
     #[test]
