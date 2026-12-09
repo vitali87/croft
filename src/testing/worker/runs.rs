@@ -135,42 +135,92 @@ pub(super) fn run_one_case_seen(root: &Path, tx: &EpochTx, runner: Runner, name:
 /// and crate-level doctests (`src/lib.rs - (line 3)`) — and return a single
 /// whitespace-free substring filter for `cargo test --doc` (#1383).
 ///
-/// Rustdoc splits `--test-args` on whitespace, so passing the full doctest name
-/// turns `-` into a standalone filter that matches every doctest in the crate.
-/// Selecting the whitespace-free item name (or `<line>)` for crate-level
-/// doctests) keeps the filter to one token. Regular unit/integration test names
-/// are module paths (`a::b::c`) and return `None`.
+/// Rustdoc splits `--test-args` on whitespace, so neither the full doctest
+/// name nor `--exact` can select one doctest: the filter is one token of the
+/// name, its `<line>)`. That token is the one every doctest has, and every
+/// other doctest it also catches (`(line 12)` for `2)`, the same line in
+/// another file) has a token of its own that this name lacks, which
+/// [`cargo_doctest_skips`] then skips. The item name would not do: two
+/// examples on one item can share every token (`add (line 2)` is all inside
+/// `add (line 12)`), so the one at line 2 could never be skipped. Regular
+/// unit/integration test names are module paths (`a::b::c`) and return `None`.
 pub(super) fn cargo_doctest_filter(name: &str) -> Option<&str> {
     let dash = name.find(" - ")?;
     let after_dash = &name[dash + 3..];
-    let (item, after_line) = if let Some(rest) = after_dash.strip_prefix("(line ") {
-        ("", rest)
-    } else {
-        let rel_line = after_dash.rfind(" (line ")?;
-        (after_dash[..rel_line].trim(), &after_dash[rel_line + 7..])
+    let after_line = match after_dash.strip_prefix("(line ") {
+        Some(rest) => rest,
+        None => &after_dash[after_dash.rfind(" (line ")? + 7..],
     };
     let rel_close = after_line.find(')')?;
     let digits = &after_line[..rel_close];
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let line_token = &after_line[..=rel_close];
-    if !item.is_empty() && !item.chars().any(char::is_whitespace) {
-        Some(item)
-    } else if !item.is_empty() {
-        item.split_whitespace()
-            .filter(|t| !matches!(*t, "as" | "for" | "in"))
-            .max_by_key(|t| (t.contains("::"), t.len()))
-            .or(Some(line_token))
-    } else {
-        Some(line_token)
+    Some(&after_line[..=rel_close])
+}
+
+/// The libtest `--skip` arguments that leave the doctest `name` the only one
+/// of `listed` (what its filter selects, by `cargo test --doc -- <filter>
+/// --list`) that runs (#1383). Each other doctest is skipped by a token of its
+/// own name that `name` does not contain, so the skip can never catch `name`
+/// itself; one skip that already catches a doctest covers it. A doctest with
+/// no such token (every token of it also in `name`) cannot be told apart by a
+/// substring and still runs, its result kept off other rows by
+/// [`run_cargo_doctest_cmd`].
+pub(super) fn cargo_doctest_skips(name: &str, listed: &[String]) -> Vec<String> {
+    let mut skips: Vec<&str> = Vec::new();
+    for other in listed.iter().filter(|other| *other != name) {
+        if skips.iter().any(|skip| other.contains(skip)) {
+            continue;
+        }
+        // Last first: the line token, the one that tells two doctests of
+        // one file apart.
+        if let Some(token) = other.split_whitespace().rev().find(|t| !name.contains(t)) {
+            skips.push(token);
+        }
     }
+    skips
+        .into_iter()
+        .flat_map(|token| [String::from("--skip"), token.to_string()])
+        .collect()
+}
+
+/// `cargo test --doc -- <filter> --list`: the doctests `filter` selects.
+pub(super) fn cargo_doctest_list_cmd(root: &Path, filter: &str) -> Command {
+    cargo_cmd(
+        root,
+        &["test", "--doc", "--color=never", "--", filter, "--list"],
+    )
+}
+
+/// [`cargo_doctest_skips`] for the doctest `name`, from `list` (its
+/// [`cargo_doctest_list_cmd`]). The listing streams like a run, so the build
+/// it may start reports progress and a cancel stops it. `None` when it did
+/// not succeed (a build error, a cancel): the run ends there with that
+/// failure, as the run itself would have.
+pub(super) fn cargo_doctest_skip_args(
+    tx: &EpochTx,
+    list: Command,
+    name: &str,
+) -> Option<Vec<String>> {
+    let listed = std::cell::RefCell::new(Vec::new());
+    let ok = run_streaming_shown(
+        tx,
+        list,
+        |_| None,
+        |line| {
+            listed.borrow_mut().extend(parse_list_line(line));
+            Vec::new()
+        },
+    )?;
+    ok.then(|| cargo_doctest_skips(name, &listed.into_inner()))
 }
 
 /// `cargo` arguments for running a single test by `name` (#1383): doctests
 /// require `--doc` and a single whitespace-free filter after `--` (without
 /// `--exact`, which rustdoc cannot match against space-separated doctest
-/// identifiers), while unit/integration tests keep `-- --exact`.
+/// identifiers), to which the caller appends the doctest's
+/// [`cargo_doctest_skip_args`]; unit/integration tests keep `-- --exact`.
 pub(super) fn cargo_one_args(name: &str) -> Vec<&str> {
     if let Some(filter) = cargo_doctest_filter(name) {
         vec!["test", "--doc", "--color=never", "--", filter]
@@ -221,12 +271,18 @@ pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str
             run_streaming(tx, cmd, |line| parse_jest_json(root, line))
         }
         Runner::Cargo => {
-            let args = cargo_one_args(name);
-            let cmd = cargo_cmd(root, &args);
-            if cargo_doctest_filter(name).is_some() {
-                run_cargo_doctest_cmd(tx, cmd, name)
-            } else {
-                run_streaming(tx, cmd, one(parse_test_line))
+            let mut args = cargo_one_args(name);
+            match cargo_doctest_filter(name) {
+                Some(filter) => {
+                    match cargo_doctest_skip_args(tx, cargo_doctest_list_cmd(root, filter), name) {
+                        Some(skips) => {
+                            args.extend(skips.iter().map(String::as_str));
+                            run_cargo_doctest_cmd(tx, cargo_cmd(root, &args), name)
+                        }
+                        None => Some(false),
+                    }
+                }
+                None => run_streaming(tx, cargo_cmd(root, &args), one(parse_test_line)),
             }
         }
         Runner::Go => run_go(tx, root, &crate::testing::gotest::one_args(name)),

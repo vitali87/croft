@@ -2663,17 +2663,18 @@ fn a_run_of_one_file_uses_the_venv_nearest_it() {
 }
 
 /// #1383: running a single Rust doctest passes `cargo test --doc` with a
-/// whitespace-free filter (supporting both item and crate-level doctests)
-/// without `--exact`, while regular unit tests still run with `-- --exact`.
+/// whitespace-free filter, the doctest's `<line>)` (for item and crate-level
+/// doctests alike), without `--exact`, while regular unit tests still run
+/// with `-- --exact`.
 #[test]
 fn cargo_one_args_routes_doctests_through_doc_without_exact() {
     assert_eq!(
         cargo_one_args("src/lib.rs - add (line 3)"),
-        vec!["test", "--doc", "--color=never", "--", "add"]
+        vec!["test", "--doc", "--color=never", "--", "3)"]
     );
     assert_eq!(
         cargo_one_args("src/lib.rs - Foo::bar (line 12) - compile fail"),
-        vec!["test", "--doc", "--color=never", "--", "Foo::bar"]
+        vec!["test", "--doc", "--color=never", "--", "12)"]
     );
     assert_eq!(
         cargo_one_args("src/lib.rs - (line 3)"),
@@ -2695,7 +2696,7 @@ fn cargo_one_args_routes_doctests_through_doc_without_exact() {
         vec![
             String::from("--doc"),
             String::from("--"),
-            String::from("add"),
+            String::from("3)"),
         ]
     );
     assert_eq!(
@@ -2715,8 +2716,47 @@ fn cargo_one_args_routes_doctests_through_doc_without_exact() {
     );
 }
 
+/// #1383: the doctests a filter also catches are each skipped by a token the
+/// selected doctest's name lacks, so the skips can never catch it: a longer
+/// line number ending in its own, an item's other example, the same line in
+/// another file. One skip that already covers a doctest is not repeated.
+#[test]
+fn cargo_doctest_skips_leave_only_the_selected_doctest() {
+    let listed = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    // Greptile's case: the crate-level doctest at line 2 and a failing one at
+    // line 12 that its `2)` filter also selects.
+    assert_eq!(
+        cargo_doctest_skips(
+            "src/lib.rs - (line 2)",
+            &listed(&[
+                "src/lib.rs - (line 2)",
+                "src/lib.rs - beta (line 12)",
+                "src/lib.rs - gamma (line 112)",
+                "src/other.rs - (line 2)",
+            ]),
+        ),
+        vec!["--skip", "12)", "--skip", "src/other.rs"]
+    );
+    // An item's second example: its first one (line 2) is not even listed for
+    // `12)`, and a doctest at line 112 is skipped by its own line.
+    assert_eq!(
+        cargo_doctest_skips(
+            "src/lib.rs - add (line 12)",
+            &listed(&["src/lib.rs - add (line 12)", "src/lib.rs - add (line 112)"]),
+        ),
+        vec!["--skip", "112)"]
+    );
+    // Nothing else selected: nothing to skip.
+    assert!(
+        cargo_doctest_skips("src/lib.rs - (line 2)", &listed(&["src/lib.rs - (line 2)"]))
+            .is_empty()
+    );
+}
+
 /// #1383: running one doctest in a multi-doctest crate (including a crate-level
-/// doctest and a failing sibling) runs and reports only the requested case.
+/// doctest and a failing sibling its filter also catches) runs only the
+/// requested case: every case the run reports is forwarded here, so a
+/// sibling that ran would show up.
 #[test]
 fn single_doctest_run_selects_item_and_crate_level_without_unrelated_failures() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2761,10 +2801,16 @@ fn single_doctest_run_selects_item_and_crate_level_without_unrelated_failures() 
             owners: None,
             tag: None,
         };
-        let args = cargo_one_args(name);
+        let target = tmp.path().join("target");
+        let filter = cargo_doctest_filter(name).expect("a doctest name");
+        let mut list = cargo_doctest_list_cmd(tmp.path(), filter);
+        list.env("CARGO_TARGET_DIR", &target);
+        let skips = cargo_doctest_skip_args(&etx, list, name).expect("the doctests listed");
+        let mut args = cargo_one_args(name);
+        args.extend(skips.iter().map(String::as_str));
         let mut cmd = cargo_cmd(tmp.path(), &args);
-        cmd.env("CARGO_TARGET_DIR", tmp.path().join("target"));
-        let ok = run_cargo_doctest_cmd(&etx, cmd, name).unwrap_or(false);
+        cmd.env("CARGO_TARGET_DIR", &target);
+        let ok = run_streaming(&etx, cmd, one(parse_test_line)).unwrap_or(false);
         let cases: Vec<TestCase> = rx
             .try_iter()
             .filter_map(|(_, r)| match r {
@@ -2807,4 +2853,32 @@ fn single_doctest_run_selects_item_and_crate_level_without_unrelated_failures() 
             status: TestStatus::Failed,
         }]
     );
+
+    // A doctest no substring can tell apart still runs; its result is kept
+    // off the selected row and out of its verdict. Shown here by the bare
+    // `2)` filter, which also runs the failing line-12 doctest.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let control = RunControl::default();
+    let etx = EpochTx {
+        tx: &tx,
+        epoch: 0,
+        codeql: Path::new("codeql"),
+        extensions: Path::new(NO_EXTENSIONS),
+        control: &control,
+        request: 1,
+        owners: None,
+        tag: None,
+    };
+    let name = "src/lib.rs - (line 2)";
+    let mut cmd = cargo_cmd(tmp.path(), &cargo_one_args(name));
+    cmd.env("CARGO_TARGET_DIR", tmp.path().join("target"));
+    assert_eq!(run_cargo_doctest_cmd(&etx, cmd, name), Some(true));
+    let names: Vec<String> = rx
+        .try_iter()
+        .filter_map(|(_, r)| match r {
+            TestResponse::Case(c) => Some(c.name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec![name.to_string()]);
 }
