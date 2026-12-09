@@ -54,6 +54,14 @@ impl<L: PartialEq> ImageOverlay<L> {
         self.under = None;
     }
 
+    /// Record a failed bake for `layout` so subsequent frames do not retry
+    /// decoding the same malformed or over-cap image on every redraw.
+    pub fn set_failed(&mut self, layout: L) {
+        self.image = None;
+        self.layout = Some(layout);
+        self.under = None;
+    }
+
     pub fn set_image(&mut self, image: String) {
         self.image = Some(image);
         self.under = None;
