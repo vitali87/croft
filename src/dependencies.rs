@@ -271,7 +271,14 @@ fn push_python_dep(
     if dep.name.is_empty() {
         return;
     }
-    let key = normalize_pep503(&dep.name);
+    // One row per package AND environment marker: `numpy==1.26.4;
+    // python_version < '3.13'` and `numpy==2.1.0; python_version >= '3.13'`
+    // are two requirements, not one written twice.
+    let key = format!(
+        "{};{}",
+        normalize_pep503(&dep.name),
+        pep508_marker(&dep.version)
+    );
     if let Some(&idx) = seen.get(&key) {
         let cur = &mut deps[idx];
         let new_exact = dep.version.starts_with("==");
@@ -283,6 +290,22 @@ fn push_python_dep(
         seen.insert(key, deps.len());
         deps.push(dep);
     }
+}
+
+/// The environment marker after a requirement's `;`, with its spaces
+/// dropped and its quotes made single, so one marker spelled two ways
+/// (`python_version < "3.13"`, `python_version<'3.13'`) compares equal.
+/// Empty when there is none.
+fn pep508_marker(version: &str) -> String {
+    version
+        .split_once(';')
+        .map(|(_, marker)| {
+            marker
+                .split_whitespace()
+                .collect::<String>()
+                .replace('"', "'")
+        })
+        .unwrap_or_default()
 }
 
 fn fetch_python(root: &Path) -> Vec<Dependency> {
@@ -357,17 +380,24 @@ fn strip_req_comment(line: &str) -> &str {
     line
 }
 
+/// The file a `-r` / `--requirement` line includes, read as pip reads it:
+/// the short form takes the file after a space or attached (`-r base.txt`,
+/// `-rbase.txt`), the long form after a space or `=`
+/// (`--requirement=base.txt`; `--requirementbase.txt` is no include).
 fn parse_req_include(line: &str) -> Option<&str> {
-    let rest = line
-        .strip_prefix("-r")
-        .or_else(|| line.strip_prefix("--requirement"))?;
-    let target = if let Some(after_eq) = rest.strip_prefix('=') {
-        after_eq.trim()
-    } else if rest.starts_with(char::is_whitespace) {
-        rest.trim()
+    let target = if let Some(rest) = line.strip_prefix("--requirement") {
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            after_eq
+        } else if rest.starts_with(char::is_whitespace) {
+            rest
+        } else {
+            return None;
+        }
     } else {
-        return None;
+        let rest = line.strip_prefix("-r")?;
+        rest.strip_prefix('=').unwrap_or(rest)
     };
+    let target = target.trim();
     (!target.is_empty()).then_some(target)
 }
 
@@ -716,5 +746,76 @@ hypothesis = "^6.100"
             Some(">=23.1"),
             "inline comment in requirements-base.txt must be stripped"
         );
+    }
+
+    /// #974: requirements that differ only by environment marker stay
+    /// separate rows (the same marker spelled two ways still merges), and a
+    /// `-rbase.txt` include with its file attached is followed as pip does.
+    #[test]
+    fn python_deps_keep_marker_variants_and_follow_attached_includes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            r#"
+[project]
+name = "shop"
+version = "0.1.0"
+dependencies = [
+    "numpy==1.26.4; python_version < '3.13'",
+    "numpy==2.1.0; python_version >= '3.13'",
+    "pandas>=2; python_version < \"3.13\"",
+]
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("base.txt"), "attrs>=23.1\n").unwrap();
+        std::fs::write(
+            root.join("requirements.txt"),
+            "-rbase.txt\npandas==2.2.2 ; python_version<'3.13'\n",
+        )
+        .unwrap();
+
+        let deps = fetch_python(root);
+        let versions = |name: &str| -> Vec<&str> {
+            deps.iter()
+                .filter(|d| d.name == name)
+                .map(|d| d.version.as_str())
+                .collect()
+        };
+        assert_eq!(
+            versions("numpy"),
+            [
+                "==1.26.4; python_version < '3.13'",
+                "==2.1.0; python_version >= '3.13'"
+            ]
+        );
+        assert_eq!(
+            versions("pandas"),
+            ["==2.2.2 ; python_version<'3.13'"],
+            "one marker spelled two ways is one requirement, pinned"
+        );
+        assert_eq!(versions("attrs"), [">=23.1"], "the attached include");
+    }
+
+    #[test]
+    fn requirement_includes_take_the_file_as_pip_does() {
+        assert_eq!(parse_req_include("-rbase.txt"), Some("base.txt"));
+        assert_eq!(parse_req_include("-r base.txt"), Some("base.txt"));
+        assert_eq!(parse_req_include("-r\tbase.txt"), Some("base.txt"));
+        assert_eq!(parse_req_include("-r=base.txt"), Some("base.txt"));
+        assert_eq!(
+            parse_req_include("--requirement base.txt"),
+            Some("base.txt")
+        );
+        assert_eq!(
+            parse_req_include("--requirement=base.txt"),
+            Some("base.txt")
+        );
+        assert_eq!(parse_req_include("--requirementbase.txt"), None);
+        assert_eq!(parse_req_include("-r"), None);
+        assert_eq!(parse_req_include("-r  "), None);
+        assert_eq!(parse_req_include("-c constraints.txt"), None);
+        assert_eq!(parse_req_include("--pre"), None);
     }
 }
