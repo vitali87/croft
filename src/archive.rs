@@ -800,8 +800,10 @@ mod tests {
     /// nothing rather than explaining the wrong file.
     ///
     /// The failing open here is deterministic, not a race: a `.zip` over
-    /// the editor's own 50MB cap whose head is TEXT arms the note at the
-    /// archive gate and then bails at the size guard, reaching no viewer.
+    /// the editor's own 50MB cap whose head is UTF-16 TEXT arms the note at
+    /// the archive gate and then bails at the size guard, reaching no
+    /// viewer. Other text that size opens in the windowed log view (#935),
+    /// which splits lines on `\n` bytes and so refuses UTF-16.
     #[test]
     fn a_refusal_reason_does_not_explain_a_later_unrelated_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -809,12 +811,15 @@ mod tests {
         {
             use std::io::Write as _;
             let mut f = std::fs::File::create(&armed).unwrap();
-            // The whole 4096-byte head must be text: the sniff reads that
-            // much, and a sparse tail would put NUL bytes in it and route
-            // to hex instead of bailing. Sparse only BEYOND the head, so
-            // the fixture still costs nothing.
-            f.write_all(&b"plain text head, not binary\n".repeat(200))
-                .unwrap();
+            // The byte-order mark declares the head text, so neither the
+            // NULs of UTF-16 nor the sparse tail route it to hex instead
+            // of bailing. Sparse beyond the head, so the fixture still
+            // costs nothing.
+            let mut head = vec![0xFF, 0xFE];
+            for unit in "plain text head, not binary\n".encode_utf16() {
+                head.extend_from_slice(&unit.to_le_bytes());
+            }
+            f.write_all(&head).unwrap();
             f.set_len(60 * 1024 * 1024).unwrap();
         }
         let mut e = crate::widgets::editor::Editor::new();
