@@ -207,6 +207,7 @@ impl App {
             || self.pending_stash_drop.is_some()
             || self.pending_discard_all
             || self.pending_run_block.is_some()
+            || self.pending_rerun_command.is_some()
         {
             return true;
         }
@@ -2445,6 +2446,8 @@ impl App {
     /// step of it, on the same terms `handle_key` records a key: not while
     /// replaying, and only when the editor had focus before and after and
     /// the text went into it (#1464). Before, the replay silently left the pasted text out.
+    #[cold]
+    #[inline(never)]
     pub(super) fn handle_paste(&mut self, s: &str) {
         let _turn = crate::proc::UiTurn::enter();
         if self.screencast.is_on() {

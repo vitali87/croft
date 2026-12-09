@@ -277,7 +277,7 @@ impl App {
                         .map_err(|e| format!("download failed: {e}"))?;
                     let zip = repo_dir.join("results.zip");
                     let mut f = std::fs::File::create(&zip).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut resp.into_reader(), &mut f)
+                    std::io::copy(&mut resp.into_body().into_reader(), &mut f)
                         .map_err(|e| format!("download failed: {e}"))?;
                     crate::codeql_db::extract_zip(&zip, &repo_dir, Some(cs::ARTIFACT_LIMIT))?;
                     let _ = std::fs::remove_file(&zip);

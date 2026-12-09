@@ -1,5 +1,5 @@
 //! `croft setup-terminal`, `setup-iterm2` and `setup-ghostty`: the fonts they set, and
-//! setting up Terminal.app, iTerm2 and Ghostty for croft on macOS.
+//! setting up Terminal.app, iTerm2 (macOS) and Ghostty (macOS and Linux) for croft.
 
 use super::*;
 
@@ -80,35 +80,87 @@ pub(super) fn setup_iterm2(font: &str, nonascii: &str, size: u32, yes: bool) -> 
     Ok(())
 }
 
-pub(super) fn setup_ghostty(yes: bool) -> Result<()> {
-    // The block forwards Ghostty's Cmd chords; on Linux croft's chords use
-    // Ctrl, so there is nothing of this block's to forward (#1439).
-    if !cfg!(target_os = "macos") {
-        anyhow::bail!(
-            "setup-ghostty is macOS-only: it forwards Ghostty's Cmd chords, and croft's chords on this system use Ctrl"
+/// Plan text shown before `croft setup-ghostty` edits Ghostty's config (#1904).
+/// On macOS it summarizes the forwarded `Cmd` chords; on Linux it lists every
+/// Ghostty default action replaced by a `csi:` forward and explains how
+/// `ctrl+shift+v` paste is kept intact.
+fn setup_ghostty_plan(config_path: &std::path::Path, macos: bool) -> String {
+    let mut lines = Vec::new();
+    if macos {
+        lines.push(
+            "This will add a managed keybind block to your Ghostty config so Croft, not Ghostty, owns its chords:"
+                .to_string(),
+        );
+        lines.push(
+            "  Cmd+T -> new terminal; Cmd+[ / Cmd+] -> cycle terminals; Cmd+W -> close editor tab"
+                .to_string(),
+        );
+        lines.push(
+            "  Cmd+1..Cmd+9 / Cmd+0 -> Croft (Ghostty's goto_tab is overridden) so they work as vim counts"
+                .to_string(),
+        );
+        lines.push(
+            "  Cmd+C / Cmd+X / Cmd+A / Cmd+Z / Cmd+S and the editor / Explorer / source-control chords"
+                .to_string(),
+        );
+        lines.push(
+            "  Each chord is re-emitted as the same CSI-u sequence Croft already receives under iTerm2"
+                .to_string(),
+        );
+        lines.push(
+            "  Cmd+V is left on Ghostty's native paste so it keeps working locally and over SSH"
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "This will add an opt-in managed keybind block to your Ghostty config so Ghostty forwards Croft's Ctrl+Shift chords as CSI-u sequences:"
+                .to_string(),
+        );
+        for chord in crate::ghostty::LINUX_CHORDS {
+            match chord.ghostty_default {
+                Some(default_action) => lines.push(format!(
+                    "  {} -> Croft {} (gives up Ghostty's `{default_action}`)",
+                    chord.trigger, chord.croft_action
+                )),
+                None => lines.push(format!(
+                    "  {} -> Croft {}",
+                    chord.trigger, chord.croft_action
+                )),
+            }
+        }
+        lines.push(
+            "  Ghostty keeps ctrl+shift+v (paste), ctrl+shift+c (copy), ctrl+shift+t (new tab), and ctrl+shift+w (close surface)."
+                .to_string(),
+        );
+        lines.push(
+            "  Prefer leaving Ghostty's defaults intact? Press Super+Shift+<key> in Ghostty instead — Super reaches Croft with no config changes."
+                .to_string(),
         );
     }
-    let config_path = crate::ghostty::default_config_path();
-    println!(
-        "This will add a managed keybind block to your Ghostty config so Croft, not Ghostty, owns its chords:"
-    );
-    println!(
-        "  Cmd+T -> new terminal; Cmd+[ / Cmd+] -> cycle terminals; Cmd+W -> close editor tab"
-    );
-    println!(
-        "  Cmd+1..Cmd+9 / Cmd+0 -> Croft (Ghostty's goto_tab is overridden) so they work as vim counts"
-    );
-    println!(
-        "  Cmd+C / Cmd+X / Cmd+A / Cmd+Z / Cmd+S and the editor / Explorer / source-control chords"
-    );
-    println!(
-        "  Each chord is re-emitted as the same CSI-u sequence Croft already receives under iTerm2"
-    );
-    println!("  Cmd+V is left on Ghostty's native paste so it keeps working locally and over SSH");
-    println!("Config target: {}", config_path.display());
-    println!(
+    lines.push(format!("Config target: {}", config_path.display()));
+    lines.push(
         "Only Croft's marked block is rewritten; the rest of your Ghostty config is preserved."
+            .to_string(),
     );
+    lines.join("\n")
+}
+
+/// Reload instruction printed after `croft setup-ghostty` writes the config.
+fn setup_ghostty_reload_hint(macos: bool) -> &'static str {
+    if macos {
+        "Reload Ghostty's config (Cmd+Shift+,) or restart Ghostty for the change to take effect."
+    } else {
+        "Reload Ghostty's config (Ctrl+Shift+,) or restart Ghostty for the change to take effect."
+    }
+}
+
+pub(super) fn setup_ghostty(yes: bool) -> Result<()> {
+    if cfg!(target_os = "windows") {
+        anyhow::bail!("setup-ghostty is not supported on Windows");
+    }
+    let macos = cfg!(target_os = "macos");
+    let config_path = crate::ghostty::default_config_path();
+    println!("{}", setup_ghostty_plan(&config_path, macos));
     if !yes {
         print!("Apply this change? [y/N] ");
         use std::io::Write;
@@ -122,12 +174,46 @@ pub(super) fn setup_ghostty(yes: bool) -> Result<()> {
     }
     crate::ghostty::install_keybinds(&config_path)
         .with_context(|| "applying Ghostty Croft keybindings")?;
-    // A Ghostty `command = croft` starts croft with launchd's bare PATH; the
-    // shell's is remembered now so even its first launch never waits for it.
-    crate::gui_path::remember_login_path();
+    // On macOS, a Ghostty `command = croft` starts croft with launchd's bare
+    // PATH; remember the login shell's PATH now so even its first launch never
+    // waits for it.
+    if macos {
+        crate::gui_path::remember_login_path();
+    }
     println!("Wrote Croft keybindings to {}.", config_path.display());
-    println!(
-        "Reload Ghostty's config (Cmd+Shift+,) or restart Ghostty for the change to take effect."
-    );
+    println!("{}", setup_ghostty_reload_hint(macos));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #1904: the Linux `setup-ghostty` plan lists every Ghostty default
+    /// action the user gives up, calls out how `ctrl+shift+v` paste is kept,
+    /// and prints Ghostty's Linux reload shortcut (`Ctrl+Shift+,`).
+    #[test]
+    fn linux_setup_ghostty_plan_lists_displaced_ghostty_actions_and_paste_handling() {
+        let plan = setup_ghostty_plan(
+            std::path::Path::new("/home/user/.config/ghostty/config"),
+            false,
+        );
+        for needle in [
+            "toggle_command_palette",
+            "new_split:down",
+            "start_search",
+            "new_split:right",
+            "new_window",
+            "toggle_split_zoom",
+            "write_screen_file:paste,plain",
+            "ctrl+alt+v",
+            "ctrl+shift+v (paste)",
+            "Super+Shift+<key>",
+            "/home/user/.config/ghostty/config",
+        ] {
+            assert!(plan.contains(needle), "missing {needle:?} in:\n{plan}");
+        }
+        assert!(setup_ghostty_reload_hint(false).contains("Ctrl+Shift+,"));
+        assert!(setup_ghostty_reload_hint(true).contains("Cmd+Shift+,"));
+    }
 }

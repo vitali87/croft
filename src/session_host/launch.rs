@@ -6,15 +6,102 @@ use super::*;
 /// dtach `-A` semantics: attach the session on `socket` if it is alive,
 /// otherwise spawn a detached server for `inner` first, then attach.
 pub fn attach_or_create(socket: &Path, workspace: Option<&Path>, inner: &[String]) -> Result<i32> {
+    attach_or_create_with_mode(socket, workspace, inner, false)
+}
+
+/// Same as [`attach_or_create`], with `ephemeral = true` so closing the local
+/// terminal window without an explicit detach (`Cmd+K Shift+Q`) ends the
+/// inner croft cleanly instead of leaving a detached session running.
+pub fn attach_or_create_ephemeral(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+) -> Result<i32> {
+    attach_or_create_with_mode(socket, workspace, inner, true)
+}
+
+/// Attach directly to an already-running session host (used by `croft attach
+/// --session <id>` to reattach to detached per-window or workspace sessions).
+/// Defers restart metadata/mode inspection until `[R] restart session` is
+/// actually requested so normal attachment adds zero pre-first-frame I/O.
+pub fn attach_existing(socket: &Path) -> Result<i32> {
+    if !crate::session::is_alive(socket) {
+        anyhow::bail!("session on {} is no longer running", socket.display());
+    }
+    match attach_client(socket)? {
+        PumpOutcome::Exit(code) => Ok(code),
+        PumpOutcome::RestartRequested => {
+            let workspace = crate::session::read_meta(socket).map(|m| m.workspace);
+            let ephemeral = running_host_ephemeral(socket);
+            kill_stale_server(socket);
+            let Some(ws) = workspace else {
+                anyhow::bail!(
+                    "stopped stale session on {}, but its workspace metadata was missing so it could not be respawned automatically",
+                    socket.display()
+                );
+            };
+            let croft = std::env::current_exe().context("resolving croft binary path")?;
+            let mut inner = vec![croft.to_string_lossy().into_owned()];
+            if crate::session::is_window_session_socket(socket) {
+                inner.push(String::from("--inner-hosted"));
+            }
+            inner.push(ws.to_string_lossy().into_owned());
+            attach_or_create_with_mode(socket, Some(&ws), &inner, ephemeral)
+        }
+        PumpOutcome::HostSwapped | PumpOutcome::Detached | PumpOutcome::Disconnected => Ok(0),
+    }
+}
+
+/// Whether a `session-host` command line carries `--ephemeral` before `--`.
+pub(super) fn host_command_is_ephemeral(cmd: &str) -> bool {
+    let host_args = cmd.split(" -- ").next().unwrap_or(cmd);
+    host_args.split_whitespace().any(|tok| tok == "--ephemeral")
+}
+
+/// Inspect the live `session-host` process serving `socket` to preserve its
+/// exact `ephemeral` mode across a version-mismatch restart (a persistent
+/// per-window session uses the same socket naming as an ephemeral one).
+fn running_host_ephemeral(socket: &Path) -> bool {
+    let me = std::process::id();
+    let socket_str = socket.to_string_lossy();
+    let Ok(out) = crate::proc::command("ps")
+        .args(["-eo", "pid=,command="])
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        let line = line.trim_start();
+        let Some((pid, cmd)) = line.split_once(' ') else {
+            return false;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            return false;
+        };
+        pid != me
+            && cmd.contains("session-host")
+            && cmd.contains(socket_str.as_ref())
+            && host_command_is_ephemeral(cmd)
+    })
+}
+
+fn attach_or_create_with_mode(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+    ephemeral: bool,
+) -> Result<i32> {
     loop {
         if !crate::session::is_alive(socket) {
-            spawn_detached_server(socket, workspace, inner)?;
+            spawn_detached_server_with_mode(socket, workspace, inner, ephemeral)?;
             let deadline = Instant::now() + Duration::from_secs(5);
+            let mut poll_ms = 2u64;
             while !crate::session::is_alive(socket) {
                 if Instant::now() > deadline {
                     anyhow::bail!("session host did not start on {}", socket.display());
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(25);
             }
         }
         match attach_client(socket)? {
@@ -99,10 +186,20 @@ pub(super) fn kill_stale_server(socket: &Path) {
 
 /// The argv (after the croft binary itself) that runs a detached server for
 /// `inner`. Pure so it can be unit-tested.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn detached_server_argv(
     socket: &Path,
     workspace: Option<&Path>,
     inner: &[String],
+) -> Vec<String> {
+    detached_server_argv_with_mode(socket, workspace, inner, false)
+}
+
+pub(super) fn detached_server_argv_with_mode(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+    ephemeral: bool,
 ) -> Vec<String> {
     let mut argv = vec![
         String::from("session-host"),
@@ -114,19 +211,25 @@ pub(super) fn detached_server_argv(
         argv.push(String::from("--workspace"));
         argv.push(ws.to_string_lossy().into_owned());
     }
+    if ephemeral {
+        argv.push(String::from("--ephemeral"));
+    }
     argv.push(String::from("--"));
     argv.extend(inner.iter().cloned());
     argv
 }
 
-pub(super) fn spawn_detached_server(
+pub(super) fn spawn_detached_server_with_mode(
     socket: &Path,
     workspace: Option<&Path>,
     inner: &[String],
+    ephemeral: bool,
 ) -> Result<()> {
     let exe = std::env::current_exe().context("resolving croft binary path")?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(detached_server_argv(socket, workspace, inner));
+    cmd.args(detached_server_argv_with_mode(
+        socket, workspace, inner, ephemeral,
+    ));
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

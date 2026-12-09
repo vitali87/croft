@@ -268,6 +268,7 @@ pub(super) const SOURCE_STAMP_INPUTS: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
+    "build_ts_pack.rs",
     "rust-toolchain.toml",
     "src",
     "assets",

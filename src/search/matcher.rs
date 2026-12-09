@@ -185,10 +185,8 @@ impl Pattern {
         end: usize,
         replacement: &str,
     ) -> Option<String> {
-        let template = brace_refs(replacement, self.captures_len(), |name| {
-            self.has_group(name)
-        });
-        let mut out = String::new();
+        let groups = self.captures_len();
+        let has_group = |name: &str| self.has_group(name);
         match self {
             Self::Plain(re) => {
                 let caps = re
@@ -201,7 +199,13 @@ impl Pattern {
                         re.captures(&line[start..end])
                             .filter(|c| c.get(0).is_some_and(|m| m.range() == (0..end - start)))
                     })?;
-                caps.expand(&template, &mut out);
+                Some(expand_regex_replacement(
+                    replacement,
+                    groups,
+                    has_group,
+                    |i| caps.get(i).map(|m| m.as_str()),
+                    |name| caps.name(name).map(|m| m.as_str()),
+                ))
             }
             Self::Fancy(re) => {
                 let caps = re
@@ -218,10 +222,15 @@ impl Pattern {
                             .flatten()
                             .filter(|c| c.get(0).is_some_and(|m| m.range() == (0..end - start)))
                     })?;
-                caps.expand(&template, &mut out);
+                Some(expand_regex_replacement(
+                    replacement,
+                    groups,
+                    has_group,
+                    |i| caps.get(i).map(|m| m.as_str()),
+                    |name| caps.name(name).map(|m| m.as_str()),
+                ))
             }
         }
-        Some(out)
     }
 }
 

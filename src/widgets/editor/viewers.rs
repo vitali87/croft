@@ -1294,14 +1294,21 @@ impl Editor {
     pub(super) fn open_media_preview(&mut self, path: &Path) -> Result<()> {
         let info = crate::media::probe(path)
             .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
-        let scratch = std::env::temp_dir().join(format!("croft-media-{}", std::process::id()));
-        let md_text = crate::media::to_markdown(path, &info, &scratch);
+        // Only video containers extract a poster frame into scratch; audio
+        // containers never touch the temp directory.
+        let scratch = if info.width.is_some() {
+            crate::paths::media_scratch_dir().ok()
+        } else {
+            None
+        };
+        let md_text =
+            crate::media::to_markdown(path, &info, scratch.as_deref().unwrap_or(Path::new("")));
         let width = self.preview_table_width();
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
             &md_text,
             self.theme,
             &mut self.registry,
-            Some(&scratch),
+            scratch.as_deref(),
             width.map(usize::from),
         );
         self.become_viewer(path, Self::disk_stamp_of(path));
@@ -1347,15 +1354,16 @@ impl Editor {
     /// markdown and renders through the preview machinery; embedded
     /// images extract to scratch and ride the inline-image overlay.
     pub(super) fn open_doc_preview(&mut self, path: &Path) -> Result<()> {
-        let scratch = std::env::temp_dir().join("croft-doc-images");
-        let md = crate::docx::to_markdown(path, &scratch)
-            .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
+        let (md, scratch) = crate::docx::to_markdown_lazy(path, &mut || {
+            crate::paths::doc_images_scratch_dir().ok()
+        })
+        .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
         let width = self.preview_table_width();
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
             &md,
             self.theme,
             &mut self.registry,
-            Some(&scratch),
+            scratch.as_deref(),
             width.map(usize::from),
         );
         self.become_viewer(path, Self::disk_stamp_of(path));
@@ -2512,15 +2520,15 @@ impl Editor {
                 return;
             };
             let scratch = if is_media {
-                std::env::temp_dir().join(format!("croft-media-{}", std::process::id()))
+                crate::paths::media_scratch_dir().ok()
             } else {
-                std::env::temp_dir().join("croft-doc-images")
+                crate::paths::doc_images_scratch_dir().ok()
             };
             let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
                 &source,
                 self.theme,
                 &mut self.registry,
-                Some(&scratch),
+                scratch.as_deref(),
                 Some(usize::from(width)),
             );
             if let Some(md) = self.markdown_preview.as_mut() {
@@ -2683,13 +2691,20 @@ impl Editor {
             .path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let scratch = std::env::temp_dir().join("croft-notebook-outputs");
+        // Only allocate a scratch directory if the notebook actually references
+        // image outputs or image attachments; code/text-only notebooks never
+        // touch the temp directory on session restore.
+        let scratch = if text.contains("image/") {
+            crate::paths::notebook_outputs_scratch_dir().ok()
+        } else {
+            None
+        };
         let Some((lines, images, runnables)) = crate::notebook::render(
             &text,
             self.theme,
             &mut self.registry,
             base.as_deref(),
-            &scratch,
+            scratch.as_deref().unwrap_or(Path::new("")),
             &self.notebook_running,
         ) else {
             return false;

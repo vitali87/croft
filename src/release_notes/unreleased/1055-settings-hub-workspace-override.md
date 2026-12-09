@@ -1,1 +1,0 @@
-- Flipping a setting decided by a higher config layer (workspace, `.vscode`, synced, or user-local) in the Settings hub now writes the override to the winning local layer (`.croft/config.local.json` or `config.local.json`) and re-merges, updating provenance and surviving settings reloads and relaunches.
