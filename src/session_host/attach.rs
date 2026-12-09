@@ -91,7 +91,11 @@ pub fn attach_client(socket: &Path) -> Result<PumpOutcome> {
             let alive = crate::session::is_alive(socket);
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(&client_teardown_seq());
-            let _ = writeln!(out, "{}", attach_end_note(&outcome, alive));
+            let _ = writeln!(
+                out,
+                "{}",
+                attach_end_note_for_socket(socket, &outcome, alive)
+            );
             let _ = out.flush();
             Ok(PumpOutcome::Exit(0))
         }
@@ -130,6 +134,27 @@ pub(super) fn attach_end_note(outcome: &PumpOutcome, session_alive: bool) -> &'s
         }
         (_, false) => "The croft session ended.",
     }
+}
+
+/// Socket-aware detach note: for per-window sessions (where rerunning plain
+/// `croft` opens a fresh window), print the exact `croft attach --session <id>`
+/// command to restore this session.
+pub(super) fn attach_end_note_for_socket(
+    socket: &Path,
+    outcome: &PumpOutcome,
+    session_alive: bool,
+) -> String {
+    if session_alive && crate::session::is_window_session_socket(socket) {
+        let id = crate::session::display_session_id(socket);
+        let verb = match outcome {
+            PumpOutcome::Detached => "Detached from",
+            _ => "Disconnected from",
+        };
+        return format!(
+            "{verb} the croft session; it keeps running. Run `croft attach --session {id}` to reattach."
+        );
+    }
+    attach_end_note(outcome, session_alive).to_string()
 }
 
 /// Whether stdin has input within `wait` (false on timeout or error).

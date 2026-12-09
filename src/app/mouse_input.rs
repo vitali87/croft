@@ -620,6 +620,8 @@ impl App {
         self.hover.dwell.clear();
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn handle_mouse(&mut self, m: MouseEvent) {
         let _turn = crate::proc::UiTurn::enter();
         self.editor.sync_occurrence_word_sel();
@@ -1155,6 +1157,8 @@ impl App {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn handle_mouse_inner(&mut self, m: MouseEvent) {
         // A press starts a new gesture (#2859). One still live here lost its
         // release (the button let go outside the window, or a terminal that

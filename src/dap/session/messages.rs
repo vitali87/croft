@@ -74,6 +74,15 @@ impl DapSession {
         if msg.get("type").and_then(Value::as_str) == Some("response") {
             match msg.get("command").and_then(Value::as_str) {
                 Some("stackTrace") => {
+                    let req_seq = msg.get("request_seq").and_then(Value::as_i64);
+                    if let Some(pending) = self.pending_pytest_exception_stop.as_mut() {
+                        if pending.stack_trace_seq.is_none() || req_seq == pending.stack_trace_seq {
+                            self.stack_frames = parse_stack_frames(&msg);
+                            pending.stack_received = true;
+                            self.resolve_pending_pytest_exception_stop(out);
+                        }
+                        return;
+                    }
                     self.stack_frames = parse_stack_frames(&msg);
                     if let Some(top) = self.stack_frames.first() {
                         if let Some(path) = top.path.clone() {
@@ -86,7 +95,9 @@ impl DapSession {
                 }
                 Some("threads") => {
                     self.threads = parse_threads(&msg);
-                    out.push(DapEvent::InspectionUpdated);
+                    if self.pending_pytest_exception_stop.is_none() {
+                        out.push(DapEvent::InspectionUpdated);
+                    }
                 }
                 Some("stepInTargets") => {
                     let req_seq = msg.get("request_seq").and_then(Value::as_i64);
@@ -101,7 +112,19 @@ impl DapSession {
                     let req_seq = msg.get("request_seq").and_then(Value::as_i64);
                     if req_seq.is_some() && req_seq == self.exception_info_seq {
                         self.exception_info_seq = None;
-                        if let Some(summary) = exception_summary(&msg) {
+                        let summary = exception_summary(&msg);
+                        let exception_id = msg
+                            .pointer("/body/exceptionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        if let Some(pending) = self.pending_pytest_exception_stop.as_mut() {
+                            pending.exception_summary = summary;
+                            pending.exception_id = exception_id;
+                            pending.exception_info_done = true;
+                            self.resolve_pending_pytest_exception_stop(out);
+                            return;
+                        }
+                        if let Some(summary) = summary {
                             out.push(DapEvent::ExceptionInfo { summary });
                         }
                     }
@@ -274,11 +297,12 @@ impl DapSession {
                     let own = self.breakpoints.get(&path).cloned().unwrap_or_default();
                     let _ = self.active().send(set_breakpoints_request(&path, &own));
                 }
+                self.pending_pytest_exception_stop = None;
                 self.stopped_thread = Some(*thread_id);
                 self.known_thread = Some(*thread_id);
                 self.phase = SessionPhase::Stopped;
                 self.clear_inspection();
-                let _ = self.active().send(stack_trace_request(*thread_id));
+                let stack_trace_seq = self.active().send(stack_trace_request(*thread_id)).ok();
                 let _ = self.active().send(threads_request());
                 // "Paused (exception)" alone does not say what was thrown
                 // (#864); the answer arrives as `ExceptionInfo`, for this
@@ -290,11 +314,37 @@ impl DapSession {
                         .send(thread_request("exceptionInfo", *thread_id))
                         .ok();
                 }
+                // #1397: in pytest test-debug runs, hold an exception stop
+                // briefly until `stackTrace` and `exceptionInfo` reply so a
+                // trailing `SystemExit` inside pytest's own entry point is
+                // auto-continued without flashing a pause in the UI.
+                if self.skip_pytest_system_exit && reason == "exception" {
+                    let hint = [
+                        msg.pointer("/body/description").and_then(Value::as_str),
+                        msg.pointer("/body/text").and_then(Value::as_str),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                    self.pending_pytest_exception_stop = Some(PendingPytestExceptionStop {
+                        thread_id: *thread_id,
+                        stopped_hint: hint,
+                        stack_trace_seq,
+                        stack_received: stack_trace_seq.is_none(),
+                        exception_info_done: self.exception_info_seq.is_none(),
+                        exception_summary: None,
+                        exception_id: None,
+                    });
+                    self.resolve_pending_pytest_exception_stop(out);
+                    return;
+                }
             }
             DapEvent::Continued => {
                 self.phase = SessionPhase::Running;
                 self.current_location = None;
                 self.exception_info_seq = None;
+                self.pending_pytest_exception_stop = None;
                 self.clear_inspection();
             }
             DapEvent::Terminated => {
@@ -306,6 +356,7 @@ impl DapSession {
                     self.phase = SessionPhase::Terminated;
                     self.current_location = None;
                     self.exception_info_seq = None;
+                    self.pending_pytest_exception_stop = None;
                     self.clear_inspection();
                 }
             }
@@ -332,4 +383,96 @@ impl DapSession {
             caps => caps.get(name).and_then(Value::as_bool).unwrap_or(false),
         }
     }
+
+    /// Settle a held pytest exception stop once both `stackTrace` and
+    /// `exceptionInfo` (when supported) have arrived (#1397).
+    fn resolve_pending_pytest_exception_stop(&mut self, out: &mut Vec<DapEvent>) {
+        let ready = self
+            .pending_pytest_exception_stop
+            .as_ref()
+            .is_some_and(|p| p.stack_received && p.exception_info_done);
+        if !ready {
+            return;
+        }
+        let pending = self
+            .pending_pytest_exception_stop
+            .take()
+            .expect("checked above");
+        if is_pytest_system_exit_stop(
+            &self.stack_frames,
+            pending.exception_id.as_deref(),
+            pending.exception_summary.as_deref(),
+            &pending.stopped_hint,
+        ) {
+            self.phase = SessionPhase::Running;
+            self.stopped_thread = None;
+            self.current_location = None;
+            self.clear_inspection();
+            let _ = self
+                .active()
+                .send(thread_request("continue", pending.thread_id));
+            return;
+        }
+        if let Some(top) = self.stack_frames.first() {
+            if let Some(path) = top.path.clone() {
+                self.current_location = Some((path, top.line));
+            }
+            let top_id = top.id;
+            self.load_frame(top_id);
+        }
+        out.push(DapEvent::Stopped {
+            thread_id: pending.thread_id,
+            reason: String::from("exception"),
+        });
+        out.push(DapEvent::InspectionUpdated);
+        if let Some(summary) = pending.exception_summary {
+            out.push(DapEvent::ExceptionInfo { summary });
+        }
+    }
+}
+
+/// True when an exception stop in a pytest test-debug session is pytest's own
+/// exit `SystemExit` raised from `pytest/__main__.py` (or `runpy.py` /
+/// `_pytest/config/__init__.py`) rather than an exception inside user test code
+/// (#1397).
+fn is_pytest_system_exit_stop(
+    frames: &[StackFrame],
+    exception_id: Option<&str>,
+    summary: Option<&str>,
+    stopped_hint: &str,
+) -> bool {
+    let is_system_exit = exception_id
+        .map(|id| id.split("(note:").next().unwrap_or(id).trim())
+        .is_some_and(|id| id == "SystemExit" || id.ends_with(".SystemExit"))
+        || summary.is_some_and(|s| {
+            s == "SystemExit"
+                || s.starts_with("SystemExit:")
+                || s.starts_with("builtins.SystemExit")
+        })
+        || stopped_hint.contains("SystemExit");
+    if !is_system_exit {
+        return false;
+    }
+    is_pytest_entry_frame(frames)
+}
+
+fn is_pytest_entry_frame(frames: &[StackFrame]) -> bool {
+    let Some(top) = frames.first() else {
+        return false;
+    };
+    let is_pytest_file = |f: &StackFrame| {
+        f.path.as_deref().is_some_and(|p| {
+            let norm = p.to_string_lossy().replace('\\', "/");
+            norm.ends_with("/pytest/__main__.py")
+                || norm == "pytest/__main__.py"
+                || norm.ends_with("/_pytest/config/__init__.py")
+        })
+    };
+    if is_pytest_file(top) {
+        return true;
+    }
+    top.path.as_deref().is_some_and(|p| {
+        let norm = p.to_string_lossy().replace('\\', "/");
+        norm.ends_with("/runpy.py")
+    }) && frames.iter().any(is_pytest_file)
 }

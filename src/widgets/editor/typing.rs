@@ -77,7 +77,7 @@ impl Editor {
             EditKind::InsertChar
         };
         self.push_undo(kind);
-        self.delete_selection_inner();
+        self.delete_selection_raw();
         self.insert_char_raw(c);
         self.recompute_highlights();
         // On-type formatting (#254) reads this to know the last edit was

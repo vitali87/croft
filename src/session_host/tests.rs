@@ -1085,6 +1085,12 @@ fn a_resumed_host_serves_the_inherited_session() {
     let sock = socket.clone();
     let server = std::thread::spawn(move || run_resumed(&sock, resumed).expect("resumed host"));
     wait_alive(&socket);
+    // Pre-cloud resumes without RESUME_OWNER_TOKEN_ENV or a pre-existing .owner
+    // sidecar must still publish a fresh owner token off the startup path.
+    assert!(
+        wait_owner_token(&socket).is_some(),
+        "resumed host must publish owner token sidecar"
+    );
 
     let mut a = TestClient::connect(&socket, "owner", 120, 40);
     let frames = a.read_until(|f| matches!(f, Frame::Control(Control::Presence { .. })));
@@ -1233,6 +1239,12 @@ fn the_end_note_says_whether_the_session_is_still_running() {
     assert_eq!(
         attach_end_note(&PumpOutcome::Disconnected, false),
         "The croft session ended."
+    );
+    let win_sock = Path::new("/tmp/0db75869317a960b-a1b2c3d4.mux.sock");
+    let win_note = attach_end_note_for_socket(win_sock, &PumpOutcome::Detached, true);
+    assert!(
+        win_note.contains("croft attach --session 0db7-a1b2"),
+        "detached window note must tell the user the exact reattach command"
     );
 }
 
@@ -1780,8 +1792,12 @@ fn bare_host(socket: &Path) -> Arc<Host> {
         pty_input: Mutex::new(Box::new(Vec::new())),
         master: Mutex::new(MasterHandle::Adopted(-1)),
         last_size: Mutex::new((80, 24)),
+        resize_lock: Mutex::new(()),
         socket: socket.to_path_buf(),
         token: String::from(TEST_TOKEN),
+        owner_token: String::from("owner-test-token"),
+        child_pid: None,
+        ephemeral: false,
         privileged: Mutex::new(Vec::new()),
         last_writer: Mutex::new(None),
         swapping: AtomicBool::new(false),
@@ -2360,4 +2376,513 @@ fn write_frame_bounded_times_out_on_large_frame_against_stalled_blocking_socket(
         0,
         "shared socket file description must stay blocking for the reader thread"
     );
+}
+
+#[test]
+fn effective_winsize_prefers_active_sizer_and_falls_back_to_min() {
+    assert_eq!(
+        effective_winsize([(180, 50, false), (60, 35, true)].into_iter()),
+        Some((60, 35))
+    );
+    // An active sizer with 0x0 does not override a real desktop size.
+    assert_eq!(
+        effective_winsize([(180, 50, false), (0, 0, true)].into_iter()),
+        Some((180, 50))
+    );
+    // Without an active sizer, normal min_winsize applies (ignoring 0x0 observers).
+    assert_eq!(
+        effective_winsize([(180, 50, false), (0, 0, false), (120, 40, false)].into_iter()),
+        Some((120, 40))
+    );
+}
+
+#[test]
+fn silent_observer_receives_bytes_without_entering_presence() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s.mux.sock");
+    let server = spawn_test_server_with(
+        socket.clone(),
+        vec![
+            String::from("/bin/sh"),
+            String::from("-c"),
+            String::from("while :; do printf 'PING\\n'; sleep 0.05; done"),
+        ],
+    );
+    wait_alive(&socket);
+
+    let mut owner = TestClient::connect(&socket, "desktop", 120, 40);
+    owner.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1));
+
+    // Attach a silent observer; it must receive PTY bytes without appearing in Presence.
+    let mut obs = UnixStream::connect(&socket).unwrap();
+    obs.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    obs.write_all(&encode_control_frame(&Control::SilentObserve {
+        client_id: String::from("daemon-mirror"),
+        repaint: false,
+    }))
+    .unwrap();
+    let mut reader = FrameReader::new();
+    let mut buf = [0u8; 4096];
+    let mut got_hello = false;
+    let mut got_ping = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!got_hello || !got_ping) && Instant::now() < deadline {
+        if let Ok(n) = obs.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for f in reader.push(&buf[..n]) {
+                match f {
+                    Frame::Control(Control::ServerHello { .. }) => got_hello = true,
+                    Frame::Bytes(b) if b.windows(4).any(|w| w == b"PING") => got_ping = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(got_hello, "silent observer receives ServerHello");
+    assert!(got_ping, "silent observer receives PTY bytes");
+
+    let roster = read_presence(&presence_path(&socket)).unwrap_or_default();
+    assert_eq!(roster.len(), 1, "silent observer must stay out of Presence");
+    assert_eq!(roster[0].name, "desktop");
+
+    drop(obs);
+    drop(owner);
+    drop(server);
+}
+
+fn wait_owner_token(socket: &Path) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(tok) = read_owner_token(socket) {
+            return Some(tok);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn owner_claim_grants_control_to_observer_and_rejects_wrong_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s.mux.sock");
+    let server = spawn_test_server_with(socket.clone(), vec![String::from("/bin/cat")]);
+    wait_alive(&socket);
+
+    let mut desktop = TestClient::connect(&socket, "desktop", 120, 40);
+    desktop.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1));
+    let token = wait_owner_token(&socket).expect("owner token sidecar written");
+
+    // Second client attaches at 0x0 (Fit/Zoom observer): starts read-only.
+    let mut mobile = TestClient::connect(&socket, "mobile", 0, 0);
+    mobile.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 2));
+
+    // Wrong token is ignored; input stays blocked.
+    mobile.send(&encode_control_frame(&Control::OwnerClaim {
+        token: String::from("00000000000000000000000000000000"),
+    }));
+    mobile.send(&encode_bytes_frame(b"NOPE\n"));
+    // Processing barrier: resize triggers Presence after the rejected claim and blocked bytes.
+    mobile.send(&encode_control_frame(&Control::Resize { cols: 0, rows: 0 }));
+    let barrier = mobile.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::Presence { participants }) if participants.len() == 2
+        )
+    });
+    assert!(
+        barrier.iter().any(|f| matches!(
+            f,
+            Frame::Control(Control::Presence { participants })
+                if participants.iter().any(|p| p.name == "mobile" && !p.control)
+        )),
+        "wrong owner token must leave mobile read-only"
+    );
+
+    // Valid token grants write control even at 0x0.
+    mobile.send(&encode_control_frame(&Control::OwnerClaim { token }));
+    mobile.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::Presence { participants })
+                if participants.iter().any(|p| p.name == "mobile" && p.control)
+        )
+    });
+    mobile.send(&encode_bytes_frame(b"HELLO_OWNER\n"));
+    let echoed = desktop
+        .read_until(|f| matches!(f, Frame::Bytes(b) if b.windows(11).any(|w| w == b"HELLO_OWNER")));
+    assert!(
+        !echoed
+            .iter()
+            .any(|f| matches!(f, Frame::Bytes(b) if b.windows(4).any(|w| w == b"NOPE"))),
+        "blocked input before valid OwnerClaim must never reach PTY"
+    );
+
+    drop(mobile);
+    drop(desktop);
+    drop(server);
+}
+
+#[test]
+fn set_size_mode_active_overrides_min_winsize_and_restores_when_other_client_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s.mux.sock");
+    // Use /bin/cat instead of `/bin/sh` (`dash` on Linux exits a `read` loop on SIGWINCH).
+    let server = spawn_test_server_with(socket.clone(), vec![String::from("/bin/cat")]);
+    wait_alive(&socket);
+
+    let mut desktop = TestClient::connect(&socket, "desktop", 160, 45);
+    desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
+    let token = wait_owner_token(&socket).expect("owner token sidecar");
+
+    // Remote joins at 0x0 (observer): desktop stays 160x45.
+    let mut remote = TestClient::connect(&socket, "remote", 0, 0);
+    remote.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 2));
+    remote.send(&encode_control_frame(&Control::OwnerClaim { token }));
+    remote.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::Presence { participants })
+                if participants.iter().any(|p| p.name == "remote" && p.control)
+        )
+    });
+
+    // Remote switches to Reflow mode at 200x60: overrides min_winsize and updates PTY.
+    remote.send(&encode_control_frame(&Control::Resize {
+        cols: 200,
+        rows: 60,
+    }));
+    remote.send(&encode_control_frame(&Control::SetSizeMode {
+        active: true,
+    }));
+    desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 200,
+                rows: 60
+            })
+        )
+    });
+
+    // Desktop types: remote's active_size clears, input reaches cat, and PTY restores to 160x45.
+    desktop.send(&encode_bytes_frame(b"back\n"));
+    let frames = desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
+    if !frames
+        .iter()
+        .any(|f| matches!(f, Frame::Bytes(b) if b.windows(4).any(|w| w == b"back")))
+    {
+        desktop.read_until(|f| matches!(f, Frame::Bytes(b) if b.windows(4).any(|w| w == b"back")));
+    }
+
+    drop(remote);
+    drop(desktop);
+    drop(server);
+}
+
+#[test]
+fn ephemeral_host_exits_when_local_window_closes_but_survives_explicit_detach() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1: abrupt local disconnect (window closed) ends an ephemeral host.
+    let sock1 = dir.path().join("ephem-close.mux.sock");
+    let sock1_clone = sock1.clone();
+    let handle1 = std::thread::spawn(move || {
+        serve_with_options(
+            &sock1_clone,
+            None,
+            &[
+                String::from("/bin/sh"),
+                String::from("-c"),
+                String::from("sleep 30"),
+            ],
+            true,
+        )
+    });
+    wait_alive(&sock1);
+    let mut local1 = TestClient::connect(&sock1, "local", 80, 24);
+    local1.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1));
+    drop(local1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crate::session::is_alive(&sock1) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !crate::session::is_alive(&sock1),
+        "ephemeral host must stop once the last local window closes"
+    );
+    let _ = handle1.join();
+
+    // Case 2: explicit Control::Detach keeps an ephemeral host alive, and
+    // authenticated OwnerClaim + Control::Kill cleanly stops it.
+    let sock2 = dir.path().join("ephem-detach.mux.sock");
+    let sock2_clone = sock2.clone();
+    let handle2 = std::thread::spawn(move || {
+        serve_with_options(
+            &sock2_clone,
+            None,
+            &[
+                String::from("/bin/sh"),
+                String::from("-c"),
+                String::from("sleep 30"),
+            ],
+            true,
+        )
+    });
+    wait_alive(&sock2);
+    let mut local2 = TestClient::connect(&sock2, "local", 80, 24);
+    local2.read_until(|f| matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1));
+    let owner_token = wait_owner_token(&sock2).expect("owner token sidecar");
+    local2.send(&encode_control_frame(&Control::Detach));
+    drop(local2);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        crate::session::is_alive(&sock2),
+        "explicit Detach must keep an ephemeral host alive"
+    );
+
+    // Non-owner Control::Kill is ignored.
+    let mut guest = TestClient::connect(&sock2, "guest", 0, 0);
+    guest.send(&encode_control_frame(&Control::Kill));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        crate::session::is_alive(&sock2),
+        "non-owner Kill must not stop the session"
+    );
+
+    // Deliberate kick of a local client (the in-app SessionDetach path) must also
+    // preserve an ephemeral host rather than killing it.
+    let mut local3 = TestClient::connect(&sock2, "local3", 80, 24);
+    let pres = local3.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::Presence { participants })
+                if participants.iter().any(|p| p.name == "local3")
+        )
+    });
+    let local3_id = pres
+        .iter()
+        .rev()
+        .find_map(|f| match f {
+            Frame::Control(Control::Presence { participants }) => participants
+                .iter()
+                .find(|p| p.name == "local3")
+                .map(|p| p.id),
+            _ => None,
+        })
+        .expect("local3 id");
+    local3.send(&encode_control_frame(&Control::Kick { id: local3_id }));
+    drop(local3);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        crate::session::is_alive(&sock2),
+        "deliberate Kick (SessionDetach) must keep an ephemeral host alive"
+    );
+
+    // OwnerClaim + Control::Kill ends the session cleanly.
+    guest.send(&encode_control_frame(&Control::OwnerClaim {
+        token: owner_token,
+    }));
+    guest.send(&encode_control_frame(&Control::Kill));
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while crate::session::is_alive(&sock2) && Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !crate::session::is_alive(&sock2),
+        "owner Kill must terminate the session"
+    );
+    drop(guest);
+    let _ = handle2.join();
+}
+
+#[test]
+fn pty_size_tracks_reflow_mobile_override_and_detached_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ptysize.mux.sock");
+    let server = spawn_test_server_with(socket.clone(), vec![String::from("/bin/cat")]);
+    wait_alive(&socket);
+
+    // Local desktop attaches at 160x45.
+    let mut desktop = TestClient::connect(&socket, "desktop", 160, 45);
+    desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
+    let token = wait_owner_token(&socket).expect("owner token sidecar");
+
+    // Silent observer gets the live PtySize (160x45) immediately after ServerHello.
+    let mut obs = UnixStream::connect(&socket).unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    obs.write_all(&encode_control_frame(&Control::SilentObserve {
+        client_id: String::from("obs-ptysize"),
+        repaint: false,
+    }))
+    .unwrap();
+    let mut obs_reader = FrameReader::new();
+    let mut buf = [0u8; 4096];
+    let mut obs_saw_size = false;
+    for _ in 0..20 {
+        let n = obs.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        for frame in obs_reader.push(&buf[..n]) {
+            if matches!(
+                frame,
+                Frame::Control(Control::PtySize {
+                    cols: 160,
+                    rows: 45
+                })
+            ) {
+                obs_saw_size = true;
+            }
+        }
+        if obs_saw_size {
+            break;
+        }
+    }
+    assert!(obs_saw_size, "silent observer must receive live PtySize");
+
+    // Narrow phone attaches as 0x0 Fit observer, claims owner, then enters Reflow (50x30).
+    let mut phone = TestClient::connect(&socket, "web", 0, 0);
+    phone.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
+    phone.send(&encode_control_frame(&Control::OwnerClaim { token }));
+    phone.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::Presence { participants })
+                if participants.iter().any(|p| p.name == "web" && p.control)
+        )
+    });
+    phone.send(&encode_control_frame(&Control::SetSizeMode {
+        active: true,
+    }));
+    phone.send(&encode_control_frame(&Control::Resize {
+        cols: 50,
+        rows: 30,
+    }));
+    desktop.read_until(|f| matches!(f, Frame::Control(Control::PtySize { cols: 50, rows: 30 })));
+
+    // Desktop types: narrow phone is displaced back to 0x0 Fit so desktop restores full 160x45!
+    desktop.send(&encode_bytes_frame(b"hi\n"));
+    desktop.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    });
+    let frames =
+        phone.read_until(|f| matches!(f, Frame::Control(Control::SetSizeMode { active: false })));
+    if !frames.iter().any(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 160,
+                rows: 45
+            })
+        )
+    }) {
+        phone.read_until(|f| {
+            matches!(
+                f,
+                Frame::Control(Control::PtySize {
+                    cols: 160,
+                    rows: 45
+                })
+            )
+        });
+    }
+
+    // Desktop detaches -> detached session. Phone enters Reflow (180x62), then unpresses to Fit.
+    desktop.send(&encode_control_frame(&Control::Detach));
+    drop(desktop);
+    phone.read_until(|f| {
+        matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 1)
+    });
+
+    phone.send(&encode_control_frame(&Control::SetSizeMode {
+        active: true,
+    }));
+    phone.send(&encode_control_frame(&Control::Resize {
+        cols: 180,
+        rows: 62,
+    }));
+    phone.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 180,
+                rows: 62
+            })
+        )
+    });
+
+    // Unpressing Reflow -> Fit on a detached session keeps 180x62, repaints, and confirms PtySize.
+    phone.send(&encode_control_frame(&Control::Resize { cols: 0, rows: 0 }));
+    phone.send(&encode_control_frame(&Control::SetSizeMode {
+        active: false,
+    }));
+    phone.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::PtySize {
+                cols: 180,
+                rows: 62
+            })
+        )
+    });
+
+    drop(obs);
+    drop(phone);
+    drop(server);
+}
+
+#[test]
+fn host_command_is_ephemeral_detects_flag_before_inner_separator() {
+    assert!(host_command_is_ephemeral(
+        "/usr/local/bin/croft session-host --serve --socket /tmp/a-12345678.mux.sock --workspace /w --ephemeral -- /usr/local/bin/croft --inner-hosted /w"
+    ));
+    assert!(!host_command_is_ephemeral(
+        "/usr/local/bin/croft session-host --serve --socket /tmp/a-12345678.mux.sock --workspace /w -- /usr/local/bin/croft --inner-hosted /w"
+    ));
+    assert!(!host_command_is_ephemeral(
+        "/usr/local/bin/croft session-host --serve --socket /tmp/a.mux.sock -- /usr/local/bin/croft /w --ephemeral"
+    ));
 }
