@@ -1021,14 +1021,14 @@ impl App {
     }
 
     /// Resolve the inline-suggestions model backend for this workspace: only an
-    /// active (`enabled`) local `croft pair` Ollama seat takes precedence over
-    /// `ANTHROPIC_API_KEY` (#1045).
+    /// active (`enabled`) local `croft pair` seat (`local` or `ollama`) takes
+    /// precedence over `ANTHROPIC_API_KEY` (#1045).
     pub(super) fn resolve_inline_model(
         &self,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<crate::inline_complete::Config, String> {
         let local = crate::session::read_pair_record(&self.pair.record_path)
-            .filter(|r| r.enabled && r.provider.as_deref() == Some("ollama"))
+            .filter(|r| r.enabled && crate::pair::is_local(r.provider.as_deref()))
             .map(|r| {
                 (
                     r.base_url

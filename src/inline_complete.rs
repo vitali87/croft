@@ -415,7 +415,7 @@ fn serve(job_rx: &Receiver<Job>, done_tx: &Sender<Done>, ask: &Ask) {
 
 /// POST one request and parse the suggestion out of the answer.
 fn send(config: &Config, prompt: &str) -> Result<Option<String>, RequestError> {
-    let agent = ureq3::Agent::config_builder()
+    let agent = ureq::Agent::config_builder()
         .timeout_global(Some(REQUEST_TIMEOUT))
         // A redirect would replay the API key to wherever it points.
         .max_redirects(0)
@@ -441,7 +441,7 @@ fn send(config: &Config, prompt: &str) -> Result<Option<String>, RequestError> {
         .map_err(|e| {
             let connection_refused = matches!(
                 &e,
-                ureq3::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused
+                ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused
             );
             RequestError {
                 message: format!("request to {endpoint} failed: {e}"),

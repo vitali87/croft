@@ -1,1 +1,0 @@
-- Search Replace All now reloads rewritten open clean tabs in-app so the file watcher no longer overwrites the summary (including skipped unsaved and unrewritable files) with `"Reloaded … (external change)"`, and names skipped dirty files in the confirmation modal (#1052).
