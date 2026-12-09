@@ -23,6 +23,7 @@ use tree_sitter::Parser;
 use crate::highlight::LangKind;
 use crate::lsp::manager::{OutlineKind, OutlineSymbol};
 use crate::outline_syntax::symbols_for;
+use crate::ts_pack::tree_sitter_md;
 
 /// The 0-based row of a construct present in `new` but not in `old` (the
 /// navigator's last look of the file), or None when nothing new completed.

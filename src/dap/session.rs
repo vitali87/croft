@@ -261,9 +261,31 @@ pub struct DapSession {
     /// The session attached to a process croft did not start, so ending
     /// it must leave that process running.
     attached: bool,
+    /// Pytest test-debug session (#1397): auto-continue `SystemExit` stops in
+    /// pytest's own entry point (`pytest/__main__.py` / `runpy`) instead of
+    /// surfacing a second bogus pause after the failing test finishes.
+    skip_pytest_system_exit: bool,
+    /// Held `exception` stop while `skip_pytest_system_exit` waits for
+    /// `stackTrace` and `exceptionInfo` to decide whether to auto-continue
+    /// or surface the stop (#1397).
+    pending_pytest_exception_stop: Option<PendingPytestExceptionStop>,
     /// Where delve built the program it launched (#1206). Declared after
     /// `transport`, so delve is gone before the folder is removed.
     build_dir: Option<DebugBuildDir>,
+}
+
+/// An `exception` stop held briefly during a pytest debug session so croft can
+/// inspect the top stack frame and exception type before deciding whether to
+/// auto-continue pytest's exit `SystemExit` or surface the pause (#1397).
+#[derive(Debug)]
+pub(super) struct PendingPytestExceptionStop {
+    pub(super) thread_id: i64,
+    pub(super) stopped_hint: String,
+    pub(super) stack_trace_seq: Option<i64>,
+    pub(super) stack_received: bool,
+    pub(super) exception_info_done: bool,
+    pub(super) exception_summary: Option<String>,
+    pub(super) exception_id: Option<String>,
 }
 
 /// A private temp folder for one delve session's build, removed with the
