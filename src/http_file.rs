@@ -440,6 +440,102 @@ impl HttpResponse {
             })
             .unwrap_or_default()
     }
+
+    /// The `charset` parameter of the `content-type` header, if declared (#1085).
+    pub fn charset(&self) -> Option<String> {
+        let val = self
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())?;
+        for param in val.split(';').skip(1) {
+            let Some((name, raw)) = param.split_once('=') else {
+                continue;
+            };
+            if name.trim().eq_ignore_ascii_case("charset") {
+                let cleaned = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Decode `Content-Encoding` layers (`gzip`, `x-gzip`, `deflate`) in reverse
+/// application order, capping decoded output at `cap` bytes so a compressed
+/// payload cannot exhaust memory (#1085). Returns `Some((decoded, truncated))`
+/// when at least one non-identity encoding was decoded, or `None` when the body
+/// should be kept as-is (empty body, no/identity encoding, unsupported encoding,
+/// or corrupt stream on an untruncated response).
+fn decode_content_encoding(
+    headers: &[(String, String)],
+    raw: &[u8],
+    wire_truncated: bool,
+    cap: usize,
+) -> Option<(Vec<u8>, bool)> {
+    use std::io::Read;
+    if raw.is_empty() {
+        return None;
+    }
+    let encodings: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity")
+        .collect();
+    if encodings.is_empty() {
+        return None;
+    }
+    let mut current = raw.to_vec();
+    let mut truncated = wire_truncated;
+    for enc in encodings.iter().rev() {
+        let limit = cap as u64 + 1;
+        let mut out = Vec::new();
+        let res = match enc.as_str() {
+            "gzip" | "x-gzip" => {
+                let mut dec = flate2::read::MultiGzDecoder::new(current.as_slice()).take(limit);
+                dec.read_to_end(&mut out)
+            }
+            "deflate" => {
+                let mut dec = flate2::read::ZlibDecoder::new(current.as_slice()).take(limit);
+                match dec.read_to_end(&mut out) {
+                    Ok(n) => Ok(n),
+                    Err(_) => {
+                        // Some HTTP servers send raw RFC 1951 deflate without a zlib header.
+                        out.clear();
+                        let mut raw_dec =
+                            flate2::read::DeflateDecoder::new(current.as_slice()).take(limit);
+                        raw_dec.read_to_end(&mut out)
+                    }
+                }
+            }
+            _ => return None,
+        };
+        match res {
+            Ok(_) => {
+                if out.len() > cap {
+                    out.truncate(cap);
+                    truncated = true;
+                }
+                current = out;
+            }
+            Err(e)
+                if truncated
+                    && !out.is_empty()
+                    && e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                if out.len() > cap {
+                    out.truncate(cap);
+                }
+                current = out;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some((current, truncated))
 }
 
 /// Send `req` and read the response, on the caller's thread (the app runs
@@ -450,49 +546,79 @@ pub fn send(req: &ResolvedRequest, timeout: Duration) -> Result<HttpResponse, St
     let agent = crate::net::builder(&req.url)
         .timeout(timeout)
         .redirects(4)
+        .http_status_as_error(false)
+        .allow_non_standard_methods(true)
         .build();
-    let mut r = agent.request(&req.method, &req.url);
+    let method = ureq::http::Method::from_bytes(req.method.as_bytes())
+        .map_err(|e| format!("invalid HTTP method: {e}"))?;
+    let mut builder = ureq::http::Request::builder().method(method).uri(&req.url);
+    // Preserve ureq 2's `.set(k, v)` semantics (last duplicate header wins).
+    let mut deduped: Vec<(&str, &str)> = Vec::with_capacity(req.headers.len());
     for (k, v) in &req.headers {
-        r = r.set(k, v);
+        if let Some(slot) = deduped
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
+            slot.1 = v.as_str();
+        } else {
+            deduped.push((k.as_str(), v.as_str()));
+        }
+    }
+    for (k, v) in deduped {
+        builder = builder.header(k, v);
     }
     let started = std::time::Instant::now();
     let result = match &req.body {
-        Some(body) => r.send_string(body),
-        None => r.call(),
+        Some(body) => {
+            let http_req = builder
+                .body(body.as_str())
+                .map_err(|e| format!("invalid HTTP request: {e}"))?;
+            agent.run(http_req)
+        }
+        None => {
+            let http_req = builder
+                .body(())
+                .map_err(|e| format!("invalid HTTP request: {e}"))?;
+            agent.run(http_req)
+        }
     };
     let resp = match result {
         Ok(resp) => resp,
-        // A status error still carries the whole response; show it.
-        Err(ureq::Error::Status(_, resp)) => resp,
-        // The KIND only, never the Display: ureq's transport Display opens
-        // with the resolved URL, and a `?api_key={{token}}` request would
-        // print the substituted secret into the status line on exactly the
-        // failures (refused, DNS, timeout) a user reads it for.
-        Err(ureq::Error::Transport(t)) => return Err(t.kind().to_string()),
+        // The KIND only, never the Display: ureq's error Display may include
+        // the resolved URL, and a `?api_key={{token}}` request must never
+        // print the substituted secret into the status line on failure.
+        Err(e) => return Err(crate::net::error_kind(&e)),
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let status = resp.status();
-    let status_text = resp.status_text().to_string();
-    let http_version = resp.http_version().to_string();
-    // `headers_names` lists a repeated header once per line while `header`
-    // returns only its first value, so two `Set-Cookie`s showed the first
-    // one twice. Each name once, with every value it carries.
+    let status = resp.status().as_u16();
+    let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
+    let http_version = format!("{:?}", resp.version());
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for n in resp.headers_names() {
-        if seen.insert(n.clone()) {
-            for v in resp.all(&n) {
-                headers.push((n.clone(), v.to_string()));
-            }
-        }
+    for (name, value) in resp.headers() {
+        headers.push((
+            name.as_str().to_string(),
+            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+        ));
     }
     let mut body = Vec::new();
-    let mut reader = resp.into_reader().take(RESPONSE_CAP_BYTES as u64 + 1);
+    let mut reader = resp
+        .into_body()
+        .into_reader()
+        .take(RESPONSE_CAP_BYTES as u64 + 1);
     reader
         .read_to_end(&mut body)
         .map_err(|e| format!("reading the response body: {e}"))?;
-    let truncated = body.len() > RESPONSE_CAP_BYTES;
+    let mut truncated = body.len() > RESPONSE_CAP_BYTES;
     body.truncate(RESPONSE_CAP_BYTES);
+    // Decode `Content-Encoding: gzip` / `deflate` while keeping the header in
+    // `headers` so the response tab shows both the decoded body and what was
+    // decoded (#1085).
+    if let Some((decoded, dec_truncated)) =
+        decode_content_encoding(&headers, &body, truncated, RESPONSE_CAP_BYTES)
+    {
+        body = decoded;
+        truncated = dec_truncated;
+    }
     Ok(HttpResponse {
         status,
         status_text,
@@ -531,19 +657,176 @@ pub fn response_kind(content_type: &str) -> ResponseKind {
     }
 }
 
-/// Render a text response as the document the tab shows: the RAW request
-/// line (variables unresolved, so a secret never lands in the file), the
-/// status, timing and headers as comments in the target language, then the
-/// body — pretty-printed for JSON, verbatim otherwise. Returns the file
-/// extension and the text.
-pub fn response_doc(raw_request_line: &str, resp: &HttpResponse) -> (&'static str, String) {
-    let kind = response_kind(&resp.content_type());
-    let ext = match kind {
-        ResponseKind::Text(e) => e,
-        // The caller routes images before coming here; falling through
-        // renders the metadata alone rather than binary garbage.
-        ResponseKind::Image(_) => "txt",
+/// Decode `resp.body` to UTF-8 text without inserting replacement characters:
+/// uses the declared `Content-Type` `charset` via `encoding_rs` when present,
+/// otherwise requires valid UTF-8. Returns `None` when decoding would be lossy
+/// so [`response_doc_bytes`] can keep the raw bytes for the editor's encoding
+/// detection or "Reopen with Encoding" (#1085).
+fn decode_body_lossless(resp: &HttpResponse) -> Option<String> {
+    if let Some(label) = resp.charset()
+        && let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes())
+    {
+        let (decoded, _, had_errors) = enc.decode(&resp.body);
+        if !had_errors {
+            return Some(decoded.into_owned());
+        }
+        return None;
+    }
+    std::str::from_utf8(&resp.body).ok().map(str::to_string)
+}
+
+/// Maximum JSON nesting depth pretty-printed on the UI thread (#1085). Deeper
+/// payloads fall back to the original body so crafted nesting cannot trigger
+/// quadratic indentation growth.
+const MAX_JSON_PRETTY_DEPTH: usize = 128;
+
+/// Maximum formatted byte length produced by [`pretty_print_json`] (#1085).
+const MAX_JSON_PRETTY_BYTES: usize = RESPONSE_CAP_BYTES;
+
+/// Pretty-print validated JSON text with 2-space indentation while keeping
+/// original object key order and literal spellings intact (#1085). Returns
+/// `None` if nesting exceeds [`MAX_JSON_PRETTY_DEPTH`] or the formatted output
+/// would exceed [`MAX_JSON_PRETTY_BYTES`].
+fn pretty_print_json(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    if len > MAX_JSON_PRETTY_BYTES {
+        return None;
+    }
+    let mut out = String::with_capacity(len.saturating_add(len / 4).min(MAX_JSON_PRETTY_BYTES));
+    let mut depth: usize = 0;
+    let mut i = 0;
+    let push_indent = |buf: &mut String, d: usize| -> bool {
+        let extra = d.saturating_mul(2);
+        if buf.len().saturating_add(extra) > MAX_JSON_PRETTY_BYTES {
+            return false;
+        }
+        for _ in 0..d {
+            buf.push_str("  ");
+        }
+        true
     };
+    while i < len {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < len {
+                    match bytes[i] {
+                        b'\\' => i = (i + 2).min(len),
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if out.len().saturating_add(i - start) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
+                out.push_str(&input[start..i]);
+            }
+            b'{' | b'[' => {
+                let open = bytes[i] as char;
+                let close = if open == '{' { b'}' } else { b']' };
+                i += 1;
+                let mut look = i;
+                while look < len && matches!(bytes[look], b' ' | b'\t' | b'\r' | b'\n') {
+                    look += 1;
+                }
+                if look < len && bytes[look] == close {
+                    if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                        return None;
+                    }
+                    out.push(open);
+                    out.push(close as char);
+                    i = look + 1;
+                } else {
+                    if depth >= MAX_JSON_PRETTY_DEPTH {
+                        return None;
+                    }
+                    depth += 1;
+                    if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                        return None;
+                    }
+                    out.push(open);
+                    out.push('\n');
+                    if !push_indent(&mut out, depth) {
+                        return None;
+                    }
+                }
+            }
+            b'}' | b']' => {
+                let close = bytes[i] as char;
+                depth = depth.saturating_sub(1);
+                if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
+                out.push('\n');
+                if !push_indent(&mut out, depth) {
+                    return None;
+                }
+                if out.len().saturating_add(1) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
+                out.push(close);
+                i += 1;
+            }
+            b',' => {
+                if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
+                out.push(',');
+                out.push('\n');
+                if !push_indent(&mut out, depth) {
+                    return None;
+                }
+                i += 1;
+            }
+            b':' => {
+                if out.len().saturating_add(2) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
+                out.push_str(": ");
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < len
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b'"'
+                            | b'{'
+                            | b'}'
+                            | b'['
+                            | b']'
+                            | b','
+                            | b':'
+                    )
+                {
+                    i += 1;
+                }
+                if out.len().saturating_add(i - start) > MAX_JSON_PRETTY_BYTES {
+                    return None;
+                }
+                out.push_str(&input[start..i]);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn format_response_prologue(
+    raw_request_line: &str,
+    resp: &HttpResponse,
+    ext: &str,
+    ascii_only: bool,
+) -> String {
     let (open, close): (&str, &str) = match ext {
         "xml" => ("<!-- ", " -->"),
         _ => ("// ", ""),
@@ -559,10 +842,15 @@ pub fn response_doc(raw_request_line: &str, resp: &HttpResponse) -> (&'static st
             s.to_string()
         }
     };
+    let (arrow, sep) = if ascii_only {
+        ("->", "|")
+    } else {
+        ("\u{2192}", "\u{00b7}")
+    };
     let mut doc = String::new();
     let size = resp.body.len();
     doc.push_str(&format!(
-        "{open}{} \u{2192} HTTP/{} {} {} \u{00b7} {} ms \u{00b7} {size} B{close}\n",
+        "{open}{} {arrow} HTTP/{} {} {} {sep} {} ms {sep} {size} B{close}\n",
         esc(raw_request_line),
         resp.http_version.trim_start_matches("HTTP/"),
         resp.status,
@@ -578,23 +866,72 @@ pub fn response_doc(raw_request_line: &str, resp: &HttpResponse) -> (&'static st
         ));
     }
     doc.push('\n');
-    let body_text = String::from_utf8_lossy(&resp.body);
+    doc
+}
+
+fn format_decoded_body(ext: &str, body_text: &str) -> String {
     if ext == "jsonc" {
-        match serde_json::from_str::<serde_json::Value>(&body_text) {
-            Ok(v) => {
-                doc.push_str(
-                    &serde_json::to_string_pretty(&v).unwrap_or_else(|_| body_text.to_string()),
-                );
-            }
-            Err(_) => doc.push_str(&body_text),
+        let trimmed = body_text.strip_prefix('\u{feff}').unwrap_or(body_text);
+        if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+            && let Some(pretty) = pretty_print_json(trimmed)
+        {
+            return pretty;
         }
-    } else {
-        doc.push_str(&body_text);
     }
+    body_text.to_string()
+}
+
+/// Render a text response as the document the tab shows: the RAW request
+/// line (variables unresolved, so a secret never lands in the file), the
+/// status, timing and headers as comments in the target language, then the
+/// body — pretty-printed for JSON (preserving key order), decoded using the
+/// declared `charset` when present, or lossily decoded as UTF-8 otherwise.
+/// Returns the file extension and the text.
+#[cfg(test)]
+pub fn response_doc(raw_request_line: &str, resp: &HttpResponse) -> (&'static str, String) {
+    let kind = response_kind(&resp.content_type());
+    let ext = match kind {
+        ResponseKind::Text(e) => e,
+        // The caller routes images before coming here; falling through
+        // renders the metadata alone rather than binary garbage.
+        ResponseKind::Image(_) => "txt",
+    };
+    let mut doc = format_response_prologue(raw_request_line, resp, ext, false);
+    let body_text = decode_body_lossless(resp)
+        .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned());
+    doc.push_str(&format_decoded_body(ext, &body_text));
     if !doc.ends_with('\n') {
         doc.push('\n');
     }
     (ext, doc)
+}
+
+/// Render a text response as bytes ready to save for the editor tab (#1085).
+/// When the body decodes cleanly via its declared `charset` (or as UTF-8), it
+/// renders pretty-printed JSON or decoded text with comment metadata. When it cannot be losslessly decoded, an
+/// ASCII comment prologue is followed by the raw server bytes so the saved file
+/// never bakes in U+FFFD and the editor's encoding detection or "Reopen with
+/// Encoding" can recover the original characters.
+pub fn response_doc_bytes(raw_request_line: &str, resp: &HttpResponse) -> (&'static str, Vec<u8>) {
+    let kind = response_kind(&resp.content_type());
+    let ext = match kind {
+        ResponseKind::Text(e) => e,
+        ResponseKind::Image(_) => "txt",
+    };
+    if let Some(body_text) = decode_body_lossless(resp) {
+        let mut doc = format_response_prologue(raw_request_line, resp, ext, false);
+        doc.push_str(&format_decoded_body(ext, &body_text));
+        if !doc.ends_with('\n') {
+            doc.push('\n');
+        }
+        return (ext, doc.into_bytes());
+    }
+    let mut bytes = format_response_prologue(raw_request_line, resp, ext, true).into_bytes();
+    bytes.extend_from_slice(&resp.body);
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    (ext, bytes)
 }
 
 #[cfg(test)]
@@ -1027,5 +1364,173 @@ DELETE {{host}}/users/1\n";
         let (resolved, missing) = resolve(&reqs[0], &variables("GET {{host}}/a\n", env));
         assert!(missing.is_empty());
         assert_eq!(resolved.url, "http://x/a");
+    }
+
+    /// #1085: JSON responses preserve server key order (including nested
+    /// objects and empty containers) without resorting to alphabetical keys.
+    #[test]
+    fn json_response_pretty_print_preserves_object_key_order() {
+        let resp = HttpResponse {
+            status: 200,
+            status_text: String::from("OK"),
+            http_version: String::from("HTTP/1.1"),
+            headers: vec![(String::from("content-type"), String::from("application/json"))],
+            body: br#"{"users":[{"id":1,"name":"Ada","meta":{}},{"id":2,"name":"Grace","tags":[]}],"total":2}"#.to_vec(),
+            truncated: false,
+            elapsed_ms: 5,
+        };
+        let (ext, doc) = response_doc("GET {{base}}/json", &resp);
+        assert_eq!(ext, "jsonc");
+        let users_pos = doc.find("\"users\":").expect("users key present");
+        let total_pos = doc.find("\"total\":").expect("total key present");
+        assert!(
+            users_pos < total_pos,
+            "server key order must be preserved (users before total):\n{doc}"
+        );
+        let id_pos = doc.find("\"id\":").expect("id key present");
+        let name_pos = doc.find("\"name\":").expect("name key present");
+        assert!(
+            id_pos < name_pos,
+            "nested key order must be preserved (id before name):\n{doc}"
+        );
+        assert!(doc.contains("\"meta\": {}"), "empty object compact:\n{doc}");
+        assert!(doc.contains("\"tags\": []"), "empty array compact:\n{doc}");
+    }
+
+    /// #1085: `charset=` in `Content-Type` decodes non-UTF-8 text cleanly via
+    /// `encoding_rs`, while undeclared non-UTF-8 bytes stay raw in
+    /// `response_doc_bytes` instead of baking in U+FFFD (`EF BF BD`).
+    #[test]
+    fn response_honors_content_type_charset_and_preserves_raw_unknown_bytes() {
+        let latin1_body = b"caf\xe9 cr\xe8me br\xfbl\xe9e\n".to_vec();
+        let declared = HttpResponse {
+            status: 200,
+            status_text: String::from("OK"),
+            http_version: String::from("HTTP/1.1"),
+            headers: vec![(
+                String::from("content-type"),
+                String::from("text/plain; charset=iso-8859-1"),
+            )],
+            body: latin1_body.clone(),
+            truncated: false,
+            elapsed_ms: 3,
+        };
+        let (ext, bytes) = response_doc_bytes("GET {{base}}/latin1", &declared);
+        assert_eq!(ext, "txt");
+        let text = String::from_utf8(bytes).expect("declared charset decodes to valid UTF-8");
+        assert!(
+            text.contains("caf\u{e9} cr\u{e8}me br\u{fb}l\u{e9}e"),
+            "latin-1 body must decode cleanly: {text}"
+        );
+        assert!(
+            !text.contains('\u{fffd}'),
+            "must not contain U+FFFD: {text}"
+        );
+
+        // Without a declared charset, invalid UTF-8 bytes stay verbatim (no U+FFFD).
+        let undeclared = HttpResponse {
+            headers: vec![(String::from("content-type"), String::from("text/plain"))],
+            ..declared
+        };
+        let (_, raw_bytes) = response_doc_bytes("GET {{base}}/raw", &undeclared);
+        assert!(
+            raw_bytes
+                .windows(latin1_body.len())
+                .any(|w| w == latin1_body.as_slice()),
+            "raw bytes must be preserved without U+FFFD substitution"
+        );
+        assert!(
+            !raw_bytes.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]),
+            "must not bake UTF-8 U+FFFD into saved bytes"
+        );
+    }
+
+    /// #1085: `send()` decodes `Content-Encoding: gzip` (and `deflate`) while
+    /// preserving the header in the response metadata so the tab renders text
+    /// / JSON instead of falling back to HEX.
+    #[test]
+    fn send_decodes_gzip_and_deflate_content_encoding_and_keeps_header() {
+        use flate2::Compression;
+        use flate2::write::{GzEncoder, ZlibEncoder};
+        use std::io::{Read, Write};
+
+        let payload = br#"{"compressed":true,"items":[1,2,3]}"#;
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(payload).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gz_for_srv = gz_bytes.clone();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz_for_srv.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&gz_for_srv);
+        });
+        let resp = send(
+            &ResolvedRequest {
+                method: String::from("GET"),
+                url: format!("http://127.0.0.1:{port}/gzip"),
+                headers: vec![(String::from("Accept-Encoding"), String::from("gzip"))],
+                body: None,
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(resp.body, payload);
+        assert!(
+            resp.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip"),
+            "content-encoding header must remain visible: {:?}",
+            resp.headers
+        );
+        let (ext, doc) = response_doc("GET {{base}}/gzip", &resp);
+        assert_eq!(ext, "jsonc");
+        assert!(
+            doc.contains("// content-encoding: gzip") || doc.contains("// Content-Encoding: gzip")
+        );
+        let comp_pos = doc.find("\"compressed\": true").expect("decoded json");
+        let items_pos = doc.find("\"items\": [").expect("items key");
+        assert!(comp_pos < items_pos, "key order preserved:\n{doc}");
+
+        // Deflate (zlib) also decodes and respects the cap against zip bombs.
+        let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+        zl.write_all(b"deflated-ok").unwrap();
+        let zl_bytes = zl.finish().unwrap();
+        let (dec, trunc) = decode_content_encoding(
+            &[(String::from("Content-Encoding"), String::from("deflate"))],
+            &zl_bytes,
+            false,
+            1024,
+        )
+        .expect("deflate decodes");
+        assert_eq!(dec, b"deflated-ok");
+        assert!(!trunc);
+        let (capped, capped_trunc) = decode_content_encoding(
+            &[(String::from("Content-Encoding"), String::from("deflate"))],
+            &zl_bytes,
+            false,
+            4,
+        )
+        .expect("capped deflate decodes");
+        assert_eq!(capped, b"defl");
+        assert!(capped_trunc);
+
+        // Deeply nested JSON falls back to the raw body instead of expanding
+        // quadratically past MAX_JSON_PRETTY_DEPTH (#1085 review).
+        let deep = format!(
+            "{}0{}",
+            "[".repeat(MAX_JSON_PRETTY_DEPTH + 10),
+            "]".repeat(MAX_JSON_PRETTY_DEPTH + 10)
+        );
+        assert!(pretty_print_json(&deep).is_none());
+        assert_eq!(format_decoded_body("jsonc", &deep), deep);
     }
 }
