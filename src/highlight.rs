@@ -4,6 +4,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
 use crate::theme::SyntaxPalette;
+use crate::ts_pack::*;
 
 /// Order matters: the index assigned by `HighlightConfiguration::configure`
 /// is the same as the index into this slice and into `HIGHLIGHT_STYLES`.

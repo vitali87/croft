@@ -256,6 +256,65 @@ pub fn write_own(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io:
     Ok(())
 }
 
+/// Like [`write_own`], but refuses to follow a symlink or write through a
+/// non-regular file (such as a FIFO or directory) at `path`, for repository-owned
+/// paths like `.croft/config.local.json`.
+pub fn write_own_no_follow(
+    path: &std::path::Path,
+    contents: impl AsRef<[u8]>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a symlink — refusing to write through it",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is not a regular file — refusing to write",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let before = stamp(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not a regular file — refusing to write",
+                path.display()
+            ),
+        ));
+    }
+    file.set_len(0)?;
+    file.write_all(contents.as_ref())?;
+    let meta = file.metadata()?;
+    if let Ok(modified) = meta.modified() {
+        record_own_write(path, before, (modified, meta.len()));
+    }
+    Ok(())
+}
+
 /// Record croft's write of `path` from `before` to `after`. Back-to-back
 /// writes chain: the first one's before-state stands.
 fn record_own_write(path: &std::path::Path, before: Option<Stamp>, after: Stamp) {

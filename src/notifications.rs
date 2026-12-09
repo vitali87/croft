@@ -502,7 +502,7 @@ fn error_text(kept: &Kept) -> String {
 /// reported with its status rather than its body (which could echo the
 /// request).
 fn post(req: &Request) -> Result<(), Failure> {
-    let agent = ureq3::Agent::config_builder()
+    let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .max_redirects(0)
         .http_status_as_error(false)
