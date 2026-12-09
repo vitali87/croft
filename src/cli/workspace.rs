@@ -5,10 +5,11 @@
 use super::*;
 
 /// Split the `PATH` argument into the workspace root and the file to open in
-/// the editor. Handing croft a *file* roots the workspace at its parent and
-/// opens the file, so `croft pitch_deck.tex` works and the macOS launcher can
-/// pass a double-clicked document straight through. An explicit `--open-file`
-/// always wins.
+/// the editor. Handing croft a *file* opens it, rooted at the current
+/// directory when that contains it (`croft src/main.rs`, #943) and at its
+/// parent otherwise, so `croft pitch_deck.tex` works and the macOS launcher
+/// can pass a double-clicked document straight through. An explicit
+/// `--open-file` always wins.
 pub(super) fn resolve_workspace(
     path: &Path,
     open_file: Option<PathBuf>,
