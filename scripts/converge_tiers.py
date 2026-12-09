@@ -59,6 +59,10 @@ CLONE_RET_RE = re.compile(r"=\s*(\d+)\s*$")
 
 WORKLOAD_ORDER = ("rs", "cs", "cpp", "md", "sqlite", "csv", "svg", "tgz")
 FAST_WORKLOADS = frozenset({"empty_ws", "empty_norm", "sqlite", "tgz", "csv", "rs", "cs", "cpp"})
+# Non-mutating scroll sequence (10x PageDown + 10x DownArrow). Avoids
+# printable keys like `j` that edit the buffer in VS Code mode and trigger
+# an unsaved-changes prompt on Ctrl+Q during PGO training.
+SCROLL_KEYS: list[bytes] = [b"\x1b[6~"] * 10 + [b"\x1b[B"] * 10
 
 
 def parse_sections(binary: str) -> dict[str, tuple[int, int]]:
@@ -828,7 +832,7 @@ def main() -> None:
             print(f"Seeded cleanly: cli_t={len(cli_t)} post_t={len(post_t)}", flush=True)
 
     plot_data = ("\n".join(str(i % 1000) for i in range(100_000)) + "\n").encode()
-    scroll_keys = [b"\x1b[6~"] * 10 + [b"j"] * 10
+    scroll_keys = list(SCROLL_KEYS)
     cli_jobs = [
         ("ver", ["--version"], None),
         ("info", ["--build-info"], None),
