@@ -817,6 +817,16 @@ fn makefile_tasks(root: &Path) -> Vec<Task> {
                     define_depth -= 1;
                 }
             }
+            // GNU Make reads a `define` body by logical lines too: a physical
+            // line after a backslash continuation is still part of the line
+            // above, never a `define` / `endef` directive of its own.
+            if has_odd_trailing_backslashes(raw_line) {
+                for cont in lines.by_ref() {
+                    if !has_odd_trailing_backslashes(cont) {
+                        break;
+                    }
+                }
+            }
             continue;
         }
         // Join top-level backslash-continued lines into one logical line so a
@@ -3331,5 +3341,47 @@ real_build:
                 "bogus task {bogus} leaked into {labels:?}"
             );
         }
+    }
+
+    /// #1081: inside a `define` body a backslash-continued line swallows the
+    /// next physical line, as GNU Make reads the body by logical lines. A
+    /// `define` or `endef` there is variable text, so it neither nests a
+    /// block (hiding every later target) nor closes one early (leaking the
+    /// body's text as targets).
+    #[test]
+    fn makefile_define_body_continuations_hide_no_directives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(
+            p.join("Makefile"),
+            "\
+define SCRIPT
+echo hello \\
+define helper
+endef
+build:
+\t@echo built
+define CONT_ENDEF
+echo a \\
+more \\
+endef
+inner_fake:
+endef
+after:
+\t@true
+",
+        )
+        .unwrap();
+        let labels: Vec<String> = discover_tasks(p).into_iter().map(|t| t.label).collect();
+        for want in ["make build", "make after"] {
+            assert!(
+                labels.contains(&want.to_string()),
+                "missing {want} in {labels:?}"
+            );
+        }
+        assert!(
+            !labels.contains(&"make inner_fake".to_string()),
+            "a continued `endef` closed the body early: {labels:?}"
+        );
     }
 }
