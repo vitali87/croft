@@ -163,7 +163,14 @@ impl Widget for &mut PtyTerminal {
             }
         });
 
-        self.resize(cols, rows);
+        // The gutter opening or closing re-wraps the rows rather than
+        // clipping them, so no text printed before it hides behind it.
+        if ts_gutter == self.ts_gutter {
+            self.resize(cols, rows);
+        } else {
+            self.ts_gutter = ts_gutter;
+            self.resize_for_gutter(cols, rows);
+        }
 
         // Snapshot before taking the term lock: command_decorations locks
         // the term itself and FairMutex is not reentrant.

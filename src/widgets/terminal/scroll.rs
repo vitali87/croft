@@ -159,6 +159,29 @@ impl PtyTerminal {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.resize_with(cols, rows, resize_term);
+    }
+
+    /// Resize for the timestamps gutter opening or closing (#953 review).
+    /// The pane kept its size; only the room beside the text changed. So
+    /// every row is re-wrapped to the new width, as alacritty does, instead
+    /// of [`resize_term`] clipping each row a program ended itself: clipping
+    /// hid the tail of every full-width line printed before the gutter
+    /// opened (from the screen, from find and from copy), which is the text
+    /// the timestamps are there to explain. Closing the gutter joins those
+    /// rows up again.
+    pub(super) fn resize_for_gutter(&mut self, cols: u16, rows: u16) {
+        self.resize_with(cols, rows, |term, size| term.resize(size));
+    }
+
+    /// Resize the grid with `apply`, carrying captures and row timestamps
+    /// with their text, then the pty.
+    fn resize_with(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        apply: impl FnOnce(&mut Term<VoidListener>, TermSize),
+    ) {
         // A degenerate pane (a host window shrunk to a sliver leaves the
         // layout no room) must not reach alacritty: Term::resize panics on
         // a zero/one-cell grid mid-reflow. Keep the last sane size; the
@@ -185,10 +208,21 @@ impl PtyTerminal {
         let mut term = self.term.lock();
         let size = TermSize::new(cols as usize, rows as usize);
         let mut clock = self.clock.lock().unwrap();
+        // Lock order term -> clock -> line_times, and line_times is let go
+        // before capture_rows is taken: the two never nest.
+        let held = if term.columns() == size.columns() {
+            None
+        } else {
+            hold_line_times(&mut term, &mut clock, &self.line_times.lock().unwrap())
+        };
         self.capture_rows
             .lock()
             .unwrap()
-            .reflow(&mut term, &mut clock, |term| resize_term(term, size));
+            .reflow(&mut term, &mut clock, |term| apply(term, size));
+        if let Some(held) = held {
+            let mut lt = self.line_times.lock().unwrap();
+            restore_line_times(&mut term, &mut clock, &mut lt, held);
+        }
         drop(clock);
         self.backend.resize(cols, rows);
         drop(term);

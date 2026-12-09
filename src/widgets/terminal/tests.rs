@@ -6056,6 +6056,129 @@ fn timestamps_reserve_gutter_without_overwriting_output_or_cleared_rows() {
     );
 }
 
+/// Every grid row from the top of the scrollback to the cursor: its text
+/// (trailing blanks trimmed) and the arrival time stamped on it.
+fn rows_with_times(pane: &PtyTerminal) -> Vec<(String, Option<u64>)> {
+    let term = pane.term.lock();
+    let top = term.grid().topmost_line().0;
+    let cursor = term.grid().cursor.point.line.0;
+    let texts: Vec<(i32, String)> = (top..=cursor)
+        .map(|l| (l, row_text_and_cols(&term, l).0.trim_end().to_string()))
+        .collect();
+    drop(term);
+    texts
+        .into_iter()
+        .map(|(l, text)| (text, pane.row_time(l)))
+        .collect()
+}
+
+/// #953 review: turning timestamps on after output was printed re-wraps a
+/// full-width row into the narrower grid instead of clipping it, so its tail
+/// (`status=FAILED`) stays on screen, in find and in copy, with the row's
+/// time beside both halves. Turning timestamps off joins the row again.
+#[test]
+fn opening_the_timestamp_gutter_rewraps_earlier_full_width_output() {
+    let (_tmp, mut pane) = quiet_pty();
+    let area = Rect::new(0, 0, 62, 10); // inner = 60 x 8
+    let mut buf = Buffer::empty(area);
+    (&mut pane).render(area, &mut buf);
+    let tail = "status=FAILED";
+    let line = format!("{}{tail}", "x".repeat(60 - tail.len()));
+    feed_pty(&pane, format!("{line}\r\n$ ").as_bytes());
+    let mut prev = 0i64;
+    pane.stamp_chunk_for_test(&mut prev, 1_000);
+
+    pane.show_timestamps = true;
+    buf.reset();
+    (&mut pane).render(area, &mut buf);
+    let cols = usize::from(60 - render::TIMESTAMP_GUTTER_COLS);
+    assert_eq!(usize::from(pane.grid_cols()), cols);
+    let rows = rows_with_times(&pane);
+    let (head, rest) = line.split_at(cols);
+    assert!(
+        rows.contains(&(head.to_string(), Some(1_000)))
+            && rows.contains(&(rest.to_string(), Some(1_000))),
+        "the full-width row must re-wrap whole, each half keeping its time: {rows:?}"
+    );
+    // The half on screen shows its time in the gutter.
+    let shown = (0..8)
+        .map(|y| {
+            (1..61)
+                .map(|x| buf[(x, 1 + y)].symbol())
+                .collect::<String>()
+        })
+        .find(|r| r.starts_with(rest))
+        .unwrap_or_else(|| panic!("the row's tail is not on screen"));
+    assert!(shown.contains(&clock::hhmmss(1_000)), "{shown:?}");
+
+    pane.show_timestamps = false;
+    buf.reset();
+    (&mut pane).render(area, &mut buf);
+    assert_eq!(pane.grid_cols(), 60);
+    let rows = rows_with_times(&pane);
+    assert!(
+        rows.contains(&(line.clone(), Some(1_000))),
+        "closing the gutter joins the row again: {rows:?}"
+    );
+}
+
+/// #953 review: a resize that re-wraps soft-wrapped output (the timestamps
+/// gutter opening or closing, or the window changing width) carries each
+/// row's arrival time with its text, rather than leaving the times on the
+/// grid rows they were stamped on, where other lines' text lands.
+#[test]
+fn rewrapping_soft_wrapped_output_keeps_each_lines_arrival_time() {
+    let (_tmp, mut pane) = quiet_pty();
+    let area = Rect::new(0, 0, 62, 10); // inner = 60 x 8
+    let mut buf = Buffer::empty(area);
+    (&mut pane).render(area, &mut buf);
+    let mut prev = 0i64;
+    let lines = [
+        ('a', 100, 1_000),
+        ('b', 5, 2_000_000),
+        ('c', 100, 4_000_000),
+    ];
+    for (i, &(ch, len, ms)) in lines.iter().enumerate() {
+        let prompt = if i + 1 == lines.len() { "$ " } else { "" };
+        feed_pty(
+            &pane,
+            format!("{}\r\n{prompt}", ch.to_string().repeat(len)).as_bytes(),
+        );
+        pane.stamp_chunk_for_test(&mut prev, ms);
+    }
+    let check = |pane: &PtyTerminal, cols: usize| {
+        let rows = rows_with_times(pane);
+        for &(ch, len, ms) in &lines {
+            let own: Vec<_> = rows
+                .iter()
+                .filter(|(t, _)| t.starts_with(ch) && t.chars().all(|c| c == ch))
+                .collect();
+            assert_eq!(own.len(), len.div_ceil(cols), "{ch} rows: {rows:?}");
+            assert!(
+                own.iter().all(|(_, t)| *t == Some(ms)),
+                "{ch} rows must keep their own time at {cols} columns: {rows:?}"
+            );
+        }
+    };
+    check(&pane, 60);
+
+    pane.show_timestamps = true;
+    (&mut pane).render(area, &mut buf);
+    let narrow = usize::from(60 - render::TIMESTAMP_GUTTER_COLS);
+    assert_eq!(usize::from(pane.grid_cols()), narrow);
+    check(&pane, narrow);
+
+    // The reader's next pass stamps only what it prints, not the rows the
+    // re-wrap moved under its old idea of the cursor's row.
+    feed_pty(&pane, b"ok\r\n$ ");
+    pane.stamp_chunk_for_test(&mut prev, 6_000_000);
+    check(&pane, narrow);
+
+    pane.show_timestamps = false;
+    (&mut pane).render(area, &mut buf);
+    check(&pane, 60);
+}
+
 #[test]
 fn osc1337_decompression_bomb_is_dropped_at_pty_ingest() {
     use base64::Engine as _;
