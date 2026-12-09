@@ -1,0 +1,1 @@
+- Editor context menus and reference/location pickers now dismiss automatically when opening Quick Open, Command Palette, symbol pickers, switching files/tabs, or moving focus to another pane, and show a status hint when keys are pressed while a menu has focus.

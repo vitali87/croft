@@ -574,6 +574,7 @@ impl App {
         let mut tab_tooltip_area: Option<Rect> = None;
         let size = frame.area();
         self.last_frame_area = size;
+        self.dismiss_stale_context_menu();
         if let Some(menu) = self.context_menu.as_mut() {
             menu.localize();
         }
