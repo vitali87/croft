@@ -104,10 +104,10 @@ impl SyntaxPalette {
         fg: (0xd3, 0xd9, 0xd8),
     };
 
-    /// Croft Presentability's code palette: Croft Loch's tones with a hair
+    /// Croft Present's code palette: Croft Loch's tones with a hair
     /// brighter comment ink so every role clears 4.5:1 even over the brightest
     /// top-left teal and bottom-right amber corners of the ambient glow.
-    pub const PRESENTABILITY: SyntaxPalette = SyntaxPalette {
+    pub const PRESENT: SyntaxPalette = SyntaxPalette {
         comment: (0x7e, 0x90, 0x8e),
         ..SyntaxPalette::LOCH
     };
@@ -152,7 +152,7 @@ impl Surfaces {
 }
 
 /// Dual-corner radial ambient glow painted across pane backgrounds
-/// (Croft Presentability): a cool teal aura anchored at the top-left and a
+/// (Croft Present): a cool teal aura anchored at the top-left and a
 /// warm amber aura anchored at the bottom-right, settling to the obsidian
 /// canvas through the middle. Evaluated per cell with a C2-smooth polynomial
 /// radial kernel `(1 - d^2)^3` (zero `sqrt` calls, zero allocations).
@@ -227,7 +227,7 @@ impl AmbientGlow {
 /// A complete IDE color palette. `Copy` and cheap to pass by value: the strings
 /// are interned to `&'static` when loaded from a manifest, and the colors are
 /// plain bytes. Equality is by value, so a registry-loaded theme compares equal
-/// to the matching [`Theme::LOCH`]/[`Theme::PRESENTABILITY`]/[`Theme::BLACK`]/[`Theme::DARK_BLUE`] const.
+/// to the matching [`Theme::LOCH`]/[`Theme::PRESENT`]/[`Theme::BLACK`]/[`Theme::DARK_BLUE`] const.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     id: &'static str,
@@ -327,13 +327,13 @@ impl Theme {
         ambient_glow: None,
     };
 
-    /// Croft Presentability — Croft's presentation look: layered obsidian
+    /// Croft Present — Croft's presentation look: layered obsidian
     /// surfaces bathed in a subtle teal-to-amber ambient radial glow across
     /// every pane background, with the brand gradient along the focused pane's
     /// top edge. Values mirror the bundled manifest.
-    pub const PRESENTABILITY: Theme = Theme {
-        id: "presentability",
-        label: "Croft Presentability",
+    pub const PRESENT: Theme = Theme {
+        id: "present",
+        label: "Croft Present",
         bg: (0x00, 0x00, 0x00),
         accent: (0x4f, 0xb1, 0xa6),
         selection: (0x26, 0x4f, 0x4a),
@@ -344,7 +344,7 @@ impl Theme {
         osk_special: (0x14, 0x16, 0x1b),
         osk_armed: (0x0e, 0x7e, 0x76),
         ansi: VSCODE_ANSI,
-        syntax: SyntaxPalette::PRESENTABILITY,
+        syntax: SyntaxPalette::PRESENT,
         tab_strip: (0x0e, 0x10, 0x11),
         tab_inactive: (0x0e, 0x10, 0x11),
         tab_active: (0x00, 0x00, 0x00),
@@ -508,11 +508,18 @@ impl Theme {
     /// Resolve a persisted `id` to a theme, falling back to the default for
     /// anything unrecognized (forward/backward-compatible prefs).
     pub fn from_id(id: &str) -> Self {
-        Theme::all()
-            .iter()
-            .find(|t| t.id == id)
-            .copied()
-            .unwrap_or_else(Theme::default_theme)
+        let all = Theme::all();
+        if let Some(theme) = all.iter().find(|t| t.id == id) {
+            return *theme;
+        }
+        // Keep configs persisted under the old `"presentability"` id loading
+        // Croft Present after the rename.
+        if id == "presentability"
+            && let Some(theme) = all.iter().find(|t| t.id == "present")
+        {
+            return *theme;
+        }
+        Theme::default_theme()
     }
 
     /// Stable on-disk identifier, persisted in the prefs file.
@@ -568,7 +575,7 @@ impl Theme {
     }
 
     /// Dual-corner radial ambient glow painted across pane backgrounds (Croft
-    /// Presentability), or `None` for a flat background.
+    /// Present), or `None` for a flat background.
     pub fn ambient_glow(self) -> Option<AmbientGlow> {
         self.ambient_glow
     }
@@ -1493,9 +1500,9 @@ mod tests {
             "manifest == const LOCH"
         );
         assert_eq!(
-            Theme::from_id("presentability"),
-            Theme::PRESENTABILITY,
-            "manifest == const PRESENTABILITY"
+            Theme::from_id("present"),
+            Theme::PRESENT,
+            "manifest == const PRESENT"
         );
     }
 
@@ -1564,9 +1571,9 @@ mod tests {
         }
         // These are imports of external editor palettes, not croft's own brand:
         // they must use the flat-accent look, never the teal gradient chrome.
-        // Croft Black, Croft Loch, and Croft Presentability are the brand.
+        // Croft Black, Croft Loch, and Croft Present are the brand.
         for t in Theme::all() {
-            if !matches!(t.id(), "black" | "loch" | "presentability") {
+            if !matches!(t.id(), "black" | "loch" | "present") {
                 assert!(!t.gradient(), "`{}` must not use gradient chrome", t.id());
             }
         }
@@ -2174,7 +2181,7 @@ mod tests {
         for t in Theme::all() {
             assert_eq!(
                 t.surfaces().is_some(),
-                matches!(t.id(), "loch" | "presentability"),
+                matches!(t.id(), "loch" | "present"),
                 "{}",
                 t.id()
             );
@@ -2183,11 +2190,11 @@ mod tests {
     }
 
     #[test]
-    fn only_croft_presentability_carries_ambient_glow() {
+    fn only_croft_present_carries_ambient_glow() {
         for t in Theme::all() {
             assert_eq!(
                 t.ambient_glow().is_some(),
-                t.id() == "presentability",
+                t.id() == "present",
                 "{}",
                 t.id()
             );
@@ -2197,16 +2204,18 @@ mod tests {
     }
 
     #[test]
-    fn croft_presentability_carries_ambient_glow_and_readable_palette() {
-        let p = Theme::from_id("presentability");
-        assert_eq!(p.id(), "presentability");
-        assert_eq!(p.label(), "Croft Presentability");
+    fn croft_present_carries_ambient_glow_and_readable_palette() {
+        let p = Theme::from_id("present");
+        assert_eq!(p.id(), "present");
+        assert_eq!(p.label(), "Croft Present");
+        // Persisted configs written before the rename still resolve cleanly.
+        assert_eq!(Theme::from_id("presentability"), Theme::PRESENT);
         assert_eq!(p.editor_bg_rgb(), (0x00, 0x00, 0x00));
         assert!(p.gradient(), "the brand gradient marks focus");
-        let s = p.surfaces().expect("Croft Presentability draws surfaces");
+        let s = p.surfaces().expect("Croft Present draws surfaces");
         let glow = p
             .ambient_glow()
-            .expect("Croft Presentability carries ambient glow");
+            .expect("Croft Present carries ambient glow");
         assert_eq!(glow, AmbientGlow::DEFAULT);
         assert_eq!(p.tab_active_bg(), p.editor_bg());
         assert_eq!(p.tab_strip_bg(), s.chrome());
