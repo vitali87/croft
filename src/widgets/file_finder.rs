@@ -1185,24 +1185,27 @@ fn fuzzy_score_single(needle: &str, hay_lower: &str, filename_start: usize) -> O
         .map(|score| score.saturating_sub(hay_lower.len() as i32 / 4))
 }
 
+/// How well `needle` fuzzy-matches `hay_lower` (higher is better), or
+/// `None`. Several space-separated words (#979) match each on its own, in
+/// any order (`wrap toggle` finds `View: Toggle Word Wrap`), but a match of
+/// the query as typed, spaces and order kept, scores what it scored before:
+/// the better of the two counts, so `toggle terminal` still puts
+/// `View: Toggle Terminal` above `Terminal: Toggle Timestamps`.
 pub fn fuzzy_score(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
+    let as_typed = fuzzy_score_single(needle, hay_lower, filename_start);
     if !needle.chars().any(char::is_whitespace) {
-        return fuzzy_score_single(needle, hay_lower, filename_start);
+        return as_typed;
     }
+    // Every word must match; one missing rejects the row (a match as typed
+    // implies each word matches, so it is never lost here).
     let mut total: i32 = 0;
-    let mut any_term = false;
     for term in needle.split_whitespace() {
-        let s = fuzzy_score_raw(term, hay_lower, filename_start)?;
-        total = total.saturating_add(s);
-        any_term = true;
+        total = total.saturating_add(fuzzy_score_raw(term, hay_lower, filename_start)?);
     }
-    if !any_term {
-        return Some(0);
-    }
-    Some(total.saturating_sub(hay_lower.len() as i32 / 4))
+    as_typed.max(Some(total.saturating_sub(hay_lower.len() as i32 / 4)))
 }
 
 /// Draw Go to File over `area`. `center` is Quick Input Position: Center;
