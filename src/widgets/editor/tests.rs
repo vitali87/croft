@@ -24141,3 +24141,85 @@ fn narrow_viewport_clips_gutter_and_wrapped_continuation_without_panicking() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     (&mut ed).render(area, &mut buf);
 }
+
+/// #1038: sheet grid (CSV/TSV/xlsx) and SQLite viewer text, headers, title
+/// bar, zebra rows, and edit-mode caret must stay readable (>= 4.5:1 WCAG
+/// contrast) across every bundled light and dark theme.
+#[test]
+fn sheet_grid_keeps_readable_contrast_across_all_bundled_themes() {
+    use crate::theme::{Theme, contrast_ratio};
+    let to_rgb = |c: Color, fallback: Color| -> (u8, u8, u8) {
+        let resolved = match c {
+            Color::Reset => fallback,
+            other => other,
+        };
+        match resolved {
+            Color::Rgb(r, g, b) => (r, g, b),
+            Color::White => (0xff, 0xff, 0xff),
+            Color::Black => (0, 0, 0),
+            Color::Gray => (0xaa, 0xaa, 0xaa),
+            Color::DarkGray => (0x55, 0x55, 0x55),
+            other => panic!("unexpected named color {other:?}"),
+        }
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = tmp.path().join("sales.csv");
+    std::fs::write(&csv, "region,q1,q2\nnorth,100,200\nsouth,300,400\n").unwrap();
+    let area = Rect::new(0, 0, 60, 10);
+
+    for &theme in Theme::all() {
+        let mut ed = Editor::new();
+        ed.open(&csv).unwrap();
+        ed.theme = theme;
+        let fallback_bg = theme.editor_bg();
+
+        // Normal viewing mode: title bar, column header, even row, odd zebra row.
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        (&mut ed).render(area, &mut buf);
+        let inner = ed.last_inner;
+        let grid = ed.sheet.as_ref().expect("sheet view").grid;
+        let checks = [
+            ("title bar", inner.x + 1, inner.y),
+            ("column header", grid.body_x, inner.y + 1),
+            ("selected cell", grid.body_x, grid.data_top),
+            // Second column on row 0 (unselected even row) and row 1 (odd zebra row).
+            ("even row cell", grid.body_x + 8, grid.data_top),
+            ("odd zebra cell", grid.body_x + 8, grid.data_top + 1),
+        ];
+        for (label, x, y) in checks {
+            let cell = &buf[(x, y)];
+            let fg = to_rgb(cell.fg, fallback_bg);
+            let bg = to_rgb(cell.bg, fallback_bg);
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{:?} {label} contrast {ratio:.2}:1 < 4.5 (fg={:?}, bg={:?}, sym={:?})",
+                theme.label(),
+                cell.fg,
+                cell.bg,
+                cell.symbol()
+            );
+        }
+
+        // In-grid edit mode caret cell must also maintain >= 4.5:1 contrast.
+        if let Some(view) = ed.sheet.as_mut() {
+            view.editing = Some(crate::sheet::CellEdit {
+                value: String::from("north"),
+                cursor: 5,
+            });
+        }
+        let mut edit_buf = ratatui::buffer::Buffer::empty(area);
+        (&mut ed).render(area, &mut edit_buf);
+        let caret = &edit_buf[(grid.body_x + 5, grid.data_top)];
+        let fg = to_rgb(caret.fg, fallback_bg);
+        let bg = to_rgb(caret.bg, fallback_bg);
+        let ratio = contrast_ratio(fg, bg);
+        assert!(
+            ratio >= 4.5,
+            "{:?} edit caret contrast {ratio:.2}:1 < 4.5 (fg={:?}, bg={:?})",
+            theme.label(),
+            caret.fg,
+            caret.bg,
+        );
+    }
+}

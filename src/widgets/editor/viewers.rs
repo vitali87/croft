@@ -316,7 +316,7 @@ pub(super) fn render_image_placeholder(
         inner.y,
         &header,
         Style::default()
-            .fg(Color::White)
+            .fg(theme.ui(Color::White))
             .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
             .add_modifier(Modifier::BOLD),
     );
@@ -461,7 +461,7 @@ pub(super) fn render_log(
         format!(" {name} — rendered log, {total} lines ")
     };
     let head_style = Style::default()
-        .fg(Color::White)
+        .fg(theme.ui(Color::White))
         .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)));
     buf.set_stringn(
         inner.x,
@@ -658,7 +658,7 @@ pub(super) fn render_hex(
         &header,
         inner.width as usize,
         Style::default()
-            .fg(Color::White)
+            .fg(theme.ui(Color::White))
             .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
             .add_modifier(Modifier::BOLD),
     );
@@ -829,7 +829,7 @@ pub(super) fn render_archive(
         &header,
         inner.width as usize,
         Style::default()
-            .fg(Color::White)
+            .fg(theme.ui(Color::White))
             .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
             .add_modifier(Modifier::BOLD),
     );
@@ -931,7 +931,7 @@ pub(super) fn render_sheet(
         inner.y,
         &header,
         Style::default()
-            .fg(Color::White)
+            .fg(theme.ui(Color::White))
             .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
             .add_modifier(Modifier::BOLD),
     );
@@ -958,7 +958,7 @@ pub(super) fn render_sheet(
 
     // Header row backdrop.
     let head_style = Style::default()
-        .fg(Color::White)
+        .fg(theme.ui(Color::White))
         .bg(theme.ui(Color::Rgb(0x07, 0x33, 0x55)))
         .add_modifier(Modifier::BOLD);
     for x in inner.x..inner.x + inner.width {
@@ -980,12 +980,13 @@ pub(super) fn render_sheet(
     // Data rows.
     let row_end = (sheet.scroll_row + data_rows).min(row_count);
     // Base rows wear the canvas bg (see [`canvas_bg`]); alternating rows
-    // keep an explicit lift for the zebra stripe.
-    let row_style = Style::default().fg(Color::White).bg(bg);
+    // keep an explicit lift for the zebra stripe. Foregrounds adapt via
+    // `Theme::ui` so cells stay legible on light themes (#1038).
+    let row_style = Style::default().fg(theme.ui(Color::White)).bg(bg);
     let alt_row_style = Style::default()
-        .fg(Color::White)
+        .fg(theme.ui(Color::White))
         .bg(theme.ui(Color::Rgb(0x24, 0x29, 0x37)));
-    let gutter_style = Style::default().fg(Color::DarkGray);
+    let gutter_style = Style::default().fg(theme.ui(Color::DarkGray));
     for (display_row, row_idx) in (sheet.scroll_row..row_end).enumerate() {
         let y = data_top + display_row as u16;
         let style = if display_row % 2 == 0 {
@@ -1045,7 +1046,7 @@ pub(super) fn render_sheet(
                     buf[(cx, y)].set_style(
                         Style::default()
                             .fg(theme.accent())
-                            .bg(Color::Black)
+                            .bg(theme.accent_contrast_fg())
                             .add_modifier(Modifier::BOLD),
                     );
                 } else {
@@ -1063,7 +1064,9 @@ pub(super) fn render_sheet(
                 }
             } else if sheet.null_cells.contains(&(row_idx, *c)) {
                 // SQL NULL (#1002): dimmed, so it reads apart from `''`.
-                let null_style = style.fg(Color::DarkGray).add_modifier(Modifier::ITALIC);
+                let null_style = style
+                    .fg(theme.ui(Color::DarkGray))
+                    .add_modifier(Modifier::ITALIC);
                 let null = crate::sqlite_view::NULL_LABEL;
                 write_cell(buf, body_x + *x_off, y, w, null, null_style);
             } else {

@@ -836,7 +836,8 @@ impl Theme {
     /// built-in dark theme has a light accent, so black text is unchanged
     /// there; a dark accent (Croft Light's #005fb8) flips to white.
     pub fn accent_contrast_fg(self) -> Color {
-        if luma(self.accent) < 128.0 {
+        if contrast_ratio((0xff, 0xff, 0xff), self.accent) >= contrast_ratio((0, 0, 0), self.accent)
+        {
             Color::White
         } else {
             Color::Black
