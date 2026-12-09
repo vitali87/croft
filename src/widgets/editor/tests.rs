@@ -141,7 +141,52 @@ fn snippet_expansion_places_caret_and_tab_advances_with_drift() {
         "xs",
         "$2 must track the drift from the longer $1"
     );
-    // The last stop ends the session.
+    // Implicit $0 keeps the session active so Tab after the last placeholder
+    // jumps past `:` to the end of the snippet instead of indenting mid-line (#1023).
+    assert!(e.snippet_active());
+    e.insert_str("orders");
+    assert_eq!(e.lines[0], "for idx in orders:");
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 18));
+    assert_eq!(e.selection_text(), "");
+    // Reaching the implicit final stop ends the session.
+    assert!(!e.snippet_active());
+}
+
+/// #1023: single-placeholder snippets without `$0` (such as LSP call
+/// completions `foo(${1:arg})`) and snippets with text following the cursor
+/// get an implicit `$0` at the end of the inserted snippet, while an explicit
+/// `$0` or a trailing bare `$1` is respected without adding a redundant stop.
+#[test]
+fn snippet_without_dollar_zero_tabs_to_end_of_inserted_text() {
+    // Single placeholder inside call parens, with trailing comment already on the line.
+    let mut e = editor_with("  # tail");
+    (e.cursor_row, e.cursor_col) = (0, 0);
+    e.expand_snippet("foo(${1:arg})", 0);
+    assert_eq!(e.lines[0], "foo(arg)  # tail");
+    assert_eq!(e.selection_text(), "arg");
+    assert!(e.snippet_active());
+    e.insert_str("value");
+    assert!(e.snippet_next());
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (0, 10),
+        "Tab lands right after `)`, before the pre-existing trailing comment"
+    );
+    assert!(!e.snippet_active());
+
+    // Explicit $0 still wins and does not add an extra stop after it.
+    let mut e = editor_with("");
+    e.expand_snippet("try:\n    $0\nexcept ${1:Err}:", 0);
+    assert_eq!(e.selection_text(), "Err");
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (1, 4));
+    assert!(!e.snippet_active());
+
+    // Trailing zero-length stop already at the end of the snippet needs no extra Tab.
+    let mut e = editor_with("");
+    e.expand_snippet("return $1", 0);
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 7));
     assert!(!e.snippet_active());
 }
 
@@ -5952,6 +5997,55 @@ fn a_preview_rebuilt_from_another_pane_refreshes_its_row_caches() {
     assert_eq!(md.row_of_line.len(), md.lines.len(), "scroll-sync rows");
     assert_eq!(md.runnables.len(), 1);
     assert_eq!(md.run_rows.len(), 1, "the new block's play glyph has a row");
+}
+
+/// #1056: resizing a Markdown preview with a wide table refits the table to
+/// the new pane width so rows stay aligned inside their columns instead of
+/// soft-wrapping under column 0.
+#[test]
+fn markdown_preview_refits_wide_tables_on_resize() {
+    let md = "\
+| Requirement | Why |
+| --- | --- |
+| A fairly long first column cell that sets the column width | A second column with enough words to run past the right edge of the preview pane |
+";
+    let mut e = editor_with(md);
+    e.lang = Some(LangKind::Markdown);
+    assert!(e.toggle_markdown_preview());
+
+    // Render at width 85 (inner ~83, text_area ~80) then resize narrower to 60.
+    for pane_w in [85u16, 60u16] {
+        let _ = first_row_screen(&mut e, pane_w, 20);
+        let preview = e.markdown_preview.as_ref().unwrap();
+        let text_w = preview.last_area.width as usize;
+        assert_eq!(preview.built_width, Some(preview.last_area.width));
+        let table_rows: Vec<String> = preview
+            .rows
+            .iter()
+            .map(|r| r.concat())
+            .filter(|r| r.contains('\u{2502}') || r.contains('\u{253c}'))
+            .collect();
+        assert!(
+            table_rows.len() > 3,
+            "table wrapped at width {text_w}: {table_rows:#?}"
+        );
+        let seams: Vec<usize> = table_rows
+            .iter()
+            .map(|r| {
+                let at = r.find(['\u{2502}', '\u{253c}']).unwrap();
+                r[..at].chars().count()
+            })
+            .collect();
+        assert!(
+            seams.iter().all(|&c| c == seams[0]),
+            "every table seam must align at pane width {pane_w}: {table_rows:#?}"
+        );
+        let rule_count = table_rows.iter().filter(|r| r.contains('\u{253c}')).count();
+        assert_eq!(
+            rule_count, 1,
+            "header rule must not wrap into two: {table_rows:#?}"
+        );
+    }
 }
 
 /// Render into a fresh buffer and return the whole screen as one string.
@@ -18060,6 +18154,50 @@ fn sort_lines_without_selection_sorts_whole_buffer() {
     assert_eq!(e.lines, vec!["a", "b", "c"]);
 }
 
+/// #1018: Sort Lines uses a locale-style collation key (case-folded and
+/// diacritic-folded primary order, unaccented before accented, lowercase
+/// before uppercase) instead of raw UTF-8 byte order, and Descending is its
+/// exact reverse.
+#[test]
+fn sort_lines_collates_case_and_diacritics_like_vscode() {
+    let input = "banana\nzebra\nApple\n\u{00c9}clair\ncherry\napple\neclair\nBanana";
+    let mut e = editor_with(input);
+    e.sort_lines(true);
+    let expected_asc = vec![
+        "apple",
+        "Apple",
+        "banana",
+        "Banana",
+        "cherry",
+        "eclair",
+        "\u{00c9}clair",
+        "zebra",
+    ];
+    assert_eq!(e.lines, expected_asc);
+
+    // Descending is the reverse of the same collation order.
+    e.sort_lines(false);
+    let mut expected_desc = expected_asc;
+    expected_desc.reverse();
+    assert_eq!(e.lines, expected_desc);
+
+    // Also verify unaccented vs accented, diacritic position, and lowercase vs
+    // uppercase ties.
+    let mut ties = editor_with("\u{00c9}clair\nEclair\n\u{00e9}clair\neclair");
+    ties.sort_lines(true);
+    assert_eq!(
+        ties.lines,
+        vec!["eclair", "Eclair", "\u{00e9}clair", "\u{00c9}clair"]
+    );
+
+    // Secondary diacritic comparison respects per-character position (an
+    // accented earlier letter sorts after an unaccented earlier letter even
+    // when a later letter carries an accent).
+    let mut pos = editor_with("c\u{00e1}f\u{00e9}\ncaf\u{00e9}\ncafe");
+    pos.sort_lines(true);
+    assert_eq!(pos.lines, vec!["cafe", "caf\u{00e9}", "c\u{00e1}f\u{00e9}"]);
+}
+
 // ---- Trim Trailing Whitespace ----
 
 #[test]
@@ -18271,6 +18409,140 @@ fn set_linked_ranges_rejects_multiline_and_singleton_sets() {
     );
     e.set_linked_ranges(&[(0, 1, 0, 2)]);
     assert!(!e.has_linked_ranges(), "a single range cannot mirror");
+}
+
+/// #1077: selecting a tag name (double-click / Ctrl+D) and typing the new name
+/// must mirror across the closing tag instead of dropping the link on the
+/// first keystroke, while selections that cross outside the linked range must
+/// still be rejected.
+#[test]
+fn linked_editing_mirrors_typing_over_selected_tag_name() {
+    let mut e = editor_with("<div class=\"card\">\n  <p>Hello</p>\n</div>");
+    e.set_linked_ranges(&[(0, 1, 0, 4), (2, 2, 2, 5)]);
+    e.cursor_row = 0;
+    e.cursor_col = 4;
+    e.selection = Some(EditorSelection {
+        anchor: (0, 1),
+        head: (0, 4),
+    });
+    for ch in "section".chars() {
+        e.insert_char(ch);
+        assert!(e.mirror_linked_edit(), "char '{ch}' must mirror");
+    }
+    assert_eq!(e.lines[0], "<section class=\"card\">");
+    assert_eq!(e.lines[2], "</section>");
+
+    // Same-row pair with reverse selection (head at start of range).
+    let mut same = editor_with("<div>hi</div>");
+    same.set_linked_ranges(&[(0, 1, 0, 4), (0, 9, 0, 12)]);
+    same.cursor_row = 0;
+    same.cursor_col = 1;
+    same.selection = Some(EditorSelection {
+        anchor: (0, 4),
+        head: (0, 1),
+    });
+    for ch in "span".chars() {
+        same.insert_char(ch);
+        assert!(same.mirror_linked_edit(), "same-row '{ch}' must mirror");
+    }
+    assert_eq!(same.lines[0], "<span>hi</span>");
+
+    // Same-row pair replacing the CLOSING tag: shrinking the earlier opening
+    // tag must rebase `cursor_col` so subsequent keystrokes stay inside the
+    // closing tag rather than landing after `>`.
+    let mut closing = editor_with("<div>hi</div>");
+    closing.set_linked_ranges(&[(0, 1, 0, 4), (0, 9, 0, 12)]);
+    closing.cursor_row = 0;
+    closing.cursor_col = 12;
+    closing.selection = Some(EditorSelection {
+        anchor: (0, 9),
+        head: (0, 12),
+    });
+    for ch in "span".chars() {
+        closing.insert_char(ch);
+        assert!(
+            closing.mirror_linked_edit(),
+            "closing-tag '{ch}' must mirror"
+        );
+        assert!(
+            closing.linked_ranges_contain(closing.cursor_row, closing.cursor_col),
+            "caret must stay inside closing range after '{ch}' (col={}, line={:?})",
+            closing.cursor_col,
+            closing.lines[0]
+        );
+    }
+    assert_eq!(closing.lines[0], "<span>hi</span>");
+    assert_eq!(closing.cursor_col, 14);
+
+    // Partial selection inside the tag name (`iv` -> `l`).
+    let mut partial = editor_with("<div>\n</div>");
+    partial.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    partial.cursor_row = 0;
+    partial.cursor_col = 4;
+    partial.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 4),
+    });
+    partial.insert_char('l');
+    assert!(partial.mirror_linked_edit());
+    assert_eq!(partial.lines[0], "<dl>");
+    assert_eq!(partial.lines[1], "</dl>");
+
+    // Negative: selection extending outside the linked range (`<d` includes `<`)
+    // must clear the set rather than corrupting the closing tag.
+    let mut outside_left = editor_with("<div>\n</div>");
+    outside_left.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    outside_left.cursor_row = 0;
+    outside_left.cursor_col = 2;
+    outside_left.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 2),
+    });
+    outside_left.insert_char('x');
+    assert!(!outside_left.mirror_linked_edit());
+    assert!(!outside_left.has_linked_ranges());
+    assert_eq!(outside_left.lines[1], "</div>");
+
+    // Negative: selection extending past the end of the linked range (`div `)
+    // must also be rejected.
+    let mut outside_right = editor_with("<div class=\"c\">\n</div>");
+    outside_right.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    outside_right.cursor_row = 0;
+    outside_right.cursor_col = 1;
+    outside_right.selection = Some(EditorSelection {
+        anchor: (0, 5),
+        head: (0, 1),
+    });
+    outside_right.insert_char('x');
+    assert!(!outside_right.mirror_linked_edit());
+    assert!(!outside_right.has_linked_ranges());
+    assert_eq!(outside_right.lines[1], "</div>");
+
+    // Snippet placeholder with linked ranges active: mirroring a much longer
+    // replacement (`div` -> `section`, +4 chars) must rebase later snippet tab
+    // stops on the same row in the same coordinate space as `snippet_next()`.
+    let mut snip = editor_with("");
+    snip.expand_snippet("<${1:div}></div>${2:hello}$0", 0);
+    assert_eq!(snip.lines[0], "<div></div>hello");
+    assert_eq!(snip.selection_text(), "div");
+    snip.set_linked_ranges(&[(0, 1, 0, 4), (0, 7, 0, 10)]);
+    for ch in "section".chars() {
+        snip.insert_char(ch);
+        assert!(snip.mirror_linked_edit());
+    }
+    assert_eq!(snip.lines[0], "<section></section>hello");
+    assert!(snip.snippet_next());
+    assert_eq!(
+        snip.selection_text(),
+        "hello",
+        "pending snippet stop must track sibling tag growth across multi-char growth"
+    );
+    assert!(snip.snippet_next());
+    assert_eq!(
+        snip.cursor_col,
+        "<section></section>hello".len(),
+        "final $0 stop must land at EOL"
+    );
 }
 
 #[test]

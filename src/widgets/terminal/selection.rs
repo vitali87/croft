@@ -616,6 +616,30 @@ pub fn extract_selection_text(
     er: i32,
     ec: usize,
 ) -> String {
+    extract_selection_text_inner(term, sr, sc, er, ec, false)
+}
+
+/// Extract selection text excluding SGR-8 concealed (`Flags::HIDDEN`) cells,
+/// so visually invisible terminal output cannot hide executable commands in
+/// `command_input_text` or command history.
+pub fn extract_visible_selection_text(
+    term: &Term<VoidListener>,
+    sr: i32,
+    sc: usize,
+    er: i32,
+    ec: usize,
+) -> String {
+    extract_selection_text_inner(term, sr, sc, er, ec, true)
+}
+
+fn extract_selection_text_inner(
+    term: &Term<VoidListener>,
+    sr: i32,
+    sc: usize,
+    er: i32,
+    ec: usize,
+    skip_hidden: bool,
+) -> String {
     let cols = term.columns();
     // Clamp the range to the grid: the newest live line is
     // `screen_lines - 1`; the oldest readable line is the grid's topmost
@@ -643,6 +667,9 @@ pub fn extract_selection_text(
                 .flags
                 .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
             {
+                continue;
+            }
+            if skip_hidden && cell.flags.contains(Flags::HIDDEN) {
                 continue;
             }
             let c = cell.c;

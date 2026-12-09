@@ -227,8 +227,13 @@ impl Editor {
         self.seed_bookmark_shadow();
         self.vertical_goal = None;
         // Where the edit about to happen begins — the linked-editing
-        // mirror reads this to locate the keystroke (#254).
+        // mirror reads this to locate the keystroke (#254, #1077).
         self.last_edit_origin = (self.cursor_row, self.cursor_col);
+        self.last_edit_selection = self
+            .selection
+            .as_ref()
+            .filter(|s| s.has_area())
+            .map(EditorSelection::normalised);
         // Where the edit about to happen begins — the merge editor's
         // region tracker reads this when it reconciles (#253).
         self.merge_edit_row = self.cursor_row;
