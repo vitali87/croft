@@ -2689,8 +2689,7 @@ impl App {
                         return;
                     }
                     if self.source_control.click_header_refresh(m.column, m.row) {
-                        self.refresh_source_control();
-                        self.status = String::from("Refreshed Source Control");
+                        self.refresh_source_control_from_key();
                         return;
                     }
                     if self.source_control.click_commit_caret(m.column, m.row) {
