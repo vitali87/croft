@@ -1765,6 +1765,10 @@ pub struct App {
     /// the debuggee runs the text its breakpoints were set against. Off
     /// only by `disable_save_before_debug` (`debug.saveBeforeStart: none`).
     save_before_debug: bool,
+    /// Open Go to File / Quick Open picks in the preview slot (#1010). Off by
+    /// default so Quick Open pins each picked file, matching VS Code's
+    /// `workbench.editor.enablePreviewFromQuickOpen`.
+    quick_open_preview: bool,
     /// Auto-closing pairs (#121), persisted; synced onto the active editor
     /// beside the blame flag.
     auto_close_pairs: bool,
@@ -3918,6 +3922,7 @@ impl App {
             ),
             inline_values_enabled: !built.disable_inline_values,
             save_before_debug: !built.disable_save_before_debug,
+            quick_open_preview: built.quick_open_preview,
             auto_close_pairs: !built.disable_auto_close_pairs,
             paste_reindent: !built.disable_paste_reindent,
             save_cleanup: crate::widgets::editor::SaveCleanup::from_prefs(&built),
