@@ -556,11 +556,15 @@ impl SymbolView {
                         inside
                     }
                 };
+                let old_head_line = line_at(&self.text, self.head_at);
                 let old_first = carry(old_first, edit_first);
                 let old_last = carry(old_last, new_edit_last);
-                let found = kind.zip(self.syntax_name.as_deref()).and_then(|(k, want)| {
-                    crate::outline_syntax::symbols_for(k, text.as_bytes())
-                        .into_iter()
+                let symbols = kind
+                    .map(|k| crate::outline_syntax::symbols_for(k, text.as_bytes()))
+                    .unwrap_or_default();
+                let found = self.syntax_name.as_deref().and_then(|want| {
+                    symbols
+                        .iter()
                         .filter(|s| {
                             s.name == want
                                 && Some((s.kind, s.depth)) == self.syntax_shape
@@ -568,18 +572,87 @@ impl SymbolView {
                                 && (s.range_end_line as usize) >= old_first
                         })
                         .min_by_key(|s| (s.range_start_line as usize).abs_diff(old_first))
+                        .cloned()
                 });
-                match found {
-                    Some(sym) => {
-                        self.range = range_for_lines(
-                            &text,
-                            sym.range_start_line as usize,
-                            sym.range_end_line as usize,
-                        );
-                        (self.first, self.last) = lines_of(&text, self.range);
-                        self.head_at = self.range.start;
+                if let Some(sym) = found {
+                    self.range = range_for_lines(
+                        &text,
+                        sym.range_start_line as usize,
+                        sym.range_end_line as usize,
+                    );
+                    (self.first, self.last) = lines_of(&text, self.range);
+                    self.head_at = self.range.start;
+                } else if let (Some(k), Some(old_name), Some(shape)) =
+                    (kind, self.syntax_name.as_deref(), self.syntax_shape)
+                {
+                    // A multi-site rename (F2 Rename Symbol, Replace All) turns
+                    // into one spanning edit that straddles the symbol's range
+                    // end and lands here. Re-anchor to the same-shape symbol
+                    // sitting on the carried head line when it is a genuinely
+                    // new occurrence of that name (`new_count > old_count`): a
+                    // sibling method already bearing that name in another impl
+                    // does not block the rename, while a neighbour sliding onto
+                    // this line after deletion keeps the count unchanged and
+                    // still reports `Gone` (#1047).
+                    let want_head = if old_edit_last == new_edit_last {
+                        Some(old_head_line)
+                    } else if old_head_line == edit_first {
+                        Some(edit_first)
+                    } else {
+                        None
+                    };
+                    let renamed_sym = want_head.and_then(|head_line| {
+                        let candidates: Vec<_> = symbols
+                            .iter()
+                            .filter(|s| {
+                                (s.kind, s.depth) == shape
+                                    && s.range_start_line as usize == head_line
+                                    && s.name != old_name
+                            })
+                            .collect();
+                        if candidates.is_empty() {
+                            return None;
+                        }
+                        let old_symbols =
+                            crate::outline_syntax::symbols_for(k, self.text.as_bytes());
+                        let mut new_candidates = candidates.into_iter().filter(|candidate| {
+                            let old_count = old_symbols
+                                .iter()
+                                .filter(|o| o.name == candidate.name && (o.kind, o.depth) == shape)
+                                .count();
+                            let new_count = symbols
+                                .iter()
+                                .filter(|s| s.name == candidate.name && (s.kind, s.depth) == shape)
+                                .count();
+                            new_count > old_count
+                        });
+                        let only = new_candidates.next()?;
+                        // Multiple newly introduced same-shape symbols on the
+                        // same head line (e.g. `fn foo() {} fn foobar() {}`
+                        // after Replace All `foo` -> `bar`) are ambiguous:
+                        // reject rather than silently adopting the wrong symbol.
+                        if new_candidates.next().is_some() {
+                            return None;
+                        }
+                        Some(only.clone())
+                    });
+                    match renamed_sym {
+                        Some(sym) => {
+                            self.range = range_for_lines(
+                                &text,
+                                sym.range_start_line as usize,
+                                sym.range_end_line as usize,
+                            );
+                            (self.first, self.last) = lines_of(&text, self.range);
+                            self.head_at = self.range.start;
+                            self.syntax_name = Some(sym.name.clone());
+                            update =
+                                ViewUpdate::Renamed(std::mem::replace(&mut self.name, sym.name));
+                        }
+                        None => update = ViewUpdate::Gone,
                     }
-                    None => update = ViewUpdate::Gone,
+                } else {
+                    update = ViewUpdate::Gone;
                 }
             }
         }
@@ -1091,5 +1164,175 @@ mod tests {
         assert_eq!(settle_on_caret(old, new, span, 6), span, "does not fit");
         assert_eq!(caret_offset("ab\nçd", 1, 1), 5, "char col, byte offset");
         assert_eq!(caret_offset("ab", 5, 0), 2, "past the end clamps");
+    }
+
+    /// #1047: Rename Symbol (F2) or Replace All renames both the definition
+    /// and call sites outside the symbol's range in one step; the spanning
+    /// edit must re-anchor and report `Renamed` instead of closing the tab.
+    #[test]
+    fn multi_site_rename_keeps_and_retitles_symbol_tab() {
+        let py = || Some(crate::highlight::LangKind::Python);
+        let src = "\
+def subtotal(lines):
+    return sum(q * p for q, p in lines)
+
+
+def grand_total(lines, discount=0.0):
+    base = subtotal(lines)
+    return round(base - discount, 2)
+
+
+def format_invoice(lines):
+    return f\"Total: {grand_total(lines):.2f}\"
+";
+        // Call site below the definition (the issue repro).
+        let mut v = SymbolView::new(
+            String::from("grand_total"),
+            String::from(src),
+            4,
+            6,
+            1,
+            py(),
+        );
+        let renamed = src.replace("grand_total", "invoice_total");
+        assert_eq!(
+            v.follow(renamed, 2, py(), None),
+            ViewUpdate::Renamed(String::from("grand_total"))
+        );
+        assert_eq!(v.name, "invoice_total");
+        assert_eq!((v.first, v.last), (4, 6));
+
+        // Call sites both above AND below the definition.
+        let src_both = "\
+def header(lines):
+    return grand_total(lines)
+
+
+def grand_total(lines):
+    return sum(lines)
+
+
+def footer(lines):
+    return grand_total(lines)
+";
+        let mut v2 = SymbolView::new(
+            String::from("grand_total"),
+            String::from(src_both),
+            4,
+            5,
+            1,
+            py(),
+        );
+        let renamed2 = src_both.replace("grand_total", "invoice_total");
+        assert_eq!(
+            v2.follow(renamed2, 2, py(), None),
+            ViewUpdate::Renamed(String::from("grand_total"))
+        );
+        assert_eq!(v2.name, "invoice_total");
+        assert_eq!((v2.first, v2.last), (4, 5));
+
+        // Negative: deleting `beta` so `gamma` slides onto `beta`'s line must
+        // still report `Gone`, not pretend `beta` was renamed to `gamma`.
+        let src_del = "\
+def alpha():
+    return 1
+
+def beta():
+    return 2
+
+def gamma():
+    return 3
+";
+        let mut v3 = SymbolView::new(String::from("beta"), String::from(src_del), 3, 4, 1, py());
+        let deleted = "\
+def alpha():
+    return 1
+
+def gamma():
+    return 3
+";
+        assert_eq!(
+            v3.follow(String::from(deleted), 2, py(), None),
+            ViewUpdate::Gone
+        );
+
+        // Method rename whose target name already exists on another type in the
+        // same file (`Widget::display` -> `render` while `Gadget::render`
+        // exists) must still keep and retitle the tab.
+        let src_method = "\
+impl Widget {
+    fn display(&self) {}
+}
+
+impl Gadget {
+    fn render(&self) {}
+}
+
+fn use_widget(w: &Widget) {
+    w.display();
+}
+";
+        let mut v4 = SymbolView::new(
+            String::from("display"),
+            String::from(src_method),
+            1,
+            1,
+            1,
+            rust(),
+        );
+        let renamed_method = src_method.replace("display", "render");
+        assert_eq!(
+            v4.follow(renamed_method, 2, rust(), None),
+            ViewUpdate::Renamed(String::from("display"))
+        );
+        assert_eq!(v4.name, "render");
+        assert_eq!((v4.first, v4.last), (1, 1));
+
+        // Negative: deleting `Widget::display` so a neighbouring `Widget::render`
+        // slides onto its line still reports `Gone`, even when `Gadget::render`
+        // also exists.
+        let src_method_del = "\
+impl Widget {
+    fn display(&self) {}
+    fn render(&self) {}
+}
+
+impl Gadget {
+    fn render(&self) {}
+}
+";
+        let mut v5 = SymbolView::new(
+            String::from("display"),
+            String::from(src_method_del),
+            1,
+            1,
+            1,
+            rust(),
+        );
+        let deleted_method = src_method_del.replace("    fn display(&self) {}\n", "");
+        assert_eq!(v5.follow(deleted_method, 2, rust(), None), ViewUpdate::Gone);
+
+        // Negative: two same-shape symbols sharing the head line that BOTH
+        // rename under Replace All (`fn foo() {} fn foobar() {}` ->
+        // `fn bar() {} fn barbar() {}`) are ambiguous, so the tab reports
+        // `Gone` instead of silently switching identity to the other function.
+        let src_same_line = "\
+fn foo() {} fn foobar() {}
+
+fn caller() {
+    foo();
+    foobar();
+}
+";
+        let mut v6 = SymbolView::new(
+            String::from("foobar"),
+            String::from(src_same_line),
+            0,
+            0,
+            1,
+            rust(),
+        );
+        let replaced_both = src_same_line.replace("foo", "bar");
+        assert_eq!(v6.follow(replaced_both, 2, rust(), None), ViewUpdate::Gone);
     }
 }
