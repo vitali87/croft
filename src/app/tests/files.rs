@@ -1796,6 +1796,26 @@ fn status_path_speaks_workspace_relative_inside_the_root() {
         "/etc/hosts",
         "paths outside the root keep their absolute form"
     );
+
+    // Multi-root Save As must pre-fill a path relative to target_dir, not a
+    // root-prefixed status_path that would nest `api/api/main.rs` (#1075).
+    let api = tmp.path().join("api");
+    let web = tmp.path().join("web");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::create_dir_all(&web).unwrap();
+    let api_main = api.join("main.rs");
+    std::fs::write(&api_main, "fn main() {}\n").unwrap();
+    let mut multi = App::new(api.clone()).unwrap();
+    multi.roots.add(web.clone());
+    multi.editor.open_pinned(&api_main).unwrap();
+    assert_eq!(
+        multi.status_path(&api_main),
+        format!("api{}main.rs", std::path::MAIN_SEPARATOR)
+    );
+    multi.open_save_as_prompt();
+    let prompt = multi.prompt.as_ref().expect("save as prompt");
+    assert_eq!(prompt.target_dir, api);
+    assert_eq!(prompt.buffer, "main.rs");
 }
 
 /// Issue #213: files.autoSave onFocusChange. With the mode on, moving

@@ -1,1 +1,0 @@
-fix: Archive browser now extracts members into a per-archive scratch folder (read-only) and pins opened copies, so opening the same member path from two archives keeps both versions open side by side with archive-disambiguated tab labels.
