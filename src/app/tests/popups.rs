@@ -85,6 +85,15 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
                 capture_timeout: None,
             });
         }
+        Popup::RerunCommandConfirm => {
+            app.pending_rerun_command = Some(PendingRerunCommand {
+                pane_uid: app.terminals[0].uid(),
+                pane_name: String::from("zsh"),
+                cmd: String::from("ls"),
+                authenticated: true,
+                destructive: false,
+            });
+        }
         Popup::UnsavedConfirm => app.pending_unsaved = Some(UnsavedExit::Quit),
         Popup::LossySaveConfirm => {
             app.pending_lossy_save = Some(LossySave {
@@ -198,6 +207,7 @@ pub(super) fn close(app: &mut App, p: Popup) {
         Popup::BroadcastConfirm => app.pending_broadcast_enable = false,
         Popup::TerminalPasteConfirm => app.pending_terminal_paste = None,
         Popup::RunBlockConfirm => app.pending_run_block = None,
+        Popup::RerunCommandConfirm => app.pending_rerun_command = None,
         Popup::UnsavedConfirm => app.pending_unsaved = None,
         Popup::LossySaveConfirm => app.pending_lossy_save = None,
         Popup::FileFinder => app.file_finder = None,
@@ -389,6 +399,7 @@ fn painter(p: Popup) -> &'static str {
         Popup::BroadcastConfirm => "render_broadcast_confirm",
         Popup::TerminalPasteConfirm => "render_terminal_paste_confirm",
         Popup::RunBlockConfirm => "render_run_block_confirm",
+        Popup::RerunCommandConfirm => "render_rerun_command_confirm",
         Popup::UnsavedConfirm => "render_unsaved_confirm",
         Popup::LossySaveConfirm => "render_lossy_save_confirm",
         Popup::FileFinder => "render_file_finder",

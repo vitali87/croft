@@ -493,7 +493,7 @@ impl App {
         if let Some(ok) = finished
             && self.testing.watch.finished(ok) == WatchNotice::NewlyRed
         {
-            self.status = match self.testing.first_failed() {
+            self.status = match self.testing.first_failed_in_watch() {
                 Some(name) => {
                     format!("Watched tests failed: {name} (Testing: Go to First Failure)")
                 }
@@ -1753,9 +1753,9 @@ impl App {
                             (dir.join(format!("{slug}-{stamp}.{ext}")), resp.body.clone())
                         }
                         crate::http_file::ResponseKind::Text(_) => {
-                            let (ext, doc) =
-                                crate::http_file::response_doc(&outcome.raw_line, &resp);
-                            (dir.join(format!("{slug}-{stamp}.{ext}")), doc.into_bytes())
+                            let (ext, bytes) =
+                                crate::http_file::response_doc_bytes(&outcome.raw_line, &resp);
+                            (dir.join(format!("{slug}-{stamp}.{ext}")), bytes)
                         }
                     };
                 if let Err(e) = std::fs::write(&file, &bytes) {

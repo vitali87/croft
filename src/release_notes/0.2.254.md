@@ -1,0 +1,1 @@
+- `.http` response tabs now preserve JSON object key order when pretty-printing, honor `charset=` in `Content-Type` (writing raw bytes without U+FFFD if a body cannot be losslessly decoded), and decode `Content-Encoding: gzip` and `deflate` bodies while keeping the header in the comment block.

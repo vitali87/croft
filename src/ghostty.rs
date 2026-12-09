@@ -1,18 +1,21 @@
 //! Ghostty keyboard integration for croft.
 //!
 //! Ghostty consults its own keybinding layer *before* it encodes a key for the
-//! foreground application, so a default bind like `cmd+t=new_tab` swallows the
-//! chord and croft never sees it, no matter that croft has already negotiated
-//! the kitty keyboard protocol. iTerm2 has the same problem and croft solves it
+//! foreground application, so a default bind like `cmd+t=new_tab` (on macOS)
+//! or `ctrl+shift+p=toggle_command_palette` (on Linux) swallows the chord and
+//! croft never sees it, no matter that croft has already negotiated the kitty
+//! keyboard protocol. iTerm2 has the same problem on macOS and croft solves it
 //! by relocating iTerm2's menu items and installing `GlobalKeyMap` forwarders
 //! (see [`crate::iterm2`]); the Ghostty equivalent is a block of `keybind`
 //! lines in Ghostty's config that re-emit each chord as the same CSI-u sequence
-//! via Ghostty's `csi:` action. The byte payloads are reused verbatim from
-//! [`crate::iterm2::payloads`] so croft receives byte-identical input on both
-//! terminals.
+//! via Ghostty's `csi:` action. On macOS the byte payloads are reused verbatim
+//! from [`crate::iterm2::payloads`] so croft receives byte-identical input on
+//! both terminals; on Linux [`LINUX_CHORDS`] re-emits the `Ctrl+Shift` chords
+//! Ghostty's default GTK keymap otherwise consumes (#1904).
 //!
 //! Ghostty's `csi:` action sends a CSI sequence *without* the `ESC [` header,
-//! so croft's `ESC [ 116 ; 9 u` (Cmd+T) becomes the keybind `cmd+t=csi:116;9u`.
+//! so croft's `ESC [ 116 ; 9 u` (Cmd+T) becomes the keybind `cmd+t=csi:116;9u`
+//! and `ESC [ 80 ; 6 u` (Ctrl+Shift+P) becomes `ctrl+shift+p=csi:80;6u`.
 //! Modifier and key spellings (`cmd`/`shift`/`ctrl`/`alt`, `arrow_left`,
 //! `f12`, `enter`, and literal codepoints for printable keys) are taken from
 //! Ghostty's trigger parser.
@@ -135,6 +138,77 @@ const CHORDS: &[(&str, &str)] = &[
     ("ctrl+shift+f12", pl::CTRL_SHIFT_F12_HEX),
 ];
 
+/// One opt-in Linux Ghostty forwarder (#1904): the trigger bound in Ghostty's
+/// config, the CSI-u body emitted to croft via `csi:`, the Ghostty default
+/// action the user gives up (if the trigger overrides a default bind), and the
+/// croft action it frees.
+pub(crate) struct LinuxChord {
+    pub(crate) trigger: &'static str,
+    pub(crate) csi: &'static str,
+    pub(crate) ghostty_default: Option<&'static str>,
+    pub(crate) croft_action: &'static str,
+}
+
+/// Every croft `Ctrl+Shift` chord Ghostty's default Linux keymap swallows
+/// (`ghostty +list-keybinds --default`) (#1904).
+///
+/// Each line uses Ghostty's `csi:` action rather than `=unbind` so the chord
+/// arrives unambiguously as CSI-u (modifier 6 = 1 + Shift(1) + Ctrl(4)).
+/// `ctrl+shift+v` is Ghostty's only clipboard paste on Linux, so it stays on
+/// Ghostty; `ctrl+alt+v` emits `Ctrl+Shift+V` (`86;6u`) to croft instead.
+/// `ctrl+shift+c` (copy), `ctrl+shift+t` (new tab), and `ctrl+shift+w` (close
+/// surface) also stay on Ghostty (`Super+C`/`T`/`W` reach croft directly).
+pub(crate) const LINUX_CHORDS: &[LinuxChord] = &[
+    LinuxChord {
+        trigger: "ctrl+shift+p",
+        csi: "80;6u",
+        ghostty_default: Some("toggle_command_palette"),
+        croft_action: "Command Palette",
+    },
+    LinuxChord {
+        trigger: "ctrl+shift+e",
+        csi: "69;6u",
+        ghostty_default: Some("new_split:down"),
+        croft_action: "Explorer",
+    },
+    LinuxChord {
+        trigger: "ctrl+shift+f",
+        csi: "70;6u",
+        ghostty_default: Some("start_search"),
+        croft_action: "Search sidebar",
+    },
+    LinuxChord {
+        trigger: "ctrl+shift+o",
+        csi: "79;6u",
+        ghostty_default: Some("new_split:right"),
+        croft_action: "Go to Symbol in Editor",
+    },
+    LinuxChord {
+        trigger: "ctrl+shift+n",
+        csi: "78;6u",
+        ghostty_default: Some("new_window"),
+        croft_action: "New Folder (Explorer)",
+    },
+    LinuxChord {
+        trigger: "ctrl+shift+enter",
+        csi: "13;6u",
+        ghostty_default: Some("toggle_split_zoom"),
+        croft_action: "Insert Line Above / Explorer expand-collapse",
+    },
+    LinuxChord {
+        trigger: "ctrl+shift+j",
+        csi: "74;6u",
+        ghostty_default: Some("write_screen_file:paste,plain"),
+        croft_action: "Maximize terminal pane",
+    },
+    LinuxChord {
+        trigger: "ctrl+alt+v",
+        csi: "86;6u",
+        ghostty_default: None,
+        croft_action: "Markdown preview (sends Ctrl+Shift+V; Ghostty keeps Ctrl+Shift+V paste)",
+    },
+];
+
 /// Convert an iTerm2 Send-Hex payload (`"0x1b 0x5b 0x31 0x31 0x36 0x3b 0x39
 /// 0x75"`) into a Ghostty `csi:` body (`"116;9u"`) by parsing the space
 /// separated bytes and stripping the `ESC [` introducer. The remaining bytes
@@ -149,17 +223,18 @@ fn csi_body(hex: &str) -> String {
     body.iter().map(|&b| b as char).collect()
 }
 
-/// Render croft's managed keybind block: the begin marker, one `keybind` line
-/// per forwarded chord (including the digit chords and any user keybindings),
-/// and the end marker.
+/// Render croft's managed keybind block for macOS: the begin marker, one
+/// `keybind` line per forwarded chord (including the digit chords and any user
+/// keybindings), and the end marker.
+#[cfg(test)]
 pub(crate) fn render_keybind_block() -> String {
     render_keybind_block_with(&crate::keymap::Keymap::load(
         &crate::keymap::keybindings_path(),
     ))
 }
 
-/// The block renderer, taking the user keymap explicitly so it can be tested
-/// without touching the real config.
+/// The macOS block renderer, taking the user keymap explicitly so it can be
+/// tested without touching the real config.
 pub(crate) fn render_keybind_block_with(keymap: &crate::keymap::Keymap) -> String {
     let mut lines = Vec::with_capacity(CHORDS.len() + pl::CMD_DIGIT_CHORDS.len() + 2);
     lines.push(BLOCK_BEGIN.to_string());
@@ -189,6 +264,38 @@ pub(crate) fn render_keybind_block_with(keymap: &crate::keymap::Keymap) -> Strin
     }
     lines.push(BLOCK_END.to_string());
     lines.join("\n")
+}
+
+/// Render croft's managed keybind block for Linux Ghostty (#1904): opt-in
+/// `csi:` forwards for the `Ctrl+Shift` chords Ghostty binds by default, plus
+/// `ctrl+alt+v` for croft's `Ctrl+Shift+V` so Ghostty keeps clipboard paste.
+/// Comments sit on their own lines because Ghostty treats `#` mid-line as part
+/// of the value.
+pub(crate) fn render_linux_keybind_block() -> String {
+    let mut lines = Vec::with_capacity(LINUX_CHORDS.len() + 3);
+    lines.push(BLOCK_BEGIN.to_string());
+    for chord in LINUX_CHORDS {
+        if chord.ghostty_default.is_none() {
+            lines.push(format!("# {}", chord.croft_action));
+        }
+        lines.push(format!(
+            "{KEYBIND_PREFIX}{}={CSI_ACTION}{}",
+            chord.trigger, chord.csi
+        ));
+    }
+    lines.push(BLOCK_END.to_string());
+    lines.join("\n")
+}
+
+/// Render the managed keybind block for the target platform (`macos == true`
+/// emits the Cmd-chord block; `macos == false` emits the Linux `Ctrl+Shift`
+/// block).
+pub(crate) fn render_keybind_block_for(macos: bool, keymap: &crate::keymap::Keymap) -> String {
+    if macos {
+        render_keybind_block_with(keymap)
+    } else {
+        render_linux_keybind_block()
+    }
 }
 
 /// Drop any previously-installed croft block (between the markers, inclusive)
@@ -226,9 +333,15 @@ pub(crate) fn merge_config(existing: &str, block: &str) -> String {
     }
 }
 
-/// Load → merge → save the Ghostty config, creating it (and its parent
-/// directory) when absent.
+/// Load → merge → save the Ghostty config for the current OS, creating it (and
+/// its parent directory) when absent.
 pub fn install_keybinds(config_path: &Path) -> Result<()> {
+    install_keybinds_for(config_path, cfg!(target_os = "macos"))
+}
+
+/// Load → merge → save the Ghostty config for a chosen OS (`macos == true` for
+/// Cmd forwards, `false` for Linux `Ctrl+Shift` forwards).
+pub(crate) fn install_keybinds_for(config_path: &Path, macos: bool) -> Result<()> {
     let existing = match std::fs::read_to_string(config_path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -236,7 +349,8 @@ pub fn install_keybinds(config_path: &Path) -> Result<()> {
             return Err(e).with_context(|| format!("reading {}", config_path.display()));
         }
     };
-    let merged = merge_config(&existing, &render_keybind_block());
+    let keymap = crate::keymap::Keymap::load(&crate::keymap::keybindings_path());
+    let merged = merge_config(&existing, &render_keybind_block_for(macos, &keymap));
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -497,8 +611,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config");
         std::fs::write(&cfg, "font-size = 13\n").unwrap();
-        install_keybinds(&cfg).unwrap();
-        install_keybinds(&cfg).unwrap();
+        install_keybinds_for(&cfg, true).unwrap();
+        install_keybinds_for(&cfg, true).unwrap();
         let content = std::fs::read_to_string(&cfg).unwrap();
         assert_eq!(content.matches(BLOCK_BEGIN).count(), 1);
         assert!(content.starts_with("font-size = 13\n"));
@@ -509,8 +623,76 @@ mod tests {
     fn install_creates_missing_config_and_parent_dir() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("nested/ghostty/config");
-        install_keybinds(&cfg).unwrap();
+        install_keybinds_for(&cfg, true).unwrap();
         let content = std::fs::read_to_string(&cfg).unwrap();
         assert!(content.contains("keybind = cmd+t=csi:116;9u"));
+    }
+
+    /// #1904: the Linux Ghostty block forwards the `Ctrl+Shift` chords Ghostty
+    /// swallows via `csi:` (never `=unbind`), leaves `ctrl+shift+v`/copy/tabs
+    /// on Ghostty, and maps `ctrl+alt+v` to `Ctrl+Shift+V` (`86;6u`).
+    #[test]
+    fn linux_block_forwards_ctrl_shift_chords_via_csi_and_preserves_paste() {
+        let block = render_linux_keybind_block();
+        assert!(block.starts_with(BLOCK_BEGIN));
+        assert!(block.ends_with(BLOCK_END));
+        for expected in [
+            "keybind = ctrl+shift+p=csi:80;6u",
+            "keybind = ctrl+shift+e=csi:69;6u",
+            "keybind = ctrl+shift+f=csi:70;6u",
+            "keybind = ctrl+shift+o=csi:79;6u",
+            "keybind = ctrl+shift+n=csi:78;6u",
+            "keybind = ctrl+shift+enter=csi:13;6u",
+            "keybind = ctrl+shift+j=csi:74;6u",
+            "keybind = ctrl+alt+v=csi:86;6u",
+        ] {
+            assert!(
+                block.lines().any(|l| l == expected),
+                "missing exact line {expected:?} in:\n{block}"
+            );
+        }
+        // Matches the hand-written CTRL_SHIFT_J_HEX constant byte-for-byte.
+        assert_eq!(
+            LINUX_CHORDS
+                .iter()
+                .find(|c| c.trigger == "ctrl+shift+j")
+                .unwrap()
+                .csi,
+            csi_body(pl::CTRL_SHIFT_J_HEX)
+        );
+        // Never uses `=unbind`, never steals Ghostty's clipboard/tab chords,
+        // and never puts inline `#` comments on a `keybind =` line.
+        assert!(!block.contains("=unbind"), "{block}");
+        for untouched in [
+            "keybind = ctrl+shift+v=",
+            "keybind = ctrl+shift+c=",
+            "keybind = ctrl+shift+t=",
+            "keybind = ctrl+shift+w=",
+            "keybind = cmd+",
+        ] {
+            assert!(
+                !block.contains(untouched),
+                "unexpected {untouched:?} in:\n{block}"
+            );
+        }
+        for line in block.lines().filter(|l| l.starts_with(KEYBIND_PREFIX)) {
+            assert!(
+                !line.contains('#'),
+                "inline comment on keybind line breaks Ghostty parsing: {line:?}"
+            );
+        }
+
+        // Round-trip on disk via `install_keybinds_for(&cfg, false)`.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("ghostty/config");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, "font-size = 14\n").unwrap();
+        install_keybinds_for(&cfg, false).unwrap();
+        install_keybinds_for(&cfg, false).unwrap();
+        let content = std::fs::read_to_string(&cfg).unwrap();
+        assert_eq!(content.matches(BLOCK_BEGIN).count(), 1);
+        assert!(content.starts_with("font-size = 14\n"));
+        assert!(content.contains("keybind = ctrl+shift+p=csi:80;6u"));
+        assert!(content.contains("keybind = ctrl+alt+v=csi:86;6u"));
     }
 }
