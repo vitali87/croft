@@ -393,6 +393,11 @@ pub struct Prefs {
     /// there maps to true here.
     #[serde(default)]
     pub disable_save_before_debug: bool,
+    /// Open Go to File / Quick Open picks in the replaceable preview tab
+    /// (#1010), matching VS Code's `workbench.editor.enablePreviewFromQuickOpen`.
+    /// Off by default so each Ctrl+P pick opens a pinned tab.
+    #[serde(default)]
+    pub quick_open_preview: bool,
     /// Start in Vim mode (#1286). Toggle Vim Mode saves it, so the mode a
     /// user left croft in is the one the next launch starts in. Applies
     /// only while the `vim` extension is enabled.

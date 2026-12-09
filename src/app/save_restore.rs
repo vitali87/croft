@@ -841,6 +841,8 @@ impl App {
     /// does the same. A `Cmd+K` leader waiting for its second key stops
     /// waiting, as VS Code's does when its window loses focus. Returns true
     /// when anything changed on screen.
+    #[cold]
+    #[inline(never)]
     pub fn on_window_focus_lost(&mut self) -> bool {
         let left_chord = self.cmd_k_leader.take().is_some();
         if !self.auto_save_on_focus_change {
@@ -1068,6 +1070,7 @@ impl App {
         // saved in a background tab or an inactive split.
         for (path, ..) in &saved_paths {
             self.reload_config_for_path(path);
+            self.invalidate_blame_for(path);
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved_paths.iter().zip(saved_texts) {
@@ -1171,6 +1174,7 @@ impl App {
                         let seats = self.editor.provenance_to_record();
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
+                        self.invalidate_blame_for(&path);
                     }
                 }
                 Ok(SaveOutcome::DiskConflict) => {
@@ -1214,6 +1218,7 @@ impl App {
                         let seats = self.editor.provenance_to_record();
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
+                        self.invalidate_blame_for(&path);
                     }
                     // Formula cells held back (#178): the NEXT Cmd+S is
                     // the explicit consent, same double-press contract
@@ -1312,6 +1317,7 @@ impl App {
                         let seats = self.editor.provenance_to_record();
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
+                        self.invalidate_blame_for(&path);
                     }
                     self.lsp_notify_saved();
                     self.reload_config_if_needed();
@@ -1406,6 +1412,7 @@ impl App {
                     lsp.save_doc(path.to_path_buf(), text);
                 }
                 self.reload_config_for_path(path);
+                self.invalidate_blame_for(path);
             }
             Ok(SaveOutcome::DiskConflict) => {
                 self.status = format!(
@@ -1445,6 +1452,7 @@ impl App {
                     let seats = self.editor.provenance_to_record();
                     let described = self.editor.bytes_for_disk();
                     self.record_history_snapshot_of(&path, seats, described);
+                    self.invalidate_blame_for(&path);
                 }
                 self.lsp_notify_saved();
                 self.reload_config_if_needed();
@@ -1854,6 +1862,11 @@ impl App {
             if self.hot_exit_written.is_some() && self.unsaved_stamp() != self.hot_exit_written {
                 self.write_hot_exit();
             }
+            // Closing a `croft edit --wait` tab (such as a `git rebase -i`
+            // plan) returns focus to the waiting terminal pane so subsequent
+            // input lands in git/editor there instead of an untitled buffer
+            // (#1039).
+            self.return_focus_for_closed_edit_waits();
         }
     }
 
@@ -2549,18 +2562,27 @@ impl App {
             self.status = String::from("Save As works on text tabs; this one is a preview");
             return;
         }
+        let target_dir = self.tree.root.clone();
+        // Relative to `target_dir`, not `status_path`: in a multi-root
+        // workspace `status_path` prepends the root folder name (`api/main.rs`),
+        // which Save As would then join onto `/work/api` as `api/api/main.rs`
+        // (#1075 review).
         let buffer = self
             .editor
             .path
             .as_deref()
-            .map(|p| self.status_path(p))
+            .map(|p| {
+                p.strip_prefix(&target_dir)
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+            })
             .unwrap_or_default();
         self.prompt = Some(Prompt {
             label: String::from("Save As"),
             buffer,
             caret: usize::MAX,
             kind: PromptKind::SaveAs,
-            target_dir: self.tree.root.clone(),
+            target_dir,
             error: None,
         });
     }

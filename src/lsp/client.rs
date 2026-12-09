@@ -11,7 +11,7 @@ use async_lsp::concurrency::ConcurrencyLayer;
 use async_lsp::panic::CatchUnwindLayer;
 use async_lsp::router::Router;
 use async_lsp::tracing::TracingLayer;
-use async_lsp::{LanguageServer, MainLoop, ServerSocket};
+use async_lsp::{MainLoop, ServerSocket};
 use lsp_types::DiagnosticSeverity as LspDiagnosticSeverity;
 use lsp_types::notification::{LogMessage, Progress, PublishDiagnostics, ShowMessage};
 use lsp_types::request::{SemanticTokensRefresh, WorkDoneProgressCreate};
@@ -699,7 +699,7 @@ impl LspClient {
 
         let name = config.name.to_string();
         let router_name = name.clone();
-        let (mainloop, mut server) = MainLoop::new_client(move |_server_socket| {
+        let (mainloop, server) = MainLoop::new_client(move |_server_socket| {
             ServiceBuilder::new()
                 .layer(TracingLayer::default())
                 .layer(CatchUnwindLayer::default())
@@ -772,7 +772,7 @@ impl LspClient {
         let init: lsp_types::InitializeResult =
             serde_json::from_value(init).context("parse initialize result")?;
         server
-            .initialized(InitializedParams {})
+            .notify::<lsp_types::lsp_notification!("initialized")>(InitializedParams {})
             .context("lsp initialized notification")?;
 
         Ok(Self {
@@ -825,27 +825,31 @@ impl LspClient {
         text: String,
     ) -> Result<()> {
         self.server
-            .did_open(DidOpenTextDocumentParams {
-                text_document: TextDocumentItem {
-                    uri,
-                    language_id: language_id.to_string(),
-                    version,
-                    text,
+            .notify::<lsp_types::lsp_notification!("textDocument/didOpen")>(
+                DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri,
+                        language_id: language_id.to_string(),
+                        version,
+                        text,
+                    },
                 },
-            })
+            )
             .context("did_open")
     }
 
     pub fn did_change_full(&mut self, uri: Url, version: i32, text: String) -> Result<()> {
         self.server
-            .did_change(DidChangeTextDocumentParams {
-                text_document: VersionedTextDocumentIdentifier { uri, version },
-                content_changes: vec![TextDocumentContentChangeEvent {
-                    range: None,
-                    range_length: None,
-                    text,
-                }],
-            })
+            .notify::<lsp_types::lsp_notification!("textDocument/didChange")>(
+                DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier { uri, version },
+                    content_changes: vec![TextDocumentContentChangeEvent {
+                        range: None,
+                        range_length: None,
+                        text,
+                    }],
+                },
+            )
             .context("did_change")
     }
 
@@ -854,10 +858,12 @@ impl LspClient {
     /// capability, and skips a server that never asked for saves at all.
     pub fn did_save(&mut self, uri: Url, text: Option<String>) -> Result<()> {
         self.server
-            .did_save(DidSaveTextDocumentParams {
-                text_document: TextDocumentIdentifier { uri },
-                text,
-            })
+            .notify::<lsp_types::lsp_notification!("textDocument/didSave")>(
+                DidSaveTextDocumentParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    text,
+                },
+            )
             .context("did_save")
     }
 
@@ -875,30 +881,36 @@ impl LspClient {
             return Ok(());
         }
         self.server
-            .did_change_watched_files(lsp_types::DidChangeWatchedFilesParams { changes: events })
+            .notify::<lsp_types::lsp_notification!("workspace/didChangeWatchedFiles")>(
+                lsp_types::DidChangeWatchedFilesParams { changes: events },
+            )
             .context("did_change_watched_files")
     }
 
     pub fn did_close(&mut self, uri: Url) -> Result<()> {
         self.server
-            .did_close(DidCloseTextDocumentParams {
-                text_document: TextDocumentIdentifier { uri },
-            })
+            .notify::<lsp_types::lsp_notification!("textDocument/didClose")>(
+                DidCloseTextDocumentParams {
+                    text_document: TextDocumentIdentifier { uri },
+                },
+            )
             .context("did_close")
     }
 
     /// `textDocument/codeLens` (#608), on a detached server handle so the
     /// client's lock isn't held while the server answers.
     pub async fn code_lens_on(
-        mut server: ServerSocket,
+        server: ServerSocket,
         uri: Url,
     ) -> Result<Option<Vec<lsp_types::CodeLens>>> {
         server
-            .code_lens(lsp_types::CodeLensParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/codeLens")>(
+                lsp_types::CodeLensParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("codeLens")
     }
@@ -906,11 +918,11 @@ impl LspClient {
     /// `codeLens/resolve` (#608): fill in a lens's command, on a detached
     /// server handle.
     pub async fn code_lens_resolve_on(
-        mut server: ServerSocket,
+        server: ServerSocket,
         lens: lsp_types::CodeLens,
     ) -> Result<lsp_types::CodeLens> {
         server
-            .code_lens_resolve(lens)
+            .request::<lsp_types::lsp_request!("codeLens/resolve")>(lens)
             .await
             .context("codeLens/resolve")
     }
@@ -918,13 +930,20 @@ impl LspClient {
     /// `workspace/didRenameFiles` (#610): tell the server the move happened.
     pub fn did_rename_files(&mut self, files: Vec<lsp_types::FileRename>) -> Result<()> {
         self.server
-            .did_rename_files(lsp_types::RenameFilesParams { files })
+            .notify::<lsp_types::lsp_notification!("workspace/didRenameFiles")>(
+                lsp_types::RenameFilesParams { files },
+            )
             .context("didRenameFiles")
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
-        self.server.shutdown(()).await.context("lsp shutdown")?;
-        self.server.exit(()).context("lsp exit")?;
+        self.server
+            .request::<lsp_types::lsp_request!("shutdown")>(())
+            .await
+            .context("lsp shutdown")?;
+        self.server
+            .notify::<lsp_types::lsp_notification!("exit")>(())
+            .context("lsp exit")?;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait()).await;
         Ok(())
     }
@@ -978,7 +997,7 @@ impl LspRequests {
             CompletionTrigger::Incomplete => (Kind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS, None),
         };
         self.server
-            .completion(CompletionParams {
+            .request::<lsp_types::lsp_request!("textDocument/completion")>(CompletionParams {
                 text_document_position: position_params(uri, line, character),
                 work_done_progress_params: WorkDoneProgressParams::default(),
                 partial_result_params: PartialResultParams::default(),
@@ -999,7 +1018,7 @@ impl LspRequests {
         item: lsp_types::CompletionItem,
     ) -> Result<lsp_types::CompletionItem> {
         self.server
-            .completion_item_resolve(item)
+            .request::<lsp_types::lsp_request!("completionItem/resolve")>(item)
             .await
             .context("completion_resolve")
     }
@@ -1011,18 +1030,20 @@ impl LspRequests {
         character: u32,
     ) -> Result<Option<lsp_types::SignatureHelp>> {
         self.server
-            .signature_help(lsp_types::SignatureHelpParams {
-                context: None,
-                text_document_position_params: position_params(uri, line, character),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/signatureHelp")>(
+                lsp_types::SignatureHelpParams {
+                    context: None,
+                    text_document_position_params: position_params(uri, line, character),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                },
+            )
             .await
             .context("signature_help")
     }
 
     pub async fn hover(&mut self, uri: Url, line: u32, character: u32) -> Result<Option<Hover>> {
         self.server
-            .hover(HoverParams {
+            .request::<lsp_types::lsp_request!("textDocument/hover")>(HoverParams {
                 text_document_position_params: position_params(uri, line, character),
                 work_done_progress_params: WorkDoneProgressParams::default(),
             })
@@ -1037,7 +1058,9 @@ impl LspRequests {
         character: u32,
     ) -> Result<Option<GotoDefinitionResponse>> {
         self.server
-            .definition(goto_params(uri, line, character))
+            .request::<lsp_types::lsp_request!("textDocument/definition")>(goto_params(
+                uri, line, character,
+            ))
             .await
             .context("definition")
     }
@@ -1048,11 +1071,13 @@ impl LspRequests {
     /// worker normalises both. No position: the request covers the whole file.
     pub async fn document_symbol(&mut self, uri: Url) -> Result<Option<DocumentSymbolResponse>> {
         self.server
-            .document_symbol(DocumentSymbolParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/documentSymbol")>(
+                DocumentSymbolParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("document_symbol")
     }
@@ -1064,7 +1089,9 @@ impl LspRequests {
         character: u32,
     ) -> Result<Option<GotoDefinitionResponse>> {
         self.server
-            .declaration(goto_params(uri, line, character))
+            .request::<lsp_types::lsp_request!("textDocument/declaration")>(goto_params(
+                uri, line, character,
+            ))
             .await
             .context("declaration")
     }
@@ -1076,7 +1103,9 @@ impl LspRequests {
         character: u32,
     ) -> Result<Option<GotoDefinitionResponse>> {
         self.server
-            .type_definition(goto_params(uri, line, character))
+            .request::<lsp_types::lsp_request!("textDocument/typeDefinition")>(goto_params(
+                uri, line, character,
+            ))
             .await
             .context("type_definition")
     }
@@ -1090,7 +1119,9 @@ impl LspRequests {
         // This commonly returns an Array of locations (one abstraction, many
         // implementors), which the manager keeps whole (`def_locations`).
         self.server
-            .implementation(goto_params(uri, line, character))
+            .request::<lsp_types::lsp_request!("textDocument/implementation")>(goto_params(
+                uri, line, character,
+            ))
             .await
             .context("implementation")
     }
@@ -1116,17 +1147,19 @@ impl LspRequests {
     /// `workspaceDiagnostics: true` - one that pulls per document but not per
     /// workspace answers `-32601 Unhandled method`.
     pub async fn workspace_diagnostics_on(
-        mut server: ServerSocket,
+        server: ServerSocket,
         identifier: Option<String>,
         previous_result_ids: Vec<lsp_types::PreviousResultId>,
     ) -> Result<lsp_types::WorkspaceDiagnosticReportResult> {
         server
-            .workspace_diagnostic(lsp_types::WorkspaceDiagnosticParams {
-                identifier,
-                previous_result_ids,
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("workspace/diagnostic")>(
+                lsp_types::WorkspaceDiagnosticParams {
+                    identifier,
+                    previous_result_ids,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("workspace/diagnostic")
     }
@@ -1138,18 +1171,20 @@ impl LspRequests {
     /// full report: croft replaces a server's set for the file wholesale, and
     /// has nothing to reuse an `Unchanged` against.
     pub async fn document_diagnostics_on(
-        mut server: ServerSocket,
+        server: ServerSocket,
         uri: Url,
         identifier: Option<String>,
     ) -> Result<lsp_types::DocumentDiagnosticReportResult> {
         server
-            .document_diagnostic(lsp_types::DocumentDiagnosticParams {
-                text_document: lsp_types::TextDocumentIdentifier { uri },
-                identifier,
-                previous_result_id: None,
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/diagnostic")>(
+                lsp_types::DocumentDiagnosticParams {
+                    text_document: lsp_types::TextDocumentIdentifier { uri },
+                    identifier,
+                    previous_result_id: None,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("textDocument/diagnostic")
     }
@@ -1162,11 +1197,13 @@ impl LspRequests {
         query: String,
     ) -> Result<Option<lsp_types::WorkspaceSymbolResponse>> {
         self.server
-            .symbol(lsp_types::WorkspaceSymbolParams {
-                query,
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("workspace/symbol")>(
+                lsp_types::WorkspaceSymbolParams {
+                    query,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("workspace/symbol")
     }
@@ -1184,7 +1221,7 @@ impl LspRequests {
         // `include_declaration: true` matches VS Code's "Go to References", whose
         // peek list includes the declaration site alongside every use.
         self.server
-            .references(ReferenceParams {
+            .request::<lsp_types::lsp_request!("textDocument/references")>(ReferenceParams {
                 text_document_position: position_params(uri, line, character),
                 work_done_progress_params: WorkDoneProgressParams::default(),
                 partial_result_params: PartialResultParams::default(),
@@ -1205,10 +1242,12 @@ impl LspRequests {
         character: u32,
     ) -> Result<Option<Vec<lsp_types::CallHierarchyItem>>> {
         self.server
-            .prepare_call_hierarchy(lsp_types::CallHierarchyPrepareParams {
-                text_document_position_params: position_params(uri, line, character),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/prepareCallHierarchy")>(
+                lsp_types::CallHierarchyPrepareParams {
+                    text_document_position_params: position_params(uri, line, character),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                },
+            )
             .await
             .context("prepareCallHierarchy")
     }
@@ -1222,10 +1261,12 @@ impl LspRequests {
         character: u32,
     ) -> Result<Option<Vec<lsp_types::TypeHierarchyItem>>> {
         self.server
-            .prepare_type_hierarchy(lsp_types::TypeHierarchyPrepareParams {
-                text_document_position_params: position_params(uri, line, character),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/prepareTypeHierarchy")>(
+                lsp_types::TypeHierarchyPrepareParams {
+                    text_document_position_params: position_params(uri, line, character),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                },
+            )
             .await
             .context("prepareTypeHierarchy")
     }
@@ -1238,20 +1279,24 @@ impl LspRequests {
     ) -> Result<Option<Vec<lsp_types::TypeHierarchyItem>>> {
         if supertypes {
             self.server
-                .supertypes(lsp_types::TypeHierarchySupertypesParams {
-                    item,
-                    work_done_progress_params: WorkDoneProgressParams::default(),
-                    partial_result_params: PartialResultParams::default(),
-                })
+                .request::<lsp_types::lsp_request!("typeHierarchy/supertypes")>(
+                    lsp_types::TypeHierarchySupertypesParams {
+                        item,
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                    },
+                )
                 .await
                 .context("typeHierarchy/supertypes")
         } else {
             self.server
-                .subtypes(lsp_types::TypeHierarchySubtypesParams {
-                    item,
-                    work_done_progress_params: WorkDoneProgressParams::default(),
-                    partial_result_params: PartialResultParams::default(),
-                })
+                .request::<lsp_types::lsp_request!("typeHierarchy/subtypes")>(
+                    lsp_types::TypeHierarchySubtypesParams {
+                        item,
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                    },
+                )
                 .await
                 .context("typeHierarchy/subtypes")
         }
@@ -1263,11 +1308,13 @@ impl LspRequests {
         item: lsp_types::CallHierarchyItem,
     ) -> Result<Option<Vec<lsp_types::CallHierarchyIncomingCall>>> {
         self.server
-            .incoming_calls(lsp_types::CallHierarchyIncomingCallsParams {
-                item,
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("callHierarchy/incomingCalls")>(
+                lsp_types::CallHierarchyIncomingCallsParams {
+                    item,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("incomingCalls")
     }
@@ -1278,11 +1325,13 @@ impl LspRequests {
         item: lsp_types::CallHierarchyItem,
     ) -> Result<Option<Vec<lsp_types::CallHierarchyOutgoingCall>>> {
         self.server
-            .outgoing_calls(lsp_types::CallHierarchyOutgoingCallsParams {
-                item,
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("callHierarchy/outgoingCalls")>(
+                lsp_types::CallHierarchyOutgoingCallsParams {
+                    item,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("outgoingCalls")
     }
@@ -1297,11 +1346,13 @@ impl LspRequests {
         character: u32,
     ) -> Result<Option<Vec<lsp_types::DocumentHighlight>>> {
         self.server
-            .document_highlight(lsp_types::DocumentHighlightParams {
-                text_document_position_params: position_params(uri, line, character),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/documentHighlight")>(
+                lsp_types::DocumentHighlightParams {
+                    text_document_position_params: position_params(uri, line, character),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("document_highlight")
     }
@@ -1316,10 +1367,12 @@ impl LspRequests {
         character: u32,
     ) -> Result<Option<lsp_types::LinkedEditingRanges>> {
         self.server
-            .linked_editing_range(lsp_types::LinkedEditingRangeParams {
-                text_document_position_params: position_params(uri, line, character),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/linkedEditingRange")>(
+                lsp_types::LinkedEditingRangeParams {
+                    text_document_position_params: position_params(uri, line, character),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                },
+            )
             .await
             .context("linked_editing_range")
     }
@@ -1357,12 +1410,14 @@ impl LspRequests {
         positions: Vec<Position>,
     ) -> Result<Option<Vec<lsp_types::SelectionRange>>> {
         self.server
-            .selection_range(lsp_types::SelectionRangeParams {
-                text_document: TextDocumentIdentifier { uri },
-                positions,
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/selectionRange")>(
+                lsp_types::SelectionRangeParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    positions,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("selection_range")
     }
@@ -1377,17 +1432,19 @@ impl LspRequests {
         end: Position,
     ) -> Result<Option<Vec<lsp_types::InlayHint>>> {
         self.server
-            .inlay_hint(lsp_types::InlayHintParams {
-                text_document: TextDocumentIdentifier { uri },
-                range: Range {
-                    start: Position {
-                        line: 0,
-                        character: 0,
+            .request::<lsp_types::lsp_request!("textDocument/inlayHint")>(
+                lsp_types::InlayHintParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    range: Range {
+                        start: Position {
+                            line: 0,
+                            character: 0,
+                        },
+                        end,
                     },
-                    end,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
                 },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-            })
+            )
             .await
             .context("inlay_hint")
     }
@@ -1401,11 +1458,13 @@ impl LspRequests {
         uri: Url,
     ) -> Result<Option<Vec<lsp_types::DocumentLink>>> {
         self.server
-            .document_link(lsp_types::DocumentLinkParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/documentLink")>(
+                lsp_types::DocumentLinkParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("document_link")
     }
@@ -1419,11 +1478,13 @@ impl LspRequests {
         uri: Url,
     ) -> Result<Option<Vec<lsp_types::FoldingRange>>> {
         self.server
-            .folding_range(lsp_types::FoldingRangeParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/foldingRange")>(
+                lsp_types::FoldingRangeParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("folding_range")
     }
@@ -1483,7 +1544,7 @@ impl LspRequests {
         new_name: String,
     ) -> Result<Option<WorkspaceEdit>> {
         self.server
-            .rename(RenameParams {
+            .request::<lsp_types::lsp_request!("textDocument/rename")>(RenameParams {
                 text_document_position: position_params(uri, line, character),
                 new_name,
                 work_done_progress_params: WorkDoneProgressParams::default(),
@@ -1499,7 +1560,9 @@ impl LspRequests {
         files: Vec<lsp_types::FileRename>,
     ) -> Result<Option<WorkspaceEdit>> {
         self.server
-            .will_rename_files(lsp_types::RenameFilesParams { files })
+            .request::<lsp_types::lsp_request!("workspace/willRenameFiles")>(
+                lsp_types::RenameFilesParams { files },
+            )
             .await
             .context("willRenameFiles")
     }
@@ -1515,7 +1578,9 @@ impl LspRequests {
         character: u32,
     ) -> Result<Option<lsp_types::PrepareRenameResponse>> {
         self.server
-            .prepare_rename(position_params(uri, line, character))
+            .request::<lsp_types::lsp_request!("textDocument/prepareRename")>(position_params(
+                uri, line, character,
+            ))
             .await
             .context("prepare_rename")
     }
@@ -1531,7 +1596,7 @@ impl LspRequests {
         diagnostics: Vec<LspDiagnostic>,
     ) -> Result<Option<CodeActionResponse>> {
         self.server
-            .code_action(CodeActionParams {
+            .request::<lsp_types::lsp_request!("textDocument/codeAction")>(CodeActionParams {
                 text_document: TextDocumentIdentifier { uri },
                 range,
                 context: CodeActionContext {
@@ -1551,7 +1616,7 @@ impl LspRequests {
     /// defer the expensive edit computation to this second round trip.
     pub async fn code_action_resolve(&mut self, action: CodeAction) -> Result<CodeAction> {
         self.server
-            .code_action_resolve(action)
+            .request::<lsp_types::lsp_request!("codeAction/resolve")>(action)
             .await
             .context("code_action_resolve")
     }
@@ -1583,7 +1648,7 @@ impl LspRequests {
         arguments: Vec<serde_json::Value>,
     ) -> Result<Option<serde_json::Value>> {
         self.server
-            .execute_command(ExecuteCommandParams {
+            .request::<lsp_types::lsp_request!("workspace/executeCommand")>(ExecuteCommandParams {
                 command,
                 arguments,
                 work_done_progress_params: WorkDoneProgressParams::default(),
@@ -1605,15 +1670,17 @@ impl LspRequests {
         insert_spaces: bool,
     ) -> Result<Option<Vec<TextEdit>>> {
         self.server
-            .formatting(DocumentFormattingParams {
-                text_document: TextDocumentIdentifier { uri },
-                options: FormattingOptions {
-                    tab_size,
-                    insert_spaces,
-                    ..FormattingOptions::default()
+            .request::<lsp_types::lsp_request!("textDocument/formatting")>(
+                DocumentFormattingParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    options: FormattingOptions {
+                        tab_size,
+                        insert_spaces,
+                        ..FormattingOptions::default()
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
                 },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-            })
+            )
             .await
             .context("formatting")
     }
@@ -1633,25 +1700,27 @@ impl LspRequests {
         insert_spaces: bool,
     ) -> Result<Option<Vec<TextEdit>>> {
         self.server
-            .range_formatting(lsp_types::DocumentRangeFormattingParams {
-                text_document: TextDocumentIdentifier { uri },
-                range: Range {
-                    start: Position {
-                        line: start_line,
-                        character: start_character,
+            .request::<lsp_types::lsp_request!("textDocument/rangeFormatting")>(
+                lsp_types::DocumentRangeFormattingParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    range: Range {
+                        start: Position {
+                            line: start_line,
+                            character: start_character,
+                        },
+                        end: Position {
+                            line: end_line,
+                            character: end_character,
+                        },
                     },
-                    end: Position {
-                        line: end_line,
-                        character: end_character,
+                    options: FormattingOptions {
+                        tab_size,
+                        insert_spaces,
+                        ..FormattingOptions::default()
                     },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
                 },
-                options: FormattingOptions {
-                    tab_size,
-                    insert_spaces,
-                    ..FormattingOptions::default()
-                },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-            })
+            )
             .await
             .context("range_formatting")
     }
@@ -1669,26 +1738,30 @@ impl LspRequests {
         insert_spaces: bool,
     ) -> Result<Option<Vec<TextEdit>>> {
         self.server
-            .on_type_formatting(lsp_types::DocumentOnTypeFormattingParams {
-                text_document_position: position_params(uri, line, character),
-                ch,
-                options: FormattingOptions {
-                    tab_size,
-                    insert_spaces,
-                    ..FormattingOptions::default()
+            .request::<lsp_types::lsp_request!("textDocument/onTypeFormatting")>(
+                lsp_types::DocumentOnTypeFormattingParams {
+                    text_document_position: position_params(uri, line, character),
+                    ch,
+                    options: FormattingOptions {
+                        tab_size,
+                        insert_spaces,
+                        ..FormattingOptions::default()
+                    },
                 },
-            })
+            )
             .await
             .context("on_type_formatting")
     }
 
     pub async fn semantic_tokens_full(&mut self, uri: Url) -> Result<Option<SemanticTokensResult>> {
         self.server
-            .semantic_tokens_full(SemanticTokensParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            .request::<lsp_types::lsp_request!("textDocument/semanticTokens/full")>(
+                SemanticTokensParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
             .await
             .context("semantic_tokens_full")
     }
@@ -1705,18 +1778,20 @@ impl LspRequests {
         end: Position,
     ) -> Result<Option<SemanticTokensRangeResult>> {
         self.server
-            .semantic_tokens_range(SemanticTokensRangeParams {
-                text_document: TextDocumentIdentifier { uri },
-                range: Range {
-                    start: Position {
-                        line: start,
-                        character: 0,
+            .request::<lsp_types::lsp_request!("textDocument/semanticTokens/range")>(
+                SemanticTokensRangeParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    range: Range {
+                        start: Position {
+                            line: start,
+                            character: 0,
+                        },
+                        end,
                     },
-                    end,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
                 },
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
+            )
             .await
             .context("semantic_tokens_range")
     }
