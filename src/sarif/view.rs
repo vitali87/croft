@@ -577,6 +577,10 @@ pub struct SarifView {
     /// Screen columns the list occupies: `[list_x, list_x + list_width)`.
     pub list_x: u16,
     pub list_width: u16,
+    /// Whether the details/preview pane fit on the last painted frame (#1093).
+    pub details_visible: bool,
+    /// Height of the details/preview pane on the last painted frame (#1093).
+    pub details_rows_visible: u16,
     pub detail_tab: DetailTab,
     /// The step (Steps tab), frame (Stacks tab) or location (Info tab) last
     /// opened with `n`/`N`; reset when the selected result changes.
@@ -623,6 +627,8 @@ impl SarifView {
             rows_visible: 0,
             list_x: 0,
             list_width: 0,
+            details_visible: true,
+            details_rows_visible: 0,
             detail_tab: DetailTab::Info,
             nav_cursor: None,
             link_cursor: None,

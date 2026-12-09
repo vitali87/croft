@@ -346,11 +346,14 @@ fn crate_version_published(version: &str) -> Option<bool> {
     let url = format!("{CRATES_IO_VERSION_URL}/{version}");
     let resp = http_agent(&url)
         .get(&url)
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call();
     match resp {
-        Ok(resp) => Some(crate_version_listed(&resp.into_string().ok()?, version)),
-        Err(ureq::Error::Status(404, _)) => Some(false),
+        Ok(mut resp) => Some(crate_version_listed(
+            &resp.body_mut().read_to_string().ok()?,
+            version,
+        )),
+        Err(ureq::Error::StatusCode(404)) => Some(false),
         Err(_) => None,
     }
 }
@@ -365,17 +368,17 @@ fn fetch_latest() -> Option<Option<Release>> {
 /// [`fetch_latest`] saying why it could not ask (#1844): the newest release
 /// this install can stage, `None` when there is none, or the reason.
 pub fn fetch_latest_checked() -> Result<Option<Release>, String> {
-    let resp = http_agent(RELEASES_LATEST_URL)
+    let mut resp = http_agent(RELEASES_LATEST_URL)
         .get(RELEASES_LATEST_URL)
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| match e {
-            ureq::Error::Transport(_) => String::from(OFFLINE_REASON),
-            ureq::Error::Status(code, _) => format!("GitHub answered {code}"),
+            ureq::Error::StatusCode(code) => format!("GitHub answered {code}"),
+            _ => String::from(OFFLINE_REASON),
         })?;
     let unreadable = || String::from("GitHub's answer could not be read");
-    let body = resp.into_string().map_err(|_| unreadable())?;
+    let body = resp.body_mut().read_to_string().map_err(|_| unreadable())?;
     latest_from_release_json(&body).ok_or_else(unreadable)?;
     let triple =
         prebuilt_triple().filter(|_| crate::remote_prebuilt::eligible(env!("CARGO_MANIFEST_DIR")));

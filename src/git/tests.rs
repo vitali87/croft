@@ -2720,6 +2720,73 @@ fn git_diff_views_are_unchanged_without_colour_config() {
     );
 }
 
+/// #1057: clicking a merge commit in the Source Control COMMITS graph must
+/// show the full `diff --git` patches matching its diffstat (for both regular
+/// 2-parent merges and octopus merges), not an empty combined diff.
+#[test]
+fn show_commit_includes_first_parent_patch_for_merge_commits() {
+    let tmp = TempDir::new().unwrap();
+    let p = tmp.path();
+    init_repo_with_commit(p);
+
+    sh_git(p, &["checkout", "-qb", "feat-a"]);
+    std::fs::write(p.join("a.txt"), "from feat a\n").unwrap();
+    sh_git(p, &["add", "a.txt"]);
+    sh_git(p, &["commit", "-qm", "feat: a"]);
+
+    sh_git(p, &["checkout", "-q", "main"]);
+    sh_git(p, &["checkout", "-qb", "feat-b"]);
+    std::fs::write(p.join("b.txt"), "from feat b\n").unwrap();
+    sh_git(p, &["add", "b.txt"]);
+    sh_git(p, &["commit", "-qm", "feat: b"]);
+
+    sh_git(p, &["checkout", "-q", "main"]);
+    std::fs::write(p.join("seed.txt"), "one\ntwo\nmain line\n").unwrap();
+    sh_git(p, &["commit", "-qam", "main: diverge"]);
+
+    // 2-parent merge.
+    sh_git(
+        p,
+        &["merge", "-q", "--no-edit", "feat-a", "-m", "Merge feat-a"],
+    );
+    let merge2 = show_commit(p, "HEAD").unwrap();
+    assert!(merge2.contains("a.txt | 1 +"), "diffstat present: {merge2}");
+    assert!(
+        merge2.contains("diff --git a/a.txt b/a.txt"),
+        "2-parent merge must include full diff patch: {merge2}"
+    );
+    assert!(merge2.contains("+from feat a"), "{merge2}");
+
+    // Octopus merge with another branch.
+    sh_git(p, &["checkout", "-qb", "feat-c", "HEAD~1"]);
+    std::fs::write(p.join("c.txt"), "from feat c\n").unwrap();
+    sh_git(p, &["add", "c.txt"]);
+    sh_git(p, &["commit", "-qm", "feat: c"]);
+
+    sh_git(p, &["checkout", "-q", "main"]);
+    sh_git(
+        p,
+        &[
+            "merge",
+            "-q",
+            "--no-edit",
+            "feat-b",
+            "feat-c",
+            "-m",
+            "Octopus merge",
+        ],
+    );
+    let octo = show_commit(p, "HEAD").unwrap();
+    assert!(
+        octo.contains("diff --git a/b.txt b/b.txt"),
+        "octopus merge must include b.txt patch: {octo}"
+    );
+    assert!(
+        octo.contains("diff --git a/c.txt b/c.txt"),
+        "octopus merge must include c.txt patch: {octo}"
+    );
+}
+
 #[test]
 fn diff_against_branch_shows_working_tree_versus_branch() {
     let tmp = TempDir::new().unwrap();

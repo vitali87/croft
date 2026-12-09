@@ -234,6 +234,31 @@ pub fn set_key(text: &str, key: &str, value: Value) -> Result<String, String> {
     written(text, map)
 }
 
+/// Like [`set_key`], and also drops `key` from the active `platform` block
+/// (`"macos"` / `"linux"` / `"android"`) when present so a platform-scoped
+/// entry in the same file cannot shadow the newly written flat value (#1055).
+pub fn set_key_for_platform(
+    text: &str,
+    key: &str,
+    value: Value,
+    platform: &str,
+) -> Result<String, String> {
+    let mut map = if text.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        parse_layer(text)?
+    };
+    if let Some(Value::Object(block)) = map.get_mut(platform) {
+        block.remove(key);
+    }
+    if value.is_null() {
+        map.remove(key);
+    } else {
+        map.insert(key.to_string(), value);
+    }
+    written(text, map)
+}
+
 /// A layer file's text as its JSON object, read as JSONC like the layer
 /// loader: comments and trailing commas are allowed, as in VS Code's
 /// `settings.json` and in the file Open Settings (JSON) creates.

@@ -77,7 +77,7 @@ impl Editor {
             EditKind::InsertChar
         };
         self.push_undo(kind);
-        self.delete_selection_inner();
+        self.delete_selection_raw();
         self.insert_char_raw(c);
         if c == ':' {
             self.maybe_dedent_python_clause();

@@ -16,8 +16,15 @@ pub(super) fn collab_socket_for_mux(mux: &Path) -> PathBuf {
 /// broadcast output, arbitrate input. Returns the inner command's exit code
 /// once it terminates (the caller propagates it, so codes like croft's
 /// drop-to-local 88 survive the mux, which dtach never propagated).
-pub fn serve(socket: &Path, workspace: Option<&Path>, inner: &[String]) -> Result<i32> {
-    serve_with_token(socket, workspace, inner, &random_token()?)
+/// With `ephemeral = true`, ending the last local terminal window without an
+/// explicit detach (`Control::Detach`) terminates the inner command.
+pub fn serve_with_options(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+    ephemeral: bool,
+) -> Result<i32> {
+    serve_with_token_and_mode(socket, workspace, inner, &random_token()?, ephemeral)
 }
 
 /// A random hex token for the privileged channel. The socket is already
@@ -33,11 +40,22 @@ pub(super) fn random_token() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+#[cfg(test)]
 pub(crate) fn serve_with_token(
     socket: &Path,
     workspace: Option<&Path>,
     inner: &[String],
     token: &str,
+) -> Result<i32> {
+    serve_with_token_and_mode(socket, workspace, inner, token, false)
+}
+
+pub(crate) fn serve_with_token_and_mode(
+    socket: &Path,
+    workspace: Option<&Path>,
+    inner: &[String],
+    token: &str,
+    ephemeral: bool,
 ) -> Result<i32> {
     anyhow::ensure!(
         !inner.is_empty(),
@@ -76,6 +94,7 @@ pub(crate) fn serve_with_token(
     // by a predecessor is obsolete the moment the socket answers.
     let _ = std::fs::remove_file(stale_marker_path(socket));
     write_host_version(socket);
+    let owner_token = random_token()?;
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -120,6 +139,8 @@ pub(crate) fn serve_with_token(
     run_host(
         socket,
         token,
+        &owner_token,
+        ephemeral,
         listener,
         Box::new(reader),
         writer,
@@ -131,23 +152,32 @@ pub(crate) fn serve_with_token(
 /// The host proper, agnostic of how its session came to be (freshly
 /// spawned or adopted across a self-exec): pump PTY output to clients,
 /// accept clients, arbitrate input, and wait on the inner command.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_host(
     socket: &Path,
     token: &str,
+    owner_token: &str,
+    ephemeral: bool,
     listener: std::os::unix::net::UnixListener,
     mut reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     master: MasterHandle,
     mut child: ChildHandle,
 ) -> Result<i32> {
+    let child_pid = child.process_id();
+    let initial_size = master.current_size().unwrap_or((80, 24));
     let host = Arc::new(Host {
         clients: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(0),
         pty_input: Mutex::new(writer),
         master: Mutex::new(master),
-        last_size: Mutex::new((80, 24)),
+        last_size: Mutex::new(initial_size),
+        resize_lock: Mutex::new(()),
         socket: socket.to_path_buf(),
         token: token.to_string(),
+        owner_token: owner_token.to_string(),
+        child_pid,
+        ephemeral,
         privileged: Mutex::new(Vec::new()),
         last_writer: Mutex::new(None),
         swapping: AtomicBool::new(false),
@@ -203,16 +233,61 @@ pub(super) fn run_host(
         });
     }
 
+    // Publish the mode-0600 owner token sidecar once off the startup path.
+    // Covers both fresh launches and pre-cloud HostSwap resumes without
+    // blocking first-frame rendering; `exiting` guarantees cleanup never races.
+    let exiting = Arc::new(AtomicBool::new(false));
+    {
+        let socket = socket.to_path_buf();
+        let token = owner_token.to_string();
+        let exiting = Arc::clone(&exiting);
+        std::thread::spawn(move || {
+            if !exiting.load(Ordering::SeqCst)
+                && read_owner_token(&socket).as_deref() != Some(token.as_str())
+            {
+                write_owner_token(&socket, &token);
+            }
+            if exiting.load(Ordering::SeqCst) {
+                let _ = std::fs::remove_file(owner_token_path(&socket));
+            }
+        });
+    }
+
     let code = child.wait_code()?;
+    exiting.store(true, Ordering::SeqCst);
     broadcast(&host, &encode_control_frame(&Control::Exit { code }));
     let _ = std::fs::remove_file(socket);
     let _ = std::fs::remove_file(presence_path(socket));
     let _ = std::fs::remove_file(stale_marker_path(socket));
     let _ = std::fs::remove_file(host_version_path(socket));
+    let _ = std::fs::remove_file(owner_token_path(socket));
+    let _ = std::fs::remove_file(instance_meta_path(socket));
     // Drop the meta sidecar too, or a later server for this workspace inherits
     // the dead session's created time and `croft ls` reports an inflated uptime.
     crate::session::remove_meta(socket);
     Ok(code)
+}
+
+/// End the inner command cleanly (`SIGTERM`, escalating to `SIGKILL` after 2 s).
+pub(super) fn terminate_child(host: &Host) {
+    let Some(pid) = host.child_pid else {
+        return;
+    };
+    let pid = pid as libc::pid_t;
+    if pid <= 0 {
+        return;
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    });
 }
 
 /// Queue `frame` for every connected client, pruning the ones whose
@@ -291,35 +366,63 @@ pub(super) fn broadcast(host: &Host, frame: &[u8]) -> bool {
 /// dtach's `-r winch` played; a same-size reattach would otherwise stare at
 /// a blank terminal).
 pub(super) fn apply_winsize(host: &Host, force_repaint: bool) {
-    let target = {
-        let clients = host.clients.lock().unwrap();
-        min_winsize(clients.iter().map(|c| (c.cols, c.rows)))
-    };
-    let mut last = host.last_size.lock().unwrap();
-    let master = host.master.lock().unwrap();
-    let size = |cols: u16, rows: u16| PtySize {
-        rows,
-        cols,
-        pixel_width: 0,
-        pixel_height: 0,
-    };
-    match target {
-        Some(target) if *last != target => {
-            let _ = master.resize(size(target.0, target.1));
-            *last = target;
+    let pruned = {
+        let _resize_guard = host.resize_lock.lock().unwrap();
+        let target = {
+            let clients = host.clients.lock().unwrap();
+            effective_winsize(
+                clients
+                    .iter()
+                    .filter(|c| !c.silent)
+                    .map(|c| (c.cols, c.rows, c.active_size)),
+            )
+        };
+        let resized_to = {
+            let mut last = host.last_size.lock().unwrap();
+            let master = host.master.lock().unwrap();
+            let size = |cols: u16, rows: u16| PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            };
+            match target {
+                Some(target) if *last != target => {
+                    if master.resize(size(target.0, target.1)).is_ok() {
+                        *last = target;
+                        Some(target)
+                    } else {
+                        None
+                    }
+                }
+                // The jiggle runs at the CURRENT size whenever a repaint was asked
+                // for, even with no sized client connected (#53): an attach from a
+                // 0x0 PTY (`script`, headless CI) used to return before this
+                // branch, so an observer-only attach never produced a Resize and
+                // the inner croft never repainted — a blank screen with a blinking
+                // cursor and no way to recover.
+                _ if force_repaint => {
+                    let (cols, rows) = *last;
+                    let _ = master.resize(size(cols, rows.saturating_sub(1).max(1)));
+                    let _ = master.resize(size(cols, rows));
+                    None
+                }
+                _ => None,
+            }
+        };
+        if let Some((cols, rows)) = resized_to {
+            let frame = encode_control_frame(&Control::PtySize { cols, rows });
+            let mut clients = host.clients.lock().unwrap();
+            let before = clients.len();
+            clients.retain(|c| c.outbox.push(&frame));
+            clients.len() != before
+        } else {
+            false
         }
-        // The jiggle runs at the CURRENT size whenever a repaint was asked
-        // for, even with no sized client connected (#53): an attach from a
-        // 0x0 PTY (`script`, headless CI) used to return before this
-        // branch, so an observer-only attach never produced a Resize and
-        // the inner croft never repainted — a blank screen with a blinking
-        // cursor and no way to recover.
-        _ if force_repaint => {
-            let (cols, rows) = *last;
-            let _ = master.resize(size(cols, rows.saturating_sub(1).max(1)));
-            let _ = master.resize(size(cols, rows));
-        }
-        _ => {}
+    };
+    if pruned {
+        apply_winsize(host, false);
+        update_presence(host);
     }
 }
 
@@ -340,6 +443,7 @@ pub(super) fn update_presence(host: &Host) {
         let clients = host.clients.lock().unwrap();
         clients
             .iter()
+            .filter(|c| !c.silent)
             .map(|c| Participant {
                 id: c.id,
                 name: c.name.clone(),

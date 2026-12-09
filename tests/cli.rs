@@ -524,7 +524,7 @@ fn pair_off_and_reactivation_keep_the_recorded_backend() {
     run(&["pair"]);
     let r = read();
     assert!(r.contains("\"enabled\":true"), "{r}");
-    assert!(r.contains("\"provider\":\"ollama\""), "{r}");
+    assert!(r.contains("\"provider\":\"local\""), "{r}");
     assert!(r.contains("http://localhost:9999"), "{r}");
     assert!(r.contains("qwen3-coder:30b"), "{r}");
     // An explicit provider SWITCH starts fresh: the other backend's
@@ -2432,9 +2432,34 @@ fn a_live_croft_still_gets_the_plan() {
     );
 }
 
-/// #1439: off macOS, `setup-ghostty` refuses instead of writing a macOS
+/// #1904: on Linux, `setup-ghostty` writes the Linux Ghostty config (never a
+/// macOS Library path) and preserves existing lines; off macOS and Linux it
+/// refuses and writes nothing (#1439).
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_ghostty_on_linux_writes_xdg_config_and_preserves_existing_lines() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".config/ghostty/config.ghostty");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "font-size = 14\n").unwrap();
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["setup-ghostty", "-y"])
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains("Ctrl+Shift+,"), "stdout was: {stdout}");
+    assert!(!home.path().join("Library").exists());
+    let written = std::fs::read_to_string(&config).unwrap();
+    assert!(written.starts_with("font-size = 14\n"), "{written}");
+    assert!(written.contains("keybind = ctrl+shift+"), "{written}");
+}
+
+/// #1439: off macOS and Linux, `setup-ghostty` refuses instead of writing a
 /// path Ghostty never reads there and reporting success.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn setup_ghostty_refuses_off_macos_and_writes_nothing() {
     let home = tempfile::tempdir().unwrap();
@@ -2449,7 +2474,7 @@ fn setup_ghostty_refuses_off_macos_and_writes_nothing() {
         .assert()
         .failure();
     let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("macOS-only"), "stderr was: {stderr}");
+    assert!(stderr.contains("macOS and Linux"), "stderr was: {stderr}");
     assert!(!home.path().join("Library").exists());
     assert_eq!(
         std::fs::read_to_string(&config).unwrap(),

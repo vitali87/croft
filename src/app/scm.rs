@@ -313,6 +313,8 @@ impl App {
                     }
                 }
                 self.blame_fetched = None;
+                self.blame_fetched_seq = None;
+                self.blame_gen = self.blame_gen.wrapping_add(1);
             }
         }
         if changed {
@@ -602,12 +604,25 @@ impl App {
         }
     }
 
-    /// Fetch per-line git blame for the active editor off-thread, once per
-    /// (file, HEAD). Mirrors the TIMELINE fetch: a marker gates the spawn so
-    /// it fires exactly once per active-file change, and a HEAD move resets
-    /// the marker (see the git-drain path) so blame refreshes after a commit.
-    /// Gated on the pref so a subprocess never runs when blame is off.
+    /// Drop the cached blame-fetch marker when `path` is the currently blamed
+    /// file so the next [`Self::sync_blame`] refetches immediately (#1079).
+    pub(super) fn invalidate_blame_for(&mut self, path: &Path) {
+        if self.blame_fetched.as_deref() == Some(path) {
+            self.blame_fetched = None;
+            self.blame_fetched_seq = None;
+            self.blame_gen = self.blame_gen.wrapping_add(1);
+        }
+    }
+
+    /// Fetch per-line git blame for the active editor off-thread: immediately
+    /// on active-file change, HEAD move, save, or external reload, and after a
+    /// short debounce following edits so insertions/deletions do not blank
+    /// blame across the rest of the file (#1079). Gated on the pref so a
+    /// subprocess never runs when blame is off.
     pub(super) fn sync_blame(&mut self) {
+        const LIVE_BLAME_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+        const LIVE_BLAME_MAX_LINES: usize = 20_000;
+
         self.editor.blame_enabled = self.inline_blame_enabled;
         self.editor.provenance_overlay = self.provenance_overlay;
         let scope = editor_scope_id(&self.editor);
@@ -616,19 +631,48 @@ impl App {
         self.editor.whitespace_mode =
             whitespace_mode_in(&self.language_prefs, self.whitespace_mode, scope);
         if !self.inline_blame_enabled {
+            self.blame_refetch_queued = false;
             return;
         }
         if self.editor.path.is_none() {
             self.blame_fetched = None;
+            self.blame_fetched_seq = None;
+            self.blame_refetch_queued = false;
             return;
         }
-        if self.blame_fetched.as_deref() == self.editor.path.as_deref() {
-            return;
+        let seq = self.editor.edit_seq;
+        let same_path = self.blame_fetched.as_deref() == self.editor.path.as_deref();
+        if same_path {
+            if self.blame_fetched_seq == Some(seq) {
+                return;
+            }
+            if self
+                .editor
+                .last_edit_at
+                .is_some_and(|t| t.elapsed() < LIVE_BLAME_DEBOUNCE)
+            {
+                return;
+            }
         }
         let Some(path) = self.editor.path.clone() else {
             return;
         };
+        let dirty_live = self.editor.dirty && !self.editor.has_non_text_view();
+        if same_path && dirty_live && self.editor.lines.len() > LIVE_BLAME_MAX_LINES {
+            // Very large dirty buffers skip per-edit stdin piping; saving
+            // still resets `blame_fetched` and refreshes from disk.
+            self.blame_fetched_seq = Some(seq);
+            return;
+        }
+        // Keep at most one `git blame` running at a time: if an earlier fetch
+        // is still in flight on a slow repo, queue a single follow-up refresh
+        // once it finishes instead of piling up overlapping git processes (#1079).
+        if self.blame_in_flight.is_some() {
+            self.blame_refetch_queued = true;
+            return;
+        }
         self.blame_fetched = Some(path.clone());
+        self.blame_fetched_seq = Some(seq);
         // Pair `-C` and the pathspec with the OWNING workspace root
         // (#149): a secondary root's file blames within its own repo;
         // the cwd-relative pathspec stays consistent by construction.
@@ -648,24 +692,42 @@ impl App {
             self.editor.set_blame(path, None);
             return;
         };
+        let contents = (dirty_live && self.editor.lines.len() <= LIVE_BLAME_MAX_LINES)
+            .then(|| self.editor.disk_bytes_for_blame());
+        self.blame_gen = self.blame_gen.wrapping_add(1);
+        let generation = self.blame_gen;
+        self.blame_in_flight = Some(generation);
+        self.blame_refetch_queued = false;
         let tx = self.blame_tx.clone();
         std::thread::spawn(move || {
-            let blame = crate::git::blame(&root, &rel);
-            let _ = tx.send((path, blame));
+            let blame = match contents {
+                Some(bytes) => crate::git::blame_contents(&root, &rel, &bytes),
+                None => crate::git::blame(&root, &rel),
+            };
+            let _ = tx.send((generation, path, blame));
         });
     }
 
-    /// Install any blame reply whose file is still the active editor. An
-    /// empty result (untracked file, git unavailable) clears the annotation.
-    /// Returns true when a reply landed so the frame redraws with it.
+    /// Install any blame reply whose generation is current and whose file is
+    /// still the active editor. An empty result (untracked file, git
+    /// unavailable) clears the annotation. Returns true when a reply landed so
+    /// the frame redraws with it.
     pub(super) fn drain_blame(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((path, blame)) = self.blame_rx.try_recv() {
-            if self.editor.path.as_deref() == Some(path.as_path()) {
+        let mut finished_in_flight = false;
+        while let Ok((generation, path, blame)) = self.blame_rx.try_recv() {
+            if self.blame_in_flight == Some(generation) {
+                self.blame_in_flight = None;
+                finished_in_flight = true;
+            }
+            if generation == self.blame_gen && self.editor.path.as_deref() == Some(path.as_path()) {
                 let data = if blame.is_empty() { None } else { Some(blame) };
                 self.editor.set_blame(path, data);
                 changed = true;
             }
+        }
+        if finished_in_flight && std::mem::take(&mut self.blame_refetch_queued) {
+            self.sync_blame();
         }
         changed
     }
@@ -1438,6 +1500,8 @@ impl App {
     /// Git: Refresh (`R` in Source Control's lists, #871): what the header's
     /// refresh button does.
     pub(super) fn refresh_source_control_from_key(&mut self) {
+        self.source_control.commit_feedback = None;
+        self.source_control.commit_feedback_is_error = false;
         self.refresh_source_control();
         self.status = String::from("Refreshed Source Control");
     }
@@ -4440,6 +4504,7 @@ impl App {
         // keeps the data so a later re-enable can be instant if unchanged.
         if self.inline_blame_enabled {
             self.blame_fetched = None;
+            self.blame_fetched_seq = None;
         }
         self.status = if self.inline_blame_enabled {
             String::from("Inline Blame: on")

@@ -36,6 +36,7 @@ pub(super) enum Popup {
     BroadcastConfirm,
     TerminalPasteConfirm,
     RunBlockConfirm,
+    RerunCommandConfirm,
     UnsavedConfirm,
     LossySaveConfirm,
     FileFinder,
@@ -62,7 +63,7 @@ pub(super) enum Popup {
 impl Popup {
     /// Every pop-up, in the order the frame paints them. Nothing reads the
     /// order yet.
-    pub(super) const ALL: [Popup; 29] = [
+    pub(super) const ALL: [Popup; 30] = [
         Popup::Prompt,
         Popup::LocalOpenConfirm,
         Popup::DiscardConfirm,
@@ -74,6 +75,7 @@ impl Popup {
         Popup::BroadcastConfirm,
         Popup::TerminalPasteConfirm,
         Popup::RunBlockConfirm,
+        Popup::RerunCommandConfirm,
         Popup::UnsavedConfirm,
         Popup::LossySaveConfirm,
         Popup::FileFinder,
@@ -108,6 +110,7 @@ impl Popup {
             Popup::BroadcastConfirm => app.pending_broadcast_enable,
             Popup::TerminalPasteConfirm => app.pending_terminal_paste.is_some(),
             Popup::RunBlockConfirm => app.pending_run_block.is_some(),
+            Popup::RerunCommandConfirm => app.pending_rerun_command.is_some(),
             Popup::UnsavedConfirm => app.pending_unsaved.is_some(),
             Popup::LossySaveConfirm => app.pending_lossy_save.is_some(),
             Popup::FileFinder => app.file_finder.is_some(),
@@ -161,6 +164,7 @@ impl Popup {
             | Popup::BroadcastConfirm
             | Popup::TerminalPasteConfirm
             | Popup::RunBlockConfirm
+            | Popup::RerunCommandConfirm
             | Popup::UnsavedConfirm
             | Popup::LossySaveConfirm
             | Popup::SettingsEditor
