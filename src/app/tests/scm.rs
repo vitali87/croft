@@ -3107,6 +3107,34 @@ fn a_click_outside_the_commit_dropdown_closes_it_and_goes_on() {
     assert_eq!(app.status, "Refreshed Source Control");
 }
 
+#[test]
+fn git_feedback_leaves_changes_accessible_with_commits_expanded() {
+    let (tmp, mut app) = scm_with_two_changes();
+    let history = crate::git::layout_graph(crate::git::commit_graph(tmp.path(), 1));
+    app.commit_graph.set_rows(vec![history[0].clone(); 30]);
+    app.source_control.commit_feedback = Some(format!("pushed: {}", "long-branch-name".repeat(8)));
+    assert!(app.source_control.focus_list());
+    draw(&mut app, 110, 36);
+
+    assert!(app.commit_graph.last_area.height > 2);
+    let actions = app
+        .source_control
+        .last_row_actions
+        .expect("selected change is visible");
+    assert_eq!(
+        app.source_control.entries[actions.entry_idx].path,
+        "seed.txt"
+    );
+    assert_eq!(
+        app.source_control
+            .click_stage_action(actions.stage.x, actions.stage.y),
+        Some(actions.entry_idx)
+    );
+    let refresh = app.source_control.header_refresh_btn;
+    left_click(&mut app, refresh.x, refresh.y);
+    assert!(app.source_control.commit_feedback.is_none());
+}
+
 /// #871 step 4: Source Control with `seed.txt` modified and `scratch.txt`
 /// new, and `seed.txt` open in the editor with the editor focused.
 fn scm_with_seed_open() -> (tempfile::TempDir, App) {
