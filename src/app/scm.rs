@@ -1500,6 +1500,8 @@ impl App {
     /// Git: Refresh (`R` in Source Control's lists, #871): what the header's
     /// refresh button does.
     pub(super) fn refresh_source_control_from_key(&mut self) {
+        self.source_control.commit_feedback = None;
+        self.source_control.commit_feedback_is_error = false;
         self.refresh_source_control();
         self.status = String::from("Refreshed Source Control");
     }

@@ -730,6 +730,12 @@ impl EditorTabs {
         then.peek().is_some() && !then.any(|(_, seq)| *seq == e.edit_seq)
     }
 
+    /// First regular source tab matching `target` (direct or canonical path),
+    /// excluding diffs and symbol-slice tabs (#1031).
+    pub fn find_source_tab(&self, target: &Path) -> Option<usize> {
+        self.find_tab_matching(target, |e| e.diff.is_none() && e.symbol_view.is_none())
+    }
+
     pub(super) fn find_tab_matching(
         &self,
         target: &Path,

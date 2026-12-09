@@ -247,6 +247,175 @@ pub(super) fn render_field(
     }
 }
 
+/// Compute compact, unambiguous display labels for every distinct file in
+/// `hits` (#1075):
+/// - In a multi-root workspace (`roots.len() > 1`), prefix each owned file
+///   with its root's display label (`api/config.py`, `web/config.py`).
+/// - Whenever two or more distinct files share the same base label (such as
+///   `src/lsp/mod.rs` and `src/dap/mod.rs`, or two `mod.rs` files inside the
+///   same root), include the shortest distinguishing trailing parent directory
+///   segments (`lsp/mod.rs`, `dap/mod.rs`).
+/// - Unique basenames in a single-root workspace stay compact (`a.rs`).
+pub(super) fn hit_display_labels(
+    hits: &[SearchHit],
+    roots: &[PathBuf],
+) -> std::collections::HashMap<PathBuf, String> {
+    let mut unique: Vec<&Path> = Vec::new();
+    let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+    let mut prev: Option<&Path> = None;
+    for hit in hits {
+        let p = hit.path.as_path();
+        if prev == Some(p) {
+            continue;
+        }
+        prev = Some(p);
+        if seen.insert(p) {
+            unique.push(p);
+        }
+    }
+    let root_labels = if roots.len() > 1 {
+        crate::workspace::root_display_labels(roots)
+    } else {
+        Vec::new()
+    };
+
+    struct Entry<'a> {
+        path: &'a Path,
+        root_prefix: Option<String>,
+        /// Parent directory components relative to the owning root (or path),
+        /// outermost first.
+        parents: Vec<String>,
+        basename: String,
+        base_label: String,
+    }
+
+    let entries: Vec<Entry<'_>> = unique
+        .into_iter()
+        .map(|path| {
+            let owner_idx = roots
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| path.starts_with(r))
+                .max_by_key(|(_, r)| r.components().count())
+                .map(|(i, _)| i);
+            let root_prefix = owner_idx.and_then(|i| root_labels.get(i).cloned());
+            let rel = owner_idx
+                .and_then(|i| path.strip_prefix(&roots[i]).ok())
+                .unwrap_or(path);
+            let basename = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel.display().to_string());
+            let parents: Vec<String> = rel
+                .parent()
+                .into_iter()
+                .flat_map(|p| p.components())
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            let base_label = match &root_prefix {
+                Some(rp) => format!("{rp}/{basename}"),
+                None => basename.clone(),
+            };
+            Entry {
+                path,
+                root_prefix,
+                parents,
+                basename,
+                base_label,
+            }
+        })
+        .collect();
+
+    let mut groups: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, e) in entries.iter().enumerate() {
+        groups.entry(e.base_label.clone()).or_default().push(idx);
+    }
+
+    let mut out: std::collections::HashMap<PathBuf, String> =
+        std::collections::HashMap::with_capacity(entries.len());
+    for idxs in groups.into_values() {
+        if idxs.len() == 1 {
+            let e = &entries[idxs[0]];
+            out.insert(e.path.to_path_buf(), e.base_label.clone());
+            continue;
+        }
+        let max_depth = idxs
+            .iter()
+            .map(|&i| entries[i].parents.len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let mut assigned = false;
+        for depth in 1..=max_depth {
+            let candidates: Vec<String> = idxs
+                .iter()
+                .map(|&i| {
+                    let e = &entries[i];
+                    let take = depth.min(e.parents.len());
+                    let tail = &e.parents[e.parents.len() - take..];
+                    let rel_part = if tail.is_empty() {
+                        e.basename.clone()
+                    } else {
+                        format!("{}/{}", tail.join("/"), e.basename)
+                    };
+                    match &e.root_prefix {
+                        Some(rp) => format!("{rp}/{rel_part}"),
+                        None => rel_part,
+                    }
+                })
+                .collect();
+            let mut uniq = std::collections::HashSet::with_capacity(candidates.len());
+            if candidates.iter().all(|c| uniq.insert(c.as_str())) {
+                for (&i, label) in idxs.iter().zip(candidates) {
+                    out.insert(entries[i].path.to_path_buf(), label);
+                }
+                assigned = true;
+                break;
+            }
+        }
+        if !assigned {
+            for &i in &idxs {
+                out.insert(
+                    entries[i].path.to_path_buf(),
+                    entries[i].path.display().to_string(),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Left-truncate a long disambiguated path label to `max_width` screen cells
+/// with a leading `…` so the filename stays readable and the line number and
+/// match preview retain space in a narrow Search sidebar (#1075 review).
+fn truncate_path_left(label: &str, max_width: usize) -> std::borrow::Cow<'_, str> {
+    if label.width() <= max_width {
+        return std::borrow::Cow::Borrowed(label);
+    }
+    if max_width == 0 {
+        return std::borrow::Cow::Borrowed("");
+    }
+    if max_width == 1 {
+        return std::borrow::Cow::Borrowed("\u{2026}");
+    }
+    let keep = max_width - 1;
+    let mut used = 0usize;
+    let mut start_byte = label.len();
+    for (idx, g) in unicode_segmentation::UnicodeSegmentation::grapheme_indices(label, true).rev() {
+        let gw = g.width();
+        if used + gw > keep {
+            break;
+        }
+        used += gw;
+        start_byte = idx;
+    }
+    std::borrow::Cow::Owned(format!("\u{2026}{}", &label[start_byte..]))
+}
+
 impl SearchPanel {
     /// Draw the view into `area` with this frame's [`ViewCx`].
     pub fn draw(&mut self, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
@@ -791,6 +960,33 @@ impl SearchPanel {
         let row_width = inner
             .width
             .saturating_sub(u16::from(scrollbar_metrics.is_some()));
+        let cache_valid = self.path_labels_cache.as_ref().is_some_and(|c| {
+            c.revision == self.hits_revision
+                && c.run == self.run
+                && c.hits_len == self.hits.len()
+                && c.hits_ptr == self.hits.as_ptr() as usize
+                && c.first_path.as_deref() == self.hits.first().map(|h| h.path.as_path())
+                && c.last_path.as_deref() == self.hits.last().map(|h| h.path.as_path())
+                && c.roots == self.roots
+        });
+        if !cache_valid {
+            let labels = hit_display_labels(&self.hits, &self.roots);
+            self.path_labels_cache = Some(PathLabelCache {
+                revision: self.hits_revision,
+                run: self.run,
+                hits_len: self.hits.len(),
+                hits_ptr: self.hits.as_ptr() as usize,
+                first_path: self.hits.first().map(|h| h.path.clone()),
+                last_path: self.hits.last().map(|h| h.path.clone()),
+                roots: self.roots.clone(),
+                labels,
+            });
+        }
+        let path_labels = &self
+            .path_labels_cache
+            .as_ref()
+            .expect("populated above")
+            .labels;
         let end = (self.scroll + visible).min(self.hits.len());
         for (row_idx, hit_idx) in (self.scroll..end).enumerate() {
             let y = results_start_y + row_idx as u16;
@@ -841,42 +1037,10 @@ impl SearchPanel {
                     crate::widgets::surface::selected_row_fill(t, t.chrome, cx.focused),
                 ));
             }
-            // Show just the basename so the matched line itself has room
-            // to render inside a narrow side panel — without this, deep
-            // monorepo paths consumed the whole row and the highlight fell
-            // off the right edge.
-            let path_display = hit
-                .path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| {
-                    let owner = self
-                        .roots
-                        .iter()
-                        .filter(|r| hit.path.starts_with(r))
-                        .max_by_key(|r| r.components().count());
-                    match owner {
-                        Some(r) if self.roots.len() > 1 => {
-                            let idx = self.roots.iter().position(|x| x == r).unwrap_or(0);
-                            let name =
-                                crate::workspace::root_display_labels(&self.roots).swap_remove(idx);
-                            format!(
-                                "{name}/{}",
-                                hit.path
-                                    .strip_prefix(r)
-                                    .unwrap_or(hit.path.as_path())
-                                    .display()
-                            )
-                        }
-                        Some(r) => hit
-                            .path
-                            .strip_prefix(r)
-                            .unwrap_or(hit.path.as_path())
-                            .display()
-                            .to_string(),
-                        None => hit.path.display().to_string(),
-                    }
-                });
+            let path_display = path_labels
+                .get(hit.path.as_path())
+                .map(String::as_str)
+                .unwrap_or("");
             // Black theme: selected result row matches the Explorer's
             // white-on-dark-teal selection; Croft Dark keeps black-on-blue.
             let header_style = if let Some(t) = tones {
@@ -937,9 +1101,18 @@ impl SearchPanel {
                 _ => highlight_style,
             };
             let mut active_pending = is_selected;
+            let line_suffix = format!(":{}: ", hit.line_no);
+            // Bound expanded path labels in narrow sidebars so the line number
+            // and match/replace preview always retain visible columns (#1075).
+            let fixed = 1 + line_suffix.width();
+            let min_preview = (usize::from(row_width) / 3).min(12);
+            let path_budget = usize::from(row_width)
+                .saturating_sub(fixed + min_preview)
+                .max(usize::from(row_width).saturating_sub(fixed).min(8));
+            let path_shown = truncate_path_left(path_display, path_budget);
             let mut spans: Vec<Span> = vec![
-                Span::styled(format!(" {path_display}"), header_style),
-                Span::styled(format!(":{}: ", hit.line_no), line_no_style),
+                Span::styled(format!(" {path_shown}"), header_style),
+                Span::styled(line_suffix, line_no_style),
             ];
             // Inline replace preview (#123): while a replacement is typed,
             // each match renders dim and crossed out with the expanded

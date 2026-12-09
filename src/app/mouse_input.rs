@@ -620,6 +620,8 @@ impl App {
         self.hover.dwell.clear();
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn handle_mouse(&mut self, m: MouseEvent) {
         let _turn = crate::proc::UiTurn::enter();
         self.editor.sync_occurrence_word_sel();
@@ -1089,6 +1091,8 @@ impl App {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn handle_mouse_inner(&mut self, m: MouseEvent) {
         // A press starts a new gesture (#2859). One still live here lost its
         // release (the button let go outside the window, or a terminal that
@@ -2685,8 +2689,7 @@ impl App {
                         return;
                     }
                     if self.source_control.click_header_refresh(m.column, m.row) {
-                        self.refresh_source_control();
-                        self.status = String::from("Refreshed Source Control");
+                        self.refresh_source_control_from_key();
                         return;
                     }
                     if self.source_control.click_commit_caret(m.column, m.row) {

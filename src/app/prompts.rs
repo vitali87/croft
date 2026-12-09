@@ -1253,72 +1253,76 @@ impl App {
                 }
             }
             ListPurpose::Settings => {
-                match row.id.as_str() {
-                    "toggle:format_on_save" => self.toggle_format_on_save(),
-                    "toggle:auto_close_pairs" => self.toggle_auto_close_pairs(),
-                    "toggle:auto_save" => self.toggle_auto_save(),
-                    "toggle:auto_save_on_focus_change" => self.toggle_auto_save_on_focus_change(),
-                    "toggle:inline_blame" => self.toggle_inline_blame(),
-                    "toggle:indent_guides" => self.toggle_indent_guides(),
-                    "toggle:bracket_colors" => self.toggle_bracket_colors(),
-                    "toggle:render_whitespace" => self.toggle_render_whitespace(),
-                    "toggle:line_numbers" => self.cycle_line_numbers(),
-                    "toggle:vim_mode" => self.toggle_vim_mode(),
-                    "toggle:multi_cursor_persist" => self.toggle_multi_cursor_persist(),
-                    "toggle:inline_values" => self.toggle_inline_values(),
-                    "toggle:inlay_hints" => self.toggle_inlay_hints(),
-                    "toggle:copy_on_select" => self.toggle_copy_on_select(),
-                    "toggle:log_highlight" => self.toggle_log_highlight(),
-                    "toggle:secret_redaction" => self.toggle_secret_redaction(),
-                    "toggle:format_on_type" => self.toggle_format_on_type(),
-                    "toggle:code_lens" => self.toggle_code_lens(),
-                    "toggle:terminal_suggestions" => self.toggle_terminal_suggestions(),
-                    "toggle:screen_reader" => self.toggle_screen_reader(),
-                    "cmd:keyboard_shortcuts" => {
-                        self.open_keyboard_shortcuts();
-                        return;
+                if !self.try_toggle_higher_layer_setting(&row.id) {
+                    match row.id.as_str() {
+                        "toggle:format_on_save" => self.toggle_format_on_save(),
+                        "toggle:auto_close_pairs" => self.toggle_auto_close_pairs(),
+                        "toggle:auto_save" => self.toggle_auto_save(),
+                        "toggle:auto_save_on_focus_change" => {
+                            self.toggle_auto_save_on_focus_change()
+                        }
+                        "toggle:inline_blame" => self.toggle_inline_blame(),
+                        "toggle:indent_guides" => self.toggle_indent_guides(),
+                        "toggle:bracket_colors" => self.toggle_bracket_colors(),
+                        "toggle:render_whitespace" => self.toggle_render_whitespace(),
+                        "toggle:line_numbers" => self.cycle_line_numbers(),
+                        "toggle:vim_mode" => self.toggle_vim_mode(),
+                        "toggle:multi_cursor_persist" => self.toggle_multi_cursor_persist(),
+                        "toggle:inline_values" => self.toggle_inline_values(),
+                        "toggle:inlay_hints" => self.toggle_inlay_hints(),
+                        "toggle:copy_on_select" => self.toggle_copy_on_select(),
+                        "toggle:log_highlight" => self.toggle_log_highlight(),
+                        "toggle:secret_redaction" => self.toggle_secret_redaction(),
+                        "toggle:format_on_type" => self.toggle_format_on_type(),
+                        "toggle:code_lens" => self.toggle_code_lens(),
+                        "toggle:terminal_suggestions" => self.toggle_terminal_suggestions(),
+                        "toggle:screen_reader" => self.toggle_screen_reader(),
+                        "cmd:keyboard_shortcuts" => {
+                            self.open_keyboard_shortcuts();
+                            return;
+                        }
+                        "cmd:color_theme" => {
+                            self.open_theme_picker();
+                            return;
+                        }
+                        "cmd:open_settings_json" => {
+                            self.open_config_file_in_editor(
+                                crate::prefs::config_path(),
+                                ConfigFileSeed::Settings,
+                            );
+                            return;
+                        }
+                        "cmd:open_user_settings_local_json" => {
+                            self.open_config_file_in_editor(
+                                crate::config_layers::user_local_config_path(),
+                                ConfigFileSeed::SettingsLayer,
+                            );
+                            return;
+                        }
+                        "cmd:open_workspace_settings_json" => {
+                            self.open_workspace_settings(false);
+                            return;
+                        }
+                        "cmd:open_workspace_settings_local_json" => {
+                            self.open_workspace_settings(true);
+                            return;
+                        }
+                        "cmd:open_keybindings_json" => {
+                            self.open_config_file_in_editor(
+                                crate::keymap::keybindings_path(),
+                                ConfigFileSeed::Keybindings,
+                            );
+                            return;
+                        }
+                        "cmd:configure_snippets" => {
+                            self.open_config_file_in_editor(
+                                crate::snippets::snippets_path(),
+                                ConfigFileSeed::Snippets,
+                            );
+                            return;
+                        }
+                        _ => return,
                     }
-                    "cmd:color_theme" => {
-                        self.open_theme_picker();
-                        return;
-                    }
-                    "cmd:open_settings_json" => {
-                        self.open_config_file_in_editor(
-                            crate::prefs::config_path(),
-                            ConfigFileSeed::Settings,
-                        );
-                        return;
-                    }
-                    "cmd:open_user_settings_local_json" => {
-                        self.open_config_file_in_editor(
-                            crate::config_layers::user_local_config_path(),
-                            ConfigFileSeed::SettingsLayer,
-                        );
-                        return;
-                    }
-                    "cmd:open_workspace_settings_json" => {
-                        self.open_workspace_settings(false);
-                        return;
-                    }
-                    "cmd:open_workspace_settings_local_json" => {
-                        self.open_workspace_settings(true);
-                        return;
-                    }
-                    "cmd:open_keybindings_json" => {
-                        self.open_config_file_in_editor(
-                            crate::keymap::keybindings_path(),
-                            ConfigFileSeed::Keybindings,
-                        );
-                        return;
-                    }
-                    "cmd:configure_snippets" => {
-                        self.open_config_file_in_editor(
-                            crate::snippets::snippets_path(),
-                            ConfigFileSeed::Snippets,
-                        );
-                        return;
-                    }
-                    _ => return,
                 }
                 // A toggle stays in the hub: reopen so the new value shows and
                 // the user can flip more without reinvoking the palette,

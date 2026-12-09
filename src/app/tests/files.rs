@@ -1796,6 +1796,26 @@ fn status_path_speaks_workspace_relative_inside_the_root() {
         "/etc/hosts",
         "paths outside the root keep their absolute form"
     );
+
+    // Multi-root Save As must pre-fill a path relative to target_dir, not a
+    // root-prefixed status_path that would nest `api/api/main.rs` (#1075).
+    let api = tmp.path().join("api");
+    let web = tmp.path().join("web");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::create_dir_all(&web).unwrap();
+    let api_main = api.join("main.rs");
+    std::fs::write(&api_main, "fn main() {}\n").unwrap();
+    let mut multi = App::new(api.clone()).unwrap();
+    multi.roots.add(web.clone());
+    multi.editor.open_pinned(&api_main).unwrap();
+    assert_eq!(
+        multi.status_path(&api_main),
+        format!("api{}main.rs", std::path::MAIN_SEPARATOR)
+    );
+    multi.open_save_as_prompt();
+    let prompt = multi.prompt.as_ref().expect("save as prompt");
+    assert_eq!(prompt.target_dir, api);
+    assert_eq!(prompt.buffer, "main.rs");
 }
 
 /// Issue #213: files.autoSave onFocusChange. With the mode on, moving
@@ -4958,4 +4978,71 @@ fn the_window_losing_focus_leaves_clean_buffers_alone() {
         .modified()
         .unwrap();
     assert_eq!(before, after, "a clean file is not rewritten");
+}
+
+/// #1010: Go to File / Quick Open opens picks pinned by default (matching VS
+/// Code's `workbench.editor.enablePreviewFromQuickOpen: false`), both bare
+/// filenames and `path:line`, and honors `quick_open_preview: true` when enabled.
+#[test]
+fn quick_open_opens_pinned_by_default_and_honors_quick_open_preview_setting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p1 = tmp.path().join("pricing.py");
+    let p2 = tmp.path().join("notes.py");
+    let p3 = tmp.path().join("README.md");
+    let p4 = tmp.path().join("browse.txt");
+    std::fs::write(&p1, "price = 1\n").unwrap();
+    std::fs::write(&p2, "a = 1\nb = 2\nc = 3\n").unwrap();
+    std::fs::write(&p3, "# readme\n").unwrap();
+    std::fs::write(&p4, "previewed\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    for query in ["pricing.py", "notes.py", "README.md"] {
+        quick_open_typing(&mut app, query);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(
+        app.editor.editors.len(),
+        3,
+        "three Quick Open picks must all remain open as pinned tabs"
+    );
+    assert!(
+        (0..3).all(|i| !app.editor.is_preview(i)),
+        "none of the Quick Open tabs should be in the replaceable preview slot"
+    );
+
+    // An existing preview tab is preserved when Quick Open opens a `file:line` pick.
+    app.editor.open_preview(&p4).unwrap();
+    assert_eq!(app.editor.editors.len(), 4);
+    assert!(app.editor.is_preview(3));
+    quick_open_typing(&mut app, "notes.py:2");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(p2.as_path()));
+    assert_eq!(app.editor.cursor_row, 1);
+    assert_eq!(
+        app.editor.editors.len(),
+        4,
+        "existing preview tab must not be clobbered by a pinned Quick Open pick"
+    );
+    assert!(app.editor.is_preview(3));
+
+    // Opting into `quick_open_preview: true` routes Quick Open through the preview slot.
+    let mut preview_app = App::new(tmp.path().to_path_buf()).unwrap();
+    preview_app
+        .apply_merged_settings(&serde_json::from_str(r#"{"quick_open_preview": true}"#).unwrap());
+    quick_open_typing(&mut preview_app, "pricing.py");
+    preview_app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    quick_open_typing(&mut preview_app, "notes.py");
+    preview_app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        preview_app.editor.editors.len(),
+        1,
+        "with quick_open_preview enabled, consecutive picks replace the preview tab"
+    );
+    assert!(preview_app.editor.is_preview(0));
 }
