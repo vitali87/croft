@@ -366,6 +366,19 @@ pub struct ThemeDecl {
     pub hairline: String,
     #[serde(default)]
     pub fg_muted: String,
+    /// Paint a dual-corner radial ambient glow across pane backgrounds (Croft
+    /// Presentability): cool teal in the top-left and warm amber in the
+    /// bottom-right by default, or custom `#rrggbb` peaks via `glow_top_left`
+    /// and `glow_bottom_right`. See `Theme::ambient_glow`.
+    #[serde(default)]
+    pub ambient_glow: bool,
+    /// Optional `#rrggbb` peak colors for an `ambient_glow` theme's top-left
+    /// and bottom-right radial glows; each omitted one falls back to Croft's
+    /// presentation teal (`#102826`) and warm amber (`#24140a`).
+    #[serde(default)]
+    pub glow_top_left: String,
+    #[serde(default)]
+    pub glow_bottom_right: String,
 }
 
 /// One `[[languages]]` entry: a language identity contributed by an extension.

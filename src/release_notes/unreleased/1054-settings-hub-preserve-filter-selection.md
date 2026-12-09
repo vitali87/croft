@@ -1,1 +1,0 @@
-- Settings hub now preserves the filter query, cursor, scroll position, and selected row when toggling a setting (#1054).
