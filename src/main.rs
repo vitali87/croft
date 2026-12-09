@@ -13,6 +13,7 @@ mod build_matchers;
 mod cell_map;
 mod cli;
 mod clipboard;
+mod cloud;
 mod code_lens;
 mod codeql_ast;
 mod codeql_cfg;
@@ -24,6 +25,7 @@ mod codeql_qs;
 mod codeql_query;
 mod codeql_submit;
 mod codeql_variant;
+mod cold_pager;
 mod collab;
 mod collab_agent;
 mod color_depth;
@@ -155,6 +157,7 @@ mod text_edit;
 mod theme;
 mod tour;
 mod triggers;
+mod ts_pack;
 mod undo_rebase;
 mod update_check;
 mod update_watch;
@@ -178,6 +181,7 @@ use clap::Parser;
 use cli::Cli;
 
 fn main() -> Result<()> {
+    cold_pager::reinstall_after_rust_init();
     startup_trace::init();
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Ok(cwd) = std::env::current_dir()
@@ -186,5 +190,7 @@ fn main() -> Result<()> {
         err.exit();
     }
     let cli = Cli::parse_from(args);
-    cli.run()
+    let res = cli.run();
+    paths::cleanup_session_scratch_dirs();
+    res
 }

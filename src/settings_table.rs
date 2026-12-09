@@ -134,6 +134,7 @@ pub static SETTINGS: &[Setting] = &[
     workspace("disable_quick_suggestions"),
     workspace("disable_inline_values"),
     workspace("disable_save_before_debug"),
+    workspace("quick_open_preview"),
     user("vim_mode"),
     user("multi_cursor_persist"),
     workspace("render_whitespace").values(Values::OneOf(&["selection", "all", "none"])),

@@ -1,1 +1,0 @@
-fix: `croft web` no longer intercepts platform paste shortcuts (`Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert` on Linux/Windows; `Cmd+V`, `Cmd+Shift+V` on macOS) in `keydown`, allowing the browser's `paste` event to deliver the browser's clipboard via bracketed paste instead of asking the server to read its own clipboard (#1116).
