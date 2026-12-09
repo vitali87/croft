@@ -7738,6 +7738,57 @@ fn python_auto_indent_dedents_clauses_and_ignores_comment_colons() {
     assert_eq!(ml.lines[4], "else:");
 }
 
+/// #1067: a Python header continued with a trailing `\\` still opens its
+/// suite on Enter after its colon, and a bracketed header of any length
+/// resolves to its opener, both for Enter's indent and for the clause that
+/// `:` dedents. The colon line alone starts with no block keyword and
+/// closes no bracket, and the opener sat past a 50-line look-back.
+#[test]
+fn python_auto_indent_resolves_backslash_and_long_headers() {
+    let enter_at_end = |text: &str| {
+        let mut e = editor_with(text);
+        e.lang = Some(LangKind::Python);
+        e.cursor_row = e.lines.len() - 1;
+        e.cursor_col = e.line_char_len(e.cursor_row);
+        e.insert_newline();
+        e
+    };
+
+    let e = enter_at_end("if ready and \\\nenabled:");
+    assert_eq!(e.lines[2], "    ", "a `\\` continued `if` opens its suite");
+
+    let e = enter_at_end("while (ready and\n       busy) and \\\n      enabled:");
+    assert_eq!(
+        e.lines[3], "          ",
+        "brackets and `\\` continuations chain back to the `while`"
+    );
+
+    let e = enter_at_end("total = 1 + \\\n    other[1:");
+    assert_eq!(
+        e.lines[2], "    ",
+        "a colon that opens no suite still keeps the line's indent"
+    );
+
+    let params: String = (0..60).map(|i| format!("    a{i},\n")).collect();
+    let e = enter_at_end(&format!("def f(\n{params}):"));
+    assert_eq!(
+        e.lines.last().map(String::as_str),
+        Some("    "),
+        "a 60-line signature still indents its body"
+    );
+
+    let conds: String = (0..60).map(|i| format!("    a{i} and\n")).collect();
+    let mut e = editor_with(&format!("if (\n{conds}    done\n):\n    work()\n    else"));
+    e.lang = Some(LangKind::Python);
+    e.cursor_row = e.lines.len() - 1;
+    e.cursor_col = e.line_char_len(e.cursor_row);
+    e.insert_char(':');
+    assert_eq!(
+        e.lines[e.cursor_row], "else:",
+        "`else:` after a 60-line `if (` header aligns with the `if`"
+    );
+}
+
 #[test]
 fn shift_tab_dedents_current_line_when_no_selection() {
     let mut e = editor_with("        pass");

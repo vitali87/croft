@@ -718,17 +718,21 @@ fn python_in_multiline_string(lines: &[String], row: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// If physical line `row` closes more brackets (`)`, `]`, `}`) than it opens,
-/// walk backward over earlier code lines to find the opening line where the
-/// bracket balance returns to `<= 0` (#1067).
-fn python_bracket_header_start(lines: &[String], in_str: &[bool], row: usize) -> Option<usize> {
-    let (code, _) = python_code_before_comment(&lines[row]);
+/// If `code`, the code on physical line `row`, closes more brackets (`)`,
+/// `]`, `}`) than it opens, walk backward over earlier code lines to find the
+/// opening line where the bracket balance returns to `<= 0` (#1067). The walk
+/// goes as far back as the opener is, so a header of any length resolves.
+fn python_bracket_header_start(
+    lines: &[String],
+    in_str: &[bool],
+    row: usize,
+    code: &str,
+) -> Option<usize> {
     let mut balance = python_bracket_close_minus_open(code);
     if balance <= 0 {
         return None;
     }
-    let start = row.saturating_sub(50);
-    for r in (start..row).rev() {
+    for r in (0..row).rev() {
         if in_str.get(r).copied().unwrap_or(false) {
             continue;
         }
@@ -739,6 +743,28 @@ fn python_bracket_header_start(lines: &[String], in_str: &[bool], row: usize) ->
         }
     }
     None
+}
+
+/// The first physical line of the statement that physical line `row`, whose
+/// code is `code`, ends or continues (#1067): back over the lines a bracket
+/// closed on `row` was opened on, and over lines that end in a `\`
+/// continuation, so the closing `):` of an `if (` header and an `enabled:`
+/// line after `if ready and \` both resolve to their `if` line. A line
+/// inside a triple-quoted string (`in_str`) is never taken for a `\`
+/// continuation.
+fn python_statement_start(lines: &[String], in_str: &[bool], row: usize, code: &str) -> usize {
+    let mut start = python_bracket_header_start(lines, in_str, row, code).unwrap_or(row);
+    while let Some(prev) = start.checked_sub(1)
+        && !in_str.get(prev).copied().unwrap_or(false)
+        && python_code_before_comment(&lines[prev])
+            .0
+            .trim_end()
+            .ends_with('\\')
+    {
+        let (prev_code, _) = python_code_before_comment(&lines[prev]);
+        start = python_bracket_header_start(lines, in_str, prev, prev_code).unwrap_or(prev);
+    }
+    start
 }
 
 /// Whether `kw` is a direct opener for `clause` (#1067).
@@ -782,9 +808,7 @@ fn python_matching_opener_indent(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(header_r) = python_bracket_header_start(lines, &in_str, r) {
-            r = header_r;
-        }
+        r = python_statement_start(lines, &in_str, r, python_code_before_comment(&lines[r]).0);
         let line = &lines[r];
         let ws = leading_ws(line);
         let w = visual_indent_width(ws, tab_width);
@@ -815,9 +839,7 @@ fn python_matching_opener_indent(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(header_r) = python_bracket_header_start(lines, &in_str, r) {
-            r = header_r;
-        }
+        r = python_statement_start(lines, &in_str, r, python_code_before_comment(&lines[r]).0);
         let line = &lines[r];
         let ws = leading_ws(line);
         let w = visual_indent_width(ws, tab_width);
@@ -913,18 +935,16 @@ fn python_bracket_close_minus_open(code: &str) -> isize {
 
 /// Whether `code_trimmed` (ending in `:`) opens a Python suite, including
 /// multi-line headers whose closing `):`, `]:`, or `}:` sits on a continuation
-/// line (#1067).
+/// line, and headers continued with a trailing `\` (#1067).
 fn python_colon_opens_block(lines: &[String], row: usize, code_trimmed: &str) -> bool {
     if python_leading_keyword(code_trimmed).is_some_and(is_python_block_keyword) {
         return true;
     }
-    if python_bracket_close_minus_open(code_trimmed) <= 0 {
+    let in_str = python_multiline_string_starts(lines, row);
+    let header_r = python_statement_start(lines, &in_str, row, code_trimmed);
+    if header_r == row {
         return false;
     }
-    let in_str = python_multiline_string_starts(lines, row);
-    let Some(header_r) = python_bracket_header_start(lines, &in_str, row) else {
-        return false;
-    };
     let (code, _) = python_code_before_comment(&lines[header_r]);
     python_leading_keyword(code).is_some_and(is_python_block_keyword)
 }
