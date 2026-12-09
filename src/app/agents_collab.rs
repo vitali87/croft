@@ -171,6 +171,10 @@ pub(super) struct PairState {
     /// [`Self::navigator_down`]. Content, not mtime: a same-grain rewrite on a
     /// coarse-timestamp filesystem keeps its mtime.
     pub(super) last_record_raw: Option<Vec<u8>>,
+    /// The record's bytes changed since inline suggestions last resolved
+    /// their model, so they resolve it again (#1045 review). Set from the
+    /// start, so a workspace's first check resolves against its own record.
+    pub(super) inline_recheck: bool,
     /// Which host-lock refusal has already been announced: the losing
     /// window keeps polling for takeover every second, and re-announcing
     /// each poll clobbered its status line forever (and forced a 1 Hz
@@ -216,6 +220,7 @@ impl PairState {
             host_lock: None,
             navigator_down: false,
             last_record_raw: None,
+            inline_recheck: true,
             lock_denied: None,
             proactive_navigator_enabled,
             proactive_scanned: std::collections::HashMap::new(),
@@ -1132,6 +1137,7 @@ impl App {
                 self.pair.navigator_down = false;
             }
             self.pair.last_record_raw = raw.clone();
+            self.pair.inline_recheck = true;
         }
         let record: Option<crate::session::PairRecord> = raw
             .as_deref()

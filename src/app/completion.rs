@@ -1039,6 +1039,60 @@ impl App {
         crate::inline_complete::resolve(local, env)
     }
 
+    /// Resolve the inline-suggestions model again once the pair record
+    /// changed: the 1s pair-record check (see `maybe_seat_navigator`) flags
+    /// every rewrite, whichever process made it (#1045 review). Whether
+    /// anything changed on screen.
+    pub(super) fn recheck_inline_model(&mut self) -> bool {
+        std::mem::take(&mut self.pair.inline_recheck)
+            && self.refresh_inline_model(|k| std::env::var(k).ok())
+    }
+
+    /// Resolve the inline-suggestions model again after the pair record
+    /// changed (#1045 review). The backend is cached when suggestions are
+    /// turned on, so without this `croft pair --off` (from another process,
+    /// or the palette) left every later typing pause asking the local model;
+    /// a seat turned back on takes precedence again. Nothing to do while
+    /// suggestions are off: turning them on resolves afresh. An answer still
+    /// owed by the old backend is dropped. Whether anything changed.
+    pub(super) fn refresh_inline_model(&mut self, env: impl Fn(&str) -> Option<String>) -> bool {
+        if !self.inline_enabled {
+            return false;
+        }
+        match self.resolve_inline_model(env) {
+            Ok(config) if self.inline_config.as_ref() == Some(&config) => return false,
+            Ok(config) => {
+                // Cleared first: a worker that fails to start leaves no
+                // stale backend behind to ask.
+                self.inline_config = None;
+                self.inline_job = None;
+                self.turn_inline_model_on(config);
+            }
+            // Already answered by the language server alone.
+            Err(_) if self.inline_config.is_none() => return false,
+            Err(why) if self.editor_offers_inline_completion() => {
+                self.inline_config = None;
+                self.inline_job = None;
+                self.inline_asked = None;
+                self.inline_backoff_until = None;
+                self.status = format!(
+                    "Inline suggestions: on from the language server (no model: {why}); Tab accepts, Esc dismisses"
+                );
+            }
+            Err(why) => {
+                self.inline_enabled = false;
+                self.inline_config = None;
+                self.editor.ghost = None;
+                self.inline_job = None;
+                self.inline_lsp = None;
+                self.inline_asked = None;
+                self.inline_backoff_until = None;
+                self.status = format!("Inline suggestions: off (no model: {why})");
+            }
+        }
+        true
+    }
+
     /// Editor: Toggle Inline Suggestions (#607, Cmd+K Shift+G). Turning it on
     /// resolves the backend first and says plainly when there is none; a
     /// file whose language server offers suggestions needs no model.
