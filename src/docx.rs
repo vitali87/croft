@@ -347,6 +347,10 @@ struct DocxTable {
     rows: Vec<Vec<String>>,
     /// How many grid columns the open cell covers (`<w:gridSpan>`, #1225).
     span: usize,
+    /// Some nested-table text in this table was clipped at
+    /// [`MAX_NESTED_TABLE_BYTES`], so the preview must say the table is not
+    /// shown in full.
+    cut: bool,
 }
 
 /// Maximum tracked `.docx` table nesting depth (#1145). Deeper nested tables
@@ -355,8 +359,49 @@ struct DocxTable {
 const MAX_NESTED_TABLE_DEPTH: usize = 8;
 
 /// Byte cap for nested-table text flattened into a single outer Markdown table
-/// cell (#1145).
+/// cell (#1145). Only nested content is capped: an ordinary top-level cell
+/// keeps all of its own text, and any clip is reported under the table.
 const MAX_NESTED_TABLE_BYTES: usize = 64 * 1024;
+
+/// Append `text` to a table cell, space-separated from what is already there.
+/// With a `limit`, the cell stops at that many bytes and the clip point is
+/// marked with `…`. Returns whether any of `text` was dropped, so the caller
+/// can flag the table as cut and the preview says so (#1145).
+fn push_cell_text(cell: &mut String, text: &str, limit: Option<usize>) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let sep = usize::from(!cell.is_empty());
+    let Some(limit) = limit.filter(|&l| cell.len() + sep + text.len() > l) else {
+        if sep == 1 {
+            cell.push(' ');
+        }
+        cell.push_str(text);
+        return false;
+    };
+    let mut end = limit.saturating_sub(cell.len() + sep);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // `md_escape` writes `\` before metacharacters: a clip must not keep the
+    // escape and drop the character it escapes.
+    let trailing = text[..end]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    end -= trailing % 2;
+    if end > 0 {
+        if sep == 1 {
+            cell.push(' ');
+        }
+        cell.push_str(&text[..end]);
+    }
+    if !cell.ends_with('\u{2026}') {
+        cell.push('\u{2026}');
+    }
+    true
+}
 
 /// Open `<w:p>` frame on the `.docx` walker's paragraph stack (#1145), so
 /// nested paragraphs (e.g. inside text boxes) do not wipe the enclosing
@@ -492,6 +537,7 @@ fn docx_to_md(
                         tables.push(DocxTable {
                             rows: Vec::new(),
                             span: 1,
+                            cut: false,
                         });
                     }
                 }
@@ -537,6 +583,10 @@ fn docx_to_md(
                         continue;
                     };
                     let text = finished.text.trim();
+                    // Cells of a nested table, and text streamed in from tables
+                    // nested past the depth cap, are nested content and capped;
+                    // an ordinary top-level cell keeps all of its text.
+                    let nested = tables.len() > 1 || table_nesting > tables.len();
                     if let Some(outer) = para_stack.last_mut()
                         && outer.table_depth == finished.table_depth
                     {
@@ -547,16 +597,11 @@ fn docx_to_md(
                             outer.text.push_str(text);
                         }
                     } else if finished.table_depth > 0
-                        && let Some(cell) = tables
-                            .last_mut()
-                            .and_then(|t| t.rows.last_mut())
-                            .and_then(|r| r.last_mut())
+                        && let Some(t) = tables.last_mut()
+                        && let Some(cell) = t.rows.last_mut().and_then(|r| r.last_mut())
                     {
-                        if !text.is_empty() && cell.len() < MAX_NESTED_TABLE_BYTES {
-                            if !cell.is_empty() {
-                                cell.push(' ');
-                            }
-                            cell.push_str(text);
+                        if push_cell_text(cell, text, nested.then_some(MAX_NESTED_TABLE_BYTES)) {
+                            t.cut = true;
                         }
                     } else if !text.is_empty() {
                         if finished.heading > 0 {
@@ -586,29 +631,19 @@ fn docx_to_md(
                     if table_nesting == tables.len()
                         && let Some(finished) = tables.pop()
                     {
-                        if let Some(parent_cell) = tables
-                            .last_mut()
-                            .and_then(|t| t.rows.last_mut())
-                            .and_then(|r| r.last_mut())
+                        let parent_is_top = tables.len() == 1;
+                        if let Some(parent) = tables.last_mut()
+                            && let Some(cell) = parent.rows.last_mut().and_then(|r| r.last_mut())
                         {
                             let flat = flatten_nested_table(&finished.rows);
-                            if !flat.is_empty() && parent_cell.len() < MAX_NESTED_TABLE_BYTES {
-                                if !parent_cell.is_empty() {
-                                    parent_cell.push(' ');
-                                }
-                                let rem = MAX_NESTED_TABLE_BYTES.saturating_sub(parent_cell.len());
-                                if flat.len() <= rem {
-                                    parent_cell.push_str(&flat);
-                                } else {
-                                    let mut end = rem;
-                                    while end > 0 && !flat.is_char_boundary(end) {
-                                        end -= 1;
-                                    }
-                                    parent_cell.push_str(&flat[..end]);
-                                }
-                            }
+                            // A top-level cell keeps its own text in full;
+                            // only the nested table is capped.
+                            let own = if parent_is_top { cell.len() } else { 0 };
+                            let limit = own + MAX_NESTED_TABLE_BYTES;
+                            let clipped = push_cell_text(cell, &flat, Some(limit));
+                            parent.cut |= finished.cut || clipped;
                         } else {
-                            push_table(&mut md, finished.rows, false);
+                            push_table(&mut md, finished.rows, finished.cut);
                         }
                     }
                     table_nesting = table_nesting.saturating_sub(1);
@@ -1212,6 +1247,77 @@ mod tests {
         );
         assert!(md2.contains("Anchor text"), "anchor paragraph lost: {md2}");
         assert!(md2.contains("DeepCell"), "deeply nested cell lost: {md2}");
+    }
+
+    /// #3040 review: the nested-table byte cap applies to nested content only.
+    /// An ordinary cell keeps every paragraph however long it is, and when a
+    /// nested table is clipped the preview marks the cut and says so under the
+    /// table instead of dropping text silently.
+    #[test]
+    fn docx_caps_only_nested_table_text_and_reports_the_clip() {
+        const NOTE: &str = "*The rest of this table is too large to preview.*";
+        let tmp = tempfile::tempdir().unwrap();
+        let long = "a".repeat(MAX_NESTED_TABLE_BYTES + 1024);
+        let render = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+            let o = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("word/document.xml", o).unwrap();
+            z.write_all(
+                format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            z.finish().unwrap();
+            to_markdown(&p, tmp.path()).expect("recognised")
+        };
+        let para = |t: &str| format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>");
+
+        // An ordinary top-level cell: the paragraph after a 65 KiB one stays.
+        let md = render(
+            "plain.docx",
+            &format!(
+                "<w:tbl><w:tr><w:tc>{}{}</w:tc><w:tc>{}</w:tc></w:tr></w:tbl>",
+                para(&long),
+                para("TailText"),
+                para("Next"),
+            ),
+        );
+        assert!(
+            md.contains(&format!("|{long} TailText|Next|")),
+            "cell text lost"
+        );
+        assert!(
+            !md.contains('\u{2026}') && !md.contains(NOTE),
+            "nothing was cut"
+        );
+
+        // A nested table past the cap is clipped, marked, and reported, while
+        // the outer cell's own text and the other rows stay whole.
+        let md = render(
+            "nested.docx",
+            &format!(
+                "<w:tbl><w:tr><w:tc>{}</w:tc><w:tc><w:tbl><w:tr><w:tc>{}{}</w:tc></w:tr></w:tbl>{}</w:tc></w:tr>\
+                 <w:tr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr></w:tbl>",
+                para("Outer"),
+                para(&long),
+                para("NestedTail"),
+                para("OwnTail"),
+                para("R2A"),
+                para("R2B"),
+            ),
+        );
+        assert!(md.starts_with("|Outer|"), "outer cell lost");
+        assert!(md.contains("\u{2026} OwnTail|"), "clip not marked");
+        assert!(
+            !md.contains("NestedTail"),
+            "text past the cap must be dropped"
+        );
+        assert!(md.contains("|R2A|R2B|"), "later rows lost");
+        assert!(md.contains(NOTE), "clipped nested table not reported");
     }
 
     #[cfg(unix)]
