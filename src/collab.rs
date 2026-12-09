@@ -939,22 +939,43 @@ fn detached_relay_argv(socket: &std::path::Path) -> Vec<String> {
 /// shutdown observes the queued connection and aborts exit) or shutdown runs
 /// first (so the probe sees the socket gone and `ensure_relay` spawns a fresh
 /// relay).
+///
+/// The probe never waits for the lock: `croft attach --solo` runs it before
+/// the first frame and the navigator host on the UI tick, and a holder that
+/// stalls would freeze either one. An exclusive holder is a relay binding or
+/// shutting down, so no live relay can be vouched for yet: the answer is "not
+/// alive", and `ensure_relay`'s spawn path settles it, since the spawned
+/// relay's binder waits for the lock in its own process and then binds or
+/// finds the survivor alive.
 fn probe_relay_alive(socket: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
-        let _lock = std::fs::OpenOptions::new()
+        let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
             .open(socket.with_extension("bind.lock"))
-            .ok()
-            .and_then(|file| {
+            .ok();
+        // Held until the probe's connect is done; a lock that cannot be
+        // taken for any other reason (no lock support) probes unlocked, as
+        // before the lock existed.
+        let _shared = match lock {
+            Some(file) => {
                 // SAFETY: `file` is a valid open descriptor owned by this scope.
-                (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } == 0).then_some(file)
-            });
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+                    Some(file)
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+                {
+                    return false;
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         crate::session::is_alive(socket)
     }
     #[cfg(not(unix))]
@@ -3340,6 +3361,9 @@ mod tests {
     /// Regression (#1099 review): `probe_relay_alive` acquires a shared
     /// `bind.lock`, so it cannot probe true in the window between
     /// `try_shutdown_relay`'s final `accept()` drain and its socket unlink.
+    /// It never waits for that lock (it runs before `croft attach --solo`'s
+    /// first frame): while shutdown holds it, the relay is reported dead at
+    /// once, even though its socket still accepts.
     #[test]
     fn probe_relay_alive_coordinates_with_shutdown_under_bind_lock() {
         use std::os::unix::fs::OpenOptionsExt;
@@ -3388,8 +3412,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // 2. While shutdown holds `LOCK_EX`, `probe_relay_alive` blocks until
-        // unlink + listener drop complete, then reports false instead of racing.
+        // 2. While shutdown holds `LOCK_EX` (drained, socket not yet unlinked),
+        // `probe_relay_alive` answers false at once instead of waiting for it
+        // or racing the unlink.
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -3403,21 +3428,38 @@ mod tests {
             0
         );
 
-        let sock_for_probe = socket.clone();
-        let probe_handle = std::thread::spawn(move || probe_relay_alive(&sock_for_probe));
-        std::thread::sleep(Duration::from_millis(40));
         assert!(
-            !probe_handle.is_finished(),
-            "probe_relay_alive must wait while bind.lock is held exclusively"
+            crate::session::is_alive(&socket),
+            "precondition: the socket still accepts mid-shutdown"
         );
+        // On a thread, so a probe that waits for the lock fails this test
+        // instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sock_for_probe = socket.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe_relay_alive(&sock_for_probe));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(false),
+            "probe_relay_alive must answer \"not alive\" without waiting while \
+             bind.lock is held exclusively"
+        );
+        // The queued zero-byte connect from the precondition above is the only
+        // thing in the backlog; the probe added none.
+        let mut queued = 0;
+        while listener.as_ref().unwrap().accept().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, 1, "a refused probe must not connect");
 
         let _ = std::fs::remove_file(&socket);
         let _ = listener.take();
         drop(lock_file);
 
         assert!(
-            !probe_handle.join().unwrap(),
-            "probe unblocking after shutdown must observe the socket dead"
+            !probe_relay_alive(&socket),
+            "after shutdown the probe observes the socket dead"
         );
     }
 }
