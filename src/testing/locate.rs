@@ -211,9 +211,10 @@ pub fn enclosing_fn_with_row(lines: &[String], cursor_row: usize) -> Option<(Str
 
 /// Enclosing Python `class` names (outermost first) surrounding `def_row`, by
 /// indentation (#1071). Tracks multiline parenthesized headers (e.g.
-/// `class TestNet(\n    object,\n):`), triple-quoted strings, and backslash
-/// continuations so unindented continuation lines never prematurely terminate
-/// an enclosing class scope. Returns an empty vec for top-level functions.
+/// `class TestNet(\n    object,\n):`), triple-quoted strings, quoted strings
+/// continued by an escaped newline, and backslash continuations so
+/// unindented continuation lines never prematurely terminate an enclosing
+/// class scope. Returns an empty vec for top-level functions.
 pub fn enclosing_py_classes(lines: &[String], def_row: usize) -> Vec<String> {
     let indent_width = |line: &str| -> usize {
         let mut w = 0;
@@ -235,15 +236,19 @@ pub fn enclosing_py_classes(lines: &[String], def_row: usize) -> Vec<String> {
     }
 
     // Advance multiline Python lexical state across `line`: triple-quoted
-    // strings, bracket/paren/brace nesting depth, and trailing `\` line
-    // continuations (ignoring comments and single-line string contents).
+    // strings, single-quoted strings continued by a `\` before the newline,
+    // bracket/paren/brace nesting depth, and trailing `\` line continuations
+    // (ignoring comments and string contents).
     let scan_line = |line: &str,
                      paren_depth: &mut usize,
                      triple_quote: &mut Option<[u8; 3]>,
+                     quote_cont: &mut Option<u8>,
                      backslash_cont: &mut bool| {
         let bytes = line.as_bytes();
         let mut i = 0;
-        let mut single_quote: Option<u8> = None;
+        // A quoted string whose line ended in `\` goes on here: its brackets
+        // and `#` are string text, not code.
+        let mut single_quote: Option<u8> = quote_cont.take();
         let mut last_code_byte: Option<u8> = None;
         while i < bytes.len() {
             let b = bytes[i];
@@ -262,6 +267,10 @@ pub fn enclosing_py_classes(lines: &[String], def_row: usize) -> Vec<String> {
             }
             if let Some(q) = single_quote {
                 if b == b'\\' {
+                    if i + 1 == bytes.len() {
+                        // An escaped newline: the string goes on next line.
+                        *quote_cont = Some(q);
+                    }
                     i += 2;
                     continue;
                 }
@@ -304,10 +313,12 @@ pub fn enclosing_py_classes(lines: &[String], def_row: usize) -> Vec<String> {
     let mut scope_stack: Vec<(usize, String)> = Vec::new();
     let mut paren_depth = 0usize;
     let mut triple_quote: Option<[u8; 3]> = None;
+    let mut quote_cont: Option<u8> = None;
     let mut backslash_cont = false;
 
     for line in &lines[..def_row] {
-        let in_continuation = paren_depth > 0 || triple_quote.is_some() || backslash_cont;
+        let in_continuation =
+            paren_depth > 0 || triple_quote.is_some() || quote_cont.is_some() || backslash_cont;
         if !in_continuation {
             let trimmed = line.trim_start();
             if !trimmed.is_empty() && !trimmed.starts_with('#') {
@@ -324,6 +335,7 @@ pub fn enclosing_py_classes(lines: &[String], def_row: usize) -> Vec<String> {
             line,
             &mut paren_depth,
             &mut triple_quote,
+            &mut quote_cont,
             &mut backslash_cont,
         );
     }
@@ -900,5 +912,26 @@ mod tests {
             vec!["TestNet", "TestInner"]
         );
         assert!(enclosing_py_classes(&lines, 19).is_empty());
+    }
+
+    /// #1071: a quoted string continued by `\` before the newline goes on
+    /// onto the next line, so a bracket or `#` inside it is string text. The
+    /// class after it still encloses its methods.
+    #[test]
+    fn enclosing_py_classes_keeps_a_quoted_string_across_an_escaped_newline() {
+        let lines: Vec<String> = [
+            "value = \"a\\",
+            "(\"",
+            "other = 'b\\",
+            "# not a comment [\\",
+            "{'",
+            "class TestC:",
+            "    def test_x(self):",
+            "        assert True",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(enclosing_py_classes(&lines, 6), vec!["TestC"]);
     }
 }
