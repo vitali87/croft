@@ -18,7 +18,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use super::install::js_debug_dir;
 
@@ -50,6 +50,12 @@ fn is_orphaned_js_debug(ppid: Option<u32>, cmd: &[OsString], js_debug_root: &Pat
     ppid == Some(INIT_PID) && cmd_is_croft_js_debug(cmd, js_debug_root)
 }
 
+/// Refresh kind for the reaper sweep: explicitly request process argv so
+/// `proc_.cmd()` is populated under sysinfo >= 0.31 (#981).
+fn reaper_refresh_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always)
+}
+
 /// SIGKILL every orphaned croft js-debug process. Returns the number signalled.
 /// A no-op (returns 0) when `$HOME` is unset or nothing matches.
 pub fn reap_orphaned_js_debug() -> usize {
@@ -57,7 +63,7 @@ pub fn reap_orphaned_js_debug() -> usize {
         return 0;
     };
     let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, reaper_refresh_kind());
     let mut reaped = 0;
     for (pid, proc_) in sys.processes() {
         let ppid = proc_.parent().map(|p| p.as_u32());
@@ -142,6 +148,28 @@ mod tests {
         assert!(
             !is_orphaned_js_debug(None, &cmd, &root()),
             "unknown parent -> do not reap"
+        );
+    }
+
+    /// #981: the reaper's sysinfo refresh must request argv (`with_cmd`) so
+    /// `proc_.cmd()` is populated alongside `proc_.parent()`.
+    #[test]
+    fn reaper_refresh_populates_cmdline_and_parent() {
+        let mut sys = System::new();
+        let pid = sysinfo::Pid::from_u32(std::process::id());
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            reaper_refresh_kind(),
+        );
+        let proc_ = sys.process(pid).expect("current test process is visible");
+        assert!(
+            !proc_.cmd().is_empty(),
+            "reaper_refresh_kind must populate Process::cmd()"
+        );
+        assert!(
+            proc_.parent().is_some(),
+            "reaper_refresh_kind must populate Process::parent()"
         );
     }
 }
