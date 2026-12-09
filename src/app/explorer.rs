@@ -628,6 +628,7 @@ impl App {
     /// and drain any worker replies. Returns whether anything changed, so the
     /// main loop only repaints when it must. All the heavy work (`git log`,
     /// `cargo metadata`) runs on spawned threads — never on this tick.
+    #[inline(never)]
     pub(super) fn sync_explorer_panels(&mut self) -> bool {
         let mut changed = false;
 

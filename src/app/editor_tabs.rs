@@ -1836,6 +1836,7 @@ impl App {
         };
         self.status = bulk_close_status(closed, removed, unsaved);
         self.poke_cursor();
+        self.return_focus_for_closed_edit_waits();
     }
 
     /// Cmd+K →, tab context "Close to the Right" and View: Close Editors to
@@ -1857,6 +1858,7 @@ impl App {
         };
         self.status = bulk_close_status(closed, removed, unsaved);
         self.poke_cursor();
+        self.return_focus_for_closed_edit_waits();
     }
 
     /// Cmd+K ⇧P, tab context "Keep Open" and View: Keep Editor (#852):
@@ -1949,6 +1951,7 @@ impl App {
         };
         self.status = bulk_close_status(closed, removed, unsaved);
         self.poke_cursor();
+        self.return_focus_for_closed_edit_waits();
     }
 
     /// Close every saved (non-dirty) editor tab, keeping any with unsaved
@@ -1971,6 +1974,7 @@ impl App {
         };
         self.poke_cursor();
         self.collapse_split_if_empty();
+        self.return_focus_for_closed_edit_waits();
     }
 
     /// Copy `path` (an editor tab's absolute path) to the system clipboard via

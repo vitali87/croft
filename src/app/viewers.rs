@@ -1079,7 +1079,7 @@ impl App {
     /// file name as the leaf directory so two archives containing the same
     /// member path (e.g. `pkg-1.0.whl` vs `pkg-1.1.whl`) never collide on disk
     /// and tab disambiguation naturally names the source archive (#1063).
-    pub(super) fn archive_extract_dir(archive_path: &Path) -> PathBuf {
+    pub(super) fn archive_extract_dir(archive_path: &Path) -> std::io::Result<PathBuf> {
         use std::hash::{Hash, Hasher};
         let canonical =
             std::fs::canonicalize(archive_path).unwrap_or_else(|_| archive_path.to_path_buf());
@@ -1096,10 +1096,9 @@ impl App {
             .and_then(|n| n.to_str())
             .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains(['/', '\\']))
             .unwrap_or("archive");
-        std::env::temp_dir()
-            .join(format!("croft-archive-{}", std::process::id()))
+        Ok(crate::paths::archive_scratch_dir()?
             .join(format!("{:016x}", h.finish()))
-            .join(archive_name)
+            .join(archive_name))
     }
 
     /// Extract the selected member into a per-archive scratch dir and open
@@ -1117,7 +1116,13 @@ impl App {
             self.status = String::from("Directories only group members; open a file");
             return;
         }
-        let dest = Self::archive_extract_dir(&path);
+        let dest = match Self::archive_extract_dir(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = format!("Member open failed: {e}");
+                return;
+            }
+        };
         let archive_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1125,14 +1130,15 @@ impl App {
         match crate::archive::extract_member(&path, kind, &member, &dest) {
             Ok(extracted) => {
                 // Extracted copies live in temp scratch rather than the
-                // archive itself: mark them read-only so accidental saves
-                // cannot silently write to a temp file.
+                // archive itself: mark them read-only and owner-only so
+                // accidental saves cannot silently write to a temp file and
+                // other local users cannot read them.
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(
                         &extracted,
-                        std::fs::Permissions::from_mode(0o444),
+                        std::fs::Permissions::from_mode(0o400),
                     );
                 }
                 if let Err(e) = self.open_at(&extracted, 0, 0) {

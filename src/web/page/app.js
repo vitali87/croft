@@ -259,9 +259,14 @@
   // Plain text arrives through the textarea's input events instead, so IME
   // composition, dead keys and phone keyboards produce what they show.
   var composing = false;
+  var isMac = typeof navigator !== 'undefined' &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 
   input.addEventListener('keydown', function (ev) {
     if (ev.isComposing || composing) return;
+    // Leave platform paste chords to the browser so its `paste` event delivers
+    // the browser's clipboard instead of asking the server for its own (#1116).
+    if (T.isPasteShortcut(ev, isMac)) return;
     var text = ev.key.length === 1 || /^.$/u.test(ev.key);
     if (text && !ev.ctrlKey && !ev.altKey && !ev.metaKey) return;
     var bytes = term.encodeKey(ev);
@@ -289,6 +294,7 @@
     ev.preventDefault();
     var text = ev.clipboardData && ev.clipboardData.getData('text/plain');
     if (text) send(term.encodePaste(text));
+    input.value = '';
   });
 
   input.addEventListener('focus', function () { if (term.modes.focus) send('\x1b[I'); });

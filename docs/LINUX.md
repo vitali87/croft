@@ -8,7 +8,7 @@ Linux is a first-class target: a session on a Linux box over SSH behaves exactly
 
 croft follows VS Code's Linux convention: the command modifier is `Ctrl`.
 
-* A `Cmd` chord from the [keybindings reference](KEYBINDINGS.md) works as the same chord with `Ctrl`, with zero setup: `Ctrl`+`P` for Quick Open, `Ctrl`+`Shift`+`E` for the Explorer.
+* A `Cmd` chord from the [keybindings reference](KEYBINDINGS.md) works as the same chord with `Ctrl` (`Ctrl`+`P` for Quick Open, `Ctrl`+`F` for Find). Some terminals — notably **Ghostty**, **kitty**, and **WezTerm** — bind several `Ctrl+Shift` chords by default (like `Ctrl+Shift+P` and `Ctrl+Shift+E`); in those, either press `Super+Shift+<key>` (zero setup) or forward them (see [below](#super-and-the-kitty-keyboard-protocol)).
 * The Command Palette, the Keyboard Shortcuts view, the right-click menus and the Customize Layout popup spell chords that way (`Ctrl+/`, not `Cmd+/` or `⌘/`), and use `Super` for the few chords below with no `Ctrl` form.
 
 The `Cmd+K` chords follow suit: `Ctrl`+`K` is the leader (`Ctrl`+`K` `B` opens Testing, `Ctrl`+`K` `Ctrl`+`S` the Keyboard Shortcuts editor). Two places keep `Ctrl`+`K` for themselves:
@@ -48,6 +48,15 @@ GNOME Terminal and Konsole keep `Ctrl`+`Shift`+`C`, `W` and `T` as their own Cop
 * `Ctrl`+`Shift`+`W` closes (or offers to close) the tab croft runs in, not one terminal pane.
 * Use the pane's right-click menu instead (Copy, Split Terminal, Kill Terminal), or turn on "Terminal: Copy on Selection" in Settings so a drag-selection copies itself.
 * kitty, Ghostty and WezTerm bind the same three chords by default, but `Super` reaches croft in them, so `Cmd`+`C` / `W` / `T` work as the left-hand column says.
+
+#### Ghostty, kitty, and WezTerm default `Ctrl+Shift` binds
+
+On Linux, Ghostty (and similarly kitty and WezTerm) binds several `Ctrl+Shift` chords by default before they can reach croft — for example, in Ghostty `Ctrl+Shift+P` opens Ghostty's palette, `Ctrl+Shift+E` / `O` split the window, `Ctrl+Shift+F` searches scrollback, `Ctrl+Shift+V` pastes from the clipboard, `Ctrl+Shift+N` opens a new window, `Ctrl+Shift+Enter` zooms a split, and `Ctrl+Shift+J` writes the screen to a file.
+
+Two ways to reach those croft chords:
+
+* **Zero setup (`Super+Shift+<key>`):** Ghostty, kitty, and WezTerm have no default `Super+Shift+<letter>` binds on Linux and deliver `Super` natively over the kitty keyboard protocol, so `Super+Shift+P` (Command Palette), `Super+Shift+E` (Explorer), `Super+Shift+F` (Search), `Super+Shift+V` (Markdown preview), `Super+Shift+O` (Go to Symbol), `Super+Shift+N` (New Folder), and `Super+Shift+Enter` (Insert Line Above) work as-is.
+* **Opt-in forwarding in Ghostty (`croft setup-ghostty`):** prints the Ghostty default actions you would give up, asks to confirm, and adds a managed block of `csi:` forwards (`ctrl+shift+p=csi:80;6u`, `ctrl+shift+e=csi:69;6u`, `ctrl+shift+f=csi:70;6u`, `ctrl+shift+o=csi:79;6u`, `ctrl+shift+n=csi:78;6u`, `ctrl+shift+enter=csi:13;6u`, `ctrl+shift+j=csi:74;6u`) to your Ghostty config (`$XDG_CONFIG_HOME/ghostty/config.ghostty` or `config`, default `~/.config/ghostty/config`). `Ctrl+Shift+V` stays Ghostty's clipboard paste and `Ctrl+Alt+V` forwards `Ctrl+Shift+V` (`csi:86;6u`) to croft — never use `keybind = ctrl+shift+v=unbind`, which removes paste and sends raw `Ctrl+V` to the shell. `Ctrl+Shift+C` / `T` / `W` stay on Ghostty as well. Reload Ghostty's config (`Ctrl+Shift+,`) or restart Ghostty afterwards.
 
 The same protocol tells `Ctrl`+`Shift`+a letter from `Ctrl`+that letter. Without it both send one control byte, so `Ctrl`+`Shift`+`S` arrives as `Ctrl`+`S` and saves instead of jumping to Source Control. Use the activity bar icon or the palette's "View: Show Source Control" instead.
 

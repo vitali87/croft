@@ -74,6 +74,69 @@ fn typist_change_stashes_and_restores_per_participant_carets() {
     assert!(app.editor.cursor_col <= line_len);
 }
 
+/// #977: detaching the sole client from a persistent session must not leave a
+/// stale `"A participant detached (0 attached)"` status waiting for the next
+/// attach; reattaching greets with `"Reattached to the session"` while genuine
+/// multi-client attach/detach transitions keep their status messages.
+#[test]
+fn reattaching_after_sole_detach_does_not_show_zero_attached_status() {
+    use crate::session_host::Participant;
+    let p = |id: u64, control: bool| Participant {
+        id,
+        name: format!("client-{id}"),
+        cols: 80,
+        rows: 24,
+        control,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.status = String::from("Ready");
+
+    // Initial self-only read stays silent.
+    app.apply_session_roster(vec![p(1, true)], None);
+    assert_eq!(app.status, "Ready");
+
+    // Second participant joins -> announced.
+    app.apply_session_roster(vec![p(1, true), p(2, false)], None);
+    assert!(
+        app.status
+            .contains("A participant attached read-only (2 attached)")
+    );
+
+    // Second participant leaves while client 1 remains -> announced.
+    app.apply_session_roster(vec![p(1, true)], None);
+    assert_eq!(app.status, "A participant detached (1 attached)");
+
+    // Sole client detaches (roster drops to 0): must NOT say "0 attached" and
+    // must clear the prior participant detach banner.
+    app.apply_session_roster(vec![], None);
+    assert!(
+        !app.status.contains("0 attached"),
+        "empty roster must never say 0 attached: {}",
+        app.status
+    );
+    assert_eq!(app.status, "Ready");
+
+    // Client reattaches: greets cleanly instead of showing a stale detach.
+    app.apply_session_roster(vec![p(3, true)], None);
+    assert_eq!(app.status, "Reattached to the session");
+
+    // Sub-500ms detach + reattach (direct replacement of participant IDs) also
+    // clears any old participant detach banner.
+    app.status = String::from("A participant detached (1 attached)");
+    app.apply_session_roster(vec![p(4, true)], None);
+    assert_eq!(app.status, "Reattached to the session");
+
+    // Negative: resizing the same client (same ID, different cols) leaves status untouched.
+    app.status = String::from("Saved main.rs");
+    let mut resized = p(4, true);
+    resized.cols = 120;
+    app.apply_session_roster(vec![resized], None);
+    assert_eq!(app.status, "Saved main.rs");
+}
+
 /// Headless end-to-end of the Phase D live wiring: two Apps on the same
 /// workspace (an owner and a solo guest) connected through a real relay
 /// socket. The guest bootstraps the owner's buffer, edits flow both ways and

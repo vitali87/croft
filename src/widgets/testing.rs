@@ -264,6 +264,7 @@ impl TestingPanel {
         self.failed_run = false;
         self.discovery_failed = false;
         self.run_tally = (0, 0, 0);
+        self.run_first_failed = None;
         self.prerun = Vec::new();
         for c in &mut self.cases {
             if names.contains(&c.name) {
@@ -412,11 +413,59 @@ impl TestingPanel {
         self.finished.take()
     }
 
-    /// The first failing case, in tree order.
+    /// The first failing case: prefers a failure from the run that just
+    /// finished (if still failed), then a failure inside the active watch
+    /// scope, then the first failing case in tree order (#1073).
     pub fn first_failed(&self) -> Option<String> {
+        if let Some(name) = self.run_first_failed.as_deref()
+            && self
+                .cases
+                .iter()
+                .any(|c| c.name == name && c.status == TestStatus::Failed)
+        {
+            return Some(name.to_string());
+        }
+        if let Some(scope) = self.watch.scope() {
+            if let Some(c) = self
+                .cases
+                .iter()
+                .find(|c| c.status == TestStatus::Failed && case_in_watch_scope(c, scope))
+            {
+                return Some(c.name.clone());
+            }
+            // When the watched run itself failed without reporting any case in
+            // scope (e.g. a syntax or import error), do not fall back to an
+            // unrelated stale failure outside the watch scope (#1073). Key on
+            // the persistent `last_run_ok` / `run_reported_failed` state rather
+            // than the one-shot `failed_run` notification latch, which the tick
+            // consumes right after `tick_test_watch`.
+            if self.last_run_ok == Some(false) && !self.run_reported_failed {
+                return None;
+            }
+        }
         self.cases
             .iter()
             .find(|c| c.status == TestStatus::Failed)
+            .map(|c| c.name.clone())
+    }
+
+    /// The first failing case within the active watch scope (preferring a
+    /// failure produced by the run that just finished), so a watched notice
+    /// never blames an unrelated stale failure elsewhere in the tree (#1073).
+    pub fn first_failed_in_watch(&self) -> Option<String> {
+        let Some(scope) = self.watch.scope() else {
+            return self.first_failed();
+        };
+        if let Some(name) = self.run_first_failed.as_deref()
+            && self.cases.iter().any(|c| {
+                c.name == name && c.status == TestStatus::Failed && case_in_watch_scope(c, scope)
+            })
+        {
+            return Some(name.to_string());
+        }
+        self.cases
+            .iter()
+            .find(|c| c.status == TestStatus::Failed && case_in_watch_scope(c, scope))
             .map(|c| c.name.clone())
     }
 
@@ -768,6 +817,18 @@ impl TestingPanel {
                 last_suite = Some(suite.to_string());
             }
             self.rows.push(RenderRow::Case(i));
+        }
+    }
+}
+
+fn case_in_watch_scope(case: &TestCase, scope: &crate::testing::watch::WatchScope) -> bool {
+    use crate::testing::watch::WatchScope;
+    match scope {
+        WatchScope::All => true,
+        WatchScope::Test(name) => case.name == *name,
+        WatchScope::Suite(suite) => {
+            case.suite_and_leaf().0 == Some(suite.as_str())
+                || case.name.starts_with(&crate::testing::suite_pattern(suite))
         }
     }
 }

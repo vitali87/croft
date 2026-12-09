@@ -695,6 +695,135 @@ fn a_terminated_request_over_the_cap_is_refused_like_an_unterminated_one() {
     }
 }
 
+/// #1039: closing a tab opened by `croft edit --wait` (such as a `git rebase -i`
+/// plan) returns focus to the terminal pane that launched it, instead of leaving
+/// focus in the empty editor area where typing creates an untitled buffer.
+#[cfg(unix)]
+#[test]
+fn closing_edit_wait_tab_returns_focus_to_waiting_terminal_pane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plan = tmp.path().join("git-rebase-todo");
+    std::fs::write(&plan, "pick 1234567 first\n").unwrap();
+    let other = tmp.path().join("plain.txt");
+    std::fs::write(&other, "hello\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let pane_uid = app.terminals[0].uid();
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+
+    // Non-wait open leaves focus in the editor on close.
+    app.editor.open_pinned(&other).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(app.focus == Pane::Editor);
+
+    // Opening via `croft edit --wait` records the waiting pane; closing it
+    // switches the bottom panel back to Terminal (even if Problems was active)
+    // and focuses that terminal pane.
+    let reply = app.apply_view_request(&plan);
+    assert_eq!(reply, crate::view_ipc::ViewReply::Ok);
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    app.set_bottom_panel_tab(BottomPanelTab::Problems);
+    app.focus_pane(Pane::Editor);
+
+    app.close_tab_now(app.editor.active_index());
+    assert!(app.show_terminal, "waiting terminal should be visible");
+    assert_eq!(
+        app.bottom_panel_tab,
+        BottomPanelTab::Terminal,
+        "closing edit --wait tab must switch the bottom panel back to Terminal"
+    );
+    assert!(
+        app.focus == Pane::Terminal,
+        "closing edit --wait tab must return focus to the waiting terminal pane"
+    );
+    assert_eq!(app.terminals[app.active_terminal].uid(), pane_uid);
+
+    // Bulk closes (Close All Editors) must also return focus to the waiting
+    // terminal and consume the tracking entry so a later ordinary edit does
+    // not jump back to the terminal.
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    assert!(app.focus == Pane::Editor);
+    app.close_all_tabs();
+    assert!(app.show_terminal);
+    assert!(
+        app.focus == Pane::Terminal,
+        "Close All Editors must return focus to the waiting terminal pane"
+    );
+    assert!(
+        app.edit_wait_return_pane.is_empty(),
+        "Close All Editors must consume the edit --wait tracking entry"
+    );
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+    app.editor.open_pinned(&plan).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(
+        app.focus == Pane::Editor,
+        "ordinary reopen+close after bulk close must not focus the terminal"
+    );
+
+    // Bulk-closing two edit --wait files where one waiting pane was already
+    // closed must still focus the surviving waiting pane instead of letting
+    // the closed pane shadow it.
+    let second = tmp.path().join("second-wait.txt");
+    std::fs::write(&second, "two\n").unwrap();
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(u64::MAX)); // closed pane uid
+    assert_eq!(
+        app.apply_view_request(&second),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&second, Some(pane_uid)); // live pane uid
+    app.focus_pane(Pane::Editor);
+    app.close_all_tabs();
+    assert!(
+        app.focus == Pane::Terminal && app.terminals[app.active_terminal].uid() == pane_uid,
+        "surviving waiting pane must still receive focus when another waiting pane is gone"
+    );
+    assert!(app.edit_wait_return_pane.is_empty());
+
+    // Moving an edit --wait tab via Save As stops matching the original path;
+    // when the waiter's probe receives PROBE_CLOSED, the tracking entry is
+    // consumed immediately so closing an unrelated tab later cannot jump focus.
+    let renamed = tmp.path().join("renamed.txt");
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    app.save_as(&renamed).unwrap();
+    let probe = app.handle_probe_view_request(&plan, Some(pane_uid));
+    assert_eq!(
+        probe,
+        crate::view_ipc::ViewReply::Err {
+            message: String::from(crate::view_ipc::PROBE_CLOSED),
+        }
+    );
+    assert!(
+        app.edit_wait_return_pane.is_empty(),
+        "PROBE_CLOSED must consume the completed tracking entry"
+    );
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+    app.editor.open_pinned(&other).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(
+        app.focus == Pane::Editor,
+        "closing an unrelated tab after Save As + PROBE_CLOSED must not jump to terminal"
+    );
+}
+
 /// The stopped member's position once members that ended in the same poll
 /// are removed: shifted past removals below it, untouched by those above,
 /// and gone if it ended itself.
