@@ -28,6 +28,8 @@
 // default behavior stands.
 #[path = "src/release_notes/select.rs"]
 mod select;
+#[path = "build_ts_pack.rs"]
+mod ts_build;
 
 /// Bake this build's release highlights into the binary.
 ///
@@ -66,6 +68,12 @@ fn bake_release_notes() {
 fn main() {
     bake_release_notes();
     let root = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    ts_build::build_compressed_grammars(
+        std::path::Path::new(&root),
+        std::path::Path::new(&out_dir),
+    );
+    ts_build::build_zstd_and_cold_pager(std::path::Path::new(&root));
     // git discovery walks UP from `-C`, so a crate unpacked inside some
     // unrelated repo (`cargo publish --dry-run` verifying under
     // `target/package/`, a registry snapshot under a $HOME that is itself a
@@ -155,6 +163,7 @@ fn watch_provenance_inputs(root: &str) {
         "Cargo.toml",
         "Cargo.lock",
         "build.rs",
+        "build_ts_pack.rs",
         "rust-toolchain.toml",
         "src",
         "assets",

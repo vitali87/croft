@@ -1569,6 +1569,8 @@ pub(super) const SSH_OFFER_TTL: std::time::Duration = std::time::Duration::from_
 /// and restore the alt-screen. The local source is removed only on a
 /// successful upload — if scp fails, the local copy stays put so the
 /// user can retry without losing data.
+#[cold]
+#[inline(never)]
 pub(super) fn run_pending_scp_uploads(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
     use std::io::Write;
     let uploads = app.take_pending_scp_uploads();
