@@ -108,7 +108,8 @@ impl App {
             Some(id) => {
                 if let Some(session) = self.debug.sessions.focused_mut() {
                     session.step_in_target(id);
-                    self.editor.stop_line = None;
+                    self.debug.revealed_stop = None;
+                    self.clear_all_stop_lines();
                     self.clear_inline_values();
                 }
             }
@@ -120,7 +121,8 @@ impl App {
     pub fn debug_step(&mut self, command: &str) {
         if let Some(session) = self.debug.sessions.focused_mut() {
             session.step(command);
-            self.editor.stop_line = None;
+            self.debug.revealed_stop = None;
+            self.clear_all_stop_lines();
             self.clear_inline_values();
         }
     }
@@ -189,7 +191,8 @@ impl App {
         crate::dap::reaper::reap_orphaned_js_debug_async(std::time::Duration::from_millis(
             REAPER_TEARDOWN_GRACE_MS,
         ));
-        self.editor.stop_line = None;
+        self.debug.revealed_stop = None;
+        self.clear_all_stop_lines();
         self.editor.unverified_breakpoints.clear();
         // The breakpoint croft set at the failing assertion goes with the
         // session that asked for it (#373).

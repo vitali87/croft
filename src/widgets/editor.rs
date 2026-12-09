@@ -613,6 +613,10 @@ pub struct Editor {
     /// Cursor position at the last undo-push, i.e. where the last edit
     /// began (pre-edit coordinates) — the mirror's edit locator.
     pub last_edit_origin: (usize, usize),
+    /// Normalised non-empty selection at the last undo-push (#1077), so
+    /// [`Self::mirror_linked_edit`] can reject selection replacements that
+    /// crossed outside a linked range.
+    last_edit_selection: Option<((usize, usize), (usize, usize))>,
     /// Expand/Shrink Selection stacks (#254): one per cursor (primary
     /// first, then `carets` in order), each recording the selections the
     /// gesture stepped through so shrink retraces exactly. Valid only
@@ -1243,6 +1247,7 @@ impl Editor {
             linked_rows: Vec::new(),
             linked_seq: 0,
             last_edit_origin: (0, 0),
+            last_edit_selection: None,
             select_expand: None,
             last_typed: None,
             auto_indent: None,

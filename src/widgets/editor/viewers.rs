@@ -1299,13 +1299,14 @@ impl Editor {
         let (info, needs_full_probe) =
             crate::media::probe_deferred(path, crate::startup_gate::first_frame_pending())
                 .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
-        let scratch = std::env::temp_dir().join(format!("croft-media-{}", std::process::id()));
-        let md_text = crate::media::to_markdown(path, &info, &scratch);
-        let (lines, images) = crate::markdown::render_markdown_with_images(
+        let (md_text, scratch) = Self::media_card_markdown(path, &info);
+        let width = self.preview_table_width();
+        let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
             &md_text,
             self.theme,
             &mut self.registry,
-            Some(&scratch),
+            scratch.as_deref(),
+            width.map(usize::from),
         );
         self.become_viewer(path, Self::disk_stamp_of(path));
         self.markdown_preview = Some(crate::markdown::MarkdownPreview {
@@ -1329,6 +1330,9 @@ impl Editor {
             scroll_to_source: None,
             links: crate::markdown::MdLinks::default(),
             follows: None,
+            built_width: width,
+            has_tables,
+            table_source: has_tables.then_some(md_text),
         });
         if needs_full_probe {
             let owned = path.to_path_buf();
@@ -1346,6 +1350,23 @@ impl Editor {
         Ok(())
     }
 
+    /// The media card's markdown and the scratch directory its poster
+    /// frame goes to: only video containers extract one, so audio
+    /// containers never touch the temp directory.
+    fn media_card_markdown(
+        path: &Path,
+        info: &crate::media::MediaInfo,
+    ) -> (String, Option<PathBuf>) {
+        let scratch = if info.width.is_some() {
+            crate::paths::media_scratch_dir().ok()
+        } else {
+            None
+        };
+        let md_text =
+            crate::media::to_markdown(path, info, scratch.as_deref().unwrap_or(Path::new("")));
+        (md_text, scratch)
+    }
+
     /// Apply a completed deferred media probe once it lands after the first
     /// frame (#1111).
     pub(super) fn poll_media_probe(&mut self) -> bool {
@@ -1361,19 +1382,23 @@ impl Editor {
                 {
                     return false;
                 }
-                let scratch =
-                    std::env::temp_dir().join(format!("croft-media-{}", std::process::id()));
-                let md_text = crate::media::to_markdown(&probe_path, &info, &scratch);
-                let (lines, images) = crate::markdown::render_markdown_with_images(
-                    &md_text,
-                    self.theme,
-                    &mut self.registry,
-                    Some(&scratch),
-                );
+                let (md_text, scratch) = Self::media_card_markdown(&probe_path, &info);
+                let width = self.preview_table_width();
+                let (lines, images, has_tables) =
+                    crate::markdown::render_markdown_with_images_at_width(
+                        &md_text,
+                        self.theme,
+                        &mut self.registry,
+                        scratch.as_deref(),
+                        width.map(usize::from),
+                    );
                 if let Some(md) = self.markdown_preview.as_mut() {
                     md.lines = lines;
                     md.images = images;
                     md.wrap_key = (0, 0);
+                    md.built_width = width;
+                    md.has_tables = has_tables;
+                    md.table_source = has_tables.then_some(md_text);
                 }
                 true
             }
@@ -1397,14 +1422,17 @@ impl Editor {
     /// markdown and renders through the preview machinery; embedded
     /// images extract to scratch and ride the inline-image overlay.
     pub(super) fn open_doc_preview(&mut self, path: &Path) -> Result<()> {
-        let scratch = std::env::temp_dir().join("croft-doc-images");
-        let md = crate::docx::to_markdown(path, &scratch)
-            .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
-        let (lines, images) = crate::markdown::render_markdown_with_images(
+        let (md, scratch) = crate::docx::to_markdown_lazy(path, &mut || {
+            crate::paths::doc_images_scratch_dir().ok()
+        })
+        .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
+        let width = self.preview_table_width();
+        let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
             &md,
             self.theme,
             &mut self.registry,
-            Some(&scratch),
+            scratch.as_deref(),
+            width.map(usize::from),
         );
         self.become_viewer(path, Self::disk_stamp_of(path));
         self.markdown_preview = Some(crate::markdown::MarkdownPreview {
@@ -1428,6 +1456,9 @@ impl Editor {
             scroll_to_source: None,
             links: crate::markdown::MdLinks::default(),
             follows: None,
+            built_width: width,
+            has_tables,
+            table_source: has_tables.then_some(md),
         });
         self.status = format!("Opened document {}", path.display());
         Ok(())
@@ -2457,6 +2488,20 @@ impl Editor {
         true
     }
 
+    /// Known preview content width (`text_area.width`) for table wrapping
+    /// (#1056), or `None` before the editor has been laid out.
+    fn preview_table_width(&self) -> Option<u16> {
+        let from_area = self
+            .markdown_preview
+            .as_ref()
+            .map(|md| md.last_area.width)
+            .filter(|&w| w > 0);
+        from_area.or_else(|| {
+            let w = self.last_inner.width.saturating_sub(3);
+            (w > 0).then_some(w)
+        })
+    }
+
     /// Rebuild an open Markdown preview from the current buffer, theme and
     /// captured outputs. No-op when no preview is open.
     ///
@@ -2468,7 +2513,8 @@ impl Editor {
             return;
         }
         let text = self.lines.join("\n");
-        self.rebuild_markdown_preview_from(&text, None);
+        let width = self.preview_table_width();
+        self.rebuild_markdown_preview_from_at_width(&text, None, width);
     }
 
     /// [`Self::rebuild_markdown_preview`] from `text` instead of this tab's
@@ -2476,6 +2522,16 @@ impl Editor {
     /// that follows it, with `follows` naming that source (`None` when
     /// `text` is the buffer's own).
     pub fn rebuild_markdown_preview_from(&mut self, text: &str, follows: Option<(u64, u64)>) {
+        let width = self.preview_table_width();
+        self.rebuild_markdown_preview_from_at_width(text, follows, width);
+    }
+
+    fn rebuild_markdown_preview_from_at_width(
+        &mut self,
+        text: &str,
+        follows: Option<(u64, u64)>,
+        width: Option<u16>,
+    ) {
         if self.markdown_preview.is_none() {
             return;
         }
@@ -2487,13 +2543,15 @@ impl Editor {
             .path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let (lines, images, runnables, source_map, links) = crate::markdown::render_markdown_mapped(
-            text,
-            self.theme,
-            &mut self.registry,
-            base.as_deref(),
-            self.md_outputs.clone(),
-        );
+        let (lines, images, runnables, source_map, links, has_tables) =
+            crate::markdown::render_markdown_mapped_at_width(
+                text,
+                self.theme,
+                &mut self.registry,
+                base.as_deref(),
+                self.md_outputs.clone(),
+                width.map(usize::from),
+            );
         if let Some(md) = self.markdown_preview.as_mut() {
             md.lines = lines;
             md.source_map = source_map;
@@ -2502,6 +2560,9 @@ impl Editor {
             md.links = links;
             md.built_seq = self.edit_seq;
             md.follows = follows;
+            md.built_width = width;
+            md.has_tables = has_tables;
+            md.table_source = (follows.is_some() && has_tables).then(|| text.to_string());
             // The visual-row caches (images, play glyphs, scroll sync) are
             // keyed on `(built_seq, width)`, and a preview following another
             // pane rebuilds with its own `built_seq` unchanged (#1605
@@ -2510,6 +2571,53 @@ impl Editor {
             // matches a drawn width.
             md.wrap_key = (0, 0);
         }
+    }
+
+    /// Re-render a preview containing tables when the pane width changes
+    /// (#1056), keeping side-preview and docx/media sources intact.
+    fn refit_markdown_preview_tables(&mut self, width: u16) {
+        let Some(md) = self.markdown_preview.as_ref() else {
+            return;
+        };
+        if md.doc_path.is_some() {
+            let is_media = md.media;
+            let Some(source) = md.table_source.clone() else {
+                if let Some(md) = self.markdown_preview.as_mut() {
+                    md.built_width = Some(width);
+                }
+                return;
+            };
+            let scratch = if is_media {
+                crate::paths::media_scratch_dir().ok()
+            } else {
+                crate::paths::doc_images_scratch_dir().ok()
+            };
+            let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
+                &source,
+                self.theme,
+                &mut self.registry,
+                scratch.as_deref(),
+                Some(usize::from(width)),
+            );
+            if let Some(md) = self.markdown_preview.as_mut() {
+                md.lines = lines;
+                md.images = images;
+                md.has_tables = has_tables;
+                md.built_width = Some(width);
+                md.wrap_key = (0, 0);
+            }
+            return;
+        }
+        if let Some(follows) = md.follows {
+            if let Some(source) = md.table_source.clone() {
+                self.rebuild_markdown_preview_from_at_width(&source, Some(follows), Some(width));
+            } else if let Some(md) = self.markdown_preview.as_mut() {
+                md.built_width = Some(width);
+            }
+            return;
+        }
+        let text = self.lines.join("\n");
+        self.rebuild_markdown_preview_from_at_width(&text, None, Some(width));
     }
 
     /// Whether this buffer is a plain `.log` file shown as text (#1537): no
@@ -2599,13 +2707,16 @@ impl Editor {
             .path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let (lines, images, runnables, source_map, links) = crate::markdown::render_markdown_mapped(
-            &text,
-            self.theme,
-            &mut self.registry,
-            base.as_deref(),
-            self.md_outputs.clone(),
-        );
+        let width = self.preview_table_width();
+        let (lines, images, runnables, source_map, links, has_tables) =
+            crate::markdown::render_markdown_mapped_at_width(
+                &text,
+                self.theme,
+                &mut self.registry,
+                base.as_deref(),
+                self.md_outputs.clone(),
+                width.map(usize::from),
+            );
         // Open where the source is scrolled (#619).
         let scroll_to_source = Some(self.scroll);
         self.markdown_preview = Some(crate::markdown::MarkdownPreview {
@@ -2629,6 +2740,9 @@ impl Editor {
             scroll_to_source,
             links,
             follows: None,
+            built_width: width,
+            has_tables,
+            table_source: None,
         });
         true
     }
@@ -2645,13 +2759,20 @@ impl Editor {
             .path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let scratch = std::env::temp_dir().join("croft-notebook-outputs");
+        // Only allocate a scratch directory if the notebook actually references
+        // image outputs or image attachments; code/text-only notebooks never
+        // touch the temp directory on session restore.
+        let scratch = if text.contains("image/") {
+            crate::paths::notebook_outputs_scratch_dir().ok()
+        } else {
+            None
+        };
         let Some((lines, images, runnables)) = crate::notebook::render(
             &text,
             self.theme,
             &mut self.registry,
             base.as_deref(),
-            &scratch,
+            scratch.as_deref().unwrap_or(Path::new("")),
             &self.notebook_running,
         ) else {
             return false;
@@ -2677,6 +2798,9 @@ impl Editor {
             scroll_to_source: None,
             links: crate::markdown::MdLinks::default(),
             follows: None,
+            built_width: None,
+            has_tables: false,
+            table_source: None,
         });
         true
     }
@@ -3024,6 +3148,13 @@ impl Editor {
     /// (`App::sync_markdown_side_previews`, #1605).
     pub(super) fn render_markdown_preview(&mut self, inner: Rect, buf: &mut Buffer) {
         self.poll_media_probe();
+        // One-cell left margin; the right column stays free for the bar.
+        let text_area = Rect {
+            x: inner.x + 1,
+            width: inner.width.saturating_sub(3),
+            ..inner
+        };
+        let target_width = (text_area.width > 0).then_some(text_area.width);
         let stale = self
             .markdown_preview
             .as_ref()
@@ -3035,16 +3166,18 @@ impl Editor {
         } else if stale {
             // The image-aware builder (#176): the plain one here left the
             // images list pointing at STALE anchors after a live edit.
-            self.rebuild_markdown_preview();
+            let text = self.lines.join("\n");
+            self.rebuild_markdown_preview_from_at_width(&text, None, target_width);
+        } else if let Some(w) = target_width
+            && self
+                .markdown_preview
+                .as_ref()
+                .is_some_and(|md| !md.notebook && md.has_tables && md.built_width != Some(w))
+        {
+            self.refit_markdown_preview_tables(w);
         }
         let Some(md) = self.markdown_preview.as_mut() else {
             return;
-        };
-        // One-cell left margin; the right column stays free for the bar.
-        let text_area = Rect {
-            x: inner.x + 1,
-            width: inner.width.saturating_sub(3),
-            ..inner
         };
         if text_area.width == 0 {
             return;

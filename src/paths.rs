@@ -7,7 +7,7 @@
 //! module can find its files without reaching into `prefs` (and through it,
 //! half the crate). See docs/EXTENSIONS.md, phase 1.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// croft's config directory: `$XDG_CONFIG_HOME/croft` when that is set and
 /// non-empty, otherwise `~/.config/croft`.
@@ -117,6 +117,258 @@ pub(crate) fn croft_cache_dir() -> PathBuf {
     home.join(".cache").join("croft")
 }
 
+/// 128-bit CSPRNG hex nonce for unpredictable per-session scratch paths.
+pub(crate) fn random_hex_nonce() -> String {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    let mut raw = [0u8; 16];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut raw).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        raw.copy_from_slice(&nanos.to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Verify that `dir` is a real directory (not a symlink) owned by this user
+/// and accessible only by the owner (`0o700` on unix).
+pub(crate) fn verify_private_dir(dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a real directory",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(std::io::Error::other(format!(
+                "{} is not owned by the current user",
+                dir.display()
+            )));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::other(format!(
+                "{} is accessible to other users",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ensure `dir` exists as a private (`0o700`), owner-owned, non-symlink
+/// directory. Never adopts a symlink or another user's directory, and treats
+/// any `set_permissions` failure as fatal.
+pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::other(format!(
+                    "{} is not a real directory",
+                    dir.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    return Err(std::io::Error::other(format!(
+                        "{} is not owned by the current user",
+                        dir.display()
+                    )));
+                }
+                if meta.permissions().mode() & 0o077 != 0 {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            verify_private_dir(dir)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+            }
+            #[cfg(not(unix))]
+            std::fs::create_dir(dir)?;
+            verify_private_dir(dir)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `bytes` to `path` directly inside `scratch` with no-follow semantics:
+/// verifies `scratch` is a private (`0o700`), owner-owned real directory,
+/// refuses any symlink at `path`, reuses an existing owner-owned regular file,
+/// and creates new files with `O_CREAT | O_EXCL` (`0o600` on unix).
+pub(crate) fn write_private_no_follow(
+    scratch: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    ensure_private_dir(scratch)?;
+    if path.parent() != Some(scratch) {
+        return Err(std::io::Error::other(format!(
+            "{} is not a direct child of {}",
+            path.display(),
+            scratch.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(std::io::Error::other(format!(
+                "refusing to follow symlink at {}",
+                path.display()
+            )));
+        }
+        Ok(m) if m.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                if m.uid() != unsafe { libc::geteuid() } {
+                    return Err(std::io::Error::other(format!(
+                        "{} is not owned by the current user",
+                        path.display()
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        Ok(_) => {
+            return Err(std::io::Error::other(format!(
+                "{} exists and is not a regular file",
+                path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    use std::io::Write as _;
+    let mut file = opts.open(path)?;
+    if let Err(e) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Create a fresh, unpredictable, owner-only (`0o700`) scratch directory under
+/// `std::env::temp_dir()`. Never adopts a pre-existing path.
+fn create_fresh_private_scratch(prefix: &str) -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let candidate = base.join(format!("{prefix}-{pid}-{}", random_hex_nonce()));
+        let created = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                std::fs::DirBuilder::new().mode(0o700).create(&candidate)
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir(&candidate)
+            }
+        };
+        match created {
+            Ok(()) => {
+                verify_private_dir(&candidate)?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "could not allocate a fresh private scratch directory for {prefix}"
+    )))
+}
+
+/// Return a cached per-process private scratch directory, allocating a fresh
+/// random `0o700` directory on first use or if the previous one was removed or
+/// tampered with.
+fn session_scratch_dir(
+    slot: &std::sync::Mutex<Option<PathBuf>>,
+    prefix: &str,
+) -> std::io::Result<PathBuf> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref existing) = *guard
+        && verify_private_dir(existing).is_ok()
+    {
+        return Ok(existing.clone());
+    }
+    let dir = create_fresh_private_scratch(prefix)?;
+    *guard = Some(dir.clone());
+    Ok(dir)
+}
+
+static DOC_IMAGES_SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static MEDIA_SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static NOTEBOOK_OUTPUTS_SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static ARCHIVE_SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Private per-session scratch directory for docx/odt embedded images.
+pub(crate) fn doc_images_scratch_dir() -> std::io::Result<PathBuf> {
+    session_scratch_dir(&DOC_IMAGES_SCRATCH, "croft-doc-images")
+}
+
+/// Private per-session scratch directory for media poster frames.
+pub(crate) fn media_scratch_dir() -> std::io::Result<PathBuf> {
+    session_scratch_dir(&MEDIA_SCRATCH, "croft-media")
+}
+
+/// Private per-session scratch directory for rendered notebook image outputs.
+pub(crate) fn notebook_outputs_scratch_dir() -> std::io::Result<PathBuf> {
+    session_scratch_dir(&NOTEBOOK_OUTPUTS_SCRATCH, "croft-notebook-outputs")
+}
+
+/// Private per-session scratch directory for extracted archive members.
+pub(crate) fn archive_scratch_dir() -> std::io::Result<PathBuf> {
+    session_scratch_dir(&ARCHIVE_SCRATCH, "croft-archive")
+}
+
+/// Remove any private per-session scratch directories created by this process.
+///
+/// Called on clean exit so repeated launches do not leave duplicate scratch
+/// trees behind in the system temp directory.
+pub(crate) fn cleanup_session_scratch_dirs() {
+    for slot in [
+        &DOC_IMAGES_SCRATCH,
+        &MEDIA_SCRATCH,
+        &NOTEBOOK_OUTPUTS_SCRATCH,
+        &ARCHIVE_SCRATCH,
+    ] {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = guard.take()
+            && verify_private_dir(&dir).is_ok()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// #2062: a test build never reads or writes the developer's own config
@@ -181,5 +433,66 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn session_scratch_dirs_are_random_private_and_never_fixed_names() {
+        let doc = super::doc_images_scratch_dir().unwrap();
+        let media = super::media_scratch_dir().unwrap();
+        let nb = super::notebook_outputs_scratch_dir().unwrap();
+        let arch = super::archive_scratch_dir().unwrap();
+        let pid = std::process::id();
+        assert_ne!(doc.file_name().unwrap(), "croft-doc-images");
+        assert_ne!(
+            media.file_name().unwrap(),
+            format!("croft-media-{pid}").as_str()
+        );
+        assert_ne!(nb.file_name().unwrap(), "croft-notebook-outputs");
+        assert_ne!(
+            arch.file_name().unwrap(),
+            format!("croft-archive-{pid}").as_str()
+        );
+        for d in [&doc, &media, &nb, &arch] {
+            super::verify_private_dir(d).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_no_follow_refuses_symlinks_and_tightens_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = scratch.join("ok.bin");
+        super::write_private_no_follow(&scratch, &target, b"hello").unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&scratch)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let victim = tmp.path().join("victim.txt");
+        let link = scratch.join("evil.bin");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(super::write_private_no_follow(&scratch, &link, b"pwn").is_err());
+        assert!(!victim.exists());
+
+        let sym_dir = tmp.path().join("sym-dir");
+        std::os::unix::fs::symlink(&scratch, &sym_dir).unwrap();
+        assert!(super::write_private_no_follow(&sym_dir, &sym_dir.join("x.bin"), b"pwn").is_err());
     }
 }

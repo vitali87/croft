@@ -1004,8 +1004,8 @@ fn resting_on_a_search_result_arms_a_hint_with_its_full_path() {
                 let line: String = (0..buf.area.width)
                     .map(|x| buf[(x, y)].symbol().to_string())
                     .collect();
-                line.find(" mod.rs:1:")
-                    .map(|at| (line[..at].chars().count() as u16 + 2, y))
+                line.find("mod.rs:1:")
+                    .map(|at| (line[..at].chars().count() as u16 + 1, y))
             })
             .collect()
     };
@@ -1824,6 +1824,106 @@ fn replace_all_skips_files_open_with_unsaved_changes() {
         app.status.contains("skipped dirty.txt") && app.status.contains("unsaved"),
         "the skip is named; was {:?}",
         app.status
+    );
+}
+
+/// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
+/// tab (or non-UTF-8 file), the open clean tab reloads immediately as part of
+/// Replace All and a subsequent external-change sweep must NOT overwrite the
+/// Replace All summary with "Reloaded ... (external change)". The confirmation
+/// modal also names the skipped dirty file before confirming.
+#[test]
+fn replace_all_reloads_open_clean_tabs_without_overwriting_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clean = tmp.path().join("crlf.txt");
+    let dirty = tmp.path().join("case.py");
+    let latin1 = tmp.path().join("latin1.txt");
+    std::fs::write(&clean, "beta one\r\n").unwrap();
+    std::fs::write(&dirty, "beta two\n").unwrap();
+    std::fs::write(&latin1, b"caf\xe9 beta three\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&clean).unwrap();
+    app.editor.open_pinned(&dirty).unwrap();
+    app.editor.insert_char('#'); // dirty tab
+    assert!(app.editor.dirty);
+
+    app.search.root = tmp.path().to_path_buf();
+    app.search.query = String::from("beta");
+    app.search.replace = String::from("delta");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+
+    assert_eq!(app.pending_replace_all, Some((1, 1, 1)));
+    assert_eq!(app.pending_replace_all_skipped, vec![dirty.clone()]);
+    assert!(
+        app.replace_all_skip_notice(1).contains("case.py"),
+        "modal skip notice should name the skipped file: {}",
+        app.replace_all_skip_notice(1)
+    );
+
+    app.confirm_pending_replace_all();
+    assert!(
+        app.status.contains("skipped case.py") && app.status.contains("latin1.txt"),
+        "summary should name skipped and unrewritable files; was {:?}",
+        app.status
+    );
+    let summary = app.status.clone();
+
+    // Open clean tab already has the rewritten text in memory.
+    let clean_tab = app
+        .editor
+        .editors
+        .iter()
+        .find(|e| e.path.as_deref() == Some(clean.as_path()))
+        .expect("clean tab still open");
+    assert_eq!(clean_tab.lines, vec![String::from("delta one")]);
+
+    // A subsequent FS watcher sweep must see no external change and leave the
+    // Replace All summary untouched.
+    assert!(
+        !app.reload_open_file_after_external_change(),
+        "rewritten clean tab should already match disk"
+    );
+    assert_eq!(
+        app.status, summary,
+        "watcher sweep must not overwrite the Replace All summary"
+    );
+
+    // Unrelated open files must NOT be rebaselined by Replace All: an external
+    // change made to another open tab before Replace All is still detected by
+    // the polling fallback.
+    let unrelated = tmp.path().join("other.txt");
+    std::fs::write(&unrelated, "untouched\n").unwrap();
+    app.editor.open_pinned(&unrelated).unwrap();
+    app.sync_open_file_poll_mtime();
+    std::fs::write(&unrelated, "external edit from outside\n").unwrap();
+    // Run another Replace All on crlf.txt (delta -> gamma).
+    app.search.query = String::from("delta");
+    app.search.replace = String::from("gamma");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+    let polled_paths = app.polled_open_file_paths();
+    assert!(
+        app.fs_watch.poll_open_file_change(&polled_paths),
+        "polling fallback must still detect the unrelated open file's external edit"
+    );
+    assert!(
+        app.reload_open_file_after_external_change(),
+        "unrelated open file's external edit must still be picked up"
+    );
+    let other_tab = app
+        .editor
+        .editors
+        .iter()
+        .find(|e| e.path.as_deref() == Some(unrelated.as_path()))
+        .expect("other tab open");
+    assert_eq!(
+        other_tab.lines,
+        vec![String::from("external edit from outside")]
     );
 }
 
