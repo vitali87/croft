@@ -314,6 +314,9 @@ pub struct LogView {
     /// When set, explains why the file opened read-only in this windowed log
     /// view (e.g. plain-text files larger than 50 MB, #935).
     pub read_only_reason: Option<String>,
+    /// What the file's bytes are decoded as: UTF-8 unless the file declares
+    /// another ASCII-compatible encoding (#935); see [`Self::open_streaming`].
+    encoding: &'static encoding_rs::Encoding,
     /// The file this view reads when it exists only for this view, such as
     /// the decompressed copy of a `.gz` (#2675): it goes with the view.
     owned_copy: Option<OwnedCopy>,
@@ -405,39 +408,6 @@ impl Indexer {
     }
 }
 
-/// Drop trailing bytes of an incomplete UTF-8 character at the end of a
-/// bounded byte slice so a prefix window does not end in a spurious U+FFFD.
-fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
-    let mut i = bytes.len();
-    // Walk back past at most 3 continuation bytes (`10xxxxxx`).
-    let mut cont = 0usize;
-    while i > 0 && cont < 3 && (bytes[i - 1] & 0b1100_0000) == 0b1000_0000 {
-        i -= 1;
-        cont += 1;
-    }
-    if i == 0 {
-        return bytes;
-    }
-    let lead = bytes[i - 1];
-    let expected = if lead & 0b1000_0000 == 0 {
-        1
-    } else if lead & 0b1110_0000 == 0b1100_0000 {
-        2
-    } else if lead & 0b1111_0000 == 0b1110_0000 {
-        3
-    } else if lead & 0b1111_1000 == 0b1111_0000 {
-        4
-    } else {
-        return bytes;
-    };
-    let available = bytes.len() - (i - 1);
-    if available < expected {
-        &bytes[..i - 1]
-    } else {
-        bytes
-    }
-}
-
 impl LogView {
     /// Hand this view the file it reads, to delete when the view goes
     /// (#2675).
@@ -457,9 +427,30 @@ impl LogView {
 
     /// Open `path` with a tiny synchronous head budget
     /// ([`STREAMING_HEAD_INDEX_BYTES`]) so opening a >50 MB plain-text file
-    /// never delays startup or the UI thread (#935).
-    pub fn open_streaming(path: &Path) -> std::io::Result<Self> {
-        Self::open_with_head_budget(path, STREAMING_HEAD_INDEX_BYTES)
+    /// never delays startup or the UI thread (#935), decoding it as
+    /// `encoding`: the one the file declares (a remembered choice,
+    /// `.editorconfig` or `files_encoding`), else UTF-8.
+    ///
+    /// The index splits lines on `\n` bytes, which is only right for an
+    /// ASCII-compatible encoding (a single-byte code page, Shift_JIS, GBK,
+    /// EUC-*: none has that byte inside a multi-byte character), so any
+    /// other (UTF-16, ISO-2022-JP) is refused before the file is read.
+    pub fn open_streaming(
+        path: &Path,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> std::io::Result<Self> {
+        if !encoding.is_ascii_compatible() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} encoding is not supported by the windowed viewer",
+                    encoding.name()
+                ),
+            ));
+        }
+        let mut view = Self::open_with_head_budget(path, STREAMING_HEAD_INDEX_BYTES)?;
+        view.encoding = encoding;
+        Ok(view)
     }
 
     fn open_with_head_budget(path: &Path, head_budget: u64) -> std::io::Result<Self> {
@@ -485,6 +476,7 @@ impl LogView {
             dragging: false,
             last_body: ratatui::layout::Rect::default(),
             read_only_reason: None,
+            encoding: encoding_rs::UTF_8,
             owned_copy: None,
         };
         // The head pass: synchronous, bounded strictly to `head_budget` bytes
@@ -722,7 +714,7 @@ impl LogView {
                     // Complete lines up through `nl`; advance `cur` past them
                     // and loop so any oversized line right after them still
                     // gets a bounded preview instead of a blank row.
-                    let text = String::from_utf8_lossy(&buf[..nl]);
+                    let text = self.decode(&buf[..nl]);
                     let mut consumed = 0usize;
                     for raw in text.split('\n') {
                         if cur + consumed >= last {
@@ -748,8 +740,7 @@ impl LogView {
                     } else {
                         n
                     };
-                    let slice = trim_incomplete_utf8_tail(&buf[..preview_cap]);
-                    let mut raw = String::from_utf8_lossy(slice).into_owned();
+                    let mut raw = self.decode_prefix(&buf[..preview_cap]);
                     if raw.ends_with('\r') {
                         raw.pop();
                     }
@@ -760,7 +751,7 @@ impl LogView {
                     cur += 1;
                 }
             } else {
-                let text = String::from_utf8_lossy(&buf[..n]);
+                let text = self.decode(&buf[..n]);
                 for (k, raw) in text.split('\n').enumerate() {
                     let idx = cur + k;
                     if idx >= last {
@@ -803,6 +794,30 @@ impl LogView {
         self.cache.clear();
     }
 
+    /// `bytes`, whole lines of the file, as text.
+    fn decode<'a>(&self, bytes: &'a [u8]) -> std::borrow::Cow<'a, str> {
+        if self.encoding == encoding_rs::UTF_8 {
+            String::from_utf8_lossy(bytes)
+        } else {
+            self.encoding.decode_without_bom_handling(bytes).0
+        }
+    }
+
+    /// `bytes`, a prefix cut out of one long line, as text. A character
+    /// the cut split is left out rather than shown as U+FFFD.
+    fn decode_prefix(&self, bytes: &[u8]) -> String {
+        let mut decoder = self.encoding.new_decoder_without_bom_handling();
+        let mut out = String::with_capacity(
+            decoder
+                .max_utf8_buffer_length(bytes.len())
+                .unwrap_or(bytes.len().saturating_mul(3)),
+        );
+        // `last: false`: an incomplete trailing sequence stays in the
+        // decoder instead of being replaced.
+        let _ = decoder.decode_to_string(bytes, &mut out, false);
+        out
+    }
+
     /// The parsed line at `idx`, if the current window covers it.
     pub fn line(&self, idx: usize) -> Option<&AnsiLine> {
         self.cache.get(&idx)
@@ -839,7 +854,7 @@ impl LogView {
             (true, None) => &buf[..n],
             (false, _) => &buf[..n],
         };
-        let text = String::from_utf8_lossy(complete).into_owned();
+        let text = self.decode(complete).into_owned();
         // A partial single line yields text but no COMPLETE line; report zero
         // so the caller steps rather than looping on the same offset forever.
         let consumed = if short && !text.contains('\n') {
@@ -2219,11 +2234,48 @@ mod tests {
         assert_eq!(v.visible_text(1), Some("after-huge"));
     }
 
+    /// #935 review: a large file opened in the encoding it declares reads
+    /// as that encoding, whole lines and the bounded preview of an
+    /// over-long one alike; the preview's cut never leaves a U+FFFD where
+    /// it split a character. An encoding whose text is not split by `\n`
+    /// bytes is refused before anything is read.
+    #[test]
+    fn open_streaming_decodes_the_declared_encoding() {
+        // Shift_JIS: 日本 is 93 FA 96 7B, 日 alone 93 FA. The lone `x`
+        // makes the window's cut land inside a two-byte character.
+        let mut body = b"\x93\xfa\x96\x7b\n".to_vec();
+        body.push(b'x');
+        for _ in 0..(WINDOW_BYTES / 2 + 4096) {
+            body.extend_from_slice(b"\x93\xfa");
+        }
+        body.extend_from_slice(b"\nend\n");
+        let (_d, p) = write_tmp(&body);
+        let mut v = LogView::open_streaming(&p, encoding_rs::SHIFT_JIS).unwrap();
+        v.finish_index();
+        v.ensure(0, 1).unwrap();
+        assert_eq!(v.visible_text(0), Some("日本"));
+        v.ensure(1, 1).unwrap();
+        let long = v.visible_text(1).expect("the long line previews");
+        assert!(long.starts_with("x日日"), "{:?}", &long[..16]);
+        assert!(long.ends_with(" … [line truncated]"));
+        assert!(
+            !long.contains('\u{FFFD}'),
+            "the character the cut split is left out, not replaced"
+        );
+        v.ensure(2, 1).unwrap();
+        assert_eq!(v.visible_text(2), Some("end"));
+
+        let err = LogView::open_streaming(&p, encoding_rs::UTF_16LE)
+            .err()
+            .expect("UTF-16 cannot be split on newline bytes");
+        assert!(err.to_string().contains("UTF-16LE"), "{err}");
+    }
+
     #[test]
     fn open_streaming_defers_indexing_past_streaming_head_budget() {
         let body = vec![b'a'; (STREAMING_HEAD_INDEX_BYTES as usize) * 3];
         let (_d, p) = write_tmp(&body);
-        let mut v = LogView::open_streaming(&p).unwrap();
+        let mut v = LogView::open_streaming(&p, encoding_rs::UTF_8).unwrap();
         assert!(v.indexing(), "past 64 KiB must continue in background");
         assert!(v.scanned_to <= STREAMING_HEAD_INDEX_BYTES);
         v.finish_index();

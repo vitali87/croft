@@ -1719,14 +1719,20 @@ impl Editor {
     }
 
     /// Open a plain-text file exceeding `MAX_FILE_BYTES` in the windowed
-    /// read-only log viewer with an explicit size notice (#935). Uses the
-    /// streaming 64 KiB head budget so opening a huge file never blocks
-    /// startup on an 8 MiB synchronous scan.
-    pub(super) fn open_large_text_log(&mut self, path: &Path) -> Result<()> {
-        let mut view = crate::log_view::LogView::open_streaming(path)
+    /// read-only log viewer with an explicit size notice (#935), decoded as
+    /// `enc`. Uses the streaming 64 KiB head budget so opening a huge file
+    /// never blocks startup on an 8 MiB synchronous scan.
+    pub(super) fn open_large_text_log(
+        &mut self,
+        path: &Path,
+        enc: &'static encoding_rs::Encoding,
+    ) -> Result<()> {
+        let mut view = crate::log_view::LogView::open_streaming(path, enc)
             .map_err(|e| anyhow::anyhow!("Log open failed: {e}"))?;
         view.read_only_reason = Some(String::from("read-only: larger than 50 MB"));
         self.become_viewer(path, Self::disk_stamp_of(path));
+        // The status bar names what the text is decoded as.
+        self.encoding = enc;
         self.log = Some(view);
         self.log_reload_top = None;
         self.status = format!(

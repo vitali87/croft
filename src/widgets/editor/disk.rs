@@ -394,19 +394,30 @@ impl Editor {
             // Over-limit plain-text files (#935) open in the windowed read-only
             // log viewer instead of hitting a "File too large" dead end; an
             // explicit Reopen as Text (`force_text`) keeps the in-memory cap.
-            // LogView scans single-byte newlines and decodes UTF-8 windows, so
-            // UTF-16 BOM files keep an explicit refusal rather than rendering
-            // NULs and broken line splits.
-            let head_utf16_bom =
-                head_bom == Some(encoding_rs::UTF_16LE) || head_bom == Some(encoding_rs::UTF_16BE);
+            // The file is decoded as `load_text` would decode it: its BOM,
+            // else its declared encoding (a remembered choice, `.editorconfig`
+            // or `files_encoding`), else UTF-8. LogView splits lines on `\n`
+            // bytes, so an encoding where that byte is not always a line break
+            // (UTF-16, ISO-2022-JP) keeps an explicit refusal rather than
+            // rendering NULs and broken line splits.
             if !self.force_text {
-                if head_utf16_bom {
+                let enc = head_bom
+                    .or_else(|| {
+                        crate::file_encoding::declared_for(
+                            path,
+                            &crate::editorconfig::for_file(path),
+                        )
+                        .map(|c| c.encoding)
+                    })
+                    .unwrap_or(encoding_rs::UTF_8);
+                if !enc.is_ascii_compatible() {
                     anyhow::bail!(
-                        "File too large ({} bytes; UTF-16 encoding is not supported by the windowed viewer)",
-                        meta.len()
+                        "File too large ({} bytes; {} encoding is not supported by the windowed viewer)",
+                        meta.len(),
+                        enc.name()
                     );
                 }
-                return self.open_large_text_log(path);
+                return self.open_large_text_log(path, enc);
             }
             anyhow::bail!("File too large ({} bytes)", meta.len());
         }
