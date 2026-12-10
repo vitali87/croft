@@ -2102,6 +2102,12 @@ impl App {
                     _ => "auto",
                 };
                 self.problems_project_scope = String::from(next);
+                self.project_check_auto_too_large = false;
+                if next == "off" {
+                    self.project_check_auto_due = None;
+                } else {
+                    self.arm_startup_project_check();
+                }
                 // `on` and `off` are answers on their own. `auto` is the
                 // only mode whose effect depends on a count, and counting is
                 // a whole-workspace walk - which this repo runs on a
@@ -2128,118 +2134,7 @@ impl App {
                 // An explicit ask always runs: the cap governs UNASKED runs
                 // (#256 criterion 5), and refusing what the user just
                 // requested would be answering a question nobody asked.
-                let root = self.workspace_root().to_path_buf();
-                match Self::project_check_command(&root) {
-                    None => {
-                        self.status = String::from(
-                            "No whole-project checker for this workspace (expected tsconfig.json)",
-                        );
-                    }
-                    Some(ProjectCheck::Empty) => {
-                        self.status =
-                            String::from("Whole-project check: tsconfig.json includes no files");
-                    }
-                    Some(_) if self.project_check.is_some() => {
-                        self.status = String::from("A whole-project check is already running");
-                    }
-                    Some(ProjectCheck::Run(runs)) => {
-                        // Off the main loop: tsc on a large project takes tens
-                        // of seconds, and running it inline froze input and
-                        // redraw for the duration - the "Checking..." status
-                        // below never even painted. Same shape as
-                        // `record_history_snapshot_of`: spawn, send, drain on
-                        // the tick.
-                        let root_for_thread = root.clone();
-                        let mode = self.problems_project_scope.clone();
-                        let hint_tx = self.project_hint_tx.clone();
-                        // NOT set here: this fires for every explicit check,
-                        // so a run under `on`, `off`, or an under-cap `auto`
-                        // would consume the one-shot and a later oversized
-                        // `auto` run would stay silent forever. The flag is
-                        // set where the hint is RECEIVED, which is the only
-                        // point that knows one was warranted.
-                        let hinted = self.project_check_hinted;
-                        // Stoppable: one let go of (a workspace switch, #2903)
-                        // kills its checker instead of compiling the old
-                        // project to the end beside the new one's.
-                        let job = crate::jobs::Job::spawn_stoppable(
-                            "check-project",
-                            crate::jobs::Start::Now,
-                            move |unwanted| {
-                                // The cap's one-time hint (#256 criterion 5).
-                                // Computed HERE, on the thread already spawned
-                                // for the compile, because it is a whole-
-                                // workspace walk - never on the UI thread. The
-                                // explicit run still proceeds either way; the
-                                // cap governs UNASKED runs, and this tells the
-                                // user once that automatic ones will not start.
-                                if !hinted
-                                    && !Self::project_check_auto_enabled(
-                                        &root_for_thread,
-                                        &mode,
-                                        Self::PROJECT_CHECK_AUTO_MAX_FILES,
-                                    )
-                                    && Self::project_scope_mode(&mode) == "auto"
-                                {
-                                    let _ = hint_tx.send(());
-                                }
-                                // Both streams kept, never inherited: the checker
-                                // must not reach croft's TTY, or its diagnostics
-                                // spray over the UI. One run per referenced
-                                // project, merged: both streams concatenated,
-                                // and the last failing status kept, so one
-                                // failing project fails the sweep.
-                                let mut done: Option<std::io::Result<std::process::Output>> = None;
-                                // tsc (or npx) is a Node program: under the
-                                // node croft found off its PATH (#2809).
-                                let node = crate::node::dir();
-                                for (program, args) in runs {
-                                    let mut cmd = std::process::Command::new(&program);
-                                    cmd.args(&args).current_dir(&root_for_thread);
-                                    crate::node::put(&mut cmd, node.as_deref());
-                                    let Some(out) = Self::run_project_checker(&mut cmd, unwanted)
-                                    else {
-                                        // Let go of: nobody reads the result.
-                                        done = Some(Err(std::io::Error::new(
-                                            std::io::ErrorKind::Interrupted,
-                                            "the whole-project check was stopped",
-                                        )));
-                                        break;
-                                    };
-                                    done = Some(match (done, out) {
-                                        (Some(Ok(mut acc)), Ok(o)) => {
-                                            acc.stdout.extend(o.stdout);
-                                            acc.stderr.extend(o.stderr);
-                                            if !o.status.success() {
-                                                acc.status = o.status;
-                                            }
-                                            Ok(acc)
-                                        }
-                                        (Some(Err(e)), _) | (_, Err(e)) => Err(e),
-                                        (None, Ok(o)) => Ok(o),
-                                    });
-                                    if matches!(done, Some(Err(_))) {
-                                        break;
-                                    }
-                                }
-                                // `runs` is never empty, so `done` is always set.
-                                let done = done.unwrap_or_else(|| {
-                                    Err(std::io::Error::other("no checker to run"))
-                                });
-                                (root_for_thread, done)
-                            },
-                        );
-                        match job {
-                            Ok(job) => {
-                                self.project_check = Some(job);
-                                self.status = String::from("Checking the whole project...");
-                            }
-                            Err(e) => {
-                                self.status = format!("Could not start the project check: {e}");
-                            }
-                        }
-                    }
-                }
+                self.start_project_check(false);
             }
             Cmd::ProblemsToggleScope => {
                 self.problems.scope = self.problems.scope.next();

@@ -2052,3 +2052,399 @@ fn a_workspace_switch_empties_problems_of_the_old_workspace() {
     );
     assert_eq!(app.problems_badge_count, 0, "and its badge counts nothing");
 }
+
+/// #1105: `is_project_check_trigger_file` accepts TS/JS/JSON files under the
+/// workspace root and ignores unrelated extensions, `node_modules`/`.git`, and
+/// files outside the workspace.
+#[test]
+fn project_check_trigger_file_filters_extensions_root_and_noise_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for yes in [
+        "src/app.ts",
+        "src/App.tsx",
+        "src/mod.mts",
+        "src/mod.cts",
+        "src/util.js",
+        "src/View.jsx",
+        "src/esm.mjs",
+        "src/cjs.cjs",
+        "tsconfig.json",
+        "SRC/UPPER.TS",
+    ] {
+        assert!(
+            App::is_project_check_trigger_file(root, &root.join(yes)),
+            "expected trigger for {yes}"
+        );
+    }
+    for no in [
+        "README.md",
+        "src/lib.rs",
+        "node_modules/pkg/index.ts",
+        ".git/config.json",
+        "Makefile",
+    ] {
+        assert!(
+            !App::is_project_check_trigger_file(root, &root.join(no)),
+            "did not expect trigger for {no}"
+        );
+    }
+    let outside = tempfile::tempdir().unwrap();
+    assert!(!App::is_project_check_trigger_file(
+        root,
+        &outside.path().join("other.ts")
+    ));
+}
+
+/// #1105: the whole-project check runs automatically once after opening a
+/// workspace with `tsconfig.json` and re-runs on a debounce after saving a
+/// TypeScript/JavaScript/JSON file, replacing stale errors in PROBLEMS and
+/// updating the status-bar badge count without clobbering status messages.
+#[cfg(unix)]
+#[test]
+fn whole_project_check_auto_runs_on_startup_and_clears_fixed_errors_after_save() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+    let app_ts = root.join("src/app.ts");
+    std::fs::write(&app_ts, "export const x: number = BAD;\n").unwrap();
+    let readme = root.join("README.md");
+    std::fs::write(&readme, "hello\n").unwrap();
+
+    // Fake `tsc` that inspects `src/app.ts` and emits TS2322 while `BAD` is
+    // present, then exits cleanly once the file is fixed.
+    let tsc = root.join("node_modules/.bin/tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\n\
+         echo run >> calls.log\n\
+         if grep -q BAD src/app.ts; then\n\
+           echo 'src/app.ts(1,14): error TS2322: Type string is not assignable to type number.'\n\
+           exit 2\n\
+         fi\n\
+         exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(
+        app.project_check_auto_due.is_some(),
+        "opening a workspace with tsconfig.json must arm the startup auto-run"
+    );
+
+    // Fire the startup auto-run past its debounce.
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    app.tick_auto_project_check_at(later);
+    assert!(app.project_check.is_some(), "startup auto-run must spawn");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "startup auto project check to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    assert_eq!(app.problems.total_count(), 1);
+    assert_eq!(app.problems_badge_count, 1);
+
+    // Saving a non-TS/JS/JSON file does not schedule an auto-run.
+    app.editor.open_pinned(&readme).unwrap();
+    app.editor.lines[0] = String::from("updated");
+    app.editor.mark_dirty();
+    app.save();
+    assert!(
+        app.project_check_auto_due.is_none(),
+        "saving README.md must not arm a TypeScript project check"
+    );
+
+    // Fix src/app.ts and save: the debounced auto-run must re-run and clear the
+    // stale tsc diagnostic from PROBLEMS and the badge.
+    app.editor.open_pinned(&app_ts).unwrap();
+    app.editor.lines[0] = String::from("export const x: number = 42;");
+    app.editor.mark_dirty();
+    app.save();
+    assert!(
+        app.project_check_auto_due.is_some(),
+        "saving src/app.ts must arm a debounced project check"
+    );
+    let saved_status = app.status.clone();
+    assert!(
+        app.tick_auto_project_check_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(2)
+        ) || app.project_check.is_some(),
+        "debounced post-save check must spawn"
+    );
+    assert!(app.project_check.is_some());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "post-save auto project check to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    assert_eq!(
+        app.problems.total_count(),
+        0,
+        "stale TS2322 row must disappear after save auto-run"
+    );
+    assert_eq!(app.problems_badge_count, 0);
+    assert_eq!(
+        app.status, saved_status,
+        "background auto-run must not clobber the save confirmation"
+    );
+    let calls = std::fs::read_to_string(root.join("calls.log")).unwrap();
+    assert_eq!(calls.lines().count(), 2, "startup + post-save = 2 runs");
+}
+
+/// #1105: saves made while a whole-project check is already in flight coalesce
+/// into one follow-up run instead of being dropped; `off` suppresses auto-runs;
+/// and an over-cap workspace under `auto` declines without spawning `tsc` and
+/// emits the one-time size hint.
+#[cfg(unix)]
+#[test]
+fn whole_project_check_coalesces_saves_and_respects_off_and_cap() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+    let app_ts = root.join("src/app.ts");
+    std::fs::write(&app_ts, "export const n = 1;\n").unwrap();
+    std::fs::write(root.join("src/extra.ts"), "export const m = 2;\n").unwrap();
+
+    // Fake `tsc` that blocks on a gate file during its first run so we can save
+    // multiple times while the check is genuinely in flight.
+    let tsc = root.join("node_modules/.bin/tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\n\
+         echo run >> calls.log\n\
+         if [ ! -f run1.done ]; then\n\
+           touch run1.started\n\
+           while [ ! -f run1.release ]; do sleep 0.01; done\n\
+           touch run1.done\n\
+         fi\n\
+         exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.problems_project_scope = String::from("on");
+    app.project_check_auto_due = None;
+
+    // 1) Over-cap workspace under `auto` declines without spawning `tsc`, shows
+    // the one-time hint, and does not re-walk on subsequent saves.
+    app.problems_project_scope = String::from("auto");
+    app.project_check_auto_limit = 1; // tsconfig.json + 2 ts files > 1
+    app.note_saved_file_for_project_check(&app_ts);
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(app.project_check.is_some());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "over-cap auto check to decline",
+        || {
+            app.sync_explorer_panels();
+            app.project_check.is_none()
+        },
+    );
+    assert!(
+        !root.join("calls.log").exists(),
+        "over-cap auto run must not invoke tsc"
+    );
+    assert!(app.project_check_auto_too_large);
+    assert!(
+        app.status.contains("too large"),
+        "expected size hint, got {:?}",
+        app.status
+    );
+    app.note_saved_file_for_project_check(&app_ts);
+    assert!(
+        app.project_check_auto_due.is_none(),
+        "subsequent saves in an over-cap auto workspace must not re-arm"
+    );
+
+    // 2) `off` never schedules auto-runs.
+    app.problems_project_scope = String::from("off");
+    app.project_check_auto_too_large = false;
+    app.note_saved_file_for_project_check(&app_ts);
+    assert!(app.project_check_auto_due.is_none());
+
+    // 3) Switching to `on` overrides the cap; multiple saves while run #1 is in
+    // flight coalesce into exactly ONE follow-up run (#2).
+    app.problems_project_scope = String::from("on");
+    app.note_saved_file_for_project_check(&app_ts);
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(app.project_check.is_some());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "run1 to enter fake tsc",
+        || root.join("run1.started").exists(),
+    );
+
+    // Save three times while run #1 is still running.
+    for _ in 0..3 {
+        app.note_saved_file_for_project_check(&app_ts);
+    }
+    assert!(
+        app.project_check_auto_due.is_some(),
+        "saves during an in-flight check must stay armed"
+    );
+    // Ticking while run #1 is still running must keep the deadline armed.
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(app.project_check_auto_due.is_some());
+
+    // Release run #1 and let it finish; then fire the coalesced follow-up.
+    std::fs::write(root.join("run1.release"), "").unwrap();
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "run1 to settle", || {
+        app.drain_project_check();
+        app.project_check.is_none()
+    });
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(
+        app.project_check.is_some(),
+        "coalesced follow-up run must launch after run #1 finishes"
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "coalesced follow-up run to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    let calls = std::fs::read_to_string(root.join("calls.log")).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        2,
+        "three overlapping saves must coalesce into one follow-up run"
+    );
+}
+
+/// #1105: "Check Whole Project" asked for while an unasked `auto` run is
+/// still counting an over-cap workspace is not lost. The unasked run
+/// declines as before, then the asked-for check runs, since the cap only
+/// governs unasked runs, and reports its verdict.
+#[cfg(unix)]
+#[test]
+fn a_check_asked_for_during_a_declining_auto_run_still_runs() {
+    use crate::widgets::command_palette::Command;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+    std::fs::write(root.join("src/app.ts"), "export const x: number = BAD;\n").unwrap();
+    let tsc = root.join("node_modules/.bin/tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\n\
+         echo run >> calls.log\n\
+         echo 'src/app.ts(1,26): error TS2304: Cannot find name BAD.'\n\
+         exit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.problems_project_scope = String::from("auto");
+    app.project_check_auto_limit = 1;
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(
+        app.project_check.is_some(),
+        "the unasked startup run is in flight"
+    );
+    app.run_command(Command::ProblemsCheckProject);
+    assert_eq!(app.status, "A whole-project check is already running");
+
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the asked-for check to run after the unasked one declined",
+        || {
+            app.sync_explorer_panels();
+            app.project_check.is_none() && root.join("calls.log").exists()
+        },
+    );
+    let calls = std::fs::read_to_string(root.join("calls.log")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "tsc ran once: the asked-for run");
+    assert!(app.project_check_auto_too_large, "the unasked run declined");
+    assert_eq!(app.problems.total_count(), 1);
+    assert!(
+        app.status.starts_with("Whole-project check: 1 problem"),
+        "the asked-for check reports: {:?}",
+        app.status
+    );
+}
+
+/// #1105: opening a workspace reads nothing for the automatic check: it is
+/// armed whether or not a `tsconfig.json` is there, and its own thread looks
+/// once it is due. Without one it runs no checker and says nothing; one
+/// written after opening is found by that thread.
+#[cfg(unix)]
+#[test]
+fn the_startup_check_looks_for_tsconfig_on_its_own_thread() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("src/app.ts"), "export const x: number = BAD;\n").unwrap();
+    let tsc = root.join("node_modules/.bin/tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\n\
+         echo run >> calls.log\n\
+         echo 'src/app.ts(1,26): error TS2304: Cannot find name BAD.'\n\
+         exit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(
+        app.project_check_auto_due.is_some(),
+        "armed without looking for a tsconfig.json"
+    );
+    let status = app.status.clone();
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(app.project_check.is_some(), "the thread does the looking");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the check with nothing to check to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    assert!(!root.join("calls.log").exists(), "no tsconfig.json, no tsc");
+    assert_eq!(app.problems.total_count(), 0);
+    assert_eq!(
+        app.status, status,
+        "an unasked check with nothing to do is quiet"
+    );
+
+    // A tsconfig.json written after opening is found when a save re-arms it.
+    std::fs::write(root.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+    app.note_saved_file_for_project_check(&root.join("tsconfig.json"));
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the check of the new tsconfig.json to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none() && root.join("calls.log").exists()
+        },
+    );
+    assert_eq!(app.problems.total_count(), 1);
+}
