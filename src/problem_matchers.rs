@@ -167,6 +167,18 @@ impl CompiledMatcher {
             .is_none_or(|g| glob_match(g, command))
     }
 
+    /// Whether an `applies_to` glob limits the commands it scans (#948); a
+    /// glob that claims every command (`*`) does not.
+    pub fn scoped(&self) -> bool {
+        !self.applies_to_command("\0")
+    }
+
+    /// Whether [`MatcherSet::scan_batch`] runs this matcher's own patterns
+    /// over `command`'s output (#948).
+    pub fn scans(&self, command: &str) -> bool {
+        !self.patterns.is_empty() && self.applies_to_command(command)
+    }
+
     /// Scan a whole output block (a finished command, or a watch window).
     pub fn scan_batch(&self, output: &str) -> Vec<BuildDiag> {
         let mut out = self.scan_batch_own(output);
@@ -470,7 +482,7 @@ impl MatcherSet {
     pub fn scan_batch(&self, output: &str, command: &str) -> Vec<BuildDiag> {
         let mut out = Vec::new();
         for m in &self.matchers {
-            if m.patterns.is_empty() || !m.applies_to_command(command) {
+            if !m.scans(command) {
                 continue;
             }
             out.extend(m.scan_batch(output));

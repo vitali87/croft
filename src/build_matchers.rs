@@ -507,6 +507,283 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
     out
 }
 
+/// Shell navigation and inspection commands that are never treated as a rerun
+/// of a build/test producer when matching command bases (#948).
+const NON_PRODUCER_COMMANDS: &[&str] = &[
+    "alias", "cat", "cd", "chmod", "chown", "clear", "cp", "date", "df", "diff", "dirname", "du",
+    "echo", "env", "export", "false", "fd", "file", "find", "git", "grep", "head", "history", "id",
+    "less", "ln", "ls", "mkdir", "more", "mv", "printf", "ps", "pwd", "readlink", "realpath", "rg",
+    "rm", "rmdir", "sed", "set", "stat", "tail", "tee", "touch", "tree", "true", "type", "uname",
+    "unset", "wc", "which", "whoami",
+];
+
+/// Split a shell command line into segments on unquoted `&&`, `||`, `;`, `|`.
+fn split_shell_segments(cmd: &str) -> Vec<&str> {
+    let bytes = cmd.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b';' | b'|' => {
+                segments.push(&cmd[start..i]);
+                i += if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
+                    2
+                } else {
+                    1
+                };
+                start = i;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                segments.push(&cmd[start..i]);
+                i += 2;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start <= cmd.len() {
+        segments.push(&cmd[start..]);
+    }
+    segments
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn exe_basename(tok: &str) -> String {
+    let unquoted = tok.trim_matches(['"', '\'']);
+    unquoted
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(unquoted)
+        .to_ascii_lowercase()
+}
+
+/// Walk one shell segment's words past leading `VAR=val` assignments and
+/// transparent runners (`env`, `time`, `npx`, `uv run`, `poetry run`,
+/// `pnpm exec`, `bundle exec`, …) (#948): the runners worth naming
+/// (`uv`, `poetry`, `pipenv`), and the word that names the program it runs.
+fn segment_program(tokens: &[&str]) -> (Vec<String>, Option<usize>) {
+    let mut runners = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if is_env_assignment(tok) {
+            i += 1;
+            continue;
+        }
+        let base = exe_basename(tok);
+        if base.is_empty() {
+            i += 1;
+            continue;
+        }
+        match base.as_str() {
+            "env" => {
+                i += 1;
+                while i < tokens.len() {
+                    let t = tokens[i];
+                    if t == "-u" || t == "--unset" {
+                        i += 2;
+                    } else if t.starts_with('-') || is_env_assignment(t) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "time" | "nohup" | "command" | "exec" | "npx" | "bunx" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    i += 1;
+                }
+            }
+            "nice" | "sudo" => {
+                i += 1;
+                while i < tokens.len() {
+                    let t = tokens[i];
+                    if matches!(t, "-n" | "-u" | "-g") {
+                        i += 2;
+                    } else if t.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "uv" | "poetry" | "pipenv" if tokens.get(i + 1) == Some(&"run") => {
+                runners.push(base);
+                i += 2;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    i += 1;
+                }
+            }
+            "pnpm" | "yarn" | "npm" | "bun"
+                if matches!(tokens.get(i + 1), Some(&"exec" | &"dlx")) =>
+            {
+                i += 2;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    i += 1;
+                }
+            }
+            "bundle" if tokens.get(i + 1) == Some(&"exec") => i += 2,
+            _ => return (runners, Some(i)),
+        }
+    }
+    (runners, None)
+}
+
+/// Extract lowercased executable basenames invoked by `cmd`, unwrapping
+/// leading `VAR=val` assignments and transparent runners (`env`, `time`,
+/// `npx`, `uv run`, `poetry run`, `pnpm exec`, `bundle exec`, …) (#948).
+pub fn command_executables(cmd: &str) -> Vec<String> {
+    let mut exes = Vec::new();
+    for seg in split_shell_segments(cmd) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let (runners, program) = segment_program(&tokens);
+        for exe in runners
+            .into_iter()
+            .chain(program.map(|i| exe_basename(tokens[i])))
+        {
+            if !exes.contains(&exe) {
+                exes.push(exe);
+            }
+        }
+    }
+    exes
+}
+
+/// What each segment of `cmd` asks its program to do (#948): the program,
+/// and its first word that is not an option, the subcommand or script
+/// (`cargo build`, `python3 app.py`, `go test`). A package manager's `run`
+/// names its script too (`npm run build`); a program given only options
+/// (`npm --version`) or nothing (`make`) has none.
+fn command_invocations(cmd: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for seg in split_shell_segments(cmd) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let Some(at) = segment_program(&tokens).1 else {
+            continue;
+        };
+        let program = exe_basename(tokens[at]);
+        let mut words = tokens[at + 1..]
+            .iter()
+            .filter(|t| !t.starts_with('-'))
+            .map(|t| t.trim_matches(['"', '\'']));
+        let mut asked: Vec<String> = words.next().map(str::to_string).into_iter().collect();
+        if matches!(program.as_str(), "npm" | "pnpm" | "yarn" | "bun")
+            && matches!(
+                asked.first().map(String::as_str),
+                Some("run" | "run-script")
+            )
+        {
+            asked.extend(words.next().map(str::to_string));
+        }
+        let invocation = (program, asked);
+        if !out.contains(&invocation) {
+            out.push(invocation);
+        }
+    }
+    out
+}
+
+/// Whether `a` and `b` are the same command line, however it was spaced
+/// (#948).
+pub fn same_command_line(a: &str, b: &str) -> bool {
+    a.split_whitespace().next().is_some() && a.split_whitespace().eq(b.split_whitespace())
+}
+
+/// Whether built-in problem matcher `source` claims finished command `cmd`,
+/// so a clean run of `cmd` clears stale diagnostics from `source` (#948).
+pub fn builtin_source_claims_command(source: &str, cmd: &str) -> bool {
+    let exes = command_executables(cmd);
+    exes.iter().any(|exe| match source {
+        "rustc" => matches!(
+            exe.as_str(),
+            "cargo" | "rustc" | "clippy-driver" | "rustdoc"
+        ),
+        "tsc" => matches!(exe.as_str(), "tsc" | "vue-tsc" | "tsgo"),
+        "python" => {
+            matches!(
+                exe.as_str(),
+                "python" | "python3" | "pytest" | "uv" | "poetry" | "pipenv"
+            ) || exe.starts_with("python3.")
+                || exe.starts_with("python2")
+                || exe.starts_with("pypy")
+        }
+        "ruff" => exe == "ruff",
+        "go" => matches!(exe.as_str(), "go" | "golangci-lint" | "staticcheck"),
+        "eslint" | "eslint-compact" => matches!(exe.as_str(), "eslint" | "oxlint" | "biome"),
+        "lint" => matches!(
+            exe.as_str(),
+            "flake8" | "pylint" | "ruff" | "pycodestyle" | "pyflakes"
+        ),
+        "no-column" => matches!(
+            exe.as_str(),
+            "mypy" | "pyright" | "basedpyright" | "javac" | "gradle" | "gradlew" | "mvn"
+        ),
+        "build" => matches!(
+            exe.as_str(),
+            "gcc"
+                | "g++"
+                | "cc"
+                | "c++"
+                | "clang"
+                | "clang++"
+                | "make"
+                | "gmake"
+                | "cmake"
+                | "ninja"
+                | "meson"
+                | "bazel"
+                | "zig"
+        ),
+        "msCompile" => matches!(exe.as_str(), "msbuild" | "dotnet"),
+        _ => false,
+    })
+}
+
+/// Whether `cmd` is a rerun of the producer command `prev_cmd` (#948): the
+/// same command line, or one asking a program that is not a shell utility
+/// for the same subcommand or script (`cargo build --release` after
+/// `cargo build`, `npm run build -- --watch` after `npm run build`). The
+/// same program asked for something else (`npm --version`, `python3 b.py`
+/// after `python3 a.py`) is another command.
+pub fn same_producer_command(cmd: &str, prev_cmd: &str) -> bool {
+    if prev_cmd.trim().is_empty() {
+        return false;
+    }
+    if same_command_line(cmd, prev_cmd) {
+        return true;
+    }
+    let prev = command_invocations(prev_cmd);
+    command_invocations(cmd)
+        .iter()
+        .any(|inv| !NON_PRODUCER_COMMANDS.contains(&inv.0.as_str()) && prev.contains(inv))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,6 +1154,36 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
             read_capped(&file, 3),
             None,
             "a file past the cap is not read"
+        );
+    }
+
+    /// #948: a rerun asks the same program for the same subcommand or
+    /// script; a runner asked for something else (`npm --version`) or the
+    /// interpreter given another script is another command.
+    #[test]
+    fn a_rerun_asks_the_same_program_for_the_same_thing() {
+        for (cmd, prev) in [
+            ("cargo  build", "cargo build"),
+            ("cargo build --release", "cargo build"),
+            ("npm run build -- --watch", "npm run build"),
+            ("RUST_LOG=1 cargo test", "cargo test -p app"),
+            ("uv run pytest -x", "pytest"),
+        ] {
+            assert!(same_producer_command(cmd, prev), "{cmd:?} reruns {prev:?}");
+        }
+        for (cmd, prev) in [
+            ("npm --version", "npm run build"),
+            ("npm run test", "npm run build"),
+            ("python3 b.py", "python3 a.py"),
+            ("git status", "git diff"),
+            ("ls", "cargo build"),
+            ("cargo build", ""),
+        ] {
+            assert!(!same_producer_command(cmd, prev), "{cmd:?} is not {prev:?}");
+        }
+        assert_eq!(
+            command_executables("FOO=1 uv run pytest && npx tsc"),
+            ["uv", "pytest", "tsc"]
         );
     }
 }

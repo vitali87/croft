@@ -739,9 +739,153 @@ fn a_custom_matcher_from_matchers_json_feeds_problems() {
     assert_eq!((g.items[0].line, g.items[0].col), (11, 4));
 
     // The applies_to glob keeps the matcher off other commands: the same
-    // output under `cargo build` matches nothing, clearing the pane.
-    assert!(app.apply_build_scan(0, Some(&cwd), "cargo build", out));
-    assert!(app.problems.groups().is_empty(), "non-matching command");
+    // output under `cargo build` matches nothing in a fresh pane, and leaves
+    // pane 0's `mylint` rows intact until `mylint` itself reruns clean (#948).
+    assert!(!app.apply_build_scan(1, Some(&cwd), "cargo build", out));
+    assert!(!app.apply_build_scan(0, Some(&cwd), "cargo build", out));
+    assert_eq!(
+        app.problems.groups().len(),
+        1,
+        "unrelated command keeps mylint rows"
+    );
+    assert!(app.apply_build_scan(0, Some(&cwd), "mylint src/", "ok\n"));
+    assert!(
+        app.problems.groups().is_empty(),
+        "clean rerun clears mylint rows"
+    );
+}
+
+/// #948: unrelated terminal commands (`ls`, `git status`, `cd`, `cat`) in the
+/// same pane never wipe PROBLEMS produced by an earlier build, traceback, or
+/// custom matcher; rerunning the matching producer clean clears only its own
+/// rows.
+#[test]
+fn unrelated_terminal_commands_preserve_problems_until_producer_reruns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.matchers = std::sync::Arc::new(crate::problem_matchers::MatcherSet::from_json(
+        r##"[ { "name": "mylint",
+               "pattern": "^(?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+) (?P<severity>\\w+) (?P<message>.+)$",
+               "severity_map": { "E": "error" },
+               "applies_to": "python3 mylint.py*" } ]"##,
+    ));
+
+    // 1. Python traceback in pane 0 survives `ls`, `git status`, `cd`, `cat`.
+    let traceback = "Traceback (most recent call last):\n  File \"accounts.py\", line 2, in <module>\n    print(DB)\nNameError: name 'DB' is not defined\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 app.py", traceback));
+    assert_eq!(app.problems.total_count(), 1);
+    for cmd in ["ls -la", "git status --short", "cd src", "cat accounts.py"] {
+        assert!(
+            !app.apply_build_scan(0, Some(&cwd), cmd, "some output\n"),
+            "{cmd} must not wipe python traceback problems"
+        );
+        assert_eq!(app.problems.total_count(), 1, "after {cmd}");
+    }
+
+    // 2. Running a custom matcher in the same pane adds its rows alongside
+    //    the python traceback without wiping it, and survives `ls` / `python3`.
+    let lint_out = "src/a.py:3:1 E bad style\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 mylint.py", lint_out));
+    assert_eq!(app.problems.total_count(), 2);
+    assert!(!app.apply_build_scan(0, Some(&cwd), "ls", "accounts.py\n"));
+    assert_eq!(app.problems.total_count(), 2);
+
+    // 3. Rerunning `python3 app.py` clean clears the `python` traceback while
+    //    leaving `mylint`'s row intact (because `applies_to` is `python3 mylint.py*`).
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 app.py", "ok\n"));
+    assert_eq!(app.problems.total_count(), 1);
+    assert_eq!(app.problems.groups()[0].items[0].source, "mylint");
+
+    // 4. Rerunning `python3 mylint.py` clean clears `mylint`'s row.
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 mylint.py", "clean\n"));
+    assert!(app.problems.groups().is_empty());
+}
+
+/// #948 review: a user matcher scoped to a command family (`cargo *`) runs
+/// alongside the built-ins, so a clean rerun within that family still clears
+/// the built-in rows (`cargo  build`, `cargo check` after `cargo build`),
+/// while a scoped command leaves another command's rows alone.
+#[test]
+fn a_scoped_user_matcher_does_not_stop_its_family_clearing_builtin_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.matchers = std::sync::Arc::new(crate::problem_matchers::MatcherSet::from_json(
+        r##"[ { "name": "cargo-notes",
+               "pattern": "^NOTE (?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+) (?P<message>.+)$",
+               "applies_to": "cargo *" } ]"##,
+    ));
+    let rustc = "error[E0425]: cannot find value `x` in this scope\n --> src/main.rs:2:5\n";
+    for clean in ["cargo  build", "cargo check"] {
+        assert!(app.apply_build_scan(0, Some(&cwd), "cargo build", rustc));
+        assert_eq!(app.problems.total_count(), 1, "{clean}: fixture");
+        assert!(app.apply_build_scan(0, Some(&cwd), clean, "Finished\n"));
+        assert_eq!(app.problems.total_count(), 0, "{clean} clears rustc's rows");
+    }
+    // A command the glob claims is not a rerun of a traceback's script.
+    let traceback = "Traceback (most recent call last):\n  File \"app.py\", line 2, in <module>\nNameError: name 'x' is not defined\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 app.py", traceback));
+    assert!(!app.apply_build_scan(0, Some(&cwd), "cargo build", "Finished\n"));
+    assert_eq!(app.problems.total_count(), 1, "cargo kept python's row");
+}
+
+/// #948 review: a user matcher may share a built-in's name. Rows the
+/// built-in `go` matcher found under `go build` go when `go build` reruns
+/// clean, though a user matcher named `go` is scoped to `mygo*`.
+#[test]
+fn a_user_matcher_sharing_a_builtin_name_does_not_own_its_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(cwd.join("main.go"), "package main\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.matchers = std::sync::Arc::new(crate::problem_matchers::MatcherSet::from_json(
+        r##"[ { "name": "go",
+               "pattern": "^MYGO (?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+) (?P<message>.+)$",
+               "applies_to": "mygo*" } ]"##,
+    ));
+    assert!(app.apply_build_scan(
+        0,
+        Some(&cwd),
+        "go build ./...",
+        "main.go:3:2: undefined: x\n"
+    ));
+    assert_eq!(app.problems.total_count(), 1);
+    assert!(app.apply_build_scan(0, Some(&cwd), "go build ./...", ""));
+    assert_eq!(app.problems.total_count(), 0, "the clean rerun cleared it");
+    // The user matcher's own rows still go only when its glob claims the
+    // command.
+    assert!(app.apply_build_scan(0, Some(&cwd), "mygo lint", "MYGO main.go:1:1 bad\n"));
+    assert!(!app.apply_build_scan(0, Some(&cwd), "go build ./...", ""));
+    assert_eq!(app.problems.total_count(), 1, "go build is not mygo");
+    assert!(app.apply_build_scan(0, Some(&cwd), "mygo lint", "ok\n"));
+    assert_eq!(app.problems.total_count(), 0);
+}
+
+/// #948 review: the runner alone is not the producer. After `npm run build`
+/// reports TypeScript errors, `npm --version` and `npm run test` keep them;
+/// `npm run build` clean clears them.
+#[test]
+fn a_runner_asked_for_something_else_keeps_its_scripts_problems() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let tsc = "src/a.ts(3,5): error TS2304: Cannot find name 'x'.\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "npm run build", tsc));
+    assert_eq!(app.problems.total_count(), 1);
+    for cmd in ["npm --version", "npm run test"] {
+        assert!(
+            !app.apply_build_scan(0, Some(&cwd), cmd, "10.9.0\n"),
+            "{cmd}"
+        );
+        assert_eq!(app.problems.total_count(), 1, "after {cmd}");
+    }
+    assert!(app.apply_build_scan(0, Some(&cwd), "npm run build", "done\n"));
+    assert_eq!(app.problems.total_count(), 0);
 }
 
 /// A checker that failed to RUN must not read as a clean project (#256).
