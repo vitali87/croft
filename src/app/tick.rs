@@ -421,11 +421,12 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
         }
         None => false,
     };
-    // When a managed install finishes, re-probe any missing servers for that
-    // language on its live roots (#1119) — including when a sibling server
-    // (such as ruff alongside ty) is already running — and forget sync state
-    // for open docs of that language so tabs that opened while zero servers
-    // were running get `didOpen` too.
+    // When a managed install finishes, re-probe any missing servers on the
+    // live roots of that language and of every other language its server
+    // serves (#1119) — including when a sibling server (such as ruff
+    // alongside ty) is already running — and forget sync state for open docs
+    // of that language so tabs that opened while zero servers were running
+    // get `didOpen` too.
     let just_installed = crate::lsp::install::take_just_installed();
     let installed_changed = !just_installed.is_empty();
     if installed_changed {

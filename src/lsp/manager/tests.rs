@@ -6350,6 +6350,244 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
     handle.block_on(state.shutdown_all());
 }
 
+/// A worker over `registry` rooted at `root`, for the late-install tests.
+#[cfg(unix)]
+fn late_install_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
+    let (diag_tx, _diag_rx) = std_mpsc::channel();
+    let (prog_tx, _prog_rx) = std_mpsc::channel();
+    WorkerState {
+        workspace_root: root.to_path_buf(),
+        extra_roots: Vec::new(),
+        registry,
+        clients: HashMap::new(),
+        docs: HashMap::new(),
+        capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
+        semantic_refresh: Arc::new(AtomicBool::new(false)),
+        inlay_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostics_tx: diag_tx,
+        progress_tx: prog_tx,
+        restarts: ServerRestarts::reporting_to(Arc::new(AtomicBool::new(false))),
+    }
+}
+
+/// Make `bin` an executable that runs `python` on `args`, as a managed
+/// install landing on disk mid-session would.
+#[cfg(unix)]
+fn install_wrapper(bin: &Path, python: &Path, args: &[&Path]) {
+    use std::os::unix::fs::PermissionsExt;
+    let args: Vec<String> = args.iter().map(|a| format!("'{}'", a.display())).collect();
+    std::fs::write(
+        bin,
+        format!(
+            "#!/bin/sh\nexec '{}' {}\n",
+            python.display(),
+            args.join(" ")
+        ),
+    )
+    .expect("write wrapper");
+    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+}
+
+/// #1119: an install reports the first language its server declares, so a
+/// server for both `typescript` and `typescriptreact` that lands while only
+/// a `.tsx` file is open (its other server already running there) must
+/// still start on the `typescriptreact` root and get that file. Probing the
+/// reported language alone left it off until croft restarted.
+#[cfg(unix)]
+#[test]
+fn a_late_installed_server_starts_for_every_language_it_serves() {
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("app.tsx");
+    let text = "export const App = () => <div />;\n";
+    std::fs::write(&file, text).expect("write app.tsx");
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, FAKE_LSP_RECORDER).expect("write fake server");
+    let running_log = root.join("running.log");
+    let sibling_log = root.join("sibling.log");
+    let sibling_bin = root.join("fake-sibling-bin");
+
+    // Both servers are declared for both languages, and carry the first
+    // one as their own, as `manifest::entries` registers them.
+    let mut registry = ServerRegistry::new();
+    for lang in [Language::TYPESCRIPT, Language::TSX] {
+        registry.register(
+            lang,
+            ServerConfig {
+                name: "fake-running",
+                command: python.display().to_string(),
+                args: vec![
+                    script.display().to_string(),
+                    running_log.display().to_string(),
+                ],
+                language: Language::TYPESCRIPT,
+                initialization_options: None,
+                provision: None,
+            },
+        );
+        registry.register(
+            lang,
+            ServerConfig {
+                name: "fake-sibling",
+                command: sibling_bin.display().to_string(),
+                args: vec![],
+                language: Language::TYPESCRIPT,
+                initialization_options: None,
+                provision: None,
+            },
+        );
+    }
+    let mut state = late_install_worker(&root, registry);
+    let key: ClientKey = (Language::TSX, root.clone());
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    handle.block_on(state.open_doc(file.clone(), text.to_string()));
+    let names = |state: &WorkerState| -> Vec<String> {
+        state.clients[&key].iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(names(&state), vec!["fake-running"]);
+
+    install_wrapper(&sibling_bin, &python, &[&script, &sibling_log]);
+    // What the app sends once the install finishes: the server's first
+    // language, not the `.tsx` file's.
+    handle.block_on(state.probe_installed_servers(Language::TYPESCRIPT));
+    assert_eq!(
+        names(&state),
+        vec!["fake-running", "fake-sibling"],
+        "the server must start on the typescriptreact root too"
+    );
+    assert!(
+        !state
+            .clients
+            .contains_key(&(Language::TYPESCRIPT, root.clone())),
+        "no typescript file is open, so no typescript root starts"
+    );
+    crate::test_budget::await_spawned(Duration::from_secs(5), "sibling didOpen", || {
+        std::fs::read_to_string(&sibling_log).is_ok_and(|s| s.contains("textDocument/didOpen"))
+    });
+    let running = std::fs::read_to_string(&running_log).unwrap_or_default();
+    assert_eq!(
+        running.matches("textDocument/didOpen").count(),
+        1,
+        "the running server keeps its one didOpen: {running:?}"
+    );
+
+    handle.block_on(state.shutdown_all());
+}
+
+/// #1119: a server that finished installing but never answers `initialize`
+/// must not hold the worker loop, which takes no other command meanwhile:
+/// past the deadline it is killed and left off, the running sibling keeps
+/// serving the file, and a later install that does answer still gets the
+/// open file.
+#[cfg(unix)]
+#[test]
+fn a_late_installed_server_that_never_initializes_is_left_off() {
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("sessions.py");
+    std::fs::write(&file, "x = 1\n").expect("write sessions.py");
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, FAKE_LSP_RECORDER).expect("write fake server");
+    // Logs its pid, then reads requests forever without answering any.
+    let mute = root.join("mute_lsp.py");
+    std::fs::write(
+        &mute,
+        "import os, sys\nopen(sys.argv[1], 'a').write(str(os.getpid()) + '\\n')\nfor _ in sys.stdin.buffer:\n    pass\n",
+    )
+    .expect("write mute server");
+    let ruff_log = root.join("ruff.log");
+    let ty_log = root.join("ty.log");
+    let ty_bin = root.join("fake-ty-bin");
+
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-ty",
+            command: ty_bin.display().to_string(),
+            args: vec![],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-ruff",
+            command: python.display().to_string(),
+            args: vec![script.display().to_string(), ruff_log.display().to_string()],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut state = late_install_worker(&root, registry);
+    let key: ClientKey = (Language::PYTHON, root.clone());
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    handle.block_on(state.open_doc(file.clone(), "x = 1\n".to_string()));
+    let ruff_pid = state.clients[&key][0].pid;
+    let names = |state: &WorkerState| -> Vec<String> {
+        state.clients[&key].iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(names(&state), vec!["fake-ruff"]);
+
+    install_wrapper(&ty_bin, &python, &[&mute, &root.join("ty.pids")]);
+    // The outer bound only turns a regression into a failure, not a hang.
+    let probe = handle.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            state.probe_installed_servers_within(Language::PYTHON, Duration::from_millis(500)),
+        )
+        .await
+    });
+    assert!(
+        probe.is_ok(),
+        "the probe must give up on a server that never answers"
+    );
+    assert_eq!(
+        names(&state),
+        vec!["fake-ruff"],
+        "the silent server is left off"
+    );
+    assert_eq!(
+        state.clients[&key][0].pid, ruff_pid,
+        "the running server is kept"
+    );
+    let mute_pid = logged_pids(&root, "ty", 1);
+    assert_eq!(mute_pid.len(), 1, "the silent server was started once");
+    assert!(process_exits(mute_pid[0]), "the silent server is stopped");
+
+    // The worker goes on serving the file on the server already running.
+    handle.block_on(state.change_doc(file.clone(), "x = 2\n".to_string()));
+    crate::test_budget::await_spawned(Duration::from_secs(5), "ruff didChange", || {
+        std::fs::read_to_string(&ruff_log).is_ok_and(|s| s.contains("textDocument/didChange"))
+    });
+
+    // A server that does answer still starts, and gets the open file.
+    install_wrapper(&ty_bin, &python, &[&script, &ty_log]);
+    handle.block_on(state.probe_installed_servers(Language::PYTHON));
+    assert_eq!(names(&state), vec!["fake-ty", "fake-ruff"]);
+    crate::test_budget::await_spawned(Duration::from_secs(5), "ty didOpen", || {
+        std::fs::read_to_string(&ty_log).is_ok_and(|s| s.contains("textDocument/didOpen"))
+    });
+
+    handle.block_on(state.shutdown_all());
+}
+
 /// #1119: an item listed by one server is resolved by that server, even
 /// after a sibling that also completes finished installing and sorted
 /// ahead of it. Resolving through whichever server completes first sent

@@ -185,8 +185,9 @@ enum Cmd {
         registry: ServerRegistry,
     },
     /// A managed server for `lang` just finished installing in the background
-    /// (#1119): probe and spawn any registered servers for `lang` that are not
-    /// already running on its live roots, without touching existing clients.
+    /// (#1119): probe and spawn any registered servers that are not already
+    /// running on the live roots of `lang` and of every other language that
+    /// server serves, without touching existing clients.
     ProbeInstalledServers {
         lang: Language,
     },

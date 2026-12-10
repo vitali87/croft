@@ -82,8 +82,9 @@ impl LspManager {
         gone
     }
 
-    /// Re-probe and start any newly installed servers for `lang` on its live
-    /// roots (#1119), leaving already-running sibling servers untouched.
+    /// Re-probe and start any newly installed servers on the live roots of
+    /// `lang` and of every other language they serve (#1119), leaving
+    /// already-running sibling servers untouched.
     pub fn probe_installed_servers(&self, lang: Language) {
         let _ = self.cmd_tx.send(Cmd::ProbeInstalledServers { lang });
     }
@@ -211,6 +212,14 @@ impl LspManager {
 pub(super) const MAX_RESTARTS: usize = 3;
 
 pub(super) const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How long a server that finished installing mid-session has to answer
+/// `initialize` before it is left off (#1119). Starting it runs on the
+/// worker loop, which takes no other command until it answers, so one that
+/// never does would otherwise stop every language's features. Servers
+/// answer within a second or two; the margin is for a slow machine.
+pub(super) const INSTALLED_SERVER_INIT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
 
 impl ServerRestarts {
     pub(super) fn reporting_to(restarted: Arc<AtomicBool>) -> Self {
@@ -559,10 +568,16 @@ impl WorkerState {
 
     /// Spawn `resolved` server configs concurrently against `root` and return
     /// the successfully initialized clients.
+    ///
+    /// With `init_timeout`, a server that has not answered `initialize` by
+    /// then counts as failed: its process is killed (the client's child is
+    /// `kill_on_drop`) and the others are returned without it, so a server
+    /// that never answers cannot hold the worker loop (#1119).
     async fn spawn_resolved_clients(
         &self,
         root: &Path,
         resolved: Vec<(ServerConfig, Vec<PathBuf>)>,
+        init_timeout: Option<std::time::Duration>,
     ) -> Vec<ManagedClient> {
         let outcomes =
             futures::future::join_all(resolved.into_iter().map(|(config, extra_path)| {
@@ -573,7 +588,7 @@ impl WorkerState {
                 let diagnostics = self.diagnostics_tx.clone();
                 let progress = self.progress_tx.clone();
                 async move {
-                    let result = LspClient::spawn(
+                    let spawn = LspClient::spawn(
                         &config,
                         root,
                         caps,
@@ -583,8 +598,26 @@ impl WorkerState {
                         diagnostic_refresh,
                         diagnostics,
                         progress,
-                    )
-                    .await;
+                    );
+                    let result = match init_timeout {
+                        None => spawn.await,
+                        Some(limit) => match tokio::time::timeout(limit, spawn).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                let msg = format!(
+                                    "{} did not answer initialize within {limit:?}; left it off for {}",
+                                    config.name,
+                                    root.display()
+                                );
+                                crate::output::push(
+                                    "Language Servers",
+                                    crate::output::OutputLevel::Error,
+                                    &msg,
+                                );
+                                Err(anyhow::anyhow!(msg))
+                            }
+                        },
+                    };
                     (config, result)
                 }
             }))
@@ -681,15 +714,38 @@ impl WorkerState {
         }
     }
 
-    /// Re-probe every live root for `lang` after a managed server install
-    /// completes (#1119), spawning only servers that are not already running
+    /// Re-probe every live root after a managed server for `lang` finishes
+    /// installing (#1119), spawning only servers that are not already running
     /// and sending `didOpen` for currently open documents only to those newly
     /// spawned clients. Ordinary opens still skip re-probing non-empty lists.
+    ///
+    /// `lang` is the language the install reports, the first one its server
+    /// declares, so the roots of every other language that server serves
+    /// (vtsls's `typescriptreact` beside `typescript`) are probed too, each
+    /// with its own language's servers.
     pub(super) async fn probe_installed_servers(&mut self, lang: Language) {
+        self.probe_installed_servers_within(lang, INSTALLED_SERVER_INIT_TIMEOUT)
+            .await;
+    }
+
+    /// [`Self::probe_installed_servers`] with the time each new server has to
+    /// answer `initialize`, so a test can take the timeout path quickly.
+    pub(super) async fn probe_installed_servers_within(
+        &mut self,
+        lang: Language,
+        init_timeout: std::time::Duration,
+    ) {
         let keys: Vec<ClientKey> = self
             .clients
             .keys()
-            .filter(|(l, _)| *l == lang)
+            .filter(|(l, _)| {
+                *l == lang
+                    || self
+                        .registry
+                        .for_language(*l)
+                        .iter()
+                        .any(|c| c.language == lang)
+            })
             .filter(|k| !self.restarts.gave_up.contains(*k))
             .cloned()
             .collect();
@@ -697,19 +753,9 @@ impl WorkerState {
             return;
         }
         crate::startup_gate::wait_async().await;
-        let registry_order: Vec<&'static str> = self
-            .registry
-            .for_language(lang)
-            .iter()
-            .map(|c| c.name)
-            .collect();
-        let mut any_spawned = false;
+        // Per root, the servers that resolved and are not running there yet.
+        let mut pending = Vec::new();
         for key in keys {
-            let root = key.1.clone();
-            let was_empty = self
-                .clients
-                .get(&key)
-                .is_none_or(|clients| clients.is_empty());
             let running_names: std::collections::HashSet<String> = self
                 .clients
                 .get(&key)
@@ -719,7 +765,7 @@ impl WorkerState {
                 .collect();
             let missing_configs: Vec<ServerConfig> = self
                 .registry
-                .for_language(lang)
+                .for_language(key.0)
                 .iter()
                 .filter(|c| !running_names.contains(c.name))
                 .cloned()
@@ -731,20 +777,47 @@ impl WorkerState {
             let resolved: Vec<(ServerConfig, Vec<PathBuf>)> = futures::future::join_all(
                 missing_configs
                     .iter()
-                    .map(|config| resolve_for_root(config, &root, false)),
+                    .map(|config| resolve_for_root(config, &key.1, false)),
             )
             .await
             .into_iter()
             .flatten()
             .collect();
-            if resolved.is_empty() {
-                continue;
+            if !resolved.is_empty() {
+                pending.push((key, resolved));
             }
-            let spawned = self.spawn_resolved_clients(&root, resolved).await;
+        }
+        // Every root's new servers start at once, each bounded by
+        // `init_timeout`: the worker loop takes no other command meanwhile,
+        // so this is the longest the running servers wait on the probe.
+        let this: &Self = self;
+        let started =
+            futures::future::join_all(pending.into_iter().map(|(key, resolved)| async move {
+                let spawned = this
+                    .spawn_resolved_clients(&key.1, resolved, Some(init_timeout))
+                    .await;
+                (key, spawned)
+            }))
+            .await;
+        let mut any_spawned = false;
+        for (key, spawned) in started {
             if spawned.is_empty() {
                 continue;
             }
             any_spawned = true;
+            // Each root's servers, documents and language id are its own
+            // language's, not necessarily the one the install reported.
+            let (lang, root) = (key.0, key.1.clone());
+            let registry_order: Vec<&'static str> = self
+                .registry
+                .for_language(lang)
+                .iter()
+                .map(|c| c.name)
+                .collect();
+            let was_empty = self
+                .clients
+                .get(&key)
+                .is_none_or(|clients| clients.is_empty());
             spawn_workspace_pull(
                 workspace_pull_targets(spawned.iter()),
                 self.diagnostics_tx.clone(),
@@ -896,7 +969,7 @@ impl WorkerState {
             {
                 report_missing_servers_once(lang, &note);
             }
-            let spawned = self.spawn_resolved_clients(root, resolved).await;
+            let spawned = self.spawn_resolved_clients(root, resolved, None).await;
             // The first pull (#533). A server that answers workspace
             // diagnostics reports on files no editor has opened, and firing
             // here is what puts them in PROBLEMS without a manual command -
