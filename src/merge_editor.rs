@@ -736,137 +736,77 @@ mod tests {
         strs.iter().map(|s| s.to_string()).collect()
     }
 
+    /// Three-way merge auto-resolves non-overlapping and adjacent hunks,
+    /// clusters overlapping edits and same-point insertions into conflicts
+    /// (with zero-length boundary ownership), and resolves every `replacement`.
     #[test]
-    fn non_overlapping_hunks_auto_resolve_without_a_conflict() {
-        let base = lines(&["a", "b", "c", "d", "e"]);
-        let ours = lines(&["A", "b", "c", "d", "e"]); // changed line 0
-        let theirs = lines(&["a", "b", "c", "d", "E"]); // changed line 4
-        let (view, result) = MergeView::new(base, ours, theirs, false);
+    fn three_way_merges_and_conflict_replacements() {
+        // Distant non-overlapping hunks auto-resolve cleanly.
+        let (view, result) = MergeView::new(
+            lines(&["a", "b", "c", "d", "e"]),
+            lines(&["A", "b", "c", "d", "e"]),
+            lines(&["a", "b", "c", "d", "E"]),
+            false,
+        );
         assert!(view.conflicts.is_empty(), "distant edits merge cleanly");
         assert_eq!(result, lines(&["A", "b", "c", "d", "E"]));
-    }
 
-    #[test]
-    fn overlapping_hunks_become_one_conflict_holding_base() {
-        let base = lines(&["a", "b", "c"]);
-        let ours = lines(&["a", "OURS", "c"]);
-        let theirs = lines(&["a", "THEIRS", "c"]);
-        let (view, result) = MergeView::new(base, ours, theirs, false);
+        // Adjacent edits auto-resolve, while same-point insertions conflict
+        // and produce a zero-length region that still claims its boundary row.
+        let base = lines(&["a", "b"]);
+        let (view, result) =
+            MergeView::new(base.clone(), lines(&["A", "b"]), lines(&["a", "B"]), false);
+        assert!(view.conflicts.is_empty(), "adjacent hunks stay independent");
+        assert_eq!(result, lines(&["A", "B"]));
+
+        let (view, _) = MergeView::new(
+            base,
+            lines(&["a", "X", "b"]),
+            lines(&["a", "Y", "b"]),
+            false,
+        );
+        assert_eq!(view.conflicts.len(), 1, "double insert at one point");
+        let zero = &view.conflicts[0];
+        assert_eq!((zero.result_start, zero.result_len), (1, 0));
+        assert!(zero.contains_result_row(1));
+        assert!(!zero.contains_result_row(0));
+        assert!(!zero.contains_result_row(2));
+
+        // Overlapping edits hold base and support every ConflictState replacement.
+        let (view, result) = MergeView::new(
+            lines(&["a", "mid", "z"]),
+            lines(&["a", "one", "z"]),
+            lines(&["a", "two", "z"]),
+            false,
+        );
         assert_eq!(view.conflicts.len(), 1);
         let c = &view.conflicts[0];
-        assert_eq!(c.base, lines(&["b"]));
-        assert_eq!(c.ours, lines(&["OURS"]));
-        assert_eq!(c.theirs, lines(&["THEIRS"]));
+        assert_eq!(c.base, lines(&["mid"]));
+        assert_eq!(c.ours, lines(&["one"]));
+        assert_eq!(c.theirs, lines(&["two"]));
         assert_eq!((c.result_start, c.result_len), (1, 1));
-        assert_eq!(result, lines(&["a", "b", "c"]), "conflict keeps base");
+        assert_eq!(result, lines(&["a", "mid", "z"]), "conflict keeps base");
+        for (state, expected) in [
+            (ConflictState::Current, &["one"][..]),
+            (ConflictState::Incoming, &["two"][..]),
+            (ConflictState::Both, &["one", "two"][..]),
+            (ConflictState::BothReverse, &["two", "one"][..]),
+            (ConflictState::Base, &["mid"][..]),
+        ] {
+            assert_eq!(c.replacement(state), lines(expected), "{state:?}");
+        }
     }
 
+    /// Conflict navigation wraps forward and backward, and `note_accept`
+    /// updates resolution counts while shifting later regions by the delta.
     #[test]
-    fn same_point_insertions_conflict_but_adjacent_hunks_do_not() {
-        let base = lines(&["a", "b"]);
-        let ours = lines(&["a", "X", "b"]);
-        let theirs = lines(&["a", "Y", "b"]);
-        let (view, _) = MergeView::new(base.clone(), ours, theirs, false);
-        assert_eq!(view.conflicts.len(), 1, "double insert at one point");
-
-        // Ours edits row 0, theirs edits row 1: adjacent, independent.
-        let ours2 = lines(&["A", "b"]);
-        let theirs2 = lines(&["a", "B"]);
-        let (view2, result2) = MergeView::new(base, ours2, theirs2, false);
-        assert!(view2.conflicts.is_empty());
-        assert_eq!(result2, lines(&["A", "B"]));
-    }
-
-    #[test]
-    fn replacement_covers_every_state() {
-        let base = lines(&["a", "mid", "z"]);
-        let ours = lines(&["a", "one", "z"]);
-        let theirs = lines(&["a", "two", "z"]);
-        let (view, _) = MergeView::new(base, ours, theirs, false);
-        let c = &view.conflicts[0];
-        assert_eq!(c.replacement(ConflictState::Current), lines(&["one"]));
-        assert_eq!(c.replacement(ConflictState::Incoming), lines(&["two"]));
-        assert_eq!(c.replacement(ConflictState::Both), lines(&["one", "two"]));
-        assert_eq!(
-            c.replacement(ConflictState::BothReverse),
-            lines(&["two", "one"])
-        );
-        assert_eq!(c.replacement(ConflictState::Base), lines(&["mid"]));
-    }
-
-    #[test]
-    fn note_accept_shifts_later_regions_by_the_delta() {
+    fn accept_and_navigation_update_spans_and_wrap() {
         let base = lines(&["a", "x", "b", "c", "y", "d"]);
         let ours = lines(&["a", "O1", "O2", "b", "c", "OY", "d"]);
         let theirs = lines(&["a", "T", "b", "c", "TY", "d"]);
         let (mut view, result) = MergeView::new(base, ours, theirs, false);
         assert_eq!(view.conflicts.len(), 2);
-        let second_before = view.conflicts[1].result_start;
-        // Accept ours (2 lines) over base (1 line): +1 delta.
-        view.note_accept(0, 2, ConflictState::Current, result.len() + 1, 1);
-        assert_eq!(view.conflicts[0].state, ConflictState::Current);
-        assert_eq!(view.conflicts[1].result_start, second_before + 1);
-        assert_eq!(view.resolved_count(), 1);
-        assert_eq!(view.unresolved_count(), 1);
-    }
 
-    #[test]
-    fn sync_with_buffer_marks_the_edited_region_manual_and_shifts_the_rest() {
-        let base = lines(&["a", "x", "b", "c", "y", "d"]);
-        let ours = lines(&["a", "OX", "b", "c", "OY", "d"]);
-        let theirs = lines(&["a", "TX", "b", "c", "TY", "d"]);
-        let (mut view, result) = MergeView::new(base, ours, theirs, false);
-        assert_eq!(view.conflicts.len(), 2);
-        let first = view.conflicts[0].result_start;
-        let second_before = view.conflicts[1].result_start;
-        // Simulate the user pressing Enter inside region 0: +1 line.
-        view.sync_with_buffer(result.len() + 1, 1, first);
-        assert_eq!(view.conflicts[0].state, ConflictState::Manual);
-        assert_eq!(view.conflicts[0].result_len, 2);
-        assert_eq!(view.conflicts[1].result_start, second_before + 1);
-        // An edit outside every region resolves nothing further.
-        view.sync_with_buffer(result.len() + 1, 2, 0);
-        assert_eq!(view.resolved_count(), 1);
-    }
-
-    #[test]
-    fn editing_the_line_after_an_empty_region_leaves_it_unresolved() {
-        // No base side (markers without diff3): the Result holds nothing for
-        // the conflict, so its region is empty and sits at `b`'s row.
-        let base = lines(&["a", "b"]);
-        let ours = lines(&["a", "o", "b"]);
-        let theirs = lines(&["a", "t", "b"]);
-        let (mut view, result) = MergeView::new(base, ours, theirs, false);
-        assert_eq!(view.conflicts.len(), 1);
-        assert_eq!(view.conflicts[0].result_len, 0);
-        let row = view.conflicts[0].result_start;
-        // Typing into `b` changes no line count.
-        view.sync_with_buffer(result.len(), 1, row);
-        assert_eq!(view.unresolved_count(), 1, "still a conflict");
-        // Text inserted at that row does go into the region.
-        view.sync_with_buffer(result.len() + 1, 2, row);
-        assert_eq!(view.unresolved_count(), 0);
-    }
-
-    #[test]
-    fn typing_into_an_empty_trailing_region_resolves_it() {
-        // A whole-file conflict with no base: the Result is one empty line,
-        // and the region sits at it with no line after.
-        let (mut view, _) = MergeView::new(vec![], lines(&["o"]), lines(&["t"]), false);
-        assert_eq!(view.conflicts.len(), 1);
-        let row = view.conflicts[0].result_start;
-        // A keystroke on that line: no line count change.
-        let len = view.synced_len;
-        view.sync_with_buffer(len, 1, row);
-        assert_eq!(view.unresolved_count(), 0);
-    }
-
-    #[test]
-    fn next_conflict_wraps_in_both_directions() {
-        let base = lines(&["a", "x", "b", "c", "y", "d"]);
-        let ours = lines(&["a", "OX", "b", "c", "OY", "d"]);
-        let theirs = lines(&["a", "TX", "b", "c", "TY", "d"]);
-        let (view, _) = MergeView::new(base, ours, theirs, false);
         let starts: Vec<usize> = view.conflicts.iter().map(|c| c.result_start).collect();
         assert_eq!(
             view.next_conflict(0, false),
@@ -882,11 +822,70 @@ mod tests {
             Some(1),
             "wraps backward"
         );
+
+        // Accept ours (2 lines) over base (1 line): +1 delta.
+        view.note_accept(0, 2, ConflictState::Current, result.len() + 1, 1);
+        assert_eq!(view.conflicts[0].state, ConflictState::Current);
+        assert_eq!(view.conflicts[1].result_start, starts[1] + 1);
+        assert_eq!(view.resolved_count(), 1);
+        assert_eq!(view.unresolved_count(), 1);
     }
 
+    /// `sync_with_buffer` marks edited regions manual, shifts later regions,
+    /// ignores edits outside conflicts, and handles empty non-trailing vs
+    /// trailing regions properly.
     #[test]
-    fn synthesize_from_markers_reconstructs_all_three_sides() {
-        let doc = lines(&[
+    fn sync_with_buffer_tracks_manual_edits_and_empty_regions() {
+        let base = lines(&["a", "x", "b", "c", "y", "d"]);
+        let ours = lines(&["a", "OX", "b", "c", "OY", "d"]);
+        let theirs = lines(&["a", "TX", "b", "c", "TY", "d"]);
+        let (mut view, result) = MergeView::new(base, ours, theirs, false);
+        assert_eq!(view.conflicts.len(), 2);
+        let first = view.conflicts[0].result_start;
+        let second_before = view.conflicts[1].result_start;
+        // Enter inside region 0 (+1 line) marks Manual and shifts region 1.
+        view.sync_with_buffer(result.len() + 1, 1, first);
+        assert_eq!(view.conflicts[0].state, ConflictState::Manual);
+        assert_eq!(view.conflicts[0].result_len, 2);
+        assert_eq!(view.conflicts[1].result_start, second_before + 1);
+        // Edit outside every region resolves nothing further.
+        view.sync_with_buffer(result.len() + 1, 2, 0);
+        assert_eq!(view.resolved_count(), 1);
+
+        // Empty non-trailing region: editing the line after it (delta 0) leaves
+        // it unresolved, while inserting a line at that row resolves it.
+        let (mut view, result) = MergeView::new(
+            lines(&["a", "b"]),
+            lines(&["a", "o", "b"]),
+            lines(&["a", "t", "b"]),
+            false,
+        );
+        assert_eq!(view.conflicts.len(), 1);
+        assert_eq!(view.conflicts[0].result_len, 0);
+        let row = view.conflicts[0].result_start;
+        view.sync_with_buffer(result.len(), 1, row);
+        assert_eq!(view.unresolved_count(), 1, "still a conflict");
+        view.sync_with_buffer(result.len() + 1, 2, row);
+        assert_eq!(view.unresolved_count(), 0);
+
+        // Empty trailing (whole-file) region: typing on the filler line (delta 0)
+        // resolves it because no base line follows.
+        let (mut view, _) = MergeView::new(vec![], lines(&["o"]), lines(&["t"]), false);
+        assert_eq!(view.conflicts.len(), 1);
+        let row = view.conflicts[0].result_start;
+        let len = view.synced_len;
+        view.sync_with_buffer(len, 1, row);
+        assert_eq!(view.unresolved_count(), 0);
+    }
+
+    /// `view_from_markers` reconstructs diff3 blocks, leaves base empty for
+    /// 2-way blocks, preserves unresolved blocks with an empty side (#253),
+    /// and returns `None` for marker-free buffers.
+    #[test]
+    fn view_from_markers_handles_diff3_two_way_empty_side_and_plain() {
+        assert!(view_from_markers(&lines(&["plain", "text"])).is_none());
+
+        let diff3 = lines(&[
             "top",
             "<<<<<<< HEAD",
             "ours line",
@@ -897,7 +896,7 @@ mod tests {
             ">>>>>>> feature",
             "bottom",
         ]);
-        let (view, _) = view_from_markers(&doc).unwrap();
+        let (view, _) = view_from_markers(&diff3).unwrap();
         assert_eq!(view.base, lines(&["top", "base line", "bottom"]));
         assert_eq!(view.ours, lines(&["top", "ours line", "bottom"]));
         assert_eq!(view.theirs, lines(&["top", "theirs line", "bottom"]));
@@ -908,38 +907,24 @@ mod tests {
             (1, 1)
         );
         assert!(view.from_markers);
-    }
 
-    #[test]
-    fn synthesize_without_a_diff3_section_leaves_base_empty_for_the_block() {
-        let doc = lines(&["<<<<<<< HEAD", "mine", "=======", "yours", ">>>>>>> br"]);
-        let (view, result) = view_from_markers(&doc).unwrap();
+        let two_way = lines(&["<<<<<<< HEAD", "mine", "=======", "yours", ">>>>>>> br"]);
+        let (view, result) = view_from_markers(&two_way).unwrap();
         assert_eq!(view.conflicts.len(), 1);
         assert!(view.conflicts[0].base.is_empty());
         assert_eq!(view.conflicts[0].ours, lines(&["mine"]));
         assert_eq!(view.conflicts[0].theirs, lines(&["yours"]));
-        assert!(result.is_empty(), "conflict region starts as (empty) base");
-    }
+        assert!(result.is_empty(), "conflict region starts as empty base");
 
-    #[test]
-    fn a_marker_block_with_an_empty_side_still_asks_for_a_decision() {
-        // #253 review: an ours-only block with no diff3 section. A
-        // textual three-way cannot tell the empty side from the
-        // (unknown, also empty) base and would auto-apply "added by
-        // us"; block construction keeps the decision with the user.
-        let doc = lines(&["<<<<<<< HEAD", "added by us", "=======", ">>>>>>> br"]);
-        let (view, result) = view_from_markers(&doc).unwrap();
+        // #253 review: an ours-only block without diff3 must not auto-apply.
+        let empty_side = lines(&["<<<<<<< HEAD", "added by us", "=======", ">>>>>>> br"]);
+        let (view, result) = view_from_markers(&empty_side).unwrap();
         assert_eq!(view.conflicts.len(), 1);
         assert_eq!(view.conflicts[0].ours, lines(&["added by us"]));
         assert!(view.conflicts[0].theirs.is_empty());
         assert_eq!(view.conflicts[0].state, ConflictState::Unresolved);
         assert!(result.is_empty(), "nothing was auto-applied");
         assert_eq!(view.unresolved_count(), 1);
-    }
-
-    #[test]
-    fn a_marker_free_buffer_synthesizes_nothing() {
-        assert!(view_from_markers(&lines(&["plain", "text"])).is_none());
     }
 
     /// #906: the repro's config.toml, where both branches changed `timeout`.
@@ -952,8 +937,12 @@ mod tests {
         )
     }
 
+    /// #906: `open_on_file` adopts marker-free hand resolutions with inferred
+    /// state, keeps git's untouched marker files (including narrowed blocks)
+    /// on the index stages, and falls back to markers when the user edited
+    /// around them.
     #[test]
-    fn a_hand_resolved_file_is_the_result_with_the_state_its_text_reads_as() {
+    fn open_on_file_reconciles_hand_resolved_git_markers_and_edited_markers() {
         for (region, state) in [
             (&["timeout = 45"][..], ConflictState::Manual),
             (&["timeout = 20"][..], ConflictState::Current),
@@ -975,6 +964,53 @@ mod tests {
                 (state, 2, region.len())
             );
         }
+
+        // Untouched git marker file stays on the index stages.
+        let (view, result) = timeout_merge();
+        let git_file = lines(&[
+            "retries = 3",
+            "<<<<<<< HEAD",
+            "timeout = 20",
+            "=======",
+            "timeout = 30",
+            ">>>>>>> feature",
+            "log = info",
+        ]);
+        let (view, splice) = view.open_on_file(result.clone(), &git_file);
+        assert!(!view.from_markers);
+        assert_eq!(splice, Some(result));
+
+        // Git's default style moves shared lines out of the block; still untouched.
+        let (view, result) = MergeView::new(
+            lines(&["a", "b"]),
+            lines(&["x", "mine"]),
+            lines(&["x", "yours"]),
+            false,
+        );
+        let narrowed = lines(&["x", "<<<<<<< HEAD", "mine", "=======", "yours", ">>>>>>> f"]);
+        let (view, splice) = view.open_on_file(result.clone(), &narrowed);
+        assert!(!view.from_markers);
+        assert_eq!(splice, Some(result));
+
+        // Marker file with user edits opens on its markers so edits survive.
+        let (view, result) = timeout_merge();
+        let edited = lines(&[
+            "# reviewed",
+            "retries = 3",
+            "<<<<<<< HEAD",
+            "timeout = 20",
+            "=======",
+            "timeout = 30",
+            ">>>>>>> feature",
+            "log = info",
+        ]);
+        let (view, splice) = view.open_on_file(result, &edited);
+        assert!(view.from_markers);
+        assert_eq!(view.conflicts.len(), 1);
+        assert_eq!(
+            splice.unwrap(),
+            lines(&["# reviewed", "retries = 3", "log = info"])
+        );
     }
 
     /// #906: a diff cut short by its deadline matches only the shared
@@ -1002,7 +1038,7 @@ mod tests {
         let manual = ConflictState::Manual;
         assert_eq!(
             spans(DIFF_DEADLINE),
-            vec![(1, 1, manual), (3, 1, manual)],
+            [(1, 1, manual), (3, 1, manual)],
             "the full diff pins each region on the lines around it"
         );
         let cut = spans(std::time::Duration::ZERO);
@@ -1016,74 +1052,5 @@ mod tests {
                 .all(|&(_, len, state)| len <= 1 && state == manual),
             "{cut:?}"
         );
-    }
-
-    #[test]
-    fn git_s_own_marker_file_still_opens_on_the_stages() {
-        let (view, result) = timeout_merge();
-        let file = lines(&[
-            "retries = 3",
-            "<<<<<<< HEAD",
-            "timeout = 20",
-            "=======",
-            "timeout = 30",
-            ">>>>>>> feature",
-            "log = info",
-        ]);
-        let (view, splice) = view.open_on_file(result.clone(), &file);
-        assert!(!view.from_markers);
-        assert_eq!(splice, Some(result));
-        // Git's default style moves the line both sides share out of the
-        // block; that is still git's untouched file.
-        let (view, result) = MergeView::new(
-            lines(&["a", "b"]),
-            lines(&["x", "mine"]),
-            lines(&["x", "yours"]),
-            false,
-        );
-        let file = lines(&["x", "<<<<<<< HEAD", "mine", "=======", "yours", ">>>>>>> f"]);
-        let (view, splice) = view.open_on_file(result.clone(), &file);
-        assert!(!view.from_markers);
-        assert_eq!(splice, Some(result));
-    }
-
-    #[test]
-    fn a_marker_file_with_edits_opens_on_its_markers() {
-        let (view, result) = timeout_merge();
-        let file = lines(&[
-            "# reviewed",
-            "retries = 3",
-            "<<<<<<< HEAD",
-            "timeout = 20",
-            "=======",
-            "timeout = 30",
-            ">>>>>>> feature",
-            "log = info",
-        ]);
-        let (view, splice) = view.open_on_file(result, &file);
-        assert!(view.from_markers);
-        assert_eq!(view.conflicts.len(), 1);
-        assert_eq!(
-            splice.unwrap(),
-            lines(&["# reviewed", "retries = 3", "log = info"])
-        );
-    }
-
-    #[test]
-    fn zero_length_region_still_claims_its_boundary_row() {
-        let c = MergeConflict {
-            base: vec![],
-            ours: lines(&["x"]),
-            theirs: lines(&["y"]),
-            base_start: 0,
-            ours_start: 0,
-            theirs_start: 0,
-            result_start: 3,
-            result_len: 0,
-            state: ConflictState::Unresolved,
-        };
-        assert!(c.contains_result_row(3));
-        assert!(!c.contains_result_row(2));
-        assert!(!c.contains_result_row(4));
     }
 }

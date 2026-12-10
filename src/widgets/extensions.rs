@@ -857,154 +857,6 @@ const ICON_CHIP_FALLBACK: Color = Color::Rgb(0x6c, 0x7d, 0x9c);
 mod tests {
     use super::*;
 
-    #[test]
-    fn available_catalog_entries_sort_last_and_toggle_means_add() {
-        let mut panel = ExtensionsPanel::new();
-        let mut items = items(); // three BUILT-IN rows
-        items.extend(items_from_available(vec![ExtensionSummary {
-            id: "mcp-time".into(),
-            name: "Time".into(),
-            description: "Current time".into(),
-            builtin: false,
-        }]));
-        panel.set_items(items);
-        // The available entry sorts after every installed/built-in row.
-        let order = panel.visible_indices();
-        let last = *order.last().unwrap();
-        assert!(panel.items[last].available, "AVAILABLE row must sort last");
-        // Selecting it reports `available`, so the app treats its toggle as Add.
-        for _ in 0..10 {
-            panel.move_down();
-        }
-        assert_eq!(panel.selected_id(), Some("mcp-time"));
-        assert!(
-            panel.selected_available(),
-            "the catalog row must report as available so its toggle installs"
-        );
-    }
-
-    /// FROM VS CODE rows (#352) sort after AVAILABLE under their own header;
-    /// only an installable one carries an "+Add" control, and it reports the
-    /// croft catalog id to install rather than its own (VS Code) id.
-    #[test]
-    fn from_vscode_rows_sort_last_and_only_installable_ones_offer_add() {
-        let mut panel = ExtensionsPanel::new();
-        let mut its = items();
-        its.extend(items_from_vscode(&[
-            crate::vscode_extensions::Comparison {
-                id: "rust-lang.rust-analyzer".into(),
-                mapping: Some(&crate::vscode_extensions::Mapping {
-                    vscode: "rust-lang.rust-analyzer",
-                    croft: "lsp-rust",
-                    status: crate::vscode_extensions::Status::Builtin,
-                    note: "rust-analyzer ships built in",
-                }),
-            },
-            crate::vscode_extensions::Comparison {
-                id: "acme.fetcher".into(),
-                mapping: Some(&crate::vscode_extensions::Mapping {
-                    vscode: "acme.fetcher",
-                    croft: "mcp-fetch",
-                    status: crate::vscode_extensions::Status::Installable,
-                    note: "the Web Fetch MCP server",
-                }),
-            },
-            crate::vscode_extensions::Comparison {
-                id: "nobody.nothing".into(),
-                mapping: None,
-            },
-        ]));
-        panel.set_items(its);
-        let (_buf, text) = render(&mut panel, &ViewCx::default(), 60, 30);
-        assert!(text.contains("FROM VS CODE"), "section header:\n{text}");
-        assert!(
-            text.contains("built in"),
-            "the builtin row says so:\n{text}"
-        );
-        assert!(
-            text.contains("no equivalent"),
-            "the unknown row says so:\n{text}"
-        );
-        assert_eq!(
-            text.matches("+Add").count(),
-            1,
-            "only the installable row offers Add:\n{text}"
-        );
-
-        let order = panel.visible_indices();
-        let tail: Vec<&str> = order[order.len() - 3..]
-            .iter()
-            .map(|&i| panel.items[i].id.as_str())
-            .collect();
-        assert_eq!(
-            tail,
-            ["rust-lang.rust-analyzer", "acme.fetcher", "nobody.nothing"]
-        );
-
-        for _ in 0..4 {
-            panel.move_down();
-        }
-        assert_eq!(panel.selected_id(), Some("acme.fetcher"));
-        assert_eq!(panel.selected_install_target(), Some("mcp-fetch"));
-        panel.move_up();
-        assert_eq!(panel.selected_id(), Some("rust-lang.rust-analyzer"));
-        assert_eq!(
-            panel.selected_install_target(),
-            None,
-            "a built-in row installs nothing"
-        );
-    }
-
-    #[test]
-    fn removable_row_shows_a_trash_button_and_only_its_zone_uninstalls() {
-        let mut panel = ExtensionsPanel::new();
-        let mut its = items();
-        its.push(ExtensionItem {
-            id: "mcp-fetch".into(),
-            name: "Web Fetch".into(),
-            description: "Fetch a URL".into(),
-            builtin: false,
-            enabled: true,
-            available: false,
-            removable: true,
-            vscode: false,
-            install: None,
-        });
-        panel.set_items(its);
-        let (_buf, text) = render(&mut panel, &ViewCx::default(), 40, 24);
-        assert!(
-            text.contains(TRASH_GLYPH),
-            "a removable row must paint a trash button"
-        );
-
-        let row_y = |id: &str| {
-            (0..24u16).find(|&y| {
-                panel
-                    .row_at(y)
-                    .and_then(|idx| panel.item_at(idx))
-                    .map(|it| it.id == id)
-                    .unwrap_or(false)
-            })
-        };
-        let y = row_y("mcp-fetch").expect("removable row rendered");
-        let trash_x = panel.last_uninstall_left;
-        let switch_x = panel.last_switch_left;
-        assert!(
-            panel.click_uninstall(trash_x, y),
-            "the trash zone uninstalls the removable row"
-        );
-        assert!(
-            !panel.click_uninstall(switch_x, y),
-            "the switch is not the trash zone"
-        );
-        // The same column on a built-in row never reads as uninstall.
-        let by = row_y("pdf").expect("built-in row rendered");
-        assert!(
-            !panel.click_uninstall(trash_x, by),
-            "built-in rows are not removable"
-        );
-    }
-
     fn items() -> Vec<ExtensionItem> {
         vec![
             ExtensionItem {
@@ -1062,6 +914,299 @@ mod tests {
         (buf, dump)
     }
 
+    /// Sections sort BUILT-IN, INSTALLED, AVAILABLE, then FROM VS CODE (#352);
+    /// AVAILABLE and installable VS Code rows expose `+Add` and report their
+    /// install targets, while built-in and unmapped VS Code rows do not.
+    #[test]
+    fn section_order_and_from_vscode_controls() {
+        let mut panel = ExtensionsPanel::new();
+        let mut its = items();
+        // Push AVAILABLE and FROM VS CODE before INSTALLED to verify group-rank sorting.
+        its.extend(items_from_available(vec![ExtensionSummary {
+            id: "mcp-time".into(),
+            name: "Time".into(),
+            description: "Current time".into(),
+            builtin: false,
+        }]));
+        its.extend(items_from_vscode(&[
+            crate::vscode_extensions::Comparison {
+                id: "rust-lang.rust-analyzer".into(),
+                mapping: Some(&crate::vscode_extensions::Mapping {
+                    vscode: "rust-lang.rust-analyzer",
+                    croft: "lsp-rust",
+                    status: crate::vscode_extensions::Status::Builtin,
+                    note: "rust-analyzer ships built in",
+                }),
+            },
+            crate::vscode_extensions::Comparison {
+                id: "acme.fetcher".into(),
+                mapping: Some(&crate::vscode_extensions::Mapping {
+                    vscode: "acme.fetcher",
+                    croft: "mcp-fetch",
+                    status: crate::vscode_extensions::Status::Installable,
+                    note: "the Web Fetch MCP server",
+                }),
+            },
+            crate::vscode_extensions::Comparison {
+                id: "nobody.nothing".into(),
+                mapping: None,
+            },
+        ]));
+        its.push(ExtensionItem {
+            id: "custom-ext".into(),
+            name: "Custom".into(),
+            description: "User-installed extension".into(),
+            builtin: false,
+            enabled: true,
+            available: false,
+            removable: false,
+            vscode: false,
+            install: None,
+        });
+        panel.set_items(its);
+
+        let ids: Vec<&str> = panel
+            .visible_indices()
+            .into_iter()
+            .map(|i| panel.items[i].id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "pdf",
+                "csv",
+                "vim",
+                "custom-ext",
+                "mcp-time",
+                "rust-lang.rust-analyzer",
+                "acme.fetcher",
+                "nobody.nothing",
+            ],
+            "sections sort BUILT-IN -> INSTALLED -> AVAILABLE -> FROM VS CODE"
+        );
+
+        let (_buf, text) = render(&mut panel, &ViewCx::default(), 60, 30);
+        for expected in [
+            "BUILT-IN",
+            "INSTALLED",
+            "AVAILABLE",
+            "FROM VS CODE",
+            "built in",
+            "no equivalent",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+        assert_eq!(
+            text.matches("+Add").count(),
+            2,
+            "only the AVAILABLE row and the installable VS Code row offer +Add:\n{text}"
+        );
+
+        panel.select(4);
+        assert_eq!(panel.selected_id(), Some("mcp-time"));
+        assert!(
+            panel.selected_available(),
+            "catalog row reports available so its toggle installs"
+        );
+        assert_eq!(panel.selected_install_target(), None);
+
+        panel.select(6);
+        assert_eq!(panel.selected_id(), Some("acme.fetcher"));
+        assert!(panel.selected_available());
+        assert_eq!(panel.selected_install_target(), Some("mcp-fetch"));
+
+        panel.move_up();
+        assert_eq!(panel.selected_id(), Some("rust-lang.rust-analyzer"));
+        assert!(!panel.selected_available());
+        assert_eq!(
+            panel.selected_install_target(),
+            None,
+            "a built-in VS Code row installs nothing"
+        );
+    }
+
+    /// Pointer hit-testing covers row mapping below section headers, switch
+    /// bounds (stopped at the panel's right edge), per-row uninstall trash
+    /// zones, the refresh button, and the conditional filter clear button.
+    #[test]
+    fn click_hit_zones_for_rows_switch_trash_refresh_and_clear() {
+        let mut panel = ExtensionsPanel::new();
+        let mut its = items();
+        its.push(ExtensionItem {
+            id: "mcp-fetch".into(),
+            name: "Web Fetch".into(),
+            description: "Fetch a URL".into(),
+            builtin: false,
+            enabled: true,
+            available: false,
+            removable: true,
+            vscode: false,
+            install: None,
+        });
+        panel.set_items(its);
+        let (_buf, text) = render(&mut panel, &ViewCx::default(), 44, 24);
+        assert!(
+            text.contains(TRASH_GLYPH),
+            "a removable row must paint a trash button"
+        );
+
+        // Row mapping: two lines per item; section header above is inert.
+        let y0 = panel.row_hits[0].0;
+        assert_eq!(panel.row_at(y0), Some(0), "first line of row 0");
+        assert_eq!(panel.row_at(y0 + 1), Some(0), "second line still row 0");
+        assert_eq!(panel.row_at(y0 + 2), Some(1), "next item");
+        assert_eq!(
+            panel.row_at(y0 - 1),
+            None,
+            "section header above row 0 is not a row"
+        );
+
+        // Switch hit zone: right-side toggle only, bounded by the panel's right
+        // edge so columns into the neighbouring terminal pane never match.
+        let sw_x = panel.last_switch_left;
+        let panel_right = panel.last_area.right();
+        assert!(panel.click_action(sw_x, y0), "switch start toggles");
+        assert!(
+            panel.click_action(panel_right.saturating_sub(1), y0),
+            "last column inside panel is still the switch"
+        );
+        assert!(
+            !panel.click_action(1, y0),
+            "left edge selects, it is not the toggle"
+        );
+        assert!(
+            !panel.click_action(panel_right, y0),
+            "column at panel right edge is outside the switch"
+        );
+        assert!(
+            !panel.click_action(panel_right + 30, y0),
+            "columns past the panel into the terminal are never the switch"
+        );
+
+        // Uninstall (trash) zone: active only on removable rows, distinct from switch.
+        let row_y = |id: &str| {
+            (0..24u16).find(|&y| {
+                panel
+                    .row_at(y)
+                    .and_then(|idx| panel.item_at(idx))
+                    .is_some_and(|it| it.id == id)
+            })
+        };
+        let removable_y = row_y("mcp-fetch").expect("removable row rendered");
+        let builtin_y = row_y("pdf").expect("built-in row rendered");
+        let trash_x = panel.last_uninstall_left;
+        assert!(
+            panel.click_uninstall(trash_x, removable_y),
+            "trash zone uninstalls the removable row"
+        );
+        assert!(
+            !panel.click_uninstall(sw_x, removable_y),
+            "switch is not the trash zone"
+        );
+        assert!(
+            !panel.click_uninstall(trash_x, builtin_y),
+            "built-in rows are not removable"
+        );
+
+        // Refresh button: renders and hit-tests only its own cell.
+        let r = panel.last_refresh_area;
+        assert!(r.width > 0, "refresh icon must render");
+        assert!(panel.click_refresh(r.x, r.y), "refresh cell triggers");
+        assert!(
+            !panel.click_refresh(r.x.saturating_sub(3), r.y),
+            "left of refresh icon does not"
+        );
+        assert!(!panel.click_refresh(r.x, r.y + 2), "different row does not");
+
+        // Clear button: absent when empty, laid out and hit-testable once typed.
+        assert_eq!(
+            panel.last_clear_area,
+            Rect::default(),
+            "no clear button while filter is empty"
+        );
+        panel.push_filter_char('p');
+        let _ = render(&mut panel, &ViewCx::default(), 44, 24);
+        let c = panel.last_clear_area;
+        assert!(c.width > 0, "non-empty filter lays out a clear button");
+        assert!(panel.click_clear(c.x, c.y), "clear button hit-tests");
+    }
+
+    /// Chrome, pill toggle switches (caps, lit/off tracks, two-half-circle
+    /// knob placement), and selection fill follow the active theme.
+    #[test]
+    fn renders_chrome_pill_switches_and_theme_palettes() {
+        let mut panel = ExtensionsPanel::new();
+        panel.set_items(items());
+        panel.select(0);
+
+        let black_cx = ViewCx {
+            theme: Theme::BLACK,
+            ..ViewCx::default()
+        };
+        let (buf, dump) = render(&mut panel, &black_cx, 44, 16);
+        for expected in [
+            "EXTENSIONS",
+            "Filter extensions",
+            "BUILT-IN",
+            "PDF Viewer",
+            "CSV Viewer",
+        ] {
+            assert!(dump.contains(expected), "missing {expected}:\n{dump}");
+        }
+        assert!(
+            !dump.contains("Enabled"),
+            "no 'Enabled' word label:\n{dump}"
+        );
+        assert!(
+            !dump.contains("Disabled"),
+            "no 'Disabled' word label:\n{dump}"
+        );
+
+        let sw_x = panel.last_switch_left;
+        let y0 = panel.row_hits[0].0;
+        let y1 = panel.row_hits[1].0;
+        assert_eq!(
+            buf[(sw_x + 1, y0)].style().bg,
+            Some(rgb(crate::gradient::PRIMARY_BTN_BG)),
+            "enabled row pill track is the lit colour"
+        );
+        assert_eq!(
+            buf[(sw_x + 1, y1)].style().bg,
+            Some(SWITCH_OFF_TRACK),
+            "disabled row pill track is grey"
+        );
+        // Row 0 is enabled (knob at cells 2-3), row 1 is disabled (cells 1-2).
+        for (row, left) in [(0usize, 2u16), (1, 1)] {
+            let y = panel.row_hits[row].0;
+            let sym = |i: u16| buf[(sw_x + i, y)].symbol().chars().next();
+            assert_eq!(sym(left), Some(SWITCH_CAP_L), "row {row}: knob left half");
+            assert_eq!(
+                sym(left + 1),
+                Some(SWITCH_CAP_R),
+                "row {row}: knob right half"
+            );
+            assert_eq!(sym(0), Some(SWITCH_CAP_L), "row {row}: pill left cap");
+            assert_eq!(sym(4), Some(SWITCH_CAP_R), "row {row}: pill right cap");
+        }
+        assert_eq!(
+            buf[(2, y0)].style().bg,
+            Some(rgb(crate::gradient::POPUP_SEL_BG)),
+            "Black theme selection is the brand teal"
+        );
+
+        let dark_blue_cx = ViewCx {
+            theme: Theme::DARK_BLUE,
+            ..ViewCx::default()
+        };
+        let (buf, _) = render(&mut panel, &dark_blue_cx, 44, 16);
+        let y0 = panel.row_hits[0].0;
+        assert_eq!(
+            buf[(2, y0)].style().bg,
+            Some(Color::Rgb(0x09, 0x4d, 0x77)),
+            "Dark-Blue theme selection is the historical blue"
+        );
+    }
+
     /// Croft Loch: the selected extension wears the side bar's one
     /// selected-row anatomy (#2862): the accent band with the bar in the
     /// left padding while Extensions has the keyboard, and the grey band
@@ -1098,296 +1243,75 @@ mod tests {
         assert_eq!(buf[(10, y + 1)].bg, grey, "both of the row's lines");
     }
 
+    /// Filter input narrows rows case-insensitively across id/name/description,
+    /// clears idempotently, and drives the hardware caret only when focused.
     #[test]
-    fn lists_names_blurbs_a_filter_box_and_a_builtin_header() {
+    fn filter_matching_clear_and_hardware_caret() {
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
-        let (_buf, dump) = render(&mut panel, &ViewCx::default(), 44, 16);
-        assert!(dump.contains("EXTENSIONS"), "title:\n{dump}");
-        assert!(
-            dump.contains("Filter extensions"),
-            "filter placeholder:\n{dump}"
-        );
-        assert!(dump.contains("BUILT-IN"), "section header:\n{dump}");
-        assert!(dump.contains("PDF Viewer"), "first name:\n{dump}");
-        assert!(dump.contains("CSV Viewer"), "second name:\n{dump}");
-    }
+        let focused_cx = ViewCx {
+            focused: true,
+            ..ViewCx::default()
+        };
 
-    #[test]
-    fn enabled_state_renders_as_a_pill_switch_not_a_word_label() {
-        let mut cx = ViewCx::default();
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        cx.theme = Theme::BLACK;
-        let (buf, dump) = render(&mut panel, &cx, 44, 16);
-        assert!(
-            !dump.contains("Enabled"),
-            "no 'Enabled' word label:\n{dump}"
-        );
-        assert!(
-            !dump.contains("Disabled"),
-            "no 'Disabled' word label:\n{dump}"
-        );
-        let sw_x = panel.last_switch_left;
-        // Row 0 (PDF, enabled): the pill's track is the lit (brand-teal) colour.
-        let y0 = panel.row_hits[0].0;
-        assert_eq!(
-            buf[(sw_x + 1, y0)].style().bg,
-            Some(rgb(crate::gradient::PRIMARY_BTN_BG)),
-            "an enabled row's pill track is the lit colour"
-        );
-        assert_eq!(
-            buf[(sw_x, y0)].symbol().chars().next(),
-            Some(SWITCH_CAP_L),
-            "the pill has a rounded left cap"
-        );
-        // Row 1 (CSV, disabled): the pill's track is the grey off colour.
-        let y1 = panel.row_hits[1].0;
-        assert_eq!(
-            buf[(sw_x + 1, y1)].style().bg,
-            Some(SWITCH_OFF_TRACK),
-            "a disabled row's pill track is grey"
-        );
-    }
+        let _ = render(&mut panel, &focused_cx, 44, 16);
+        let (cx0, cy0) = panel
+            .cursor_screen_pos(true)
+            .expect("focused empty filter shows where typing will land");
+        assert_eq!(cy0, panel.last_search_area.y, "caret rides the filter row");
 
-    #[test]
-    fn the_knob_is_two_half_circles_in_adjacent_cells_inside_the_pill() {
-        let mut cx = ViewCx::default();
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        cx.theme = Theme::BLACK;
-        let (buf, _) = render(&mut panel, &cx, 44, 16);
-        let sw_x = panel.last_switch_left;
-        // Row 0 is enabled (knob right, cells 2-3), row 1 disabled (cells 1-2).
-        for (row, left) in [(0usize, 2u16), (1, 1)] {
-            let y = panel.row_hits[row].0;
-            let sym = |i: u16| buf[(sw_x + i, y)].symbol().chars().next();
-            assert_eq!(sym(left), Some(SWITCH_CAP_L), "row {row}: knob left half");
-            assert_eq!(
-                sym(left + 1),
-                Some(SWITCH_CAP_R),
-                "row {row}: knob right half"
-            );
-            assert_eq!(sym(0), Some(SWITCH_CAP_L), "row {row}: pill left cap");
-            assert_eq!(sym(4), Some(SWITCH_CAP_R), "row {row}: pill right cap");
-        }
-    }
-
-    #[test]
-    fn the_panel_palette_follows_the_active_theme() {
-        let mut cx = ViewCx::default();
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        panel.select(0);
-        // Black theme: selected row wears the brand teal fill.
-        cx.theme = Theme::BLACK;
-        let (buf, _) = render(&mut panel, &cx, 44, 16);
-        let y0 = panel.row_hits[0].0;
-        assert_eq!(
-            buf[(2, y0)].style().bg,
-            Some(rgb(crate::gradient::POPUP_SEL_BG)),
-            "Black theme selection is the brand teal"
-        );
-        // Dark-Blue theme: selected row wears the historical blue fill.
-        cx.theme = Theme::DARK_BLUE;
-        let (buf, _) = render(&mut panel, &cx, 44, 16);
-        let y0 = panel.row_hits[0].0;
-        assert_eq!(
-            buf[(2, y0)].style().bg,
-            Some(Color::Rgb(0x09, 0x4d, 0x77)),
-            "Dark-Blue theme selection is the historical blue"
-        );
-    }
-
-    #[test]
-    fn typing_into_the_filter_narrows_the_visible_list() {
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
         for c in "csv".chars() {
             panel.push_filter_char(c);
         }
-        assert_eq!(panel.visible_len(), 1, "only the csv extension matches");
-        assert_eq!(
-            panel.selected_id(),
-            Some("csv"),
-            "selection tracks the filter"
-        );
+        assert_eq!(panel.visible_len(), 1, "only csv matches");
+        assert_eq!(panel.selected_id(), Some("csv"), "selection tracks filter");
+        let _ = render(&mut panel, &focused_cx, 44, 16);
+        let (cx1, _) = panel.cursor_screen_pos(true).expect("caret after typing");
+        assert!(cx1 > cx0, "caret advances past typed characters");
+
         assert!(panel.clear_filter());
         assert_eq!(panel.visible_len(), 3);
-        assert!(!panel.clear_filter());
-    }
+        assert!(!panel.clear_filter(), "second clear is a no-op");
 
-    #[test]
-    fn filter_matches_id_and_description_case_insensitively() {
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
         for c in "MODAL".chars() {
             panel.push_filter_char(c);
         }
         assert_eq!(
             panel.selected_id(),
             Some("vim"),
-            "matches the blurb 'Modal editing'"
+            "matches blurb 'Modal editing' case-insensitively"
         );
-    }
 
-    #[test]
-    fn row_at_maps_screen_y_to_visible_item_below_the_section_header() {
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
-        let y0 = panel.row_hits[0].0;
-        assert_eq!(panel.row_at(y0), Some(0), "first cell of row 0");
-        assert_eq!(panel.row_at(y0 + 1), Some(0), "second cell still row 0");
-        assert_eq!(panel.row_at(y0 + 2), Some(1), "next item");
-        // The BUILT-IN header sits one row above the first item and is inert.
-        assert_eq!(
-            panel.row_at(y0 - 1),
-            None,
-            "the section header is not a row"
-        );
-    }
-
-    #[test]
-    fn clicking_a_rows_switch_zone_is_an_action_not_a_plain_select() {
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
-        let y0 = panel.row_hits[0].0;
-        let sw_x = panel.last_switch_left;
+        let unfocused_cx = ViewCx::default();
+        let _ = render(&mut panel, &unfocused_cx, 44, 16);
         assert!(
-            panel.click_action(sw_x, y0),
-            "a click on the toggle toggles it"
-        );
-        assert!(
-            !panel.click_action(1, y0),
-            "a click at the row's left edge selects, it is not the toggle"
-        );
-    }
-
-    #[test]
-    fn refresh_button_renders_and_only_its_own_cell_triggers_a_refresh() {
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
-        let r = panel.last_refresh_area;
-        assert!(r.width > 0, "the refresh icon must render");
-        assert!(
-            panel.click_refresh(r.x, r.y),
-            "a click on the refresh cell triggers a refresh"
-        );
-        assert!(
-            !panel.click_refresh(r.x.saturating_sub(3), r.y),
-            "a click left of the icon does not"
-        );
-        assert!(
-            !panel.click_refresh(r.x, r.y + 2),
-            "a click on a different row does not"
-        );
-    }
-
-    #[test]
-    fn the_switch_zone_stops_at_the_panel_edge_not_across_the_terminal() {
-        // Regression: the toggle hit-test bounded x only on the left
-        // (`x >= last_switch_left`), so every column to the right of the switch
-        // - the entire terminal pane beside the sidebar - reported as "on the
-        // toggle". A hover one row's height into the terminal then surfaced the
-        // enable/disable tooltip far from any switch, and a click there flipped
-        // the extension. The zone must end at the panel's right edge.
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
-        let y0 = panel.row_hits[0].0;
-        let panel_right = panel.last_area.right();
-        assert!(
-            panel.click_action(panel_right.saturating_sub(1), y0),
-            "the last column inside the panel is still the switch"
-        );
-        assert!(
-            !panel.click_action(panel_right, y0),
-            "the column at the panel's right edge is outside the switch"
-        );
-        assert!(
-            !panel.click_action(panel_right + 30, y0),
-            "deep in the terminal pane is never the switch"
-        );
-    }
-
-    #[test]
-    fn the_clear_button_appears_only_with_a_filter_and_hit_tests() {
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
-        assert_eq!(
-            panel.last_clear_area,
-            Rect::default(),
-            "no clear while empty"
-        );
-        panel.push_filter_char('p');
-        let _ = render(&mut panel, &ViewCx::default(), 44, 16);
-        let c = panel.last_clear_area;
-        assert!(c.width > 0, "a non-empty filter lays out a clear button");
-        assert!(panel.click_clear(c.x, c.y), "the clear button hit-tests");
-    }
-
-    #[test]
-    fn a_focused_filter_exposes_a_caret_for_the_blinking_hardware_cursor() {
-        let mut cx = ViewCx::default();
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        cx.focused = true;
-        // Empty filter: caret sits at the text start, just past the magnifier.
-        let _ = render(&mut panel, &cx, 44, 16);
-        let (cx0, cy0) = panel
-            .cursor_screen_pos(cx.focused)
-            .expect("a focused, empty filter still shows where typing will land");
-        assert_eq!(cy0, panel.last_search_area.y, "caret rides the filter row");
-        // Typing advances the caret to the right of the entered text so the
-        // user sees where the next character goes, like the commit box.
-        panel.push_filter_char('p');
-        panel.push_filter_char('d');
-        let _ = render(&mut panel, &cx, 44, 16);
-        let (cx1, _) = panel
-            .cursor_screen_pos(cx.focused)
-            .expect("caret after typing");
-        assert!(cx1 > cx0, "caret advances past the typed characters");
-    }
-
-    #[test]
-    fn an_unfocused_filter_exposes_no_caret() {
-        let mut cx = ViewCx::default();
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        cx.focused = false;
-        panel.push_filter_char('p');
-        let _ = render(&mut panel, &cx, 44, 16);
-        assert!(
-            panel.cursor_screen_pos(cx.focused).is_none(),
+            panel.cursor_screen_pos(false).is_none(),
             "an unfocused panel must not claim the hardware caret"
         );
     }
 
+    /// Keyboard navigation clamps at both ends and `set_items` preserves the
+    /// selected id across list rebuilds.
     #[test]
-    fn set_items_keeps_the_selection_on_the_same_id_across_a_rebuild() {
-        let mut panel = ExtensionsPanel::new();
-        panel.set_items(items());
-        panel.select(1); // "csv"
-        let mut next = items();
-        next[1].enabled = true; // a toggle rebuilds the list
-        panel.set_items(next);
-        assert_eq!(panel.selected_id(), Some("csv"));
-    }
-
-    #[test]
-    fn move_down_stops_at_the_last_item_and_move_up_at_the_first() {
+    fn selection_navigation_clamps_and_survives_rebuild() {
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
         panel.move_up();
-        assert_eq!(panel.selected_id(), Some("pdf"));
+        assert_eq!(panel.selected_id(), Some("pdf"), "clamped at first item");
         panel.move_down();
         panel.move_down();
         assert_eq!(panel.selected_id(), Some("vim"));
         panel.move_down();
-        assert_eq!(panel.selected_id(), Some("vim"), "clamped at the end");
+        assert_eq!(panel.selected_id(), Some("vim"), "clamped at last item");
+
+        panel.select(1); // "csv"
+        let mut next = items();
+        next[1].enabled = true; // a toggle rebuilds the list
+        panel.set_items(next);
+        assert_eq!(
+            panel.selected_id(),
+            Some("csv"),
+            "selection survives rebuild by id"
+        );
     }
 }
