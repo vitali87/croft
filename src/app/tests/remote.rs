@@ -2143,6 +2143,11 @@ fn relay_terminal_paste_targets_requesting_pane_and_cancels_when_closed() {
     app.split_terminal().unwrap();
     app.focus_pane(Pane::Terminal);
     app.session.relay_key = Some(String::from("testrelay"));
+    // Under the default `Auto`, a multi-line paste asks first only while the
+    // pane's shell has not turned bracketed paste on yet, which depends on
+    // how far its startup got. Step 2 is about where a confirmed paste lands,
+    // so the popup is pinned on.
+    app.multiline_paste_warning = crate::prefs::MultilinePasteWarning::Always;
 
     let stage_reply = |inbox: &std::path::Path, req_id: &str, payload: &[u8]| {
         let dir = inbox.join(req_id);
