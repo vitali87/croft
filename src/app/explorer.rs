@@ -1743,7 +1743,7 @@ impl App {
         if self
             .zoxide_path_check
             .as_ref()
-            .is_some_and(|checked| *checked != needle)
+            .is_some_and(|waiting| waiting.query != needle)
         {
             self.zoxide_path_check = None;
             self.zoxide_path_checker.forget();
@@ -1944,75 +1944,71 @@ impl App {
 
     /// Jump to (or add) the highlighted directory and dismiss the popup:
     /// Enter's action, shared with a mouse click on a result row. With no
-    /// row, a typed path is checked off the input thread, which can wait on
-    /// a slow mount, and the Enter waits for it
-    /// ([`App::poll_zoxide_path_check`]) while keys, Esc included, carry on
-    /// (#949). The checks share one thread, which takes only the newest
-    /// Enter's, so Enters on a mount that does not answer hold up one
-    /// thread between them.
+    /// row, it takes a typed path. Either way the folder is checked off the
+    /// input thread, as it can be on a slow mount, and the Enter waits for
+    /// the check ([`App::poll_zoxide_path_check`]) while keys, Esc
+    /// included, carry on (#949). The checks share one thread, which takes
+    /// only the newest Enter's, so Enters on a mount that does not answer
+    /// hold up one thread between them.
     pub(super) fn apply_zoxide_jump_selection(&mut self) {
         let Some(jump) = self.zoxide_jump.as_ref() else {
             return;
         };
-        if let Some(path) = jump.selected_path().map(Path::to_path_buf) {
-            // A zoxide row is a bare line from its database, so it can name a
-            // directory in a spelling nothing else in croft uses (a symlinked
-            // `/var/…` for `/private/var/…`). Normalise it here, where the
-            // untrusted path enters, so both branches agree: the folder store
-            // keys on `roots.primary().display()`, and two spellings of one
-            // directory would file and restore under different keys.
-            // `add_workspace_folder` canonicalises internally; the re-root
-            // path must not, since its callers rely on the root being exactly
-            // what they passed.
-            let path = path.canonicalize().unwrap_or(path);
-            self.enter_zoxide_jump_folder(path);
-            return;
-        }
-        let query = jump.query.clone();
-        if !crate::widgets::zoxide_jump::looks_like_path(&query)
-            || self.zoxide_path_check.as_ref() == Some(&query)
+        let waiting = WaitingEnter {
+            query: jump.query.clone(),
+            row: jump.selected_path().map(Path::to_path_buf),
+        };
+        if (waiting.row.is_none() && !crate::widgets::zoxide_jump::looks_like_path(&waiting.query))
+            || self.zoxide_path_check.as_ref() == Some(&waiting)
         {
             return;
         }
-        let verb = zoxide_jump_verb(self.zoxide_add_folder);
-        let typed = TypedPath {
-            text: query.clone(),
-            base: self.tree.root.clone(),
-            home: std::env::var_os("HOME").map(PathBuf::from),
-            zoxide: false,
+        let asked = match &waiting.row {
+            Some(row) => PathToCheck::Row(row.clone()),
+            None => PathToCheck::Typed(TypedPath {
+                text: waiting.query.clone(),
+                base: self.tree.root.clone(),
+                home: std::env::var_os("HOME").map(PathBuf::from),
+                zoxide: false,
+            }),
         };
-        match self.zoxide_path_checker.ask(typed) {
+        let verb = zoxide_jump_verb(self.zoxide_add_folder);
+        let shown = waiting.shown();
+        match self.zoxide_path_checker.ask(asked) {
             Ok(()) => {
-                self.status = format!("{verb}: checking '{}'\u{2026}", query.trim());
-                self.zoxide_path_check = Some(query);
+                self.status = format!("{verb}: checking '{shown}'\u{2026}");
+                self.zoxide_path_check = Some(waiting);
             }
-            Err(e) => self.status = format!("{verb}: could not check '{}': {e}", query.trim()),
+            Err(e) => {
+                self.zoxide_path_check = None;
+                self.status = format!("{verb}: could not check '{shown}': {e}");
+            }
         }
     }
 
-    /// Finish the Enter that waited on a typed path's check (#949): add or
-    /// jump to the folder, or say it is not one and leave the popup open.
-    /// Whether anything changed.
+    /// Finish the Enter that waited on its folder's check (#949): add or
+    /// jump to the folder, or say a typed path is not one and leave the
+    /// popup open. Whether anything changed.
     pub(super) fn poll_zoxide_path_check(&mut self) -> bool {
         let checked = match self.zoxide_path_checker.poll() {
             crate::jobs::Poll::Pending => return false,
             crate::jobs::Poll::Done(checked) => Some(checked),
             crate::jobs::Poll::Died => None,
         };
-        let Some(query) = self.zoxide_path_check.take() else {
+        let Some(waiting) = self.zoxide_path_check.take() else {
             return false;
         };
-        let query = query.trim().to_string();
         // Closing the popup or editing its text lets go of the check, so
         // this answers the Enter on the text the popup still shows.
         if self.zoxide_jump.is_none() {
             return false;
         }
         let verb = zoxide_jump_verb(self.zoxide_add_folder);
+        let shown = waiting.shown();
         match checked {
             Some(Some(path)) => self.enter_zoxide_jump_folder(path),
-            Some(None) => self.status = format!("{verb}: not a directory — '{query}'"),
-            None => self.status = format!("{verb}: could not check '{query}'"),
+            Some(None) => self.status = format!("{verb}: not a directory — '{shown}'"),
+            None => self.status = format!("{verb}: could not check '{shown}'"),
         }
         true
     }
@@ -3420,8 +3416,35 @@ pub(super) struct TypedPath {
 /// for with the folders (#949).
 pub(super) type PathLister = crate::jobs::Latest<TypedPath, (String, Vec<PathBuf>)>;
 
-/// Checks that a typed path is a folder, handing back the folder (#949).
-pub(super) type PathChecker = crate::jobs::Latest<TypedPath, Option<PathBuf>>;
+/// What an Enter in the jump popup has checked before it acts (#949).
+pub(super) enum PathToCheck {
+    /// A path typed with no row to take: whether it names a folder.
+    Typed(TypedPath),
+    /// The highlighted row's folder.
+    Row(PathBuf),
+}
+
+/// An Enter in the jump popup waiting on its check (#949): the text the
+/// popup showed, and the row it took when one was highlighted.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct WaitingEnter {
+    pub(super) query: String,
+    pub(super) row: Option<PathBuf>,
+}
+
+impl WaitingEnter {
+    /// What the Enter took, for its status messages.
+    fn shown(&self) -> String {
+        match &self.row {
+            Some(row) => crate::widgets::zoxide_jump::display_path(row),
+            None => self.query.trim().to_string(),
+        }
+    }
+}
+
+/// Checks the folder an Enter in the jump popup takes, handing back the
+/// folder, or `None` when a typed path is not one (#949).
+pub(super) type PathChecker = crate::jobs::Latest<PathToCheck, Option<PathBuf>>;
 
 /// The jump popup's folder lister: one thread, for the newest query only
 /// (#949). No thread starts until a path is typed.
@@ -3438,17 +3461,27 @@ pub(super) fn path_lister() -> PathLister {
     })
 }
 
-/// The jump popup's check that Enter's typed path is a folder: one thread,
-/// for the newest Enter only (#949).
+/// The jump popup's check of the folder Enter takes: one thread, for the
+/// newest Enter only (#949).
 pub(super) fn path_checker() -> PathChecker {
-    crate::jobs::Latest::new("path-check", |typed: TypedPath, _| {
-        crate::widgets::zoxide_jump::expand_path_query(
+    crate::jobs::Latest::new("path-check", |asked: PathToCheck, _| match asked {
+        PathToCheck::Typed(typed) => crate::widgets::zoxide_jump::expand_path_query(
             &typed.text,
             &typed.base,
             typed.home.as_deref(),
         )
         .filter(|p| p.is_dir())
-        .map(|p| p.canonicalize().unwrap_or(p))
+        .map(|p| p.canonicalize().unwrap_or(p)),
+        // A zoxide row is a bare line from its database, so it can name a
+        // directory in a spelling nothing else in croft uses (a symlinked
+        // `/var/…` for `/private/var/…`). Normalise it here, where the
+        // untrusted path enters, so both of Enter's actions agree: the
+        // folder store keys on `roots.primary().display()`, and two
+        // spellings of one directory would file and restore under
+        // different keys. `add_workspace_folder` canonicalises internally;
+        // the re-root path must not, since its callers rely on the root
+        // being exactly what they passed.
+        PathToCheck::Row(row) => Some(row.canonicalize().unwrap_or(row)),
     })
 }
 

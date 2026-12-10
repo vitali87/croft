@@ -2147,8 +2147,11 @@ fn add_folder_to_workspace_accepts_typed_paths_without_zoxide() {
         "filesystem completion must surface the typed directory"
     );
 
+    // Enter takes the row once a job has checked its folder (#949 review).
     app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(app.zoxide_jump.is_none(), "Enter closes and adds");
+    assert!(app.zoxide_jump.is_some(), "Enter waits for the check");
+    settle_path_check(&mut app);
+    assert!(app.zoxide_jump.is_none(), "the checked row closes and adds");
     let canon_py = new_py_proj.canonicalize().unwrap();
     assert!(
         app.roots.iter().any(|r| r == canon_py.as_path()),
@@ -2164,6 +2167,7 @@ fn add_folder_to_workspace_accepts_typed_paths_without_zoxide() {
     }
     settle_path_listing(&mut app);
     app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    settle_path_check(&mut app);
     let canon_extra = extra.canonicalize().unwrap();
     assert!(
         app.roots.iter().any(|r| r == canon_extra.as_path()),
@@ -2172,13 +2176,14 @@ fn add_folder_to_workspace_accepts_typed_paths_without_zoxide() {
     );
 }
 
-/// Wait for the check of a path typed into the jump popup to land (#949).
-fn settle_path_check(app: &mut App) {
+/// Wait for the check of the folder an Enter in the jump popup took, a
+/// typed path or the highlighted row, to land (#949).
+pub(super) fn settle_path_check(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !app.poll_zoxide_path_check() {
         assert!(
             std::time::Instant::now() < deadline,
-            "the typed path's check never landed"
+            "the folder's check never landed"
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -2271,8 +2276,29 @@ fn a_waiting_typed_path_check_yields_to_esc_and_edits() {
     assert!(!app.roots.iter().any(|r| r == canon_extra.as_path()));
 }
 
+/// What a request to the jump popup's path work names (#949): the text
+/// typed, or the highlighted row's folder.
+trait Named: Send + 'static {
+    fn named(&self) -> String;
+}
+
+impl Named for TypedPath {
+    fn named(&self) -> String {
+        self.text.clone()
+    }
+}
+
+impl Named for PathToCheck {
+    fn named(&self) -> String {
+        match self {
+            PathToCheck::Typed(typed) => typed.text.clone(),
+            PathToCheck::Row(row) => row.display().to_string(),
+        }
+    }
+}
+
 /// A mount that does not answer, under the jump popup's path work (#949
-/// review): the work says which text it was handed and on which thread,
+/// review): the work says which path it was handed and on which thread,
 /// waits until the test lets it go, then says whether it had heard that
 /// nobody wants its answer.
 struct StuckMount {
@@ -2282,24 +2308,25 @@ struct StuckMount {
 }
 
 impl StuckMount {
-    /// The work, answering each text with `answer`, on a thread named
-    /// `name`, behind a mount that does not answer.
-    fn under<T: Send + 'static>(
+    /// The work, answering each path it names with `answer`, on a thread
+    /// named `name`, behind a mount that does not answer.
+    fn under<Req: Named, T: Send + 'static>(
         name: &str,
         answer: impl Fn(&str) -> T + Send + Sync + 'static,
-    ) -> (Self, crate::jobs::Latest<TypedPath, T>) {
+    ) -> (Self, crate::jobs::Latest<Req, T>) {
         let (asked_tx, asked) = std::sync::mpsc::channel();
         let (heard_tx, heard) = std::sync::mpsc::channel();
         let (go, let_go) = std::sync::mpsc::channel::<()>();
         let let_go = std::sync::Mutex::new(let_go);
         let work = crate::jobs::Latest::new(
             name,
-            move |typed: TypedPath, unwanted: &std::sync::atomic::AtomicBool| {
-                let _ = asked_tx.send((typed.text.clone(), std::thread::current().id()));
+            move |req: Req, unwanted: &std::sync::atomic::AtomicBool| {
+                let named = req.named();
+                let _ = asked_tx.send((named.clone(), std::thread::current().id()));
                 let _ = let_go.lock().unwrap().recv();
                 let told = unwanted.load(std::sync::atomic::Ordering::Relaxed);
-                let _ = heard_tx.send((typed.text.clone(), told));
-                answer(&typed.text)
+                let _ = heard_tx.send((named.clone(), told));
+                answer(&named)
             },
         );
         (Self { asked, heard, go }, work)
@@ -2309,14 +2336,14 @@ impl StuckMount {
         crate::test_budget::spawn_budget(std::time::Duration::from_secs(1))
     }
 
-    /// The text the work was handed next, and the thread it runs on.
+    /// The path the work was handed next, and the thread it runs on.
     fn next_asked(&self) -> (String, std::thread::ThreadId) {
         self.asked
             .recv_timeout(Self::budget())
-            .expect("the work was handed a text")
+            .expect("the work was handed a path")
     }
 
-    /// Let the mount answer the work stuck on it: the text it was on, and
+    /// Let the mount answer the work stuck on it: the path it was on, and
     /// whether it had heard by then that nobody wants its answer.
     fn answer(&self) -> (String, bool) {
         self.go.send(()).unwrap();
@@ -2412,7 +2439,10 @@ fn enters_over_a_stuck_path_check_check_only_the_newest_on_one_thread() {
     ] {
         press(&mut app, code);
     }
-    assert_eq!(app.zoxide_path_check.as_deref(), Some("../extra_repo"));
+    assert_eq!(
+        app.zoxide_path_check.as_ref().map(|w| w.query.as_str()),
+        Some("../extra_repo")
+    );
     assert!(app.zoxide_jump.is_some(), "the newest Enter waits");
 
     assert_eq!(mount.answer(), (String::from("../extra_rep"), true));
@@ -2435,6 +2465,105 @@ fn enters_over_a_stuck_path_check_check_only_the_newest_on_one_thread() {
         "the newest Enter's folder is added: {:?}",
         app.roots.iter().collect::<Vec<_>>()
     );
+    assert!(mount.asked.try_recv().is_err(), "no other path was checked");
+}
+
+/// #949 review: Enter on a highlighted row hands the row's folder to the
+/// path check, as a row can name a folder on a mount that does not answer
+/// (a zoxide entry, or a listing that read only the mount's parent): the
+/// key press returns at once and the popup stays open. Esc lets go of the
+/// waiting Enter, a newer Enter on another row takes its place on the same
+/// thread, and the folder the check hands back is added once it answers.
+#[test]
+fn enter_on_a_highlighted_row_waits_for_a_check_off_the_input_thread() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let share = tmp.path().join("share");
+    let other = tmp.path().join("other");
+    for dir in [&webproj, &share, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut app = App::new(webproj).unwrap();
+    let (mount, checker) = StuckMount::under("path-check", |named| Some(PathBuf::from(named)));
+    app.zoxide_path_checker = checker;
+    // The popup shows two rows, as zoxide or a listing of `tmp` would.
+    let show_rows = |app: &mut App| {
+        app.open_add_folder_picker();
+        let jump = app.zoxide_jump.as_mut().unwrap();
+        jump.set_results(Some(vec![share.clone(), other.clone()]));
+    };
+    let press = |app: &mut App, code: KeyCode| {
+        app.handle_zoxide_jump_key(key(code, KeyModifiers::NONE));
+        assert!(!app.poll_zoxide_path_check(), "nothing lands while stuck");
+    };
+    let next_asked = |app: &mut App| {
+        let mut next = None;
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(1),
+            "the next row's check to start",
+            || {
+                assert!(!app.poll_zoxide_path_check(), "an old check is dropped");
+                next = mount.asked.try_recv().ok();
+                next.is_some()
+            },
+        );
+        next.unwrap()
+    };
+    let added = |app: &App, dir: &Path| {
+        let dir = dir.canonicalize().unwrap();
+        app.roots.iter().any(|r| r == dir.as_path())
+    };
+    let named = |dir: &Path| dir.display().to_string();
+
+    show_rows(&mut app);
+    press(&mut app, KeyCode::Enter);
+    let (first, thread) = mount.next_asked();
+    assert_eq!(first, named(&share), "a job checks the row's folder");
+    assert!(app.zoxide_jump.is_some(), "Enter waits for the check");
+    assert!(app.status.contains("checking"), "{}", app.status);
+    // A second Enter on the same row waits on the same check.
+    press(&mut app, KeyCode::Enter);
+    assert!(app.zoxide_jump.is_some());
+
+    // Esc while the mount is stuck closes the popup and adds nothing.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.zoxide_jump.is_none(), "Esc closes at once");
+    assert!(app.zoxide_path_check.is_none(), "Esc lets go of the check");
+    assert_eq!(mount.answer(), (named(&share), true), "it was told");
+    assert!(!app.poll_zoxide_path_check());
+    assert!(!added(&app, &share));
+
+    // An Enter on another row takes the place of the one still stuck.
+    show_rows(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(next_asked(&mut app), (named(&share), thread));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.zoxide_path_check
+            .as_ref()
+            .and_then(|w| w.row.as_deref()),
+        Some(other.as_path())
+    );
+    assert_eq!(mount.answer(), (named(&share), true));
+    assert_eq!(
+        next_asked(&mut app),
+        (named(&other), thread),
+        "only the newest Enter's row is checked next, on the same thread"
+    );
+    assert!(app.zoxide_jump.is_some(), "the newest Enter waits");
+    assert_eq!(mount.answer(), (named(&other), false));
+    settle_path_check(&mut app);
+    assert!(
+        app.zoxide_jump.is_none(),
+        "the checked row closes the popup"
+    );
+    assert!(
+        added(&app, &other),
+        "the checked row's folder is added: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+    assert!(!added(&app, &share));
     assert!(mount.asked.try_recv().is_err(), "no other path was checked");
 }
 
