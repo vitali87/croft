@@ -66,6 +66,9 @@ pub struct ZoxideJump {
     /// than Explorer's Cmd+Z Jump: changes the popup title and empty-state
     /// guidance so the user knows Enter adds a workspace folder (#949).
     pub add_folder: bool,
+    /// A job is listing the folder a typed path names (#949): the results
+    /// show once it answers.
+    pub listing: bool,
 }
 
 impl Default for ZoxideJump {
@@ -87,6 +90,7 @@ impl Default for ZoxideJump {
             install_note: None,
             hook_offer: None,
             add_folder: false,
+            listing: false,
         }
     }
 }
@@ -298,34 +302,33 @@ pub fn looks_like_path(query: &str) -> bool {
         || q.contains('/')
 }
 
-/// Lexically normalise `.` and `..` segments without requiring the target to
-/// exist on disk (so partial prefixes like `../go` resolve cleanly to
-/// `<parent>/go`).
-fn normalize_lexical(path: &Path) -> PathBuf {
+/// `path` with every `..` meaning what the filesystem makes of it, as for
+/// any program handed the path (#949): the part up to the last `..` is
+/// resolved on disk, symlinks included, so `link/..` is the parent of where
+/// `link` points rather than the folder holding `link`. When that part is
+/// not there, the path stays as typed and the filesystem says so. A `.` is
+/// dropped.
+fn resolve_parent_segments(path: &Path) -> PathBuf {
     use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
+    let comps: Vec<Component> = path.components().collect();
+    let Some(last_up) = comps.iter().rposition(|c| *c == Component::ParentDir) else {
+        return comps.iter().collect();
+    };
+    let head: PathBuf = comps[..=last_up].iter().collect();
+    let Ok(real) = head.canonicalize() else {
+        return path.to_path_buf();
+    };
+    let rest: PathBuf = comps[last_up + 1..].iter().collect();
+    if rest.as_os_str().is_empty() {
+        real
     } else {
-        out
+        real.join(rest)
     }
 }
 
 /// Expand a typed path query against `base` (for relative paths) and `home`
-/// (for `~` / `~/…`) without consulting zoxide (#949).
+/// (for `~` / `~/…`) without consulting zoxide (#949). A `..` is resolved
+/// on disk ([`resolve_parent_segments`]).
 pub fn expand_path_query(query: &str, base: &Path, home: Option<&Path>) -> Option<PathBuf> {
     let q = query.trim();
     if q.is_empty() {
@@ -340,14 +343,21 @@ pub fn expand_path_query(query: &str, base: &Path, home: Option<&Path>) -> Optio
     } else {
         base.join(q)
     };
-    Some(normalize_lexical(&raw))
+    Some(resolve_parent_segments(&raw))
 }
 
 /// Complete existing directory paths matching a typed filesystem path query
-/// (`/` / `~` / `./` / `../` / `a/b`) directly from the filesystem, capped so
-/// huge parent directories stay responsive (#949). Exact directory matches
-/// sort first so typing a full path and pressing Enter selects it immediately.
-pub fn complete_directory_paths(query: &str, base: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+/// (`/` / `~` / `./` / `../` / `a/b`) directly from the filesystem (#949).
+/// Exact directory matches sort first so typing a full path and pressing
+/// Enter selects it immediately. It reads a whole folder, which can be huge
+/// or on a slow mount, so it runs on a job: it gives up, listing nothing,
+/// once `unwanted` says a newer query replaced it.
+pub fn complete_directory_paths(
+    query: &str,
+    base: &Path,
+    home: Option<&Path>,
+    unwanted: &std::sync::atomic::AtomicBool,
+) -> Vec<PathBuf> {
     const MAX_RESULTS: usize = 64;
     if !looks_like_path(query) {
         return Vec::new();
@@ -374,12 +384,20 @@ pub fn complete_directory_paths(query: &str, base: &Path, home: Option<&Path>) -
 
     if let Ok(entries) = std::fs::read_dir(parent_dir) {
         for entry in entries.flatten() {
+            if unwanted.load(std::sync::atomic::Ordering::Relaxed) {
+                return Vec::new();
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             if !show_hidden && name.starts_with('.') {
                 continue;
             }
             let path = entry.path();
-            if !path.is_dir() {
+            // The entry's own type comes with the listing; only a symlink
+            // needs a look at where it points.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !(kind.is_dir() || (kind.is_symlink() && path.is_dir())) {
                 continue;
             }
             if exact_dir.as_ref().is_some_and(|e| e == &path) {
@@ -613,6 +631,11 @@ pub fn render_zoxide_jump(
         let empty = if jump.query.trim().is_empty() {
             Line::from(Span::styled(
                 "  (no directories in the zoxide database yet)",
+                Style::default().fg(theme.ui(picker_colours::DIM)),
+            ))
+        } else if looks_like_path(&jump.query) && jump.listing {
+            Line::from(Span::styled(
+                "  Listing\u{2026}",
                 Style::default().fg(theme.ui(picker_colours::DIM)),
             ))
         } else if looks_like_path(&jump.query) {
@@ -957,21 +980,29 @@ mod tests {
         assert!(!looks_like_path("goproj"));
         assert!(!looks_like_path(""));
 
+        let wanted = std::sync::atomic::AtomicBool::new(false);
         // Partial prefix completes matching sibling dirs and skips files/dotfiles.
         let prefix_query = format!("{}/go", tmp.path().display());
-        let matches = complete_directory_paths(&prefix_query, &webproj, Some(tmp.path()));
+        let matches = complete_directory_paths(&prefix_query, &webproj, Some(tmp.path()), &wanted);
         assert_eq!(matches, vec![goproj.clone(), goproj_old.clone()]);
 
         // Exact dir sorts first even when sibling prefixes also match.
         let exact_query = goproj.display().to_string();
-        let exact = complete_directory_paths(&exact_query, &webproj, Some(tmp.path()));
+        let exact = complete_directory_paths(&exact_query, &webproj, Some(tmp.path()), &wanted);
         assert_eq!(exact.first(), Some(&goproj));
 
-        // Relative `../` and `~/` expand against base and home respectively.
-        let rel = complete_directory_paths("../gopr", &webproj, Some(tmp.path()));
-        assert_eq!(rel, vec![goproj.clone(), goproj_old.clone()]);
-        let tilde = complete_directory_paths("~/goproj/", &webproj, Some(tmp.path()));
+        // Relative `../` and `~/` expand against base and home respectively;
+        // a `..` is the parent on disk, so the names come out resolved.
+        let real = tmp.path().canonicalize().unwrap();
+        let rel = complete_directory_paths("../gopr", &webproj, Some(tmp.path()), &wanted);
+        assert_eq!(rel, vec![real.join("goproj"), real.join("goproj-old")]);
+        let tilde = complete_directory_paths("~/goproj/", &webproj, Some(tmp.path()), &wanted);
         assert_eq!(tilde, vec![goproj.clone(), nested.clone()]);
+        // A listing a newer query replaced gives up.
+        let unwanted = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            complete_directory_paths("../gopr", &webproj, Some(tmp.path()), &unwanted).is_empty()
+        );
 
         // Typing a path when zoxide is missing suppresses `[y/N]` and shows results.
         let mut j = missing(InstallState::Failed, false);
@@ -1003,6 +1034,47 @@ mod tests {
         assert!(
             screen.contains("goproj"),
             "path completion results must render even without zoxide: {screen}"
+        );
+    }
+
+    /// #949 review: a `..` after a symlink is the parent of where the link
+    /// points, as the filesystem has it, not the folder holding the link:
+    /// `/work/link/..` with `link` -> `/external/child` is `/external`.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_segment_after_a_symlink_is_resolved_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let external = root.join("external");
+        std::fs::create_dir_all(external.join("child")).unwrap();
+        std::fs::create_dir_all(external.join("repo")).unwrap();
+        std::fs::create_dir_all(work.join("repo")).unwrap();
+        std::os::unix::fs::symlink(external.join("child"), work.join("link")).unwrap();
+        let typed = |rest: &str| format!("{}/link/{rest}", work.display());
+
+        assert_eq!(
+            expand_path_query(&typed(".."), &root, None),
+            Some(external.clone())
+        );
+        assert_eq!(
+            expand_path_query(&typed("../repo"), &root, None),
+            Some(external.join("repo"))
+        );
+        // Completing under it lists the real parent's folders.
+        let wanted = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            complete_directory_paths(&typed("../re"), &root, None, &wanted),
+            vec![external.join("repo")]
+        );
+        // A part that is not there stays as typed, so it is not a folder.
+        let missing = format!("{}/nope/../repo", work.display());
+        let kept = expand_path_query(&missing, &root, None).unwrap();
+        assert!(!kept.is_dir(), "{kept:?}");
+        // Without a `..`, the path keeps its spelling.
+        assert_eq!(
+            expand_path_query(&typed("./"), &root, None),
+            Some(work.join("link"))
         );
     }
 }

@@ -3184,6 +3184,9 @@ pub struct App {
     /// True while the zoxide popup is picking a folder to ADD to the
     /// workspace (#147) rather than re-rooting; reset on close.
     pub zoxide_add_folder: bool,
+    /// The job listing the folder a path typed into the popup names, with
+    /// the query it lists for (#949); let go of when the query changes.
+    zoxide_path_scan: Option<crate::jobs::Job<(String, Vec<PathBuf>)>>,
     pub branch_picker: Option<crate::widgets::branch_picker::BranchPicker>,
     /// Why the branch picker is open, so its Enter dispatches the right
     /// verb (checkout vs merge vs rebase vs delete vs create-from base).
@@ -4362,6 +4365,7 @@ impl App {
             watch_baseline_pending: false,
             zoxide_jump: None,
             zoxide_add_folder: false,
+            zoxide_path_scan: None,
             branch_picker: None,
             branch_purpose: BranchPurpose::Checkout,
             blocked_switch: None,

@@ -2089,6 +2089,18 @@ fn the_jump_popup_offers_the_hook_alone_when_zoxide_is_installed() {
     assert_eq!(app.zoxide_jump.as_ref().unwrap().query, "py");
 }
 
+/// Wait for the jump popup's folder listing to land (#949).
+fn settle_path_listing(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.poll_zoxide_paths() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the folder listing never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// #949: Workspaces: Add Folder to Workspace works without zoxide by completing
 /// and accepting typed filesystem paths (including paths containing `y` / `n`,
 /// relative `../` paths, and Tab completion).
@@ -2118,6 +2130,12 @@ fn add_folder_to_workspace_accepts_typed_paths_without_zoxide() {
     for c in typed.chars() {
         app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
     }
+    // The key press only asks: a job lists the folder (#949 review).
+    {
+        let jump = app.zoxide_jump.as_ref().unwrap();
+        assert!(jump.listing && jump.results.is_empty());
+    }
+    settle_path_listing(&mut app);
     let jump = app
         .zoxide_jump
         .as_ref()
@@ -2144,6 +2162,7 @@ fn add_folder_to_workspace_accepts_typed_paths_without_zoxide() {
     for c in "../extra".chars() {
         app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
     }
+    settle_path_listing(&mut app);
     app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
     let canon_extra = extra.canonicalize().unwrap();
     assert!(

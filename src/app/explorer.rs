@@ -1709,6 +1709,7 @@ impl App {
 
     pub(super) fn close_zoxide_jump(&mut self) {
         self.zoxide_add_folder = false;
+        self.zoxide_path_scan = None;
         if self.zoxide_jump.take().is_some() {
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
@@ -1740,29 +1741,35 @@ impl App {
         jump.install_state = crate::zoxide::install_state();
         jump.install_note = crate::zoxide::install_outcome();
         if crate::widgets::zoxide_jump::looks_like_path(&needle) {
+            // Listing the folder a path names reads every entry, and the
+            // folder can be huge or on a slow mount: a job lists it, and a
+            // newer query lets go of it (#949). Until it answers the list
+            // is empty, so Enter never takes a stale row.
+            jump.set_path_results(Vec::new());
+            jump.listing = true;
+            let zoxide = jump.available;
+            let base = self.tree.root.clone();
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            let mut paths = crate::widgets::zoxide_jump::complete_directory_paths(
-                &needle,
-                &self.tree.root,
-                home.as_deref(),
+            let job = crate::jobs::Job::spawn_stoppable(
+                "path-complete",
+                crate::jobs::Start::Now,
+                move |unwanted| {
+                    let paths = list_typed_path(&needle, &base, home.as_deref(), zoxide, unwanted);
+                    (needle, paths)
+                },
             );
-            if jump.available
-                && let Some(zoxide_paths) = crate::zoxide::query(&needle)
-            {
-                let mut seen: std::collections::HashSet<PathBuf> = paths
-                    .iter()
-                    .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
-                    .collect();
-                for zp in zoxide_paths {
-                    let key = zp.canonicalize().unwrap_or_else(|_| zp.clone());
-                    if seen.insert(key) {
-                        paths.push(zp);
-                    }
+            self.zoxide_path_scan = match job {
+                Ok(job) => Some(job),
+                Err(e) => {
+                    jump.listing = false;
+                    self.status = format!("Could not list the folder: {e}");
+                    None
                 }
-            }
-            jump.set_path_results(paths);
+            };
             return;
         }
+        jump.listing = false;
+        self.zoxide_path_scan = None;
         match crate::zoxide::query(&needle) {
             Some(paths) if paths.is_empty() && !needle.trim().is_empty() => {
                 let ranked = crate::zoxide::fuzzy_rank(&needle, &jump.all_dirs);
@@ -1774,6 +1781,32 @@ impl App {
             }
             other => jump.set_results(other),
         }
+    }
+
+    /// Show the listing of a typed path's folder once its job has it
+    /// (#949). Whether anything changed.
+    pub(super) fn poll_zoxide_paths(&mut self) -> bool {
+        let Some(job) = self.zoxide_path_scan.as_ref() else {
+            return false;
+        };
+        let listed = match job.poll() {
+            crate::jobs::Poll::Pending => return false,
+            crate::jobs::Poll::Done(listed) => Some(listed),
+            crate::jobs::Poll::Died => None,
+        };
+        self.zoxide_path_scan = None;
+        let Some(jump) = self.zoxide_jump.as_mut() else {
+            return false;
+        };
+        jump.listing = false;
+        // A job is let go of when the query changes, so this is the
+        // current query's; the check keeps it so.
+        if let Some((needle, paths)) = listed
+            && needle == jump.query
+        {
+            jump.set_path_results(paths);
+        }
+        true
     }
 
     pub(super) fn handle_zoxide_jump_key(&mut self, key: KeyEvent) {
@@ -3323,4 +3356,34 @@ pub(super) fn moved_path(path: &Path, renames: &[crate::lsp::manager::FileRename
         .find_map(|r| path.strip_prefix(&r.old).ok().map(|rest| r.new.join(rest)))
         .map(|p| p.components().collect())
         .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The directories a typed path completes to (#949), with zoxide's matches
+/// for the same text after them when zoxide is there, each folder once. It
+/// reads the filesystem and may run zoxide, so it runs on a job.
+fn list_typed_path(
+    needle: &str,
+    base: &Path,
+    home: Option<&Path>,
+    zoxide: bool,
+    unwanted: &std::sync::atomic::AtomicBool,
+) -> Vec<PathBuf> {
+    let mut paths =
+        crate::widgets::zoxide_jump::complete_directory_paths(needle, base, home, unwanted);
+    if !zoxide || unwanted.load(std::sync::atomic::Ordering::Relaxed) {
+        return paths;
+    }
+    if let Some(zoxide_paths) = crate::zoxide::query(needle) {
+        let mut seen: std::collections::HashSet<PathBuf> = paths
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        for zp in zoxide_paths {
+            let key = zp.canonicalize().unwrap_or_else(|_| zp.clone());
+            if seen.insert(key) {
+                paths.push(zp);
+            }
+        }
+    }
+    paths
 }
