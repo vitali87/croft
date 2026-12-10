@@ -1815,10 +1815,13 @@ fn finished_commands_land_in_durable_history_and_the_popup_types_them() {
     // Point the store at the tempdir so tests never touch the real file.
     app.command_history =
         crate::command_history::CommandHistory::load(&tmp.path().join("hist.jsonl"));
-    // Full OSC 133 marks around a fake command (B → command text → C →
-    // 1s of "runtime" → D;0), then a read so the popup's Enter-typed
-    // bytes are observable through the shell.
-    let script = "printf '\\033]133;A\\007$ \\033]133;B\\007kubectl get pods\\n\\033]133;C\\007'; sleep 1; printf 'out\\n\\033]133;D;0\\007'; read x; echo typed-$x; sleep 30";
+    // Full authenticated OSC 133 marks around a fake command (B → command text →
+    // C → 1s of "runtime" → D;0), then a read so the popup's Enter-typed bytes
+    // are observable through the shell.
+    let tok = "0123456789abcdef0123456789abcdef";
+    let script = format!(
+        "printf '\\033]133;A;croft={tok}\\007$ \\033]133;B;croft={tok}\\007kubectl get pods\\n\\033]133;C;croft={tok}\\007'; sleep 1; printf 'out\\n\\033]133;D;0;croft={tok}\\007'; read x; echo typed-$x; sleep 30"
+    );
     // The marks are stamped when the reader thread PARSES them, not when
     // the child wrote them. Under suite load a late pickup shrinks the
     // measured gap (#65), and in the extreme the reader is descheduled
@@ -1831,12 +1834,14 @@ fn finished_commands_land_in_durable_history_and_the_popup_types_them() {
     let mut entry = None;
     for attempt in 0..3 {
         app.command_history.entries.clear();
-        app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
-            "/bin/sh",
-            &[String::from("-c"), String::from(script)],
-            tmp.path(),
-        )
-        .unwrap();
+        app.terminals[0] =
+            crate::widgets::terminal::PtyTerminal::new_running_with_osc_token_for_test(
+                "/bin/sh",
+                &[String::from("-c"), script.clone()],
+                tmp.path(),
+                tok,
+            )
+            .unwrap();
         crate::test_budget::await_spawned(
             crate::test_budget::tests::SHELL_PAINT_BASE,
             "the finished command to reach the history store",

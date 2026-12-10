@@ -15,14 +15,15 @@ pub(super) fn fetch_sarif_source(url: &str) -> Result<Vec<u8>, String> {
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .get(url)
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| match e {
-            ureq::Error::Status(404, _) => String::from("not found (a private repository?)"),
-            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            ureq::Error::StatusCode(404) => String::from("not found (a private repository?)"),
+            ureq::Error::StatusCode(code) => format!("HTTP {code}"),
             other => other.to_string(),
         })?;
-    crate::net::read_capped(resp.into_reader(), SARIF_SOURCE_CAP).map_err(|e| e.to_string())
+    crate::net::read_capped(resp.into_body().into_reader(), SARIF_SOURCE_CAP)
+        .map_err(|e| e.to_string())
 }
 
 /// How long one code scanning `gh` call may take before it is killed and
@@ -392,17 +393,50 @@ impl App {
                     None => {}
                 }
             }
-            KeyCode::Char('d') => view.detail_tab = view.detail_tab.step(true),
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                if view.tab == Tab::Run {
+                    // Run tab displays invocation facts, not per-result details.
+                } else if !view.details_visible {
+                    self.status = String::from(
+                        "SARIF details hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
+                    );
+                } else {
+                    view.detail_tab = view.detail_tab.step(key.code == KeyCode::Char('d'));
+                }
+            }
             // Scroll the details pane half a page; the renderer clamps.
             KeyCode::Char(']') => {
-                view.detail_scroll += (view.rows_visible as usize / 2).max(1);
+                if view.tab == Tab::Run {
+                    // Run tab has no result details pane.
+                } else if !view.details_visible {
+                    self.status = String::from(
+                        "SARIF details hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
+                    );
+                } else {
+                    let h = if view.details_rows_visible > 0 {
+                        view.details_rows_visible
+                    } else {
+                        view.rows_visible
+                    };
+                    view.detail_scroll += (h as usize / 2).max(1);
+                }
             }
             KeyCode::Char('[') => {
-                view.detail_scroll = view
-                    .detail_scroll
-                    .saturating_sub((view.rows_visible as usize / 2).max(1));
+                if view.tab == Tab::Run {
+                    // Run tab has no result details pane.
+                } else if !view.details_visible {
+                    self.status = String::from(
+                        "SARIF details hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
+                    );
+                } else {
+                    let h = if view.details_rows_visible > 0 {
+                        view.details_rows_visible
+                    } else {
+                        view.rows_visible
+                    };
+                    view.detail_scroll = view.detail_scroll.saturating_sub((h as usize / 2).max(1));
+                }
             }
-            KeyCode::Char('D') => view.detail_tab = view.detail_tab.step(false),
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 let forward = key.code == KeyCode::Char('n');
                 match view.step_nav(forward) {
@@ -414,7 +448,17 @@ impl App {
                 Some(target) => self.open_sarif_loc(&target),
                 None => self.status = String::from("This message has no location links"),
             },
-            KeyCode::Char(' ') => view.toggle_preview(),
+            KeyCode::Char(' ') => {
+                if view.tab == Tab::Run && !view.previewing {
+                    // Run tab has no selectable results to preview.
+                } else if !view.details_visible && !view.previewing {
+                    self.status = String::from(
+                        "SARIF preview hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
+                    );
+                } else {
+                    view.toggle_preview();
+                }
+            }
             KeyCode::Enter => {
                 if view.selected_entry().is_some() {
                     self.open_selected_sarif_result();
