@@ -6528,15 +6528,17 @@ fn an_opener_closes_at_every_caret() {
     assert_eq!(e.lines, vec!["foo[0] = 1", "foo[0] = 2", "foo[0] = 3"]);
 }
 
-/// #1597: a closer typed before the same closer steps over it at every
-/// caret.
+/// #1597 / #986: a closer typed before an auto-inserted closer steps over it
+/// at every caret.
 #[test]
 fn a_closer_types_over_at_every_caret() {
-    let mut e = editor_with("print(x)\nprint(y)");
-    e.cursor_col = 7;
-    e.carets = vec![EditorSelection::new(1, 7)];
+    let mut e = editor_with("print\nprint");
+    e.cursor_col = 5;
+    e.carets = vec![EditorSelection::new(1, 5)];
+    e.multi_insert_char('(');
+    e.multi_insert_char('x');
     e.multi_insert_char(')');
-    assert_eq!(e.lines, vec!["print(x)", "print(y)"]);
+    assert_eq!(e.lines, vec!["print(x)", "print(x)"]);
     assert_eq!((e.cursor_row, e.cursor_col), (0, 8));
     assert_eq!(e.carets, vec![EditorSelection::new(1, 8)]);
 }
@@ -6563,32 +6565,36 @@ fn backspace_at_every_caret_keeps_a_pair_already_there() {
     assert_eq!(e.lines, vec!["f)", "g)"]);
 }
 
-/// Negative (#1597): a quote that pairs at one caret but steps over a
-/// quote already in the file at another arms only the caret that
-/// paired; the next Backspace keeps the other's pre-existing quote.
+/// Negative (#1597 / #986): a quote that pairs at one caret but does not pair
+/// before a pre-existing quote at another arms only the caret that paired;
+/// the next Backspace keeps the other's pre-existing quotes.
 #[test]
 fn backspace_after_mixed_pairing_keeps_the_pair_already_there() {
     let mut e = editor_with("\n\"\"");
     e.cursor_col = 0;
     e.carets = vec![EditorSelection::new(1, 0)];
     e.multi_insert_char('"');
-    assert_eq!(e.lines, vec!["\"\"", "\"\""]);
+    assert_eq!(e.lines, vec!["\"\"", "\"\"\""]);
     e.multi_backspace();
-    assert_eq!(e.lines, vec!["", "\""]);
+    assert_eq!(e.lines, vec!["", "\"\""]);
 }
 
-/// #1597: stepping over the closer at every caret records no undo step,
-/// so one Undo reverts the edit before it.
+/// #1597 / #986: stepping over an auto-inserted closer at every caret records
+/// no undo step, so one Undo reverts the edit before it: the typing burst
+/// `(z` that put the closer there, one step as it is with one caret.
 #[test]
 fn type_over_at_every_caret_records_no_undo_step() {
-    let mut e = editor_with("print(x)\nprint(y)");
-    e.cursor_col = 7;
-    e.carets = vec![EditorSelection::new(1, 7)];
+    let mut e = editor_with("print\nprint");
+    e.cursor_col = 5;
+    e.carets = vec![EditorSelection::new(1, 5)];
+    e.multi_insert_char('(');
     e.multi_insert_char('z');
+    let steps = e.undo_stack.len();
     e.multi_insert_char(')');
-    assert_eq!(e.lines, vec!["print(xz)", "print(yz)"]);
+    assert_eq!(e.lines, vec!["print(z)", "print(z)"]);
+    assert_eq!(e.undo_stack.len(), steps, "the type-over records no step");
     assert!(e.undo());
-    assert_eq!(e.lines, vec!["print(x)", "print(y)"]);
+    assert_eq!(e.lines, vec!["print", "print"]);
 }
 
 /// Negative (#1597): carets moved after the pairing disarm the pair
@@ -22655,6 +22661,152 @@ fn typing_the_closer_steps_over_instead_of_inserting() {
     assert_eq!(e.cursor_col, 2);
 }
 
+/// #986: type-over applies only to closers/quotes that croft itself
+/// auto-inserted, never pre-existing quotes or brackets in the file.
+#[test]
+fn type_over_never_swallows_preexisting_quotes_or_brackets() {
+    // 1. Adding `"SUMMER", ` before `"SPRING"` in an existing list.
+    let mut e = editor_with("[\"SPRING\", \"EU10\"]");
+    e.lang = Some(LangKind::Python);
+    e.cursor_col = 1;
+    for c in "\"SUMMER\", ".chars() {
+        e.insert_char(c);
+    }
+    assert_eq!(e.lines[0], "[\"SUMMER\", \"SPRING\", \"EU10\"]");
+
+    // 2. Adding a missing `)` before an existing `)`.
+    let mut e = editor_with("print(\"Total:\", with_tax(total)");
+    e.lang = Some(LangKind::Python);
+    e.cursor_col = e.lines[0].chars().count() - 1;
+    e.insert_char(')');
+    assert_eq!(e.lines[0], "print(\"Total:\", with_tax(total))");
+
+    // 3. Nested auto-inserted pairs typed char-by-char still type over cleanly,
+    //    even after editing/backspacing inside them.
+    let e = typed_in(Some(LangKind::Python), "foo(\"a\")");
+    assert_eq!(e.lines[0], "foo(\"a\")");
+
+    let mut e = editor_with("");
+    for c in "foo(\"ab".chars() {
+        e.insert_char(c);
+    }
+    e.backspace();
+    e.insert_char('"');
+    e.insert_char(')');
+    assert_eq!(e.lines[0], "foo(\"a\")");
+
+    // 4. Leaving the auto-inserted pair disarms type-over when returning.
+    let mut e = editor_with("");
+    e.insert_char('(');
+    assert_eq!(e.lines[0], "()");
+    e.move_right();
+    e.move_left();
+    e.insert_char(')');
+    assert_eq!(e.lines[0], "())");
+}
+
+/// #986: with carets inside their auto-inserted pairs on two rows, moving
+/// them all (Left, then Right) keeps every pair's closer to type over. The
+/// pairs are pruned once every caret has moved: pruned while each caret
+/// was parked as the primary, the first row's pair was dropped and its `)`
+/// doubled.
+#[test]
+fn moving_every_caret_inside_its_pair_keeps_each_closer_to_type_over() {
+    let mut e = editor_with("print\nprint");
+    e.cursor_col = 5;
+    e.carets = vec![EditorSelection::new(1, 5)];
+    e.multi_insert_char('(');
+    e.multi_insert_char('x');
+    e.multi_move(CaretMotion::Left, false);
+    e.multi_move(CaretMotion::Right, false);
+    e.multi_insert_char(')');
+    assert_eq!(e.lines, vec!["print(x)", "print(x)"]);
+
+    // Negative: carets that leave their pairs disarm them.
+    e.multi_insert_char('(');
+    e.multi_move(CaretMotion::Right, false);
+    e.multi_move(CaretMotion::Left, false);
+    e.multi_insert_char(')');
+    assert_eq!(e.lines, vec!["print(x)())", "print(x)())"]);
+}
+
+/// #986: text pasted, or a completion accepted, inside an auto-closed pair
+/// leaves its closer one to type over, as typing there does: `foo(`, paste
+/// `bar`, `)` gives `foo(bar)`, not `foo(bar))`. A completion's auto-import
+/// on another row moves the pair with its text.
+#[test]
+fn a_paste_or_completion_inside_an_auto_closed_pair_keeps_its_closer() {
+    let mut e = editor_with("");
+    for c in "foo(".chars() {
+        e.insert_char(c);
+    }
+    e.paste_str("bar", true);
+    e.insert_char(')');
+    assert_eq!(e.lines[0], "foo(bar)");
+    assert_eq!(e.cursor_col, 8);
+
+    let mut e = editor_with("use a;");
+    e.lines.push(String::new());
+    (e.cursor_row, e.cursor_col) = (1, 0);
+    for c in "foo(b".chars() {
+        e.insert_char(c);
+    }
+    assert_eq!(e.lines[1], "foo(b)");
+    let edit = |start, end, new_text: &str| TextSpanEdit {
+        start,
+        end,
+        new_text: new_text.to_string(),
+        utf16: false,
+    };
+    // The completion's text over the typed `b`, and its import above.
+    e.apply_span_edits_as(
+        &[
+            edit((1, 4), (1, 5), "bar"),
+            edit((0, 0), (0, 0), "use b;\n"),
+        ],
+        crate::provenance::Seat::Generated,
+    );
+    assert_eq!(e.lines, vec!["use b;", "use a;", "foo(bar)"]);
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 7));
+    e.insert_char(')');
+    assert_eq!(e.lines[2], "foo(bar)");
+    assert_eq!(e.cursor_col, 8);
+
+    // Negative: an edit that rewrites the closer itself drops it.
+    let mut e = editor_with("");
+    e.insert_char('(');
+    e.apply_span_edits_as(
+        &[edit((0, 1), (0, 2), ")")],
+        crate::provenance::Seat::Generated,
+    );
+    e.insert_char(')');
+    assert_eq!(e.lines[0], "())");
+}
+
+/// #986: a backslash stops a quote's type-over only where it escapes that
+/// quote. In Bash single quotes and Go backticks it is text, so `'a\'` is a
+/// whole string and its closing quote steps over the auto-inserted one; in
+/// a C-like string `\"` is an escaped quote and goes in.
+#[test]
+fn a_backslash_stops_type_over_only_where_it_escapes_the_quote() {
+    for (lang, open, body) in [
+        (Some(LangKind::Bash), "echo '", "a\\'"),
+        (Some(LangKind::Go), "s := `", "a\\`"),
+    ] {
+        let mut e = typed_in(lang, open);
+        let quote = open.chars().last().unwrap();
+        assert_eq!(e.lines[0], format!("{open}{quote}"), "{lang:?}: it pairs");
+        for c in body.chars() {
+            e.insert_char(c);
+        }
+        let text = format!("{open}{body}");
+        assert_eq!(e.lines[0], text, "{lang:?}");
+        assert_eq!(e.cursor_col, text.chars().count(), "{lang:?}");
+    }
+    let e = typed_in(Some(LangKind::Rust), "let s = \"a\\\"");
+    assert_eq!(e.lines[0], "let s = \"a\\\"\"");
+}
+
 #[test]
 fn an_apostrophe_inside_a_word_stays_single() {
     let mut e = editor_with("don");
@@ -22851,18 +23003,17 @@ fn a_string_prefix_opens_a_pair_only_in_python_and_only_as_a_prefix() {
 
 #[test]
 fn a_closing_quote_inside_a_string_is_still_typed_over() {
-    // #844 guard: refusing to pair inside a string comes after
-    // type-over, so the quote that closes a string steps over the one
-    // already at the caret instead of adding a second.
+    // #844 / #986 guard: refusing to pair inside a string comes after
+    // type-over, so closing a freshly auto-paired string steps over its
+    // auto-inserted quote instead of adding a second.
     for (lang, text) in [
-        (Some(LangKind::Python), "s = \"abc|\""),
-        (Some(LangKind::Rust), "let s = \"a \\\" b|\";"),
-        (None, "say \"hi|\""),
+        (Some(LangKind::Python), "s = \"abc\""),
+        (Some(LangKind::Rust), "let s = \"a \\\" b\""),
+        (None, "say \"hi\""),
     ] {
-        let (mut e, head, tail) = with_caret(lang, text);
-        e.insert_char('"');
-        assert_eq!(e.lines[0], format!("{head}{tail}"), "{lang:?}: {text:?}");
-        assert_eq!(e.cursor_col, head.chars().count() + 1, "{lang:?}: {text:?}");
+        let e = typed_in(lang, text);
+        assert_eq!(e.lines[0], text, "{lang:?}: {text:?}");
+        assert_eq!(e.cursor_col, text.chars().count(), "{lang:?}: {text:?}");
     }
 }
 

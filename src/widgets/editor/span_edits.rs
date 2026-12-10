@@ -49,6 +49,7 @@ impl Editor {
         if edits.is_empty() {
             return 0;
         }
+        let prev_seq = self.edit_seq;
         self.pin_on_edit();
         self.push_undo_step(EditKind::Paste, group);
         let applied = self.apply_document_edits(edits);
@@ -64,6 +65,7 @@ impl Editor {
             }
             self.provenance.truncate(self.lines.len());
             self.mark_buffer_changed();
+            self.follow_auto_closers(prev_seq, &applied);
             self.recompute_highlights();
         }
         n
@@ -128,6 +130,7 @@ impl Editor {
             self.trim_undo_stack();
             self.trim_redo_stack();
         }
+        let prev_seq = self.edit_seq;
         self.pin_on_edit();
         // The pre-edit text, for bookmarks to be diffed against afterwards.
         self.seed_bookmark_shadow();
@@ -136,6 +139,7 @@ impl Editor {
         if n > 0 {
             self.follow_span_edits(&applied);
             self.mark_buffer_changed();
+            self.follow_auto_closers(prev_seq, &applied);
             self.recompute_highlights();
         }
         n
@@ -149,6 +153,7 @@ impl Editor {
         if edits.is_empty() {
             return 0;
         }
+        let prev_seq = self.edit_seq;
         self.pin_on_edit();
         self.push_undo_step(EditKind::Paste, group);
         let applied = self.apply_document_edits(edits);
@@ -156,6 +161,7 @@ impl Editor {
         if n > 0 {
             self.follow_span_edits(&applied);
             self.mark_buffer_changed();
+            self.follow_auto_closers(prev_seq, &applied);
             self.recompute_highlights();
         }
         n
