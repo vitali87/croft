@@ -808,6 +808,7 @@ impl App {
     }
 
     pub(super) fn open_file_finder(&mut self) {
+        self.dismiss_context_menu();
         if self.file_finder.is_some() {
             return;
         }
@@ -958,9 +959,24 @@ impl App {
                 Some(hint) => {
                     let row = hint.line.saturating_sub(1);
                     let col = hint.col.map_or(0, |c| c.saturating_sub(1));
-                    self.open_at(&path, row, col)
+                    if self.quick_open_preview {
+                        self.open_at(&path, row, col)
+                    } else {
+                        self.hover.popup = None;
+                        self.hover.diagnostic = None;
+                        self.editor.open_pinned(&path).map(|()| {
+                            self.sync_open_file_poll_mtime();
+                            self.place_caret_at(row, col);
+                        })
+                    }
                 }
-                None => self.editor.open_preview(&path),
+                None => {
+                    if self.quick_open_preview {
+                        self.editor.open_preview(&path)
+                    } else {
+                        self.editor.open_pinned(&path)
+                    }
+                }
             };
             match opened {
                 Ok(()) => {

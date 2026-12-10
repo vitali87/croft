@@ -21,14 +21,25 @@ impl App {
         let Some((path, line)) = session.current_location.clone() else {
             return;
         };
+        let canon_target = path.canonicalize().ok();
         let locals = crate::dap::session::inline_locals(&session.scopes, &session.variables);
         for ed in self
             .editor_layout
             .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
         {
-            if ed.path.as_deref() == Some(path.as_path()) {
+            let matches = ed.path.as_deref() == Some(path.as_path())
+                || match (
+                    canon_target.as_ref(),
+                    ed.path.as_deref().and_then(|p| p.canonicalize().ok()),
+                ) {
+                    (Some(a), Some(b)) => a == &b,
+                    _ => false,
+                };
+            if matches {
                 ed.set_inline_values_from_locals(line, &locals);
+            } else {
+                ed.inline_values.clear();
             }
         }
     }

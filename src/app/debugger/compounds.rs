@@ -697,7 +697,8 @@ impl App {
         *events = self.debug.sessions.take_focused_backlog();
         // The arrow belongs to the session that was focused; the phase pass
         // after the event loop redraws it for the new one.
-        self.editor.stop_line = None;
+        self.debug.revealed_stop = None;
+        self.clear_all_stop_lines();
     }
 
     /// Debug: Switch Session (#567): focus the next member of a compound, so
