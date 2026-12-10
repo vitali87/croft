@@ -540,7 +540,7 @@ impl OutlinePanel {
             spans.push(Span::raw("  ".repeat(depth)));
             spans.push(Span::styled(
                 format!("{} ", icon.glyph),
-                Style::default().fg(cx.theme.ui(icon.color)),
+                Style::default().fg(cx.theme.icon_fg(icon.color)),
             ));
             spans.push(Span::styled(
                 sym.name.clone(),

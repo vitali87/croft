@@ -12439,13 +12439,32 @@ fn high_contrast_and_themed_tab_strip_and_close_pill_colors() {
             "{id} inactive"
         );
     }
+    let light_theme = crate::theme::Theme::from_id("light");
     let mut light = EditorTabs::new();
     light.editors[0].path = Some(PathBuf::from("/foo.rs"));
-    light.editors[0].theme = crate::theme::Theme::from_id("light");
+    light.add_tab_with_path(PathBuf::from("/bar.py"));
+    for ed in light.editors.iter_mut() {
+        ed.theme = light_theme;
+    }
     let mut buf = Buffer::empty(area);
     (&mut light).render(area, &mut buf);
     assert_eq!(
+        buf[(cell_of(&buf, area.width, "bar.py"), 0)].fg,
+        light_theme.ui(TAB_ACTIVE_FG),
+        "Croft Light active tab label must be dark ink, not white on white"
+    );
+    assert_eq!(
         buf[(cell_of(&buf, area.width, "foo.rs"), 0)].fg,
+        light_theme.ui(TAB_INACTIVE_FG),
+        "Croft Light inactive tab label must map through theme.ui"
+    );
+    let mut dark = EditorTabs::new();
+    dark.editors[0].path = Some(PathBuf::from("/foo.rs"));
+    dark.editors[0].theme = crate::theme::Theme::from_id("dark-blue");
+    let mut dark_buf = Buffer::empty(area);
+    (&mut dark).render(area, &mut dark_buf);
+    assert_eq!(
+        dark_buf[(cell_of(&dark_buf, area.width, "foo.rs"), 0)].fg,
         TAB_ACTIVE_FG
     );
 

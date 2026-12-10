@@ -361,19 +361,29 @@ fn no_runner_refusal_and_quiet_discovery_flag_lifecycle() {
             .any(|m| matches!(m, TestResponse::Finished { .. }))
     );
 
-    // #1841: quiet discovery with no runner emits only QuietDiscovery.
+    // #1841 / #955: quiet discovery with no runner emits QuietDiscovery { has_runner: false }.
     let quiet = run_raw(tmp.path(), None, |root, etx| discover(root, etx, true));
-    assert!(matches!(quiet.as_slice(), [TestResponse::QuietDiscovery]));
+    assert!(matches!(
+        quiet.as_slice(),
+        [TestResponse::QuietDiscovery { has_runner: false }]
+    ));
 
     let (mut w, tx) = TestWorker::for_test();
     let mut panel = TestingPanel::new();
     w.discover_quietly();
     assert!(w.discover_queued());
-    tx.send((0, TestResponse::QuietDiscovery)).unwrap();
-    assert!(!w.drain(&mut panel), "silent marker requires no redraw");
+    tx.send((0, TestResponse::QuietDiscovery { has_runner: false }))
+        .unwrap();
+    assert!(
+        w.drain(&mut panel),
+        "recording the empty no-runner explanation requests one redraw"
+    );
     assert!(!w.discover_queued());
     assert!(!panel.take_refusal());
     assert!(!panel.is_busy());
+    tx.send((0, TestResponse::QuietDiscovery { has_runner: false }))
+        .unwrap();
+    assert!(!w.drain(&mut panel));
 
     // Earlier regular discovery's answers do not clear the queued quiet flag.
     let (mut w, tx) = TestWorker::for_test();
@@ -387,7 +397,8 @@ fn no_runner_refusal_and_quiet_discovery_flag_lifecycle() {
     tx.send((0, TestResponse::Refused)).unwrap();
     assert!(w.drain(&mut panel));
     assert!(w.discover_queued());
-    tx.send((0, TestResponse::QuietDiscovery)).unwrap();
+    tx.send((0, TestResponse::QuietDiscovery { has_runner: true }))
+        .unwrap();
     tx.send((0, TestResponse::Started(Activity::Discovering)))
         .unwrap();
     assert!(w.drain(&mut panel));

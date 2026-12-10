@@ -940,17 +940,17 @@ fn croft_loch_panel_tabs_underline_scrim_and_top_edge() {
     );
 }
 
-/// Croft Presentability bathes every pane's resting background (activity bar,
+/// Croft Present bathes every pane's resting background (activity bar,
 /// side bar, editor, bottom panel, status bar) in a continuous top-left teal
 /// to bottom-right warm amber radial glow, keeps hairline seams legible over
 /// the glow, and floats modals crisply on their raised surface.
 #[test]
-fn croft_presentability_paints_ambient_glow_across_all_panes_and_keeps_modals_crisp() {
+fn croft_present_paints_ambient_glow_across_all_panes_and_keeps_modals_crisp() {
     let tmp = tempfile::tempdir().unwrap();
     let sample = tmp.path().join("demo.rs");
     std::fs::write(&sample, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    app.apply_theme(crate::theme::Theme::from_id("present"));
     assert!(app.open_file_at_launch(&sample));
     app.show_terminal = true;
     app.bottom_panel_tab = BottomPanelTab::Problems;
@@ -1029,18 +1029,18 @@ fn croft_presentability_paints_ambient_glow_across_all_panes_and_keeps_modals_cr
     );
 }
 
-/// Under Kitty graphics protocol, Croft Presentability bakes transparent chrome
+/// Under Kitty graphics protocol, Croft Present bakes transparent chrome
 /// icons over glowing activity-bar cells (keeping opaque canvases on iTerm2),
 /// leaves deep-z PNG previews on `Color::Reset`, and paints explicit RGB scrims
 /// while suppressing image emission when a modal opens.
 #[test]
-fn croft_presentability_kitty_transparent_icons_and_deep_z_image_occlusion() {
+fn croft_present_kitty_transparent_icons_and_deep_z_image_occlusion() {
     use crate::iterm2_inline::InlineImageProtocol;
     let tmp = tempfile::tempdir().unwrap();
 
     // Transparent Kitty chrome/welcome backgrounds vs opaque iTerm2 canvases.
     let mut chrome_app = App::new(tmp.path().to_path_buf()).unwrap();
-    chrome_app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    chrome_app.apply_theme(crate::theme::Theme::from_id("present"));
     chrome_app.inline_protocol = InlineImageProtocol::Kitty;
     assert_eq!(chrome_app.chrome_bg_pixel(), ::image::Rgba([0, 0, 0, 0]));
     assert_eq!(chrome_app.welcome_bg_pixel(), ::image::Rgba([0, 0, 0, 0]));
@@ -1078,7 +1078,7 @@ fn croft_presentability_kitty_transparent_icons_and_deep_z_image_occlusion() {
     std::fs::write(&png_path, &png).unwrap();
 
     let mut img_app = App::new(tmp.path().to_path_buf()).unwrap();
-    img_app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    img_app.apply_theme(crate::theme::Theme::from_id("present"));
     img_app.inline_protocol = InlineImageProtocol::Kitty;
     img_app.cell_pixel = Some((8, 16));
     img_app.open_file_at_launch(&png_path);

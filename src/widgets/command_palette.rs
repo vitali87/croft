@@ -634,8 +634,27 @@ mod tests {
         assert!(rect.height < all.last_rect.height);
         assert_eq!(
             one.last_inner_height,
-            crate::widgets::quick_input::MIN_LIST_ROWS
+            u16::try_from(one.results.len())
+                .unwrap()
+                .max(crate::widgets::quick_input::MIN_LIST_ROWS)
         );
+        // #979: multi-word queries match in any order while ranking phrase-as-typed first.
+        let mut p = CommandPalette::new();
+        let titles = |p: &CommandPalette| -> Vec<String> {
+            p.results.iter().map(|i| i.title().to_string()).collect()
+        };
+        p.set_query("toggle terminal");
+        assert_eq!(
+            titles(&p).first().map(String::as_str),
+            Some("View: Toggle Terminal")
+        );
+        assert!(titles(&p).contains(&String::from("Terminal: Toggle Timestamps")));
+        p.set_query("terminal toggle");
+        assert!(titles(&p).contains(&String::from("View: Toggle Terminal")));
+        p.set_query("wrap toggle");
+        assert!(titles(&p).contains(&String::from("View: Toggle Word Wrap")));
+        p.set_query("wrap banana");
+        assert!(p.results.is_empty());
         let input = row_text(&buf, rect, rect.y + 1);
         assert!(input.contains("> toggle terminal"), "{input:?}");
         assert!(input.contains("match"), "a count: {input:?}");

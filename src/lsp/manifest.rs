@@ -367,7 +367,7 @@ pub struct ThemeDecl {
     #[serde(default)]
     pub fg_muted: String,
     /// Paint a dual-corner radial ambient glow across pane backgrounds (Croft
-    /// Presentability): cool teal in the top-left and warm amber in the
+    /// Present): cool teal in the top-left and warm amber in the
     /// bottom-right by default, or custom `#rrggbb` peaks via `glow_top_left`
     /// and `glow_bottom_right`. See `Theme::ambient_glow`.
     #[serde(default)]

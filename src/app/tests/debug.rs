@@ -1228,7 +1228,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
 /// declaring its own `preLaunchTask`.
 #[test]
 fn compound_launch_reports_failed_and_task_skipped_members_accurately() {
-    // 1. Unresolvable member never joins the live set and is not counted as started.
+    // 1. Unresolvable member never joins the live set and is not counted as started (6597c04).
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
     std::fs::write(
@@ -1245,35 +1245,60 @@ fn compound_launch_reports_failed_and_task_skipped_members_accurately() {
         ]}"#,
     )
     .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    pick_debug_row(&mut app, "Mixed");
-    let live = app.debug.sessions.names();
+    let start_mixed = |tooling: std::sync::Arc<dyn crate::dap::install::DebugTooling>| {
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.debug.tooling = tooling;
+        pick_debug_row(&mut app, "Mixed");
+        let live = app.debug.sessions.names();
+        let reported = app
+            .run_debug
+            .feedback
+            .clone()
+            .unwrap_or_else(|| app.status.clone());
+        (live, reported)
+    };
+    let missing_adapter = crate::dap::install::Ready::Python(tmp.path().join("no-such-python"));
+    let (live, reported) = start_mixed(std::sync::Arc::new(HeldTooling {
+        release: std::sync::Mutex::new(std::sync::mpsc::channel().1),
+        ready: std::sync::Mutex::new(Some(missing_adapter.clone())),
+        will_be: missing_adapter.clone(),
+        fail: None,
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+        looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+    }));
+    assert!(live.is_empty(), "neither member can start: {live:?}");
     assert!(
-        !live.contains(&"Broken".to_string()),
-        "the unresolvable member never joins the set: {live:?}"
+        reported.contains("started no sessions"),
+        "an empty set is reported as empty, never as live sessions: {reported}"
     );
-    let reported = app
-        .run_debug
-        .feedback
-        .clone()
-        .unwrap_or_else(|| app.status.clone());
-    if live.is_empty() {
-        assert!(
-            reported.contains("started no sessions"),
-            "an empty set is reported as empty, never as live sessions: {reported}"
-        );
-    } else {
-        assert!(
-            reported.contains(&format!("{} of 2", live.len())),
-            "the count names the sessions that exist ({}): {reported}",
-            live.len()
-        );
-    }
     assert!(
         !reported.contains("showing ?"),
         "no session is described that cannot be named: {reported}"
     );
-    app.debug_stop();
+
+    let (release, held) = std::sync::mpsc::channel();
+    let (live, reported) = start_mixed(std::sync::Arc::new(HeldTooling {
+        release: std::sync::Mutex::new(held),
+        ready: std::sync::Mutex::new(None),
+        will_be: missing_adapter,
+        fail: None,
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+        looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+    }));
+    drop(release);
+    assert!(
+        !live.contains(&"Broken".to_string()),
+        "the unresolvable member never joins the set: {live:?}"
+    );
+    assert!(live.is_empty(), "nothing has started yet: {live:?}");
+    assert!(
+        reported.contains("setting up the debugger for Server"),
+        "the waiting member is named: {reported}"
+    );
+    assert!(
+        !reported.contains("of 2") && !reported.contains("showing ?"),
+        "no session is counted or described before one exists: {reported}"
+    );
 
     // 2. Member skipped for its own preLaunchTask stays named in surviving feedback.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();

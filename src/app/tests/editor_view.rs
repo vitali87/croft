@@ -314,14 +314,14 @@ fn minimap_overlay_rebakes_in_place_throttles_typing_and_clears_on_move() {
     );
 }
 
-/// Under Croft Presentability, the first frame skips the full-canvas raster
+/// Under Croft Present, the first frame skips the full-canvas raster
 /// glow pass so launch latency stays flat; once `startup_gate` opens,
 /// `tick_minimap` requests one redraw and the rebake applies the glow.
 #[test]
-fn presentability_defers_minimap_glow_past_first_frame_and_rebakes_on_tick() {
+fn present_defers_minimap_glow_past_first_frame_and_rebakes_on_tick() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    app.apply_theme(crate::theme::Theme::from_id("present"));
     app.cell_pixel = Some((8, 16));
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     app.last_frame_area = ratatui::layout::Rect::new(0, 0, 120, 40);

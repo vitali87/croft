@@ -699,7 +699,7 @@ pub fn paint_seam(buf: &mut Buffer, rect: Rect, edge: Edge, color: Color) {
 
 /// The brand gradient's colour at cell `i` of `n` (teal to orange), or the
 /// flat accent on a theme without the gradient. Used by `ambient_glow` brand
-/// themes (Croft Presentability) along the focused pane's top edge.
+/// themes (Croft Present) along the focused pane's top edge.
 fn rule_color(theme: Theme, i: u16, n: u16) -> Color {
     if theme.gradient() {
         let t = if n > 1 {
@@ -728,7 +728,7 @@ fn lip_color(accent: (u8, u8, u8), rest: (u8, u8, u8), i: u16, n: u16) -> Color 
 /// The focused pane's marker under a `surfaces` theme: a rule along the top
 /// edge of its frame row, the accent easing into the hairline (or the teal-to-
 /// orange brand gradient on an `ambient_glow` brand theme like Croft
-/// Presentability), broken wherever the pane painted a title or a button
+/// Present), broken wherever the pane painted a title or a button
 /// there. It stands where VS Code puts `tab.activeBorderTop`, and replaces
 /// the whole-pane focus box.
 pub fn paint_focus_rule(buf: &mut Buffer, area: Rect, theme: Theme) {
@@ -777,7 +777,7 @@ pub struct AmbientBackdropMasks<'a> {
 }
 
 /// Wash every pane's resting background in `buf` with `theme`'s dual-corner
-/// radial [`AmbientGlow`](crate::theme::AmbientGlow) (Croft Presentability).
+/// radial [`AmbientGlow`](crate::theme::AmbientGlow) (Croft Present).
 ///
 /// Runs once per frame after all panes and the status bar have painted and
 /// before modals/overlays draw, so:
@@ -1149,7 +1149,7 @@ mod tests {
         );
         assert_eq!(titled[(19, 0)].symbol(), "\u{2594}");
 
-        let pres = Theme::from_id("presentability");
+        let pres = Theme::from_id("present");
         let mut grad = Buffer::empty(Rect::new(0, 0, 24, 3));
         let garea = grad.area;
         paint_focus_rule(&mut grad, garea, pres);
@@ -1599,7 +1599,7 @@ mod tests {
     /// `skip_reset` and Kitty `preserve_reset`/`reset_resting` image masks.
     #[test]
     fn ambient_backdrop_tints_resting_surfaces_and_honours_image_masks() {
-        let pres = Theme::from_id("presentability");
+        let pres = Theme::from_id("present");
         let t = tones(pres).unwrap();
         let area = Rect::new(0, 0, 40, 20);
 
