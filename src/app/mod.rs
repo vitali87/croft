@@ -2783,13 +2783,9 @@ pub struct App {
     notes_path: Option<PathBuf>,
     note_box_ids: std::collections::HashMap<u64, String>,
     notes_shown_gen: u64,
-    /// An open asciicast recording (#356): the writer, the file it appends
-    /// to, and when it started. `None` when nothing is being recorded.
-    recording: Option<(
-        crate::asciicast::Recorder,
-        std::fs::File,
-        std::time::Instant,
-    )>,
+    /// An open asciicast recording (#356, #961), pinned to the pane that
+    /// started it. `None` when nothing is being recorded.
+    recording: Option<SessionRecording>,
     /// The terminal size the open recording last wrote (#356). A resize is
     /// an `r` event, and a player that never receives one keeps rendering
     /// the header's size — so a session resized mid-recording plays back
@@ -3621,6 +3617,16 @@ fn remote_host_label() -> String {
             .unwrap_or_else(|| String::from("remote"))
     })
     .clone()
+}
+
+/// An active asciicast v2 terminal recording (#356, #961), pinned to the
+/// terminal pane (`pane_uid`) that started it so focusing or opening another
+/// terminal never splices unrelated output into the cast.
+pub(super) struct SessionRecording {
+    pub(super) rec: crate::asciicast::Recorder,
+    pub(super) file: std::fs::File,
+    pub(super) started: std::time::Instant,
+    pub(super) pane_uid: u64,
 }
 
 impl App {

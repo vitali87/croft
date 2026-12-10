@@ -2136,8 +2136,8 @@ fn a_collapsed_pane_records_no_resize_and_leaves_the_last_one_standing() {
     };
     app.terminals[0].resize(40, 20);
 
+    // Toggling on writes the first frame itself, at t=0 (#961).
     app.run_command(crate::widgets::command_palette::Command::ToggleSessionRecording);
-    app.record_active_screen();
     // Collapsed: the rect a pane gets when its split is folded to nothing.
     // `last_inner` only, deliberately: production also calls `resize`, which
     // floors the GRID at two columns, and the guard under test reads

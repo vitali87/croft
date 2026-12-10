@@ -458,9 +458,10 @@ impl App {
         let codeql = self.codeql_jobs.run.as_ref().map_or(0u128, |(_, since)| {
             u128::from(since.elapsed().as_secs()) + 1
         });
-        let cast = self.recording.as_ref().map_or(0u128, |(_, _, started)| {
-            u128::from(started.elapsed().as_secs()) + 1
-        });
+        let cast = self
+            .recording
+            .as_ref()
+            .map_or(0u128, |r| u128::from(r.started.elapsed().as_secs()) + 1);
         let auto_approve = self.auto_approve.as_ref().map_or(0u128, |(_, until)| {
             u128::from(until.saturating_duration_since(now).as_secs()) + 1
         });
