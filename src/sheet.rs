@@ -451,6 +451,28 @@ impl SheetData {
         self.recompute_widths();
     }
 
+    /// Overwrite many cells at once (#1125), each `(row, col, value)` with
+    /// `None` as the row for the header row: one revision bump and one
+    /// pass over the sheet for the column widths, where `set_cell` per
+    /// cell would re-measure the whole sheet for each. A row or column
+    /// outside the grid is left alone.
+    pub fn set_cells(&mut self, cells: Vec<(Option<usize>, usize, String)>) {
+        if cells.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        for (row, col, value) in cells {
+            let target = match row {
+                None => Some(&mut self.headers),
+                Some(r) => self.rows.get_mut(r),
+            };
+            if let Some(cell) = target.and_then(|r| r.get_mut(col)) {
+                *cell = value;
+            }
+        }
+        self.recompute_widths();
+    }
+
     pub fn cell(&self, row: usize, col: usize) -> &str {
         self.rows
             .get(row)
@@ -3606,6 +3628,28 @@ pub(crate) mod tests {
             patch(r#"<x:workbook xmlns:x="urn:x"><x:sheets><x:sheet/></x:sheets></x:workbook>"#),
             r#"<x:workbook xmlns:x="urn:x"><x:sheets><x:sheet/></x:sheets><x:calcPr fullCalcOnLoad="1"/></x:workbook>"#
         );
+    }
+
+    /// #1125 (review): a batch of cell updates, header row included, bumps
+    /// the revision once and lays the columns out for the new text.
+    #[test]
+    fn set_cells_updates_header_and_body_in_one_revision() {
+        let mut s = super::sheet_data_from_parts(
+            String::from("S"),
+            vec![String::from("a"), String::from("1")],
+            vec![vec![String::from("b"), String::from("2")]],
+        );
+        let before = s.revision;
+        s.set_cells(vec![
+            (None, 1, String::from("=SUM(B2:B9999)")),
+            (Some(0), 1, String::from("=B1")),
+            (Some(5), 0, String::from("outside")),
+            (Some(0), 7, String::from("outside")),
+        ]);
+        assert_eq!(s.revision, before + 1);
+        assert_eq!(s.headers, ["a", "=SUM(B2:B9999)"]);
+        assert_eq!(s.rows, [["b", "=B1"]]);
+        assert!(s.col_widths[1] as usize >= "=SUM(B2:B9999)".len());
     }
 
     /// Strict XML well-formedness check (matching start/end tags, including prefixes).
