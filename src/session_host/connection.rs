@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// Constant-time comparison so the owner secret cannot be probed by timing.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
 /// Serve one client connection until it detaches or its socket dies.
 pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
     let tx = match stream.try_clone() {
@@ -13,6 +22,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
     let mut buf = [0u8; 16384];
     let mut my_id: Option<u64> = None;
     let mut privileged = false;
+    let mut detached_deliberately = false;
     'conn: loop {
         let n = match stream.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -35,6 +45,81 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                             &encode_control_frame(&Control::Typing { id }),
                             Instant::now() + WRITE_FRAME_DEADLINE,
                         );
+                    }
+                }
+                Frame::Control(Control::SilentObserve { client_id, repaint })
+                    if my_id.is_none() && !privileged =>
+                {
+                    let outbox = Outbox::new();
+                    outbox.push(&encode_control_frame(&Control::ServerHello {
+                        version: String::from(env!("CARGO_PKG_VERSION")),
+                    }));
+                    let fd = {
+                        use std::os::fd::AsRawFd;
+                        tx.lock().unwrap().as_raw_fd()
+                    };
+                    spawn_writer(Arc::clone(&tx), Arc::clone(&outbox), fd);
+                    let (pty_cols, pty_rows) = *host.last_size.lock().unwrap();
+                    let id = host.next_id.fetch_add(1, Ordering::Relaxed);
+                    let mut refused = false;
+                    let displaced = {
+                        let mut clients = host.clients.lock().unwrap();
+                        if host.swapping.load(Ordering::SeqCst) {
+                            refused = true;
+                            if let Some(seq) =
+                                outbox.push_seq(&encode_control_frame(&Control::HostSwap))
+                            {
+                                host.farewells
+                                    .lock()
+                                    .unwrap()
+                                    .push((Arc::clone(&outbox), seq));
+                            }
+                        }
+                        let displaced: Vec<Client> = if refused || client_id.is_empty() {
+                            Vec::new()
+                        } else {
+                            let (taken, kept): (Vec<Client>, Vec<Client>) =
+                                std::mem::take(&mut *clients)
+                                    .into_iter()
+                                    .partition(|c| c.client_id == client_id);
+                            *clients = kept;
+                            taken
+                        };
+                        if !refused {
+                            outbox.push(&encode_control_frame(&Control::PtySize {
+                                cols: pty_cols,
+                                rows: pty_rows,
+                            }));
+                            clients.push(Client {
+                                id,
+                                name: String::from("observer"),
+                                version: String::new(),
+                                cols: 0,
+                                rows: 0,
+                                control: false,
+                                tx: Arc::clone(&tx),
+                                fd,
+                                outbox: Arc::clone(&outbox),
+                                client_id,
+                                silent: true,
+                                owner: false,
+                                active_size: false,
+                                deliberately_disconnected: false,
+                            });
+                        }
+                        displaced
+                    };
+                    if refused {
+                        outbox.close_when_drained();
+                        break 'conn;
+                    }
+                    my_id = Some(id);
+                    for ghost in displaced {
+                        ghost.outbox.kill();
+                        shutdown_now(ghost.fd);
+                    }
+                    if repaint {
+                        apply_winsize(host, true);
                     }
                 }
                 Frame::Control(Control::Hello {
@@ -63,6 +148,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         tx.lock().unwrap().as_raw_fd()
                     };
                     spawn_writer(Arc::clone(&tx), Arc::clone(&outbox), fd);
+                    let (pty_cols, pty_rows) = *host.last_size.lock().unwrap();
                     let id = host.next_id.fetch_add(1, Ordering::Relaxed);
                     let mut refused = false;
                     let displaced = {
@@ -127,7 +213,13 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         let pure_observer = cols == 0 && rows == 0;
                         let control = displaced.iter().any(|c| c.control)
                             || (!pure_observer && !clients.iter().any(|c| c.control));
+                        let owner = displaced.iter().any(|c| c.owner);
+                        let active_size = displaced.iter().any(|c| c.active_size);
                         if !refused {
+                            outbox.push(&encode_control_frame(&Control::PtySize {
+                                cols: pty_cols,
+                                rows: pty_rows,
+                            }));
                             clients.push(Client {
                                 id,
                                 name,
@@ -139,6 +231,10 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                                 fd,
                                 outbox: Arc::clone(&outbox),
                                 client_id,
+                                silent: false,
+                                owner,
+                                active_size,
+                                deliberately_disconnected: false,
                             });
                         }
                         displaced
@@ -165,10 +261,38 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                 }
                 Frame::Bytes(bytes) => {
                     let Some(id) = my_id else { continue };
-                    let has_control = {
-                        let clients = host.clients.lock().unwrap();
-                        clients.iter().any(|c| c.id == id && c.control)
+                    let (has_control, cleared_outboxes) = {
+                        let mut clients = host.clients.lock().unwrap();
+                        let has_control = clients.iter().any(|c| c.id == id && c.control);
+                        let mut cleared = Vec::new();
+                        if has_control {
+                            for c in clients.iter_mut() {
+                                if c.id != id && c.active_size {
+                                    c.active_size = false;
+                                    // Return a displaced remote owner (e.g. a narrow phone)
+                                    // to 0x0 Fit/Zoom observer so the typing laptop restores
+                                    // its full dimensions instead of staying pinned.
+                                    if c.owner {
+                                        c.cols = 0;
+                                        c.rows = 0;
+                                    }
+                                    cleared.push(Arc::clone(&c.outbox));
+                                }
+                            }
+                        }
+                        (has_control, cleared)
                     };
+                    if !cleared_outboxes.is_empty() {
+                        apply_winsize(host, false);
+                        update_presence(host);
+                        let notice = encode_control_frame(&Control::SetSizeMode { active: false });
+                        let (cols, rows) = *host.last_size.lock().unwrap();
+                        let size_frame = encode_control_frame(&Control::PtySize { cols, rows });
+                        for outbox in cleared_outboxes {
+                            outbox.push(&notice);
+                            outbox.push(&size_frame);
+                        }
+                    }
                     // Server-side enforcement: a read-only client's input
                     // never reaches the PTY (unlike abduco's advisory -r).
                     if has_control {
@@ -181,15 +305,83 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                 }
                 Frame::Control(Control::Resize { cols, rows }) => {
                     let Some(id) = my_id else { continue };
-                    {
+                    let is_silent = {
                         let mut clients = host.clients.lock().unwrap();
                         if let Some(c) = clients.iter_mut().find(|c| c.id == id) {
-                            c.cols = cols;
-                            c.rows = rows;
+                            if c.silent {
+                                true
+                            } else {
+                                c.cols = cols;
+                                c.rows = rows;
+                                false
+                            }
+                        } else {
+                            true
+                        }
+                    };
+                    if !is_silent {
+                        apply_winsize(host, false);
+                        update_presence(host);
+                    }
+                }
+                Frame::Control(Control::OwnerClaim { token }) => {
+                    let Some(id) = my_id else { continue };
+                    if !constant_time_eq(&token, &host.owner_token) {
+                        continue;
+                    }
+                    let changed = {
+                        let mut clients = host.clients.lock().unwrap();
+                        match clients.iter_mut().find(|c| c.id == id && !c.silent) {
+                            Some(c) => {
+                                let was_control = c.control;
+                                c.owner = true;
+                                c.control = true;
+                                !was_control
+                            }
+                            None => false,
+                        }
+                    };
+                    if changed {
+                        update_presence(host);
+                    }
+                }
+                Frame::Control(Control::SetSizeMode { active }) => {
+                    let Some(id) = my_id else { continue };
+                    let (allowed, changed, outbox) = {
+                        let mut clients = host.clients.lock().unwrap();
+                        let allowed = clients
+                            .iter()
+                            .any(|c| c.id == id && !c.silent && (c.owner || c.control));
+                        if !allowed {
+                            (false, false, None)
+                        } else {
+                            let mut any = false;
+                            let mut sender_outbox = None;
+                            for c in clients.iter_mut() {
+                                let want = c.id == id && active;
+                                if c.active_size != want {
+                                    c.active_size = want;
+                                    any = true;
+                                }
+                                if c.id == id {
+                                    sender_outbox = Some(Arc::clone(&c.outbox));
+                                }
+                            }
+                            (true, any, sender_outbox)
+                        }
+                    };
+                    if allowed {
+                        if changed {
+                            // Force a repaint when leaving active reflow so a detached
+                            // session (whose PTY stays at its current size) cleanly
+                            // redraws every row and status bar for the Fit/Zoom canvas.
+                            apply_winsize(host, !active);
+                        }
+                        if let Some(outbox) = outbox {
+                            let (cols, rows) = *host.last_size.lock().unwrap();
+                            outbox.push(&encode_control_frame(&Control::PtySize { cols, rows }));
                         }
                     }
-                    apply_winsize(host, false);
-                    update_presence(host);
                 }
                 Frame::Control(Control::Grant { id: target }) => {
                     set_control(host, privileged, my_id, target, true);
@@ -205,23 +397,57 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         set_control(host, privileged, my_id, id, true);
                     }
                 }
-                Frame::Control(Control::Detach) => break 'conn,
+                Frame::Control(Control::Detach) => {
+                    detached_deliberately = true;
+                    break 'conn;
+                }
+                Frame::Control(Control::Kill) => {
+                    let allowed = privileged
+                        || my_id.is_some_and(|id| {
+                            host.clients
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|c| c.id == id && !c.silent && c.owner)
+                        });
+                    if allowed {
+                        terminate_child(host);
+                        break 'conn;
+                    }
+                }
                 _ => {}
             }
         }
     }
     if let Some(id) = my_id {
-        {
+        let (was_silent, should_end_ephemeral) = {
             let mut clients = host.clients.lock().unwrap();
             // Kill the outbox on the way out so this client's writer thread
             // wakes and exits instead of parking on an empty queue forever.
-            if let Some(c) = clients.iter().find(|c| c.id == id) {
-                c.outbox.kill();
-            }
+            let (was_silent, was_local, was_deliberate) = clients
+                .iter()
+                .find(|c| c.id == id)
+                .map_or((false, false, false), |c| {
+                    c.outbox.kill();
+                    (c.silent, !c.silent && !c.owner, c.deliberately_disconnected)
+                });
             clients.retain(|c| c.id != id);
+            let no_local_left = !clients.iter().any(|c| !c.silent && !c.owner);
+            let should_end = host.ephemeral
+                && !detached_deliberately
+                && !was_deliberate
+                && was_local
+                && no_local_left
+                && !host.swapping.load(Ordering::SeqCst);
+            (was_silent, should_end)
+        };
+        if !was_silent {
+            apply_winsize(host, false);
+            update_presence(host);
         }
-        apply_winsize(host, false);
-        update_presence(host);
+        if should_end_ephemeral {
+            terminate_child(host);
+        }
     }
 }
 
@@ -336,13 +562,14 @@ pub(super) fn sole_participant_lacks_control(participants: &[Participant]) -> bo
 /// only). Shutting the stream down unblocks the target's client thread,
 /// which then deregisters and updates presence itself.
 pub(super) fn kick(host: &Host, privileged: bool, requester: Option<u64>, target: u64) {
-    let clients = host.clients.lock().unwrap();
+    let mut clients = host.clients.lock().unwrap();
     let allowed =
         privileged || requester.is_some_and(|id| clients.iter().any(|c| c.id == id && c.control));
     if !allowed {
         return;
     }
-    if let Some(c) = clients.iter().find(|c| c.id == target) {
+    if let Some(c) = clients.iter_mut().find(|c| c.id == target) {
+        c.deliberately_disconnected = true;
         // Kill the outbox too: the writer thread may be parked on a wedged
         // socket, and shutdown alone would leave it holding the stream lock
         // until its deadline expired.

@@ -202,6 +202,43 @@ impl Model {
     }
 }
 
+/// Headless terminal emulator wrapper exposed to non-UI callers (such as the
+/// cloud screen mirror) so they can advance PTY bytes, resize, and capture
+/// redraw sequences without depending on UI widget modules.
+pub(crate) struct HeadlessTerm {
+    term: Term<VoidListener>,
+    parser: Processor<StdSyncHandler>,
+}
+
+impl HeadlessTerm {
+    pub(crate) fn new(cols: u16, rows: u16, scrolling_history: usize) -> Self {
+        let cfg = Config {
+            scrolling_history,
+            ..Config::default()
+        };
+        let size = TermSize::new(cols as usize, rows as usize);
+        Self {
+            term: Term::new(cfg, &size, VoidListener::default()),
+            parser: Processor::new(),
+        }
+    }
+
+    pub(crate) fn advance(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+    }
+
+    pub(crate) fn resize(&mut self, cols: u16, rows: u16) {
+        crate::widgets::terminal::resize_term(
+            &mut self.term,
+            TermSize::new(cols as usize, rows as usize),
+        );
+    }
+
+    pub(crate) fn redraw(&self) -> Vec<u8> {
+        redraw(&self.term)
+    }
+}
+
 /// The currently attached client's outbound half: frames are queued into
 /// `outbox` and written by its own writer thread so the PTY pump and
 /// replacement attaches never block on a wedged socket (#2968).
@@ -225,6 +262,9 @@ struct Pane {
     master: Mutex<Box<dyn MasterPty + Send>>,
     input: Mutex<Box<dyn Write + Send>>,
     pid: u32,
+    /// Per-spawn OSC 133 authentication token armed on the hosted shell,
+    /// returned to reattaching clients in [`Control::PaneInfo`].
+    osc_token: Option<String>,
 }
 
 impl Pane {
@@ -297,6 +337,14 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
             pixel_height: 0,
         })
         .context("openpty")?;
+    let osc_token = spec
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == crate::shell_integration::OSC133_TOKEN_ENV)
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var(crate::shell_integration::OSC133_TOKEN_ENV).ok())
+        .filter(|v| !v.is_empty());
     let mut cmd = CommandBuilder::new(&spec.argv[0]);
     cmd.args(&spec.argv[1..]);
     if let Some(cwd) = &spec.cwd {
@@ -324,6 +372,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         master: Mutex::new(pair.master),
         input: Mutex::new(input),
         pid,
+        osc_token,
     });
 
     // Shell output: into the model, then queued onto the client's non-blocking
@@ -447,7 +496,10 @@ fn client_thread(pane: &Pane, stream: UnixStream) {
                     );
                     pane.send(
                         &mut client,
-                        encode_control_frame(&Control::PaneInfo { pid: pane.pid }),
+                        encode_control_frame(&Control::PaneInfo {
+                            pid: pane.pid,
+                            osc_token: pane.osc_token.clone(),
+                        }),
                     );
                     pane.send(&mut client, encode_bytes_frame(&redraw));
                 }
@@ -668,7 +720,7 @@ mod tests {
         assert!(
             frames
                 .iter()
-                .any(|f| matches!(f, Frame::Control(Control::PaneInfo { pid }) if *pid > 0)),
+                .any(|f| matches!(f, Frame::Control(Control::PaneInfo { pid, .. }) if *pid > 0)),
             "{frames:?}"
         );
         let dir = tmp.path().canonicalize().unwrap();
