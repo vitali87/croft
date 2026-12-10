@@ -3773,14 +3773,14 @@ fn agent_lane_rows_list_each_agent_then_its_files_unreviewed_first() {
     std::fs::write(&b, "b").unwrap();
     let mut app = App::new(root.clone()).unwrap();
     assert!(
-        app.agent_lane_panel_rows().is_empty(),
+        app.agent_lane_panel_rows(true).is_empty(),
         "nothing to show before any agent wrote"
     );
     let working = vec![String::from("claude")];
     app.agent_ledger.record_write(&a, 1, &working);
     app.agent_ledger.record_write(&b, 2, &working);
     app.agent_ledger.mark_reviewed("claude", &a, 1, None);
-    let rows = app.agent_lane_panel_rows();
+    let rows = app.agent_lane_panel_rows(true);
     assert_eq!(
         rows[0],
         LaneRow::Agent {
@@ -3949,7 +3949,7 @@ fn a_lane_row_counts_lines_added_and_removed_since_the_review() {
         );
     };
     let changes_of = |app: &mut App, path: &Path| {
-        app.agent_lane_panel_rows()
+        app.agent_lane_panel_rows(true)
             .into_iter()
             .find_map(|r| match r {
                 LaneRow::File {
@@ -4021,7 +4021,7 @@ fn clicking_a_lane_rows_dot_marks_the_file_reviewed() {
         })
         .expect("the unreviewed row is painted");
     let unreviewed = |app: &mut App| {
-        app.agent_lane_panel_rows().into_iter().any(|r| {
+        app.agent_lane_panel_rows(true).into_iter().any(|r| {
             matches!(
                 r,
                 LaneRow::File {
@@ -4442,61 +4442,109 @@ fn completing_an_approval_merge_approves_it_and_stages_nothing() {
     });
 }
 
-/// #1051: a never-reviewed file in an agent lane must diff against its
-/// implicit pre-agent baseline (git index / HEAD for tracked files, empty for
-/// newly created files) and display `+n −m` counts in the picker, rather than
-/// refusing with "has not been reviewed yet". Marking it reviewed moves the
-/// baseline forward to `(reviewed)`.
+/// An app on `root` with Local History at `hist` and `agent` working in its
+/// first pane (#1051).
+fn app_with_working_agent(root: &Path, hist: &Path, agent: &str) -> App {
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.history_root = hist.to_path_buf();
+    set_working_agent(&mut app, agent);
+    app
+}
+
+fn set_working_agent(app: &mut App, agent: &str) {
+    app.terminals[0].set_agent(Some(crate::agents::AgentLane {
+        name: agent.to_string(),
+        status: crate::agents::AgentStatus::Working,
+    }));
+}
+
+/// What croft does once the watcher reports `paths` written (#1051): the
+/// sweep reloads open tabs, the writes are attributed, and the baseline
+/// reads they started land.
+fn attribute_agent_writes(app: &mut App, paths: &[&Path], created: &[&Path]) {
+    app.reload_open_file_after_external_change();
+    let changed: BTreeSet<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
+    let created: BTreeSet<PathBuf> = created.iter().map(|p| p.to_path_buf()).collect();
+    app.attribute_writes_to_working_agents_with(&changed, &created);
+    app.settle_pre_agent_reads();
+}
+
+/// The `+n −m` of `path`'s lane row.
+fn lane_changes(app: &mut App, path: &Path) -> Option<(usize, usize)> {
+    use crate::widgets::agent_lane::LaneRow;
+    app.agent_lane_panel_rows(true)
+        .into_iter()
+        .find_map(|r| match r {
+            LaneRow::File {
+                path: p, changes, ..
+            } if p == path => Some(changes),
+            _ => None,
+        })
+        .expect("the file has a row")
+}
+
+/// The open diff's left label and both sides' lines.
+fn open_diff_sides(app: &App) -> (PathBuf, Vec<String>, Vec<String>) {
+    let diff = app.editor.diff.as_ref().expect("a diff is open");
+    (
+        diff.left_path.clone(),
+        diff.left_lines.clone(),
+        diff.right_lines.clone(),
+    )
+}
+
+/// #1051: a never-reviewed file diffs against what it held before the
+/// agent's first write (`HEAD` for a clean tracked file, the index for one
+/// the user staged, empty for one the agent created) and shows `+n −m`.
+/// The baseline is the one read at that write: staging or committing the
+/// agent's change afterwards must not make the change disappear.
 #[test]
-fn first_agent_change_diffs_against_git_head_index_and_empty_for_new_files() {
+fn first_agent_change_diffs_against_what_git_held_and_survives_staging() {
     let tmp = tempfile::tempdir().unwrap();
     let hist = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git_init_with_identity(&repo);
-
-    let web = repo.join("web.py");
-    let staged = repo.join("staged.py");
-    std::fs::write(&web, "def hi():\n    return 1\n").unwrap();
-    std::fs::write(&staged, "x = 1\n").unwrap();
+    std::fs::write(repo.join("web.py"), "def hi():\n    return 1\n").unwrap();
+    std::fs::write(repo.join("staged.py"), "x = 1\n").unwrap();
     git_ok(&repo, &["add", "."]);
     git_ok(&repo, &["commit", "-q", "-m", "init"]);
-
-    // Stage a user edit to staged.py before the agent runs so index != HEAD.
-    std::fs::write(&staged, "x = 1\ny = 2\n").unwrap();
+    // The user's own edit, staged before the agent runs: index != HEAD.
+    std::fs::write(repo.join("staged.py"), "x = 1\ny = 2\n").unwrap();
     git_ok(&repo, &["add", "staged.py"]);
 
-    let mut app = App::new(repo.clone()).unwrap();
-    app.history_root = hist.path().to_path_buf();
+    let mut app = app_with_working_agent(&repo, hist.path(), "aider");
     let root = app.tree.root.clone();
     let web = root.join("web.py");
     let staged = root.join("staged.py");
     let created = root.join("new_mod.py");
-
-    // Agent modifies web.py (+2 -1 vs HEAD), modifies staged.py (+1 -0 vs index),
-    // and creates new_mod.py (+2 -0 vs empty).
     std::fs::write(&web, "def hi():\n    msg = 'ok'\n    return msg\n").unwrap();
     std::fs::write(&staged, "x = 1\ny = 2\nz = 3\n").unwrap();
     std::fs::write(&created, "a = 1\nb = 2\n").unwrap();
+    attribute_agent_writes(&mut app, &[&web, &staged, &created], &[&created]);
 
-    let working = vec![String::from("aider")];
-    app.agent_ledger.record_write(
-        &web,
-        crate::agent_lane::content_hash(b"def hi():\n    msg = 'ok'\n    return msg\n"),
-        &working,
-    );
-    app.agent_ledger.record_write(
-        &staged,
-        crate::agent_lane::content_hash(b"x = 1\ny = 2\nz = 3\n"),
-        &working,
-    );
-    app.agent_ledger.record_write(
-        &created,
-        crate::agent_lane::content_hash(b"a = 1\nb = 2\n"),
-        &working,
-    );
-
-    // Picker rows show +n −m counts for never-reviewed files.
+    let check = |app: &mut App, when: &str| {
+        assert_eq!(lane_changes(app, &web), Some((2, 1)), "web.py {when}");
+        assert_eq!(lane_changes(app, &staged), Some((1, 0)), "staged.py {when}");
+        assert_eq!(
+            lane_changes(app, &created),
+            Some((2, 0)),
+            "new_mod.py {when}"
+        );
+        app.diff_agent_lane_row("aider", &web);
+        let (label, left, _) = open_diff_sides(app);
+        assert_eq!(label, PathBuf::from("web.py (before aider)"), "{when}");
+        assert_eq!(left, vec!["def hi():", "    return 1"], "{when}");
+        assert!(app.status.contains("before aider"), "{}", app.status);
+        app.diff_agent_lane_row("aider", &staged);
+        assert_eq!(open_diff_sides(app).1, vec!["x = 1", "y = 2"], "{when}");
+        app.diff_agent_lane_row("aider", &created);
+        let (label, left, _) = open_diff_sides(app);
+        assert_eq!(label, PathBuf::from("new_mod.py (before aider)"));
+        assert!(left.is_empty(), "{when}: {left:?}");
+    };
+    check(&mut app, "as written");
+    // The picker shows the same counts.
     app.pick_agent_lane_file();
     let labels: Vec<String> = app
         .list_picker
@@ -4510,162 +4558,404 @@ fn first_agent_change_diffs_against_git_head_index_and_empty_for_new_files() {
         labels
             .iter()
             .any(|l| l.contains("web.py") && l.contains("+2 \u{2212}1")),
-        "web.py should show +2 −1 against HEAD: {labels:?}"
-    );
-    assert!(
-        labels
-            .iter()
-            .any(|l| l.contains("staged.py") && l.contains("+1 \u{2212}0")),
-        "staged.py should show +1 −0 against staged index (not HEAD): {labels:?}"
-    );
-    assert!(
-        labels
-            .iter()
-            .any(|l| l.contains("new_mod.py") && l.contains("+2 \u{2212}0")),
-        "new_mod.py should show +2 −0 against empty baseline: {labels:?}"
+        "{labels:?}"
     );
     app.list_picker = None;
 
-    // Opening web.py diffs against HEAD with honest `(before aider)` label.
-    app.diff_agent_lane_row("aider", &web);
-    let diff = app.editor.diff.as_ref().expect("diff opened for web.py");
-    assert_eq!(
-        diff.left_path,
-        std::path::PathBuf::from("web.py (before aider)")
-    );
-    assert_eq!(diff.left_lines, vec!["def hi():", "    return 1"]);
-    assert!(
-        app.status.contains("before aider"),
-        "unexpected status: {}",
-        app.status
-    );
-
-    // Opening staged.py diffs against the index snapshot (not older HEAD).
-    app.diff_agent_lane_row("aider", &staged);
-    let diff = app.editor.diff.as_ref().expect("diff opened for staged.py");
-    assert_eq!(
-        diff.left_path,
-        std::path::PathBuf::from("staged.py (before aider)")
-    );
-    assert_eq!(diff.left_lines, vec!["x = 1", "y = 2"]);
-
-    // Opening new_mod.py diffs against an empty baseline.
-    app.diff_agent_lane_row("aider", &created);
-    let diff = app
-        .editor
-        .diff
-        .as_ref()
-        .expect("diff opened for new_mod.py");
-    assert_eq!(
-        diff.left_path,
-        std::path::PathBuf::from("new_mod.py (before aider)")
-    );
-    assert!(
-        diff.left_lines.is_empty() || diff.left_lines == vec![""],
-        "expected empty left side: {:?}",
-        diff.left_lines
-    );
+    // Staging, then committing, the agent's work moves the index and HEAD
+    // to the agent's text; the baseline stays where it was.
+    git_ok(&repo, &["add", "."]);
+    check(&mut app, "after staging");
+    git_ok(&repo, &["commit", "-q", "-m", "agent"]);
+    check(&mut app, "after committing");
 
     // Marking web.py reviewed moves the baseline forward to `(reviewed)`.
     assert!(app.mark_agent_file_reviewed("aider", &web));
     std::fs::write(&web, "def hi():\n    return 'done'\n").unwrap();
-    app.agent_ledger.record_write(
-        &web,
-        crate::agent_lane::content_hash(b"def hi():\n    return 'done'\n"),
-        &working,
-    );
+    attribute_agent_writes(&mut app, &[&web], &[]);
     app.diff_agent_lane_row("aider", &web);
-    let diff = app.editor.diff.as_ref().expect("reviewed diff opened");
-    assert_eq!(
-        diff.left_path,
-        std::path::PathBuf::from("web.py (reviewed)")
-    );
+    assert_eq!(open_diff_sides(&app).0, PathBuf::from("web.py (reviewed)"));
     assert!(
         app.status.contains("since you last reviewed"),
-        "unexpected status: {}",
+        "{}",
         app.status
     );
 }
 
-/// #1051: implicit baseline priority order — pre-agent open buffer text
-/// (surviving external reload) outranks local history, local history strictly
-/// older than the first write outranks git (and ignores newer snapshots), and
-/// newly created files outside git diff against empty.
+/// #1051: with no record of what a file held before the agent, the row says
+/// so instead of guessing. An existing untracked file is not an empty one, a
+/// file outside git that croft never had open has no baseline at all, and
+/// git versions that already hold the agent's text (it staged or committed
+/// its own write) are not from before it.
 #[test]
-fn first_agent_change_prefers_open_buffer_and_older_local_history_over_git() {
+fn a_first_change_croft_has_no_record_of_refuses_instead_of_guessing() {
     let tmp = tempfile::tempdir().unwrap();
     let hist = tempfile::tempdir().unwrap();
-    let open_f = tmp.path().join("open.py");
-    let hist_f = tmp.path().join("hist.py");
-    let new_f = tmp.path().join("fresh.py");
-    std::fs::write(&open_f, "before_agent = 1\n").unwrap();
-    std::fs::write(&hist_f, "agent_edit = 2\n").unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init_with_identity(&repo);
+    std::fs::write(repo.join("kept.txt"), "kept\n").unwrap();
+    std::fs::write(repo.join("both.txt"), "both\n").unwrap();
+    std::fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    // Untracked, and there before the agent ran.
+    std::fs::write(repo.join("notes.txt"), "mine\n").unwrap();
+    let outside = tmp.path().join("plain");
+    std::fs::create_dir_all(&outside).unwrap();
 
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.history_root = hist.path().to_path_buf();
-    app.terminals[0].set_agent(Some(crate::agents::AgentLane {
-        name: String::from("claude"),
-        status: crate::agents::AgentStatus::Working,
-    }));
+    let mut app = app_with_working_agent(&repo, hist.path(), "claude");
+    app.add_workspace_folder(outside.clone());
+    let root = app.tree.root.clone();
+    let notes = root.join("notes.txt");
+    let both = root.join("both.txt");
+    let staged = root.join("staged.txt");
+    let plain = outside.canonicalize().unwrap().join("loose.txt");
+    std::fs::write(&plain, "before\n").unwrap();
 
-    // 1) File open and clean in croft before the agent rewrites and triggers reload.
-    app.editor.open(&open_f).unwrap();
-    let mut changed = std::collections::BTreeSet::new();
-    changed.insert(open_f.clone());
-    let pre_agent = app.snapshot_open_buffers_before_agent_reload(&changed);
-    std::fs::write(&open_f, "after_agent = 1\nextra = 2\n").unwrap();
+    std::fs::write(&notes, "mine\nagent\n").unwrap();
+    std::fs::write(&plain, "after\n").unwrap();
+    // The agent stages one write, and stages and commits another, before
+    // croft hears of either.
+    std::fs::write(&staged, "staged by agent\n").unwrap();
+    git_ok(&repo, &["add", "staged.txt"]);
+    std::fs::write(&both, "committed by agent\n").unwrap();
+    git_ok(&repo, &["commit", "-q", "-m", "agent", "--", "both.txt"]);
+    attribute_agent_writes(&mut app, &[&notes, &plain, &both, &staged], &[]);
+
+    for path in [&notes, &plain, &both] {
+        assert_eq!(lane_changes(&mut app, path), None, "{}", path.display());
+        app.diff_agent_lane_row("claude", path);
+        assert!(
+            app.status.contains("no record of it from before")
+                && app.status.contains("before claude"),
+            "{}: {}",
+            path.display(),
+            app.status
+        );
+    }
+    // Only staged, so HEAD is still from before the agent.
+    assert_eq!(lane_changes(&mut app, &staged), Some((1, 1)));
+    app.diff_agent_lane_row("claude", &staged);
+    assert_eq!(open_diff_sides(&app).1, vec!["staged"]);
+}
+
+/// #1051: an open file's text from before the agent is kept at the sweep
+/// that reloads it, which the 50ms poll can run before the watcher's event
+/// arrives, and again for a second write before it. The diff must still
+/// remove the pre-agent text (not the git version, not the agent's first
+/// write), and a re-encoded tab's text is never a restore target or a
+/// Local History entry.
+#[test]
+fn an_open_files_text_from_before_the_agent_survives_a_reload_ahead_of_the_event() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init_with_identity(&repo);
+    std::fs::write(repo.join("buffer.txt"), "GIT-buffer\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    std::fs::write(repo.join("buffer.txt"), "BUFFER-before\n").unwrap();
+
+    let mut app = app_with_working_agent(&repo, hist.path(), "claude");
+    let f = app.tree.root.join("buffer.txt");
+    app.editor.open(&f).unwrap();
+
+    // Two writes, each reloaded by the poll, before the one event lands.
+    std::fs::write(&f, "BUFFER-after\n").unwrap();
     app.reload_open_file_after_external_change();
-    assert!(app.attribute_writes_to_working_agents_with(
-        &changed,
-        &std::collections::BTreeSet::new(),
-        &pre_agent,
-    ));
+    std::fs::write(&f, "BUFFER-after\nmore\n").unwrap();
+    app.reload_open_file_after_external_change();
+    assert_eq!(app.editor.lines[0], "BUFFER-after", "the tab reloaded");
+    attribute_agent_writes(&mut app, &[&f], &[]);
 
-    app.diff_agent_lane_row("claude", &open_f);
-    let diff = app.editor.diff.as_ref().expect("open buffer diff opened");
-    assert_eq!(
-        diff.left_path,
-        std::path::PathBuf::from("open.py (before claude)")
-    );
-    assert_eq!(diff.left_lines, vec!["before_agent = 1"]);
-
-    // 2) File with an older local-history snapshot AND a newer snapshot after
-    // the agent's first write (well outside history's merge window): must
-    // choose the older one, never the newer one.
-    crate::history::record_in(&app.history_root, &hist_f, b"old_save = 1\n", 100_000).unwrap();
-    crate::history::record_in(&app.history_root, &hist_f, b"later_save = 9\n", 900_000).unwrap();
-    app.agent_ledger.record_write_with_baseline(
-        &hist_f,
-        crate::agent_lane::content_hash(b"agent_edit = 2\n"),
-        &[String::from("claude")],
-        500_000,
-        None,
-        false,
-    );
-    app.diff_agent_lane_row("claude", &hist_f);
-    let diff = app.editor.diff.as_ref().expect("history diff opened");
-    assert_eq!(
-        diff.left_path,
-        std::path::PathBuf::from("hist.py (before claude)")
-    );
-    assert_eq!(diff.left_lines, vec!["old_save = 1"]);
-
-    // 3) Newly created file outside a git repo diffs against empty.
-    std::fs::write(&new_f, "line1\nline2\n").unwrap();
-    let mut created = std::collections::BTreeSet::new();
-    created.insert(new_f.clone());
-    assert!(app.attribute_writes_to_working_agents_with(
-        &created,
-        &created,
-        &std::collections::BTreeMap::new(),
-    ));
-    let rows = app.agent_lane_panel_rows();
+    assert_eq!(lane_changes(&mut app, &f), Some((2, 1)));
+    app.diff_agent_lane_row("claude", &f);
+    let (label, left, right) = open_diff_sides(&app);
+    assert_eq!(label, PathBuf::from("buffer.txt (before claude)"));
+    assert_eq!(left, vec!["BUFFER-before"]);
+    assert_eq!(right, vec!["BUFFER-after", "more"]);
     assert!(
-        rows.iter().any(|r| matches!(
-            r,
-            crate::widgets::agent_lane::LaneRow::File { path, changes: Some((2, 0)), .. }
-                if path == &new_f
-        )),
-        "expected +2 −0 for newly created non-git file: {rows:?}"
+        app.history_restore.is_none(),
+        "a tab's re-encoded text is not the file's bytes to restore"
     );
+    assert!(
+        crate::history::entries_in(hist.path(), &f).is_empty(),
+        "the TIMELINE lists the user's saves, not croft's captures"
+    );
+}
+
+/// #1051: only text from before the agent's first write is its baseline. A
+/// tab opened after it and then edited, or saved, holds text that is newer
+/// than that, and using it would hide the agent's first edit.
+#[test]
+fn a_tab_opened_after_the_first_write_never_becomes_its_baseline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init_with_identity(&repo);
+    std::fs::write(repo.join("f.txt"), "A\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    let plain_dir = tmp.path().join("plain");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let mut app = app_with_working_agent(&repo, hist.path(), "claude");
+    app.add_workspace_folder(plain_dir.clone());
+    let f = app.tree.root.join("f.txt");
+    let g = plain_dir.canonicalize().unwrap().join("g.txt");
+    std::fs::write(&g, "A\n").unwrap();
+
+    // Both closed when the agent first writes them.
+    std::fs::write(&f, "B\n").unwrap();
+    std::fs::write(&g, "B\n").unwrap();
+    attribute_agent_writes(&mut app, &[&f, &g], &[]);
+
+    // Opened afterwards, edited and left unsaved; the agent writes again.
+    for path in [&f, &g] {
+        app.editor.open_in_new_tab(path).unwrap();
+        app.editor.insert_str("mine ");
+        assert!(app.editor.dirty);
+        std::fs::write(path, "C\n").unwrap();
+        attribute_agent_writes(&mut app, &[path], &[]);
+    }
+    app.diff_agent_lane_row("claude", &f);
+    assert_eq!(open_diff_sides(&app).1, vec!["A"], "{}", app.status);
+    app.diff_agent_lane_row("claude", &g);
+    assert!(
+        app.status.contains("no record of it from before"),
+        "the dirty tab's B is not from before the agent: {}",
+        app.status
+    );
+}
+
+/// #1051: Local History from before the agent's first write is its baseline,
+/// and history newer than that write is not.
+#[test]
+fn first_agent_change_uses_local_history_from_before_the_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let mut app = app_with_working_agent(tmp.path(), hist.path(), "claude");
+    let f = app.tree.root.join("hist.py");
+    crate::history::record_in(hist.path(), &f, b"old_save = 1\n", 100_000).unwrap();
+    // Dated after the write, so it cannot be what the agent started from.
+    let later = super::now_millis() + 600_000;
+    crate::history::record_in(hist.path(), &f, b"later_save = 9\n", later).unwrap();
+    std::fs::write(&f, "agent_edit = 2\n").unwrap();
+    attribute_agent_writes(&mut app, &[&f], &[]);
+    app.diff_agent_lane_row("claude", &f);
+    let (label, left, _) = open_diff_sides(&app);
+    assert_eq!(label, PathBuf::from("hist.py (before claude)"));
+    assert_eq!(left, vec!["old_save = 1"]);
+    assert_eq!(
+        app.history_restore.as_ref().map(|(_, millis, _)| *millis),
+        Some(100_000),
+        "a real Local History snapshot restores as the timeline's does"
+    );
+
+    // A file the agent created outside git diffs against nothing.
+    let fresh = app.tree.root.join("fresh.py");
+    std::fs::write(&fresh, "line1\nline2\n").unwrap();
+    attribute_agent_writes(&mut app, &[&fresh], &[&fresh]);
+    assert_eq!(lane_changes(&mut app, &fresh), Some((2, 0)));
+}
+
+/// #1051: a second agent's first write to a file another agent already
+/// changed must not claim the first agent's change. Its baseline is what the
+/// first agent left, when croft holds exactly that, and nothing otherwise.
+#[test]
+fn a_second_agents_first_write_never_claims_the_first_agents_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init_with_identity(&repo);
+    std::fs::write(repo.join("a.txt"), "v0\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "v0\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    let mut app = app_with_working_agent(&repo, hist.path(), "claude");
+    let a = app.tree.root.join("a.txt");
+    let b = app.tree.root.join("b.txt");
+    std::fs::write(&a, "v1\n").unwrap();
+    std::fs::write(&b, "v1\n").unwrap();
+    attribute_agent_writes(&mut app, &[&a, &b], &[]);
+    // claude's change to b.txt is reviewed, which keeps a copy of v1.
+    assert!(app.mark_agent_file_reviewed("claude", &b));
+
+    set_working_agent(&mut app, "codex");
+    std::fs::write(&a, "v2\n").unwrap();
+    std::fs::write(&b, "v2\n").unwrap();
+    attribute_agent_writes(&mut app, &[&a, &b], &[]);
+
+    // HEAD still holds v0, but the file held v1 when codex wrote.
+    app.diff_agent_lane_row("codex", &a);
+    assert!(
+        app.status.contains("no record of it from before"),
+        "{}",
+        app.status
+    );
+    app.diff_agent_lane_row("codex", &b);
+    let (label, left, right) = open_diff_sides(&app);
+    assert_eq!(label, PathBuf::from("b.txt (before codex)"));
+    assert_eq!(
+        (left, right),
+        (vec![String::from("v1")], vec![String::from("v2")])
+    );
+}
+
+/// #1051: a file that is not valid UTF-8 (and has no tab picking another
+/// encoding) gets no count and no diff: decoded lossily, `café` and `cafè`
+/// both read `caf\u{fffd}`, and `+0 −0` would say nothing changed.
+#[test]
+fn a_first_change_to_a_file_that_is_not_utf8_shows_no_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init_with_identity(&repo);
+    std::fs::write(repo.join("latin.txt"), b"caf\xe9\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    let mut app = app_with_working_agent(&repo, hist.path(), "claude");
+    let f = app.tree.root.join("latin.txt");
+    std::fs::write(&f, b"caf\xe8\n").unwrap();
+    attribute_agent_writes(&mut app, &[&f], &[]);
+    assert_eq!(lane_changes(&mut app, &f), None);
+    app.diff_agent_lane_row("claude", &f);
+    assert!(
+        app.editor.diff.is_none(),
+        "no diff of replacement characters"
+    );
+    assert!(app.status.contains("is not UTF-8 text"), "{}", app.status);
+}
+
+/// #1051: a UTF-16 file's first change opens decoded, as its count was
+/// counted, and a later write re-diffs the open view the same way.
+#[test]
+fn a_utf16_files_first_change_opens_and_follows_later_writes() {
+    let utf16 = |text: &str| {
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init_with_identity(&repo);
+    std::fs::write(repo.join("wide.txt"), utf16("one\ntwo\n")).unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    let mut app = app_with_working_agent(&repo, hist.path(), "claude");
+    let f = app.tree.root.join("wide.txt");
+    std::fs::write(&f, utf16("one\nTWO\n")).unwrap();
+    attribute_agent_writes(&mut app, &[&f], &[]);
+    assert_eq!(lane_changes(&mut app, &f), Some((1, 1)));
+    app.diff_agent_lane_row("claude", &f);
+    let (_, left, right) = open_diff_sides(&app);
+    assert_eq!(left, vec!["one", "two"], "{}", app.status);
+    assert_eq!(right, vec!["one", "TWO"]);
+
+    std::fs::write(&f, utf16("one\nTWO\nthree\n")).unwrap();
+    let touched: BTreeSet<PathBuf> = [f.canonicalize().unwrap()].into();
+    app.refresh_open_diff_views(false, &[], &touched);
+    assert_eq!(open_diff_sides(&app).2, vec!["one", "TWO", "three"]);
+}
+
+/// #1051: a lane row's diff shows the file on disk, as its count does: with
+/// the agent's write on disk and the user's unsaved text in the tab, the
+/// diff showing the tab hid the agent's change behind a count that had it.
+#[test]
+fn a_lane_diff_shows_the_file_on_disk_not_a_tabs_unsaved_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let mut app = app_with_working_agent(tmp.path(), hist.path(), "claude");
+    let f = app.tree.root.join("f.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    app.editor.open(&f).unwrap();
+    std::fs::write(&f, "one\nagent\n").unwrap();
+    attribute_agent_writes(&mut app, &[&f], &[]);
+    // The tab reloaded the agent's text; the user types without saving,
+    // and the agent writes again under the dirty tab.
+    app.editor.insert_str("mine ");
+    std::fs::write(&f, "one\nagent\nagain\n").unwrap();
+    attribute_agent_writes(&mut app, &[&f], &[]);
+    assert_eq!(lane_changes(&mut app, &f), Some((2, 0)));
+    app.diff_agent_lane_row("claude", &f);
+    let (_, left, right) = open_diff_sides(&app);
+    assert_eq!(left, vec!["one"]);
+    assert_eq!(right, vec!["one", "agent", "again"]);
+    assert!(!app.editor.diff.as_ref().unwrap().right_is_unsaved);
+}
+
+/// #1051: a file in a repository nested inside the workspace (a submodule,
+/// say) diffs against ITS repository's version, not the workspace's, which
+/// does not have the file and made it read as all added.
+#[test]
+fn a_nested_repositorys_file_diffs_against_its_own_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let outer = tmp.path().join("outer");
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    git_init_with_identity(&outer);
+    std::fs::write(outer.join("top.txt"), "top\n").unwrap();
+    git_ok(&outer, &["add", "top.txt"]);
+    git_ok(&outer, &["commit", "-q", "-m", "outer"]);
+    git_init_with_identity(&inner);
+    std::fs::write(inner.join("lib.rs"), "inner-old\nkeep\n").unwrap();
+    git_ok(&inner, &["add", "."]);
+    git_ok(&inner, &["commit", "-q", "-m", "inner"]);
+
+    let mut app = app_with_working_agent(&outer, hist.path(), "claude");
+    let root = app.tree.root.clone();
+    // The trap: the workspace's own repository is known, and the file is
+    // under it.
+    assert!(
+        wait_for_changes(&mut app, |a| a
+            .git_worker_for_root(&root)
+            .status()
+            .repo_root
+            .is_some()),
+        "the workspace's repository was never reported"
+    );
+    let f = root.join("inner/lib.rs");
+    std::fs::write(&f, "inner-new\nkeep\n").unwrap();
+    attribute_agent_writes(&mut app, &[&f], &[]);
+    assert_eq!(lane_changes(&mut app, &f), Some((1, 1)));
+    app.diff_agent_lane_row("claude", &f);
+    assert_eq!(open_diff_sides(&app).1, vec!["inner-old", "keep"]);
+}
+
+/// #1051: drawing the Explorer counts the AGENT LANE rows only when the
+/// section is on screen and open. Each count reads the file and its
+/// baseline, and a hidden or collapsed section showed none of them.
+#[test]
+fn a_hidden_or_collapsed_agent_lane_counts_nothing_while_drawing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let mut app = app_with_working_agent(tmp.path(), hist.path(), "claude");
+    let f = app.tree.root.join("f.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    attribute_agent_writes(&mut app, &[&f], &[&f]);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    app.show_agent_lane_section();
+    app.toggle_explorer_view(ExplorerView::AgentLane);
+    assert!(!app.explorer_views.is_visible(ExplorerView::AgentLane));
+    term.draw(|frame| app.render(frame)).unwrap();
+    assert!(app.lane_change_counts.is_empty(), "hidden: nothing counted");
+    app.toggle_explorer_view(ExplorerView::AgentLane);
+    app.agent_lane_panel.collapsed = true;
+    term.draw(|frame| app.render(frame)).unwrap();
+    assert!(
+        app.lane_change_counts.is_empty(),
+        "collapsed: nothing counted"
+    );
+    app.agent_lane_panel.collapsed = false;
+    term.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.lane_change_counts.len(), 1, "open: the row is counted");
 }
