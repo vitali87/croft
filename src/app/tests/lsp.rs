@@ -5317,21 +5317,19 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
     );
 }
 
-/// #1089: when LSP formatting targets a dirty inactive split behind a clean
-/// focused split of the same file, `sync_lsp()` must hold that path back until
-/// the format request settles so the clean focused split cannot overwrite the
-/// server's text mid-format and cause `land_format` to clobber unsaved edits.
-#[test]
-fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("demo.rs");
-    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
-
+/// An app with `file` open in two splits, a dirty copy in the inactive split
+/// and its clean on-disk copy focused, and focus-change auto-save's LSP
+/// format-on-save in flight for the dirty copy (#1089). The language server
+/// is told to format Rust, so no real one has to answer first. Returns the
+/// app and the dirty copy's `buffer_id`.
+fn split_format_on_save_in_flight(tmp: &tempfile::TempDir, file: &std::path::Path) -> (App, u64) {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.lsp.manager = Some(crate::lsp::LspManager::new(tmp.path().to_path_buf()).unwrap());
+    let lsp = crate::lsp::LspManager::new(tmp.path().to_path_buf()).unwrap();
+    lsp.set_formatting_support_for_test(crate::lsp::Language::RUST, true);
+    app.lsp.manager = Some(lsp);
     app.auto_save_on_focus_change = true;
     app.format_on_save = true;
-    app.editor.open_pinned(&file).unwrap();
+    app.editor.open_pinned(file).unwrap();
     app.focus_pane(Pane::Editor);
     assert!(!app.tick_auto_save());
 
@@ -5347,6 +5345,20 @@ fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
     app.focus_pane(Pane::Terminal);
     assert!(app.tick_auto_save());
     assert_eq!(app.format_request_buffer, Some(dirty_buf_id));
+    (app, dirty_buf_id)
+}
+
+/// #1089: when LSP formatting targets a dirty inactive split behind a clean
+/// focused split of the same file, `sync_lsp()` must hold that path back until
+/// the format request settles so the clean focused split cannot overwrite the
+/// server's text mid-format and cause `land_format` to clobber unsaved edits.
+#[test]
+fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
+
+    let (mut app, _) = split_format_on_save_in_flight(&tmp, &file);
     assert_eq!(
         app.format_request_held_path.as_deref(),
         Some(file.as_path()),
