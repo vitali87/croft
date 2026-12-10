@@ -117,7 +117,8 @@ impl App {
         if let Some(session) = self.debug.sessions.focused_mut() {
             if session.phase == SessionPhase::Stopped {
                 session.continue_execution();
-                self.editor.stop_line = None;
+                self.debug.revealed_stop = None;
+                self.clear_all_stop_lines();
                 self.clear_inline_values();
                 self.announce_event(String::from("Continued"));
             }
