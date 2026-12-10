@@ -103,6 +103,10 @@ pub(super) struct DebugState {
     /// Debuggers being prepared off the UI thread, and the launches that
     /// wait for them (#2803).
     pub(super) setups: Vec<debugger::DebugSetup>,
+    /// The Rust formatters' `initCommands` for an lldb launch in this
+    /// folder (#998), set only while the launches that waited for them
+    /// start.
+    pub(super) rust_formatters: Option<(PathBuf, Vec<String>)>,
     /// What prepares a debugger on this machine; a test puts a stand-in here.
     pub(super) tooling: std::sync::Arc<dyn crate::dap::install::DebugTooling>,
     /// F5's C/C++ build running off the UI thread (#1359): the source it
@@ -152,6 +156,7 @@ impl DebugState {
             post_tasks: Vec::new(),
             compound: None,
             setups: Vec::new(),
+            rust_formatters: None,
             tooling: std::sync::Arc::new(crate::dap::install::MachineTooling),
             build: None,
             expanded: std::collections::HashSet::new(),

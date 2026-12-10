@@ -2386,3 +2386,50 @@ fn cargo_builds_the_program_or_says_why_not() {
         "{err}"
     );
 }
+
+/// #998: an lldb config debugs Rust, so its launch loads rustc's LLDB
+/// formatters, when CodeLLDB's `cargo` block builds it or its program sits
+/// in a Cargo project; a plain C program does not. The request itself keeps
+/// only the config's own `initCommands`: the launch adds the formatters once
+/// a job has asked `rustc` for them, off the UI thread.
+#[test]
+fn an_lldb_config_debugs_rust_for_cargo_builds_and_cargo_projects_only() {
+    let cfg = config(
+        r#"[{
+            "name": "Cargo Bin",
+            "type": "lldb",
+            "cargo": { "args": ["build"] },
+            "initCommands": ["settings set target.x86-disassembly-flavor intel"]
+        }]"#,
+    );
+    let mut rc = resolve(&cfg, &ctx()).unwrap();
+    rc.program = Some(String::from("/w/target/debug/rc"));
+    assert!(lldb_debugs_rust(&rc));
+    let req = lldb_request(&rc);
+    assert_eq!(
+        req["arguments"]["initCommands"],
+        json!(["settings set target.x86-disassembly-flavor intel"])
+    );
+    assert!(req["arguments"].get("cargo").is_none(), "{req}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let crate_dir = tmp.path().join("app");
+    std::fs::create_dir_all(crate_dir.join("target/debug")).unwrap();
+    std::fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let built = crate_dir.join("target/debug/app");
+    let cfg = config(&format!(
+        r#"[{{ "name": "Built", "type": "lldb", "program": {} }}]"#,
+        json!(built.to_string_lossy())
+    ));
+    assert!(lldb_debugs_rust(&resolve(&cfg, &ctx()).unwrap()));
+
+    let cfg = config(r#"[{ "name": "C Bin", "type": "lldb", "program": "/t/debug/c_app" }]"#);
+    let plain = resolve(&cfg, &ctx()).unwrap();
+    assert!(!lldb_debugs_rust(&plain));
+    assert!(
+        lldb_request(&plain)["arguments"]
+            .get("initCommands")
+            .is_none(),
+        "a non-Rust target gets no Rust formatters"
+    );
+}

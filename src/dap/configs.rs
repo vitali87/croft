@@ -72,6 +72,7 @@ pub use lldb::CargoSpec;
 pub use lldb::build_cargo_program;
 pub use lldb::cargo_spec;
 pub use lldb::lldb_attach_has_target;
+pub use lldb::lldb_debugs_rust;
 pub use lldb::lldb_request;
 pub use lldb::parse_ps_processes;
 #[cfg(test)]

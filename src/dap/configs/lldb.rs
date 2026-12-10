@@ -45,6 +45,17 @@ pub fn lldb_request(rc: &ResolvedConfig) -> Value {
     }
 }
 
+/// Whether an lldb config debugs Rust, so its launch loads rustc's LLDB
+/// formatters (#998): CodeLLDB's `cargo` block builds one, or its program or
+/// `cwd` is in a Cargo project.
+pub fn lldb_debugs_rust(rc: &ResolvedConfig) -> bool {
+    rc.extra.contains_key("cargo")
+        || crate::dap::session::is_rust_lldb_target(
+            rc.program.as_deref().map(Path::new),
+            rc.cwd.as_deref(),
+        )
+}
+
 /// Whether an lldb `attach` names something to attach to (#1419): a
 /// `processId`, a `program` (lldb finds the running process by its
 /// executable, or waits for it with `waitFor`), or `attachCommands` (such as

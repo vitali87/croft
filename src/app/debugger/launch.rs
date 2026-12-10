@@ -427,11 +427,30 @@ impl App {
                         }
                     }
                 }
+                let formatters = if configs::lldb_debugs_rust(&rc) {
+                    // The launch waits in the folder its formatters are
+                    // asked for, and resumes there: focusing a file in
+                    // another workspace folder meanwhile must not move it
+                    // (#998).
+                    rc.cwd.get_or_insert_with(|| cwd.clone());
+                    let Some(formatters) = self.rust_formatters_or_park(&cwd, || {
+                        ParkedLaunch::Resolved(Box::new(rc.clone()), slot)
+                    }) else {
+                        return;
+                    };
+                    formatters
+                } else {
+                    Vec::new()
+                };
+                let request = crate::dap::session::with_lldb_init_commands(
+                    configs::lldb_request(&rc),
+                    &formatters,
+                );
                 crate::dap::session::DapSession::launch_with(
                     &adapter,
                     &[],
                     &cwd,
-                    configs::lldb_request(&rc),
+                    request,
                     breakpoints,
                 )
             }
