@@ -9696,3 +9696,77 @@ fn partially_staged_hunk_supports_stage_and_unstage_hunk_and_selection() {
         "U on selected line must unstage only that line even with neighbouring staged edits"
     );
 }
+
+/// Open `seed.txt`'s Source Control diff in `root` and put the caret on
+/// its first hunk.
+fn open_seed_diff(root: &std::path::Path) -> App {
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "seed.txt")
+    }));
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    assert!(app.editor.diff.is_some(), "diff tab open");
+    app
+}
+
+/// #1090 review: S on a diff drawn before the file changed on disk is
+/// refused and redraws the diff, rather than staging the new text in the
+/// place of what the reader saw; S on the redrawn diff then stages it.
+#[test]
+fn stage_hunk_refuses_a_view_older_than_the_file() {
+    let (tmp, f) = repo_with_seed("alpha\nbeta\ngamma\n");
+    let root = tmp.path();
+    std::fs::write(&f, "alpha\nBETA\ngamma\n").unwrap();
+    let mut app = open_seed_diff(root);
+    std::fs::write(&f, "alpha\nYYYY\ngamma\n").unwrap();
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, crate::git::REFUSE_STALE);
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\ngamma\n",
+        "nothing may reach the index"
+    );
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert!(
+        diff.shows("alpha\nbeta\ngamma\n", "alpha\nYYYY\ngamma\n"),
+        "the refusal redraws the view: {:?}",
+        diff.right_lines
+    );
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged hunk in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nYYYY\ngamma\n"
+    );
+}
+
+/// #1090 review: U on a diff drawn before HEAD moved is refused. Here a
+/// commit made elsewhere records `BETA` and stages `Y` while the view still
+/// shows `beta -> BETA`; unstaging off the old rows would drop `Y`.
+#[test]
+fn unstage_hunk_refuses_a_view_older_than_head() {
+    let (tmp, f) = repo_with_seed("alpha\nbeta\ngamma\n");
+    let root = tmp.path();
+    std::fs::write(&f, "alpha\nBETA\ngamma\n").unwrap();
+    let mut app = open_seed_diff(root);
+    git_ok(root, &["commit", "-qam", "beta"]);
+    std::fs::write(&f, "alpha\nY\ngamma\n").unwrap();
+    git_ok(root, &["add", "seed.txt"]);
+    std::fs::write(&f, "alpha\nBETA\ngamma\n").unwrap();
+    app.unstage_hunk_at_caret();
+    assert_eq!(app.status, crate::git::REFUSE_STALE);
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nY\ngamma\n",
+        "the staged Y stays"
+    );
+}

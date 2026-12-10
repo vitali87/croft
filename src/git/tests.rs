@@ -4079,6 +4079,43 @@ fn staging_a_hunk_of_a_filtered_file_is_refused_and_leaves_the_index() {
     );
 }
 
+/// #1238 with #1090: Stage and Unstage of a hunk refuse a filtered file
+/// before reading its index text, and leave the index as it was.
+#[test]
+fn index_hunk_actions_refuse_a_filtered_file() {
+    let tmp = TempDir::new().unwrap();
+    filtered_repo(tmp.path());
+    let before = sh_git(tmp.path(), &["show", ":data.txt"]);
+    let head = FileLines::parse(&read_file_at_head(tmp.path(), "data.txt").unwrap());
+    let work = FileLines::parse(&std::fs::read_to_string(tmp.path().join("data.txt")).unwrap());
+    let rows = crate::diff::build_diff_rows(&head.lines, &work.lines);
+    for (action, verb) in [
+        (HunkAction::Stage, "stage"),
+        (HunkAction::Unstage, "unstage"),
+    ] {
+        let req = HunkRequest {
+            rel: "data.txt",
+            head: &head,
+            work: &work,
+            rows: &rows,
+            picked: (0, rows.len() - 1),
+            whole_hunks: true,
+            action,
+        };
+        assert_eq!(
+            apply_hunk_to_index(tmp.path(), &req),
+            Err(format!(
+                "data.txt uses the rot13 filter: {verb} the whole file, not a part"
+            ))
+        );
+    }
+    assert_eq!(
+        sh_git(tmp.path(), &["show", ":data.txt"]),
+        before,
+        "index untouched"
+    );
+}
+
 #[test]
 fn reverting_a_hunk_of_a_filtered_file_says_why_it_cannot() {
     let tmp = TempDir::new().unwrap();
@@ -4470,4 +4507,454 @@ fn a_commit_in_a_linked_worktree_moves_its_git_state() {
         &["commit", "-q", "--allow-empty", "-m", "made outside"],
     );
     assert!(watch.moved(&query(&wt)), "the worktree's commit is seen");
+}
+
+/// #1090 fixture: `f.txt` is `head` at HEAD, `index` in the index and
+/// `work` on disk.
+fn repo_with_three_versions(head: &str, index: &str, work: &str) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    let p = tmp.path();
+    let git = |args: &[&str]| {
+        let out = test_git_command()
+            .arg("-C")
+            .arg(p)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "a@b"]);
+    git(&["config", "user.name", "a"]);
+    std::fs::write(p.join("f.txt"), head).unwrap();
+    git(&["add", "f.txt"]);
+    git(&["commit", "-qm", "init"]);
+    std::fs::write(p.join("f.txt"), index).unwrap();
+    git(&["add", "f.txt"]);
+    std::fs::write(p.join("f.txt"), work).unwrap();
+    tmp
+}
+
+/// `f.txt`'s HEAD-to-working-tree diff rows in `root`, as the Source
+/// Control diff draws them, with the two texts they were built from.
+fn head_to_work_rows(root: &Path) -> (FileLines, FileLines, Vec<crate::diff::DiffRow>) {
+    let head = read_file_at_head(root, "f.txt").unwrap();
+    let work = std::fs::read_to_string(root.join("f.txt")).unwrap();
+    let diff = crate::widgets::diff::DiffData::build_with_byte_check(
+        std::path::PathBuf::new(),
+        root.join("f.txt"),
+        head.lines().map(str::to_string).collect(),
+        work.lines().map(str::to_string).collect(),
+        Some(&head),
+        Some(&work),
+    );
+    (FileLines::parse(&head), FileLines::parse(&work), diff.rows)
+}
+
+/// Stage or unstage rows `picked` of `f.txt`'s diff (`whole`: the hunks
+/// they touch; else just those rows), returning the outcome and the
+/// index's text after it.
+fn act_on_rows(
+    root: &Path,
+    picked: (usize, usize),
+    whole: bool,
+    action: HunkAction,
+) -> (Result<IndexEdit, String>, String) {
+    let (head, work, rows) = head_to_work_rows(root);
+    let req = HunkRequest {
+        rel: "f.txt",
+        head: &head,
+        work: &work,
+        rows: &rows,
+        picked,
+        whole_hunks: whole,
+        action,
+    };
+    let out = apply_hunk_to_index(root, &req);
+    (out, sh_git(root, &["show", ":f.txt"]))
+}
+
+/// #1090: the issue's repro. With only GAMMA staged, S on the hunk stages
+/// the rest and U on it unstages everything, instead of "patch does not
+/// apply".
+#[test]
+fn hunk_actions_work_on_a_partly_staged_hunk() {
+    let head = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
+    let work = "alpha\nBETA\nGAMMA\nDELTA\nepsilon\n";
+    let tmp = repo_with_three_versions(head, "alpha\nbeta\nGAMMA\ndelta\nepsilon\n", work);
+    let (out, index) = act_on_rows(tmp.path(), (2, 2), true, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, work);
+    let (out, index) = act_on_rows(tmp.path(), (2, 2), true, HunkAction::Unstage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, head);
+    let (out, index) = act_on_rows(tmp.path(), (2, 2), true, HunkAction::Unstage);
+    assert_eq!(out, Ok(IndexEdit::Unchanged), "nothing staged is left");
+    assert_eq!(index, head);
+}
+
+/// #1090 review: with a repeated deleted line, staging the SECOND one
+/// deletes that one, not the first that has the same text.
+#[test]
+fn staging_a_repeated_deleted_line_removes_the_one_selected() {
+    let head = "a\nx\ny\nx\nz\n";
+    let tmp = repo_with_three_versions(head, head, "a\nz\n");
+    let (_, _, rows) = head_to_work_rows(tmp.path());
+    assert_eq!(rows[3], crate::diff::DiffRow::Removed { left: 3 });
+    let (out, index) = act_on_rows(tmp.path(), (3, 3), false, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nx\ny\nz\n");
+}
+
+/// #1090 review: the same for Unstage of a repeated staged insertion.
+#[test]
+fn unstaging_a_repeated_added_line_removes_the_one_selected() {
+    let work = "a\ndup\nmid\ndup\nz\n";
+    let tmp = repo_with_three_versions("a\nz\n", work, work);
+    let (_, _, rows) = head_to_work_rows(tmp.path());
+    assert_eq!(rows[3], crate::diff::DiffRow::Added { right: 3 });
+    let (out, index) = act_on_rows(tmp.path(), (3, 3), false, HunkAction::Unstage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\ndup\nmid\nz\n");
+}
+
+/// #1090 review: one line from the middle of a long insertion lands where
+/// it was inserted, with real context around it, not at the end of the
+/// file or not at all.
+#[test]
+fn staging_one_line_inside_a_long_insertion_puts_it_in_place() {
+    let head = "a\nb\nc\nd\ne\n";
+    let added: String = (1..=20).map(|i| format!("add{i}\n")).collect();
+    let work = format!("a\nb\nc\n{added}d\ne\n");
+    let tmp = repo_with_three_versions(head, head, &work);
+    // Rows 3..=22 are the insertion; row 12 is add10.
+    let (out, index) = act_on_rows(tmp.path(), (12, 12), false, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nb\nc\nadd10\nd\ne\n");
+    let (out, index) = act_on_rows(tmp.path(), (3, 3), false, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nb\nc\nadd1\nadd10\nd\ne\n");
+}
+
+/// #1090 review: a line staged as `Y` and then deleted on disk shows as
+/// the deletion of HEAD's `b`; staging that deletion empties the line from
+/// the index rather than reporting it already staged, and the same holds
+/// for an insertion edited again after staging.
+#[test]
+fn a_hunk_edited_after_staging_stages_and_unstages_whole() {
+    let tmp = repo_with_three_versions("a\nb\nc\n", "a\nY\nc\n", "a\nc\n");
+    let (out, index) = act_on_rows(tmp.path(), (1, 1), false, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nc\n");
+    let tmp = repo_with_three_versions("a\nc\n", "a\nX1\nc\n", "a\nX2\nc\n");
+    let (out, index) = act_on_rows(tmp.path(), (1, 1), false, HunkAction::Unstage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nc\n");
+}
+
+/// #1090 negative: picking part of a hunk whose staged text is neither
+/// HEAD's nor the file's is refused, and the index keeps what it had.
+#[test]
+fn part_of_a_hunk_edited_after_staging_is_refused() {
+    let index_text = "a\nY\nc\nd\n";
+    let tmp = repo_with_three_versions("a\nb\nc\nd\n", index_text, "a\nB\nC\nd\n");
+    let (out, index) = act_on_rows(tmp.path(), (2, 2), false, HunkAction::Stage);
+    assert_eq!(out, Err(index_hunks::REFUSE_EDITED.to_string()));
+    assert_eq!(index, index_text);
+}
+
+/// #1090 review: a staged change on a line next to the hunk leaves it
+/// unclear where the hunk sits in the index, so S and U refuse and the
+/// index keeps the staged change, instead of dropping it or staging over
+/// it.
+#[test]
+fn a_hunk_next_to_a_staged_change_is_refused() {
+    // (HEAD, index, working tree, the hunk's row, action)
+    for (head, index_text, work, row, action) in [
+        (
+            "top\nA\nbottom\n",
+            "top\nZ\nbottom\n",
+            "top\nX\nA\nbottom\n",
+            1,
+            HunkAction::Stage,
+        ),
+        ("a\nb\nc\n", "a\nb\nX\n", "a\nc\n", 1, HunkAction::Stage),
+        (
+            "top\nA\nbottom\n",
+            "top\nX\nbottom\n",
+            "top\nA\nX\nbottom\n",
+            2,
+            HunkAction::Unstage,
+        ),
+    ] {
+        let tmp = repo_with_three_versions(head, index_text, work);
+        let (out, index) = act_on_rows(tmp.path(), (row, row), true, action);
+        assert_eq!(
+            out,
+            Err(index_hunks::REFUSE_NEIGHBOURS.to_string()),
+            "{head:?} {index_text:?} {work:?}"
+        );
+        assert_eq!(index, index_text);
+    }
+}
+
+/// #1090: a selection across two hunks stages the picked rows of both in
+/// one patch, the second hunk placed after the first one's change in
+/// length.
+#[test]
+fn a_selection_across_two_hunks_stages_both() {
+    let head: String = (1..=12).map(|i| format!("l{i}\n")).collect();
+    let work = head
+        .replace("l1\n", "L1\nL1b\nL1c\n")
+        .replace("l12\n", "L12\n");
+    let tmp = repo_with_three_versions(&head, &head, &work);
+    let (_, _, rows) = head_to_work_rows(tmp.path());
+    let last = rows.len() - 1;
+    let (out, index) = act_on_rows(tmp.path(), (0, last), false, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, work);
+    let (out, index) = act_on_rows(tmp.path(), (0, last), false, HunkAction::Unstage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, head);
+}
+
+/// #1232 with #1090: a file without a final newline stages and unstages
+/// byte for byte, the selected added line carrying the newline the line
+/// before it needs.
+#[test]
+fn unterminated_last_lines_stage_and_unstage_exactly() {
+    let tmp = repo_with_three_versions("a", "a", "a\nb");
+    let (out, index) = act_on_rows(tmp.path(), (1, 1), false, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nb");
+    let (out, index) = act_on_rows(tmp.path(), (0, 0), true, HunkAction::Unstage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a");
+    let tmp = repo_with_three_versions("a\nb", "a\nb", "a\nb\nc\n");
+    let (out, index) = act_on_rows(tmp.path(), (1, 1), true, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nb\nc\n");
+    let (out, index) = act_on_rows(tmp.path(), (1, 1), true, HunkAction::Unstage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nb");
+}
+
+/// #1236 with #1090: a hunk of an `eol=crlf` file reaches the index with
+/// LF endings, as `git add` would store it.
+#[test]
+fn staging_a_hunk_of_a_crlf_checkout_stores_lf() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let patch = crlf_checkout_with_one_edit(root, "*.bat text eol=crlf\n", &[]);
+    assert!(patch.contains("TWO"), "{patch}");
+    let head = read_file_at_head(root, "run.bat").unwrap();
+    let work = std::fs::read_to_string(root.join("run.bat")).unwrap();
+    let diff = crate::widgets::diff::DiffData::build_with_byte_check(
+        std::path::PathBuf::new(),
+        root.join("run.bat"),
+        head.lines().map(str::to_string).collect(),
+        work.lines().map(str::to_string).collect(),
+        Some(&head),
+        Some(&work),
+    );
+    let (h, w) = (FileLines::parse(&head), FileLines::parse(&work));
+    let req = HunkRequest {
+        rel: "run.bat",
+        head: &h,
+        work: &w,
+        rows: &diff.rows,
+        picked: diff.hunk_range_at(0).unwrap(),
+        whole_hunks: true,
+        action: HunkAction::Stage,
+    };
+    assert!(matches!(
+        apply_hunk_to_index(root, &req),
+        Ok(IndexEdit::Patch(_))
+    ));
+    assert_eq!(
+        sh_git(root, &["show", ":run.bat"]),
+        "echo one\necho TWO\necho three\necho four\n"
+    );
+    let req = HunkRequest {
+        action: HunkAction::Unstage,
+        ..req
+    };
+    assert!(matches!(
+        apply_hunk_to_index(root, &req),
+        Ok(IndexEdit::Patch(_))
+    ));
+    assert_eq!(sh_git(root, &["show", ":run.bat"]), head);
+}
+
+/// The selected-lines patches as `git diff` would write them, cut against
+/// an index that still equals HEAD (#214's cases, now built from the
+/// index, #1090).
+fn plan_on_clean_index(head: &str, work: &str, picked: (usize, usize)) -> IndexEdit {
+    let (h, w) = (FileLines::parse(head), FileLines::parse(work));
+    let diff = crate::widgets::diff::DiffData::build_with_byte_check(
+        std::path::PathBuf::new(),
+        std::path::PathBuf::new(),
+        head.lines().map(str::to_string).collect(),
+        work.lines().map(str::to_string).collect(),
+        Some(head),
+        Some(work),
+    );
+    let req = HunkRequest {
+        rel: "f.txt",
+        head: &h,
+        work: &w,
+        rows: &diff.rows,
+        picked,
+        whole_hunks: false,
+        action: HunkAction::Stage,
+    };
+    index_hunks::plan_index_edit(&req, &h, false).unwrap()
+}
+
+/// #214: rows outside the selection stay as the index has them: an
+/// unselected `+` is left out, an unselected `-` stays as context.
+#[test]
+fn selected_lines_keep_unselected_changes_out_of_the_patch() {
+    assert_eq!(
+        plan_on_clean_index("a\nb\nc\nd\n", "a\nX\nY\nd\n", (1, 1)),
+        IndexEdit::Patch("--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n a\n-b\n+X\n c\n d\n".into()),
+        "only b -> X is staged; c stays and Y does not come in"
+    );
+    assert_eq!(
+        plan_on_clean_index("a\nb\n", "a\nx\ny\nb\n", (1, 1)),
+        IndexEdit::Patch("--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n a\n+x\n b\n".into()),
+        "one added line of several"
+    );
+    assert_eq!(
+        plan_on_clean_index("a\nb\nc\nd\n", "a\nd\n", (1, 1)),
+        IndexEdit::Patch("--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,3 @@\n a\n-b\n c\n d\n".into()),
+        "one deletion of several"
+    );
+    assert_eq!(
+        plan_on_clean_index("a\nb\nc\n", "a\nB\nc\n", (0, 0)),
+        IndexEdit::Unchanged,
+        "a selection of context only changes nothing"
+    );
+}
+
+/// #214: git takes a selected-lines patch whose first change is an
+/// unselected one, and stages only the selected line.
+#[test]
+fn a_selection_after_an_unselected_change_stages_only_it() {
+    let tmp = repo_with_three_versions("a\nb\nc\n", "a\nb\nc\n", "X\nY\nc\n");
+    let (out, index) = act_on_rows(tmp.path(), (1, 1), false, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nY\nc\n");
+    let tmp = repo_with_three_versions("a\nb\nc\nd\n", "a\nb\nc\nd\n", "a\nX\nY\nd\n");
+    let (out, index) = act_on_rows(tmp.path(), (1, 1), false, HunkAction::Stage);
+    assert!(matches!(out, Ok(IndexEdit::Patch(_))), "{out:?}");
+    assert_eq!(index, "a\nX\nc\nd\n");
+}
+
+/// #1090 negative: when repeated lines let the index's text be read as
+/// either version of an unpicked row, the action is refused.
+#[test]
+fn rows_the_index_can_be_read_two_ways_are_refused() {
+    use crate::diff::DiffRow;
+    let text = FileLines::parse("a\nx\nz\n");
+    // A diff that removes `x` and adds it back: the index's `x` is either
+    // row's.
+    let rows = [
+        DiffRow::Equal { left: 0, right: 0 },
+        DiffRow::Removed { left: 1 },
+        DiffRow::Added { right: 1 },
+        DiffRow::Equal { left: 2, right: 2 },
+    ];
+    let req = HunkRequest {
+        rel: "f.txt",
+        head: &text,
+        work: &text,
+        rows: &rows,
+        picked: (2, 2),
+        whole_hunks: false,
+        action: HunkAction::Stage,
+    };
+    assert_eq!(
+        index_hunks::plan_index_edit(&req, &text, false),
+        Err(index_hunks::REFUSE_AMBIGUOUS.to_string())
+    );
+}
+
+/// #1090 negative: a selection inside a hunk too large to read line by
+/// line on a keypress is refused; the whole hunk still works.
+#[test]
+fn a_selection_in_a_huge_hunk_is_refused_but_the_hunk_is_not() {
+    let added: String = (0..1500).map(|i| format!("n{i}\n")).collect();
+    let head = FileLines::parse("a\nz\n");
+    let work = FileLines::parse(&format!("a\n{added}z\n"));
+    let mut rows = vec![crate::diff::DiffRow::Equal { left: 0, right: 0 }];
+    rows.extend((1..=1500).map(|right| crate::diff::DiffRow::Added { right }));
+    rows.push(crate::diff::DiffRow::Equal {
+        left: 1,
+        right: 1501,
+    });
+    let req = HunkRequest {
+        rel: "f.txt",
+        head: &head,
+        work: &work,
+        rows: &rows,
+        picked: (700, 700),
+        whole_hunks: false,
+        action: HunkAction::Unstage,
+    };
+    assert_eq!(
+        index_hunks::plan_index_edit(&req, &work, false),
+        Err(index_hunks::REFUSE_TOO_LARGE.to_string())
+    );
+    let req = HunkRequest {
+        whole_hunks: true,
+        ..req
+    };
+    let Ok(IndexEdit::Patch(patch)) = index_hunks::plan_index_edit(&req, &work, false) else {
+        panic!("the whole hunk unstages");
+    };
+    assert!(patch.starts_with("--- a/f.txt\n+++ b/f.txt\n@@ -1,1502 +1,2 @@\n a\n-n0\n"));
+}
+
+/// #1090 negative: rows that do not describe the two texts (a view drawn
+/// before the file changed) are refused before anything is read off them.
+#[test]
+fn rows_that_do_not_match_the_texts_are_refused() {
+    let head = FileLines::parse("a\nb\n");
+    let work = FileLines::parse("a\nB\nc\n");
+    let rows = [
+        crate::diff::DiffRow::Equal { left: 0, right: 0 },
+        crate::diff::DiffRow::Replaced { left: 1, right: 1 },
+    ];
+    let req = HunkRequest {
+        rel: "f.txt",
+        head: &head,
+        work: &work,
+        rows: &rows,
+        picked: (1, 1),
+        whole_hunks: true,
+        action: HunkAction::Stage,
+    };
+    assert_eq!(
+        index_hunks::plan_index_edit(&req, &head, false),
+        Err(REFUSE_STALE.to_string())
+    );
+}
+
+/// `FileLines` keeps each line's `\r\n` and the missing final newline,
+/// but a `\r` ending an unterminated last line is text.
+#[test]
+fn file_lines_split_like_git_counts_lines() {
+    let f = FileLines::parse("a\r\nb\nc\r");
+    assert_eq!(f.lines, ["a", "b", "c\r"]);
+    assert_eq!(f.crlf, [true, false, false]);
+    assert!(f.no_final_nl);
+    assert_eq!(FileLines::parse(""), FileLines::default());
+    let f = FileLines::parse("\n");
+    assert_eq!(f.lines, [""]);
+    assert!(!f.no_final_nl);
 }

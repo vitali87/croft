@@ -303,6 +303,32 @@ git -C <repo> hash-object --stdin --no-filters
     in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr nowhere | croft's session
 git -C <repo> apply --whitespace=nowarn --cached -R -
     in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr pipe | croft's session
+## apply_hunk_to_index
+git -C <repo> check-attr filter -- a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> check-attr filter -- a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> show :0:a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> apply --whitespace=nowarn --cached -
+    in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr pipe | croft's session
+## apply_hunk_to_index unstage
+git -C <repo> check-attr filter -- a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> check-attr filter -- a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> show :0:a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> apply --whitespace=nowarn --cached -
+    in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr pipe | croft's session
 ## stage_all
 git -C <repo> diff --no-relative --name-only --diff-filter=U -z
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
