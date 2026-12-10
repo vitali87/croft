@@ -1805,10 +1805,10 @@ pub struct App {
     /// background auto-runs (#1105).
     project_check_announce: bool,
     /// When the next debounced automatic whole-project check may start
-    /// (#1105): armed at workspace open (when `tsconfig.json` exists) and on
-    /// saving a TypeScript/JavaScript/JSON file under the root. Multiple saves
-    /// before firing — or while a check is already running — coalesce into one
-    /// follow-up run.
+    /// (#1105): armed at workspace open (its thread then looks for a
+    /// `tsconfig.json`) and on saving a TypeScript/JavaScript/JSON file under
+    /// the root. Multiple saves before firing — or while a check is already
+    /// running — coalesce into one follow-up run.
     project_check_auto_due: Option<std::time::Instant>,
     /// Whether the current workspace exceeded `project_check_auto_limit` under
     /// `auto` mode (#1105), so later saves do not re-walk a huge tree until
@@ -3899,19 +3899,15 @@ impl App {
             history_done_tx,
             project_check: None,
             project_check_announce: false,
-            project_check_auto_due: if Self::project_scope_mode(
+            // Armed without looking for a tsconfig.json: that is the check's
+            // own thread's job, once it is due, after the first frame.
+            project_check_auto_due: Self::startup_project_check_due(
                 if built.problems_project_scope.is_empty() {
                     "auto"
                 } else {
                     &built.problems_project_scope
                 },
-            ) != "off"
-                && root.join("tsconfig.json").is_file()
-            {
-                Some(std::time::Instant::now() + Self::PROJECT_CHECK_AUTO_DEBOUNCE)
-            } else {
-                None
-            },
+            ),
             project_check_auto_too_large: false,
             project_check_auto_limit: Self::PROJECT_CHECK_AUTO_MAX_FILES,
             project_check_rows: 0,
