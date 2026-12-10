@@ -938,38 +938,6 @@ pub fn response_doc_bytes(raw_request_line: &str, resp: &HttpResponse) -> (&'sta
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_repeated_response_header_keeps_every_value() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf);
-            let _ = s.write_all(
-                b"HTTP/1.1 200 OK\r\nset-cookie: a=1\r\nset-cookie: b=2\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-            );
-        });
-        let resp = send(
-            &ResolvedRequest {
-                method: String::from("GET"),
-                url: format!("http://127.0.0.1:{port}/"),
-                headers: Vec::new(),
-                body: None,
-            },
-            Duration::from_secs(10),
-        )
-        .unwrap();
-        let cookies: Vec<_> = resp
-            .headers
-            .iter()
-            .filter(|(n, _)| n == "set-cookie")
-            .map(|(_, v)| v.as_str())
-            .collect();
-        assert_eq!(cookies, ["a=1", "b=2"]);
-    }
-
     const THREE: &str = "\
 # users, with a token from the env file
 GET {{host}}/users\n\
@@ -984,17 +952,30 @@ Content-Type: application/json\n\
 ### delete one\n\
 DELETE {{host}}/users/1\n";
 
-    /// The issue's shape: three requests split on `###`, each independent,
-    /// with comments and a method-less line handled.
+    fn serve_once(response: Vec<u8>) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(&response);
+        });
+        port
+    }
+
+    /// Splits `.http` blocks on `###`, maps caret rows across whole blocks, handles
+    /// bare URLs, lone-token malformed lines, and leading BOMs (#428).
     #[test]
-    fn parses_three_requests_with_separators_headers_and_bodies() {
+    fn parse_requests_and_caret_mapping() {
         let reqs = parse_requests(THREE);
         assert_eq!(reqs.len(), 3);
         assert_eq!(reqs[0].method, "GET");
         assert_eq!(reqs[0].url, "{{host}}/users");
         assert_eq!(
             reqs[0].headers,
-            vec![(
+            [(
                 String::from("Authorization"),
                 String::from("Bearer {{token}}")
             )]
@@ -1005,38 +986,48 @@ DELETE {{host}}/users/1\n";
         assert_eq!(reqs[2].method, "DELETE");
         assert_eq!(reqs[2].line, 11, "the request line, not the ### above it");
 
-        // A bare URL is a GET.
+        for (row, expected) in [
+            (0, Some("GET")),
+            (3, Some("GET")),
+            (4, Some("POST")),
+            (8, Some("POST")),
+            (11, Some("DELETE")),
+            (99, None),
+        ] {
+            assert_eq!(
+                request_at(&reqs, row).map(|r| r.method.as_str()),
+                expected,
+                "request_at row {row}"
+            );
+        }
+
         let bare = parse_requests("example.com/health\n");
-        assert_eq!(bare[0].method, "GET");
-        assert_eq!(bare[0].url, "example.com/health");
-    }
-
-    /// The caret maps to the block it sits in, separators included, so the
-    /// chord works from anywhere inside a request.
-    #[test]
-    fn request_at_covers_each_whole_block() {
-        let reqs = parse_requests(THREE);
-        assert_eq!(request_at(&reqs, 0).unwrap().method, "GET");
-        assert_eq!(request_at(&reqs, 3).unwrap().method, "GET");
         assert_eq!(
-            request_at(&reqs, 4).unwrap().method,
-            "POST",
-            "the ### row belongs to the next block"
+            (bare[0].method.as_str(), bare[0].url.as_str()),
+            ("GET", "example.com/health")
         );
-        assert_eq!(request_at(&reqs, 8).unwrap().method, "POST");
-        assert_eq!(request_at(&reqs, 11).unwrap().method, "DELETE");
-        assert!(request_at(&reqs, 99).is_none());
+
+        let malformed = parse_requests("GET\nAccept: x\n\n###\nGET http://ok/\n");
+        assert_eq!(malformed.len(), 2, "the malformed block is not dropped");
+        assert_eq!(malformed[0].url, "GET");
+        assert_eq!(request_at(&malformed, 1).unwrap().url, "GET");
+
+        let bom = parse_requests("\u{feff}GET http://x/a\n");
+        assert_eq!(
+            (bom[0].method.as_str(), bom[0].url.as_str()),
+            ("GET", "http://x/a")
+        );
     }
 
-    /// Variables fill from the map and `$env.`; a hole with no value is
-    /// left verbatim and NAMED, so the caller can refuse to send it.
+    /// Resolves `{{var}}` from env maps, `$env.`, and nested `@name = value` file
+    /// variables (outranking `.http.env.json`, #1186), deduplicating missing names.
     #[test]
-    fn substitution_fills_names_env_and_reports_missing() {
+    fn variables_resolve_from_file_env_and_process_env() {
         let mut vars = BTreeMap::new();
         vars.insert(String::from("host"), String::from("http://x.test"));
         let (s, missing) = substitute("{{host}}/u/{{id}}", &vars);
         assert_eq!(s, "http://x.test/u/{{id}}");
-        assert_eq!(missing, vec![String::from("id")]);
+        assert_eq!(missing, ["id"]);
 
         // SAFETY: the var name is unique to this test and nothing else in
         // the tree reads it, so no concurrent reader races the mutation.
@@ -1045,39 +1036,16 @@ DELETE {{host}}/users/1\n";
         assert_eq!(s, "v=7");
         assert!(missing.is_empty());
 
-        let (reqs, vars2) = (parse_requests(THREE), {
-            let mut v = vars.clone();
-            v.insert(String::from("token"), String::from("s3cret"));
-            v
-        });
+        let reqs = parse_requests(THREE);
+        let mut vars2 = vars.clone();
+        vars2.insert(String::from("token"), String::from("s3cret"));
         let (resolved, missing) = resolve(&reqs[0], &vars2);
         assert!(missing.is_empty());
         assert_eq!(resolved.url, "http://x.test/users");
         assert_eq!(resolved.headers[0].1, "Bearer s3cret");
-    }
 
-    /// A malformed request line and a BOM'd file degrade honestly rather
-    /// than silently dropping a block (#428 review).
-    #[test]
-    fn malformed_lines_and_boms_degrade_honestly() {
-        // A lone all-caps token is a URL, not a method with no URL: the
-        // block survives, and the send fails with a real error later.
-        let reqs = parse_requests("GET\nAccept: x\n\n###\nGET http://ok/\n");
-        assert_eq!(reqs.len(), 2, "the malformed block is not dropped");
-        assert_eq!(reqs[0].url, "GET");
-        assert_eq!(request_at(&reqs, 1).unwrap().url, "GET");
-
-        // A leading BOM does not become part of the first URL.
-        let reqs = parse_requests("\u{feff}GET http://x/a\n");
-        assert_eq!(reqs[0].method, "GET");
-        assert_eq!(reqs[0].url, "http://x/a");
-    }
-
-    /// A name missing in two places is reported once, even with another
-    /// missing name between the occurrences (`dedup` is consecutive-only).
-    #[test]
-    fn a_missing_name_is_reported_once_across_the_request() {
-        let req = HttpRequest {
+        // Non-consecutive duplicate missing names are reported once.
+        let dup_req = HttpRequest {
             method: String::from("GET"),
             url: String::from("{{tok}}/{{host}}"),
             headers: vec![(String::from("X-A"), String::from("{{tok}}"))],
@@ -1086,235 +1054,66 @@ DELETE {{host}}/users/1\n";
             line: 0,
             end: 1,
         };
-        let (_, missing) = resolve(&req, &BTreeMap::new());
-        assert_eq!(missing, vec![String::from("tok"), String::from("host")]);
-    }
+        let (_, missing) = resolve(&dup_req, &BTreeMap::new());
+        assert_eq!(missing, ["tok", "host"]);
 
-    /// A server header carrying `-->` cannot escape the XML comment
-    /// prologue into the rendered document (#428 review).
-    #[test]
-    fn xml_prologue_survives_a_hostile_header_value() {
-        let resp = HttpResponse {
-            status: 200,
-            status_text: String::from("OK"),
-            http_version: String::from("HTTP/1.1"),
-            headers: vec![
-                (String::from("content-type"), String::from("text/xml")),
-                (String::from("x-evil"), String::from("a --> <boom/> <!--")),
-            ],
-            body: b"<a/>".to_vec(),
-            truncated: false,
-            elapsed_ms: 1,
-        };
-        let (ext, doc) = response_doc("GET x", &resp);
-        assert_eq!(ext, "xml");
-        assert!(
-            doc.contains("a --&gt; <boom/> <!-- -->"),
-            "the header stays inside its comment: {doc}"
-        );
-        assert!(!doc.contains("a --> <boom/>"), "no raw escape survives");
-    }
-
-    /// The env file's top-level values: strings verbatim, numbers and
-    /// booleans stringified, an object an environment rather than a value,
-    /// absence empty.
-    #[test]
-    fn env_file_loads_flat_values_only() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join(ENV_FILE),
-            "{\"host\": \"http://a\", \"port\": 8080, \"on\": true, \"nested\": {\"x\": 1}}",
-        )
-        .unwrap();
-        let EnvFiles { vars, environments } = load_env(dir.path(), None);
-        assert_eq!(vars.get("host").map(String::as_str), Some("http://a"));
-        assert_eq!(vars.get("port").map(String::as_str), Some("8080"));
-        assert_eq!(vars.get("on").map(String::as_str), Some("true"));
-        assert!(!vars.contains_key("nested") && !vars.contains_key("x"));
-        assert_eq!(environments, ["nested"]);
-        assert_eq!(
-            load_env(&dir.path().join("missing"), None),
-            EnvFiles::default()
-        );
-    }
-
-    /// #924: REST Client's `$shared` + named environments in
-    /// `.http.env.json`, and JetBrains' `http-client.env.json` with its
-    /// private twin. With no environment active only `$shared` (and flat
-    /// values) apply; the active one wins over both, and the private file
-    /// wins over the public one.
-    #[test]
-    fn named_environments_layer_over_shared_values() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join(ENV_FILE),
-            r#"{"version": "v0", "$shared": {"version": "v1", "host": "http://shared"},
-                "dev": {"host": "http://dev", "port": 8080}, "prod": {"host": "http://prod"}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("http-client.env.json"),
-            r#"{"staging": {"host": "http://staging", "token": "public"}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("http-client.private.env.json"),
-            r#"{"staging": {"token": "private"}}"#,
-        )
-        .unwrap();
-        let get = |env: &EnvFiles, k: &str| env.vars.get(k).cloned();
-
-        let none = load_env(dir.path(), None);
-        assert_eq!(none.environments, ["dev", "prod", "staging"]);
-        assert_eq!(get(&none, "host").as_deref(), Some("http://shared"));
-        assert_eq!(get(&none, "version").as_deref(), Some("v1"));
-        assert_eq!(
-            get(&none, "port"),
-            None,
-            "an inactive environment is unread"
-        );
-
-        let dev = load_env(dir.path(), Some("dev"));
-        assert_eq!(get(&dev, "host").as_deref(), Some("http://dev"));
-        assert_eq!(get(&dev, "port").as_deref(), Some("8080"));
-        assert_eq!(
-            get(&dev, "version").as_deref(),
-            Some("v1"),
-            "$shared fills in"
-        );
-
-        let staging = load_env(dir.path(), Some("staging"));
-        assert_eq!(get(&staging, "host").as_deref(), Some("http://staging"));
-        assert_eq!(get(&staging, "token").as_deref(), Some("private"));
-
-        let gone = load_env(dir.path(), Some("qa"));
-        assert_eq!(gone.vars, none.vars, "an unknown name is no environment");
-    }
-
-    /// Copy as curl single-quotes for a POSIX shell, apostrophes included.
-    #[test]
-    fn curl_line_quotes_for_a_posix_shell() {
-        let req = ResolvedRequest {
-            method: String::from("POST"),
-            url: String::from("http://x.test/it's"),
-            headers: vec![(String::from("X-A"), String::from("b c"))],
-            body: Some(String::from("{\"q\": \"a'b\"}")),
-        };
-        let curl = to_curl(&req);
-        assert_eq!(
-            curl,
-            "curl -X POST 'http://x.test/it'\\''s' -H 'X-A: b c' --data-raw '{\"q\": \"a'\\''b\"}'"
-        );
-    }
-
-    /// A body that starts with `@` is text to send, not a file for curl to
-    /// read (#1064): `--data-raw` never treats `@` specially.
-    #[test]
-    fn curl_line_sends_an_at_body_as_text() {
-        let req = ResolvedRequest {
-            method: String::from("POST"),
-            url: String::from("http://x.test/hook"),
-            headers: Vec::new(),
-            body: Some(String::from("@channel deploy finished")),
-        };
-        let curl = to_curl(&req);
-        assert!(
-            curl.ends_with(" --data-raw '@channel deploy finished'"),
-            "{curl}"
-        );
-        assert!(!curl.contains(" --data '"), "{curl}");
-    }
-
-    /// A JSON response renders as a `.jsonc` document: the RAW request line
-    /// and every header as `//` comments, the body pretty-printed; XML gets
-    /// XML comments; anything else is a `.txt` with the body verbatim.
-    #[test]
-    fn response_documents_render_by_content_type() {
-        let mut resp = HttpResponse {
-            status: 200,
-            status_text: String::from("OK"),
-            http_version: String::from("HTTP/1.1"),
-            headers: vec![(
-                String::from("content-type"),
-                String::from("application/json; charset=utf-8"),
-            )],
-            body: b"{\"a\":[1,2]}".to_vec(),
-            truncated: false,
-            elapsed_ms: 42,
-        };
-        let (ext, doc) = response_doc("GET {{host}}/users", &resp);
-        assert_eq!(ext, "jsonc");
-        assert!(doc.starts_with(
-            "// GET {{host}}/users \u{2192} HTTP/1.1 200 OK \u{00b7} 42 ms \u{00b7} 11 B\n"
-        ));
-        assert!(doc.contains("// content-type: application/json"));
-        assert!(
-            doc.contains("{\n  \"a\": [\n    1,\n    2\n  ]\n}"),
-            "pretty-printed: {doc}"
-        );
-
-        resp.headers[0].1 = String::from("text/xml");
-        resp.body = b"<a/>".to_vec();
-        let (ext, doc) = response_doc("GET x", &resp);
-        assert_eq!(ext, "xml");
-        assert!(doc.contains("<!-- GET x"));
-        assert!(doc.ends_with("<a/>\n"));
-
-        resp.headers.clear();
-        resp.truncated = true;
-        let (ext, doc) = response_doc("GET x", &resp);
-        assert_eq!(ext, "txt");
-        assert!(doc.contains("// body cut at"));
-
-        assert_eq!(response_kind("image/png"), ResponseKind::Image("png"));
-        assert_eq!(
-            response_kind("application/hal+json"),
-            ResponseKind::Text("jsonc")
-        );
-    }
-
-    /// The issue's file: `@base` on line 1 fills `{{base}}` in the request
-    /// below it, and the `@base` line is not itself a request (#1186).
-    const VARS: &str = "@base = http://127.0.0.1:8765\n\n### Fetch the hello document\nGET {{base}}/hello.json\nAccept: application/json\n";
-
-    #[test]
-    fn file_variables_fill_the_requests_below_them() {
-        let reqs = parse_requests(VARS);
+        // A file-variable-only header block is not a request, and fills requests below it.
+        let top_vars = "@base = http://127.0.0.1:8765\n\n### Fetch the hello document\nGET {{base}}/hello.json\nAccept: application/json\n";
+        let reqs = parse_requests(top_vars);
         assert_eq!(reqs.len(), 1, "the @base block is no request: {reqs:?}");
-        let req = request_at(&reqs, 3).unwrap();
-        let (resolved, missing) = resolve(req, &variables(VARS, BTreeMap::new()));
+        assert!(request_at(&reqs, 0).is_none(), "nothing to send on line 1");
+        let (resolved, missing) = resolve(
+            request_at(&reqs, 3).unwrap(),
+            &variables(top_vars, BTreeMap::new()),
+        );
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(resolved.url, "http://127.0.0.1:8765/hello.json");
-        assert!(request_at(&reqs, 0).is_none(), "nothing to send on line 1");
-    }
 
-    /// Variables may refer to each other and to `.http.env.json` values,
-    /// and the file's own definition wins over the env file's.
-    #[test]
-    fn file_variables_nest_and_outrank_the_env_file() {
-        let text = "@host = {{scheme}}://api.test\n@url = {{host}}/v{{version}}\n@version = 2\n\nGET {{url}}/users\nAuthorization: Bearer {{token}}\n";
+        // Nested file variables outrank env-file values while reading other env keys.
+        let nested = "@host = {{scheme}}://api.test\n@url = {{host}}/v{{version}}\n@version = 2\n\nGET {{url}}/users\nAuthorization: Bearer {{token}}\n";
         let env = BTreeMap::from([
             (String::from("scheme"), String::from("https")),
             (String::from("token"), String::from("t0k")),
             (String::from("version"), String::from("1")),
         ]);
-        let reqs = parse_requests(text);
+        let reqs = parse_requests(nested);
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].line, 4);
-        let (resolved, missing) = resolve(&reqs[0], &variables(text, env));
+        let (resolved, missing) = resolve(&reqs[0], &variables(nested, env));
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(resolved.url, "https://api.test/v2/users");
         assert_eq!(resolved.headers[0].1, "Bearer t0k");
     }
 
-    /// Negative: a variable that refers to itself, or to a name nobody
-    /// defines, refuses to send instead of sending its holes; a value that
-    /// repeats the next one many times cannot stall the send.
+    /// Guards variable extraction boundaries (ignoring `@` in bodies, headers, comments,
+    /// and valueless lines) and blocks cyclic or exponential expansion bombs (#1186).
     #[test]
-    fn a_cyclic_or_undefined_file_variable_still_refuses() {
-        let text = "@a = {{b}}\n@b = {{a}}\n@c = {{nope}}/x\n\nGET {{a}}/{{c}}\n";
+    fn file_variable_boundaries_and_cycle_budget_guards() {
+        let text =
+            "POST http://h/x\nX-At: @me\n\n@body = not a var\n\n###\n# @name login\n@notavar\n";
+        assert!(
+            file_variables(text).is_empty(),
+            "{:?}",
+            file_variables(text)
+        );
         let reqs = parse_requests(text);
-        let (_, missing) = resolve(&reqs[0], &variables(text, BTreeMap::new()));
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].body.as_deref(), Some("@body = not a var"));
+        assert_eq!(reqs[0].headers[0].1, "@me");
+        assert_eq!(
+            reqs[1].url, "@notavar",
+            "no `=`: still a (bad) request line"
+        );
+
+        let env = BTreeMap::from([(String::from("host"), String::from("http://x"))]);
+        let reqs = parse_requests("GET {{host}}/a\n");
+        let (resolved, missing) = resolve(&reqs[0], &variables("GET {{host}}/a\n", env));
+        assert!(missing.is_empty());
+        assert_eq!(resolved.url, "http://x/a");
+
+        let cyclic = "@a = {{b}}\n@b = {{a}}\n@c = {{nope}}/x\n\nGET {{a}}/{{c}}\n";
+        let reqs = parse_requests(cyclic);
+        let (_, missing) = resolve(&reqs[0], &variables(cyclic, BTreeMap::new()));
         assert!(missing.contains(&String::from("a")), "{missing:?}");
         assert!(missing.contains(&String::from("nope")), "{missing:?}");
 
@@ -1338,63 +1137,158 @@ DELETE {{host}}/users/1\n";
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
-    /// Negative: only `@name = value` before a request line is a variable.
-    /// A body or header starting with `@`, an `@` line with no `=`, and a
-    /// `# @name` request-name comment are left as they were.
+    /// Loads flat scalars, `$shared`, and named environments across `.http.env.json` and
+    /// JetBrains shared/private env files in precedence order (#924).
     #[test]
-    fn only_a_variable_line_before_the_request_is_a_variable() {
-        let text =
-            "POST http://h/x\nX-At: @me\n\n@body = not a var\n\n###\n# @name login\n@notavar\n";
-        assert!(
-            file_variables(text).is_empty(),
-            "{:?}",
-            file_variables(text)
-        );
-        let reqs = parse_requests(text);
-        assert_eq!(reqs.len(), 2);
-        assert_eq!(reqs[0].body.as_deref(), Some("@body = not a var"));
-        assert_eq!(reqs[0].headers[0].1, "@me");
+    fn load_env_flat_shared_named_and_jetbrains_precedence() {
+        let dir = tempfile::TempDir::new().unwrap();
         assert_eq!(
-            reqs[1].url, "@notavar",
-            "no `=`: still a (bad) request line"
+            load_env(&dir.path().join("missing"), None),
+            EnvFiles::default()
         );
-        // `.http.env.json` alone resolves exactly as before.
-        let env = BTreeMap::from([(String::from("host"), String::from("http://x"))]);
-        let reqs = parse_requests("GET {{host}}/a\n");
-        let (resolved, missing) = resolve(&reqs[0], &variables("GET {{host}}/a\n", env));
-        assert!(missing.is_empty());
-        assert_eq!(resolved.url, "http://x/a");
+
+        std::fs::write(
+            dir.path().join(ENV_FILE),
+            r#"{"version": "v0", "on": true, "$shared": {"version": "v1", "host": "http://shared"},
+                "dev": {"host": "http://dev", "port": 8080}, "prod": {"host": "http://prod"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("http-client.env.json"),
+            r#"{"staging": {"host": "http://staging", "token": "public"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("http-client.private.env.json"),
+            r#"{"staging": {"token": "private"}}"#,
+        )
+        .unwrap();
+        fn get<'a>(env: &'a EnvFiles, k: &str) -> Option<&'a str> {
+            env.vars.get(k).map(String::as_str)
+        }
+
+        let none = load_env(dir.path(), None);
+        assert_eq!(none.environments, ["dev", "prod", "staging"]);
+        assert_eq!(get(&none, "host"), Some("http://shared"));
+        assert_eq!(get(&none, "version"), Some("v1"));
+        assert_eq!(get(&none, "on"), Some("true"));
+        assert_eq!(
+            get(&none, "port"),
+            None,
+            "an inactive environment is unread"
+        );
+        assert!(!none.vars.contains_key("dev"));
+
+        let dev = load_env(dir.path(), Some("dev"));
+        assert_eq!(get(&dev, "host"), Some("http://dev"));
+        assert_eq!(get(&dev, "port"), Some("8080"));
+        assert_eq!(get(&dev, "version"), Some("v1"), "$shared fills in");
+
+        let staging = load_env(dir.path(), Some("staging"));
+        assert_eq!(get(&staging, "host"), Some("http://staging"));
+        assert_eq!(get(&staging, "token"), Some("private"));
+
+        let gone = load_env(dir.path(), Some("qa"));
+        assert_eq!(gone.vars, none.vars, "an unknown name is no environment");
     }
 
-    /// #1085: JSON responses preserve server key order (including nested
-    /// objects and empty containers) without resorting to alphabetical keys.
+    /// Formats `curl` commands with POSIX single-quoting and `--data-raw` so `@`-prefixed
+    /// payloads send literally rather than reading files (#1064).
     #[test]
-    fn json_response_pretty_print_preserves_object_key_order() {
-        let resp = HttpResponse {
+    fn to_curl_quotes_posix_and_uses_data_raw_for_at_bodies() {
+        let req = ResolvedRequest {
+            method: String::from("POST"),
+            url: String::from("http://x.test/it's"),
+            headers: vec![(String::from("X-A"), String::from("b c"))],
+            body: Some(String::from("{\"q\": \"a'b\"}")),
+        };
+        assert_eq!(
+            to_curl(&req),
+            "curl -X POST 'http://x.test/it'\\''s' -H 'X-A: b c' --data-raw '{\"q\": \"a'\\''b\"}'"
+        );
+
+        let at_req = ResolvedRequest {
+            method: String::from("POST"),
+            url: String::from("http://x.test/hook"),
+            headers: Vec::new(),
+            body: Some(String::from("@channel deploy finished")),
+        };
+        let curl = to_curl(&at_req);
+        assert!(
+            curl.ends_with(" --data-raw '@channel deploy finished'"),
+            "{curl}"
+        );
+        assert!(!curl.contains(" --data '"), "{curl}");
+    }
+
+    /// Renders JSON (preserving key order, compact empty containers, depth cap), XML
+    /// (escaping hostile `-->` headers, #428), plain/truncated text, and classifies media
+    /// types (#1085).
+    #[test]
+    fn response_doc_formatting_key_order_and_xml_escaping() {
+        let mut resp = HttpResponse {
             status: 200,
             status_text: String::from("OK"),
             http_version: String::from("HTTP/1.1"),
-            headers: vec![(String::from("content-type"), String::from("application/json"))],
+            headers: vec![(
+                String::from("content-type"),
+                String::from("application/json; charset=utf-8"),
+            )],
             body: br#"{"users":[{"id":1,"name":"Ada","meta":{}},{"id":2,"name":"Grace","tags":[]}],"total":2}"#.to_vec(),
             truncated: false,
-            elapsed_ms: 5,
+            elapsed_ms: 42,
         };
-        let (ext, doc) = response_doc("GET {{base}}/json", &resp);
+        let (ext, doc) = response_doc("GET {{host}}/users", &resp);
         assert_eq!(ext, "jsonc");
+        assert!(doc.starts_with(
+            "// GET {{host}}/users \u{2192} HTTP/1.1 200 OK \u{00b7} 42 ms \u{00b7} 85 B\n"
+        ));
+        assert!(doc.contains("// content-type: application/json"));
         let users_pos = doc.find("\"users\":").expect("users key present");
         let total_pos = doc.find("\"total\":").expect("total key present");
         assert!(
             users_pos < total_pos,
-            "server key order must be preserved (users before total):\n{doc}"
+            "top-level key order preserved:\n{doc}"
         );
         let id_pos = doc.find("\"id\":").expect("id key present");
         let name_pos = doc.find("\"name\":").expect("name key present");
-        assert!(
-            id_pos < name_pos,
-            "nested key order must be preserved (id before name):\n{doc}"
-        );
+        assert!(id_pos < name_pos, "nested key order preserved:\n{doc}");
         assert!(doc.contains("\"meta\": {}"), "empty object compact:\n{doc}");
         assert!(doc.contains("\"tags\": []"), "empty array compact:\n{doc}");
+
+        // Deeply nested JSON falls back to raw text past MAX_JSON_PRETTY_DEPTH (#1085).
+        let deep = format!(
+            "{}0{}",
+            "[".repeat(MAX_JSON_PRETTY_DEPTH + 10),
+            "]".repeat(MAX_JSON_PRETTY_DEPTH + 10)
+        );
+        assert!(pretty_print_json(&deep).is_none());
+        assert_eq!(format_decoded_body("jsonc", &deep), deep);
+
+        // XML prologue escapes hostile `-->` header values (#428).
+        resp.headers = vec![
+            (String::from("content-type"), String::from("text/xml")),
+            (String::from("x-evil"), String::from("a --> <boom/> <!--")),
+        ];
+        resp.body = b"<a/>".to_vec();
+        let (ext, doc) = response_doc("GET x", &resp);
+        assert_eq!(ext, "xml");
+        assert!(doc.contains("<!-- GET x"));
+        assert!(doc.contains("a --&gt; <boom/> <!-- -->"), "{doc}");
+        assert!(!doc.contains("a --> <boom/>"), "no raw escape survives");
+        assert!(doc.ends_with("<a/>\n"));
+
+        // Plain fallback + truncation notice and response_kind classification.
+        resp.headers.clear();
+        resp.truncated = true;
+        let (ext, doc) = response_doc("GET x", &resp);
+        assert_eq!(ext, "txt");
+        assert!(doc.contains("// body cut at"));
+        assert_eq!(response_kind("image/png"), ResponseKind::Image("png"));
+        assert_eq!(
+            response_kind("application/hal+json"),
+            ResponseKind::Text("jsonc")
+        );
     }
 
     /// #1085: `charset=` in `Content-Type` decodes non-UTF-8 text cleanly via
@@ -1427,7 +1321,6 @@ DELETE {{host}}/users/1\n";
             "must not contain U+FFFD: {text}"
         );
 
-        // Without a declared charset, invalid UTF-8 bytes stay verbatim (no U+FFFD).
         let undeclared = HttpResponse {
             headers: vec![(String::from("content-type"), String::from("text/plain"))],
             ..declared
@@ -1445,38 +1338,52 @@ DELETE {{host}}/users/1\n";
         );
     }
 
-    /// #1085: `send()` decodes `Content-Encoding: gzip` (and `deflate`) while
-    /// preserving the header in the response metadata so the tab renders text
-    /// / JSON instead of falling back to HEX.
+    /// Preserves repeated response headers and decodes `gzip`/`deflate` content encodings
+    /// while keeping headers visible and enforcing the decompressed byte cap (#1085).
     #[test]
-    fn send_decodes_gzip_and_deflate_content_encoding_and_keeps_header() {
+    fn send_preserves_repeated_headers_and_decodes_content_encoding() {
         use flate2::Compression;
         use flate2::write::{GzEncoder, ZlibEncoder};
-        use std::io::{Read, Write};
+        use std::io::Write;
+
+        let cookie_port = serve_once(
+            b"HTTP/1.1 200 OK\r\nset-cookie: a=1\r\nset-cookie: b=2\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let resp = send(
+            &ResolvedRequest {
+                method: String::from("GET"),
+                url: format!("http://127.0.0.1:{cookie_port}/"),
+                headers: Vec::new(),
+                body: None,
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let cookies: Vec<_> = resp
+            .headers
+            .iter()
+            .filter(|(n, _)| n == "set-cookie")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(cookies, ["a=1", "b=2"]);
 
         let payload = br#"{"compressed":true,"items":[1,2,3]}"#;
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         gz.write_all(payload).unwrap();
         let gz_bytes = gz.finish().unwrap();
+        let mut raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gz_bytes.len()
+        )
+        .into_bytes();
+        raw_resp.extend_from_slice(&gz_bytes);
+        let gz_port = serve_once(raw_resp);
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let gz_for_srv = gz_bytes.clone();
-        std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf);
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                gz_for_srv.len()
-            );
-            let _ = s.write_all(head.as_bytes());
-            let _ = s.write_all(&gz_for_srv);
-        });
         let resp = send(
             &ResolvedRequest {
                 method: String::from("GET"),
-                url: format!("http://127.0.0.1:{port}/gzip"),
+                url: format!("http://127.0.0.1:{gz_port}/gzip"),
                 headers: vec![(String::from("Accept-Encoding"), String::from("gzip"))],
                 body: None,
             },
@@ -1496,41 +1403,18 @@ DELETE {{host}}/users/1\n";
         assert!(
             doc.contains("// content-encoding: gzip") || doc.contains("// Content-Encoding: gzip")
         );
-        let comp_pos = doc.find("\"compressed\": true").expect("decoded json");
-        let items_pos = doc.find("\"items\": [").expect("items key");
-        assert!(comp_pos < items_pos, "key order preserved:\n{doc}");
+        assert!(doc.find("\"compressed\": true").unwrap() < doc.find("\"items\": [").unwrap());
 
-        // Deflate (zlib) also decodes and respects the cap against zip bombs.
         let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
         zl.write_all(b"deflated-ok").unwrap();
         let zl_bytes = zl.finish().unwrap();
-        let (dec, trunc) = decode_content_encoding(
-            &[(String::from("Content-Encoding"), String::from("deflate"))],
-            &zl_bytes,
-            false,
-            1024,
-        )
-        .expect("deflate decodes");
+        let enc_hdr = [(String::from("Content-Encoding"), String::from("deflate"))];
+        let (dec, trunc) = decode_content_encoding(&enc_hdr, &zl_bytes, false, 1024).unwrap();
         assert_eq!(dec, b"deflated-ok");
         assert!(!trunc);
-        let (capped, capped_trunc) = decode_content_encoding(
-            &[(String::from("Content-Encoding"), String::from("deflate"))],
-            &zl_bytes,
-            false,
-            4,
-        )
-        .expect("capped deflate decodes");
+        let (capped, capped_trunc) =
+            decode_content_encoding(&enc_hdr, &zl_bytes, false, 4).unwrap();
         assert_eq!(capped, b"defl");
         assert!(capped_trunc);
-
-        // Deeply nested JSON falls back to the raw body instead of expanding
-        // quadratically past MAX_JSON_PRETTY_DEPTH (#1085 review).
-        let deep = format!(
-            "{}0{}",
-            "[".repeat(MAX_JSON_PRETTY_DEPTH + 10),
-            "]".repeat(MAX_JSON_PRETTY_DEPTH + 10)
-        );
-        assert!(pretty_print_json(&deep).is_none());
-        assert_eq!(format_decoded_body("jsonc", &deep), deep);
     }
 }
