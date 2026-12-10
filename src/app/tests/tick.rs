@@ -180,6 +180,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "crate::startup_trace::mark",
     "app.poll_mcp",
     "app.maybe_seat_navigator",
+    "app.recheck_inline_model",
     "app.poll_pair",
     "app.tick_proactive_navigator",
     "crate::startup_trace::mark",
