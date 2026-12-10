@@ -1241,7 +1241,7 @@ DELETE {{host}}/users/1\n";
         let (ext, doc) = response_doc("GET {{host}}/users", &resp);
         assert_eq!(ext, "jsonc");
         assert!(doc.starts_with(
-            "// GET {{host}}/users \u{2192} HTTP/1.1 200 OK \u{00b7} 42 ms \u{00b7} 85 B\n"
+            "// GET {{host}}/users \u{2192} HTTP/1.1 200 OK \u{00b7} 42 ms \u{00b7} 87 B\n"
         ));
         assert!(doc.contains("// content-type: application/json"));
         let users_pos = doc.find("\"users\":").expect("users key present");

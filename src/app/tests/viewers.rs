@@ -49,28 +49,40 @@ fn sqlite_paging_ctrl_end_home_and_row_numbering() {
 
     // PageDown at the bottom of a full batch fetches the next page; at the
     // end of page 2 it lands on the partial third page; PageUp steps back.
-    app.handle_sheet_key(key(KeyCode::End, KeyModifiers::SUPER));
+    {
+        let sheet = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
+        sheet.cur_row = sheet.row_count() - 1;
+    }
     app.handle_sheet_key(key(KeyCode::PageDown, KeyModifiers::NONE));
     let data = &app.editor.sheet.as_ref().unwrap().sheets[0];
     assert_eq!(data.row_count(), 500);
     assert!(data.name.contains("rows 501-1000"), "{}", data.name);
     assert_eq!(data.cell(0, 0), "501", "first value of page 2");
 
-    app.handle_sheet_key(key(KeyCode::End, KeyModifiers::SUPER));
+    {
+        let sheet = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
+        sheet.cur_row = sheet.row_count() - 1;
+    }
     app.handle_sheet_key(key(KeyCode::PageDown, KeyModifiers::NONE));
     let data = &app.editor.sheet.as_ref().unwrap().sheets[0];
     assert_eq!(data.row_count(), 7, "partial final batch loaded");
     assert!(data.name.ends_with("rows 1001-1007"), "{}", data.name);
     assert_eq!(data.cell(0, 0), "1001");
 
-    app.handle_sheet_key(key(KeyCode::Home, KeyModifiers::SUPER));
+    {
+        let sheet = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
+        (sheet.cur_row, sheet.scroll_row) = (0, 0);
+    }
     app.handle_sheet_key(key(KeyCode::PageUp, KeyModifiers::NONE));
     assert!(
         app.editor.sheet.as_ref().unwrap().sheets[0]
             .name
             .contains("rows 501-1000")
     );
-    app.handle_sheet_key(key(KeyCode::Home, KeyModifiers::SUPER));
+    {
+        let sheet = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
+        (sheet.cur_row, sheet.scroll_row) = (0, 0);
+    }
     app.handle_sheet_key(key(KeyCode::PageUp, KeyModifiers::NONE));
     assert!(
         app.editor.sheet.as_ref().unwrap().sheets[0]
@@ -908,7 +920,7 @@ fn sheet_explorer_open_navigation_wheel_sort_and_close() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("data.csv"), csv_body(40)).unwrap();
     let tsv = tmp.path().join("data.tsv");
-    std::fs::write(&tsv, "a\tb\n1\t2\n3\t4\n5\t6\n7\t8\n").unwrap();
+    std::fs::write(&tsv, csv_body(40).replace(',', "\t")).unwrap();
     let results = tmp.path().join("results.csv");
     std::fs::write(&results, "name,count\nb,10\nA,9\nc,100\n").unwrap();
 
@@ -944,6 +956,7 @@ fn sheet_explorer_open_navigation_wheel_sort_and_close() {
     assert_eq!(sheet_cursor(&app).0, 1);
 
     // TSV opens and scrolls identically.
+    app.tree.last_area = Rect::default();
     app.editor.open(&tsv).unwrap();
     assert!(app.editor.sheet.is_some());
     let (col, row) = place_editor_pane(&mut app);

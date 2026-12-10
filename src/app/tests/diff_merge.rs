@@ -856,6 +856,7 @@ fn open_git_diff_views_follow_working_tree_head_and_index() {
     assert_eq!(d.left_lines, d.right_lines, "both sides agree after commit");
 
     // Staged git-command diff refreshes on git-status triggers only.
+    app.editor.close_all();
     let raw = crate::git::diff_staged(&root).unwrap();
     app.editor
         .open_git_diff_side_by_side(std::path::Path::new("git diff --staged"), &raw)
@@ -926,6 +927,7 @@ fn snapshot_two_file_and_background_split_diffs_refresh_and_preserve_find() {
     assert!(!dd.left_is_git_head);
 
     // Two real files: left side moving rebuilds and keeps left_is_real_file.
+    app.editor.close_all();
     app.editor.open_diff(&a, &b).unwrap();
     rewrite_later(&a, "x\nw\n");
     assert!(app.refresh_open_diff_views(false, &[], &no_paths()));

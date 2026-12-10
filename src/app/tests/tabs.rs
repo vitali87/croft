@@ -515,6 +515,10 @@ fn reopen_closed_tabs_lifo_cursor_skip_deleted_and_close_others() {
     assert_eq!(app.editor.cursor_row, 2, "cursor row restored");
 
     // Close Others records dropped unpinned tabs LIFO.
+    app.editor.close_all();
+    app.closed_tabs.clear();
+    app.editor.open_pinned(&a).unwrap();
+    app.editor.open_pinned(&b).unwrap();
     app.editor.open_pinned(&c).unwrap();
     let keep = app.editor.active_index();
     app.dispatch_menu_action(MenuAction::CloseOtherTabs(keep), tmp.path().to_path_buf());
@@ -526,22 +530,10 @@ fn reopen_closed_tabs_lifo_cursor_skip_deleted_and_close_others() {
 
     // Deleted top entry on reopen stack is skipped to the next reopenable file.
     app.closed_tabs.clear();
-    app.editor.select(
-        app.editor
-            .editors
-            .iter()
-            .position(|e| e.path.as_deref() == Some(b.as_path()))
-            .unwrap(),
-    );
+    app.editor.open_pinned(&b).unwrap();
     app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
         .unwrap();
-    app.editor.select(
-        app.editor
-            .editors
-            .iter()
-            .position(|e| e.path.as_deref() == Some(a.as_path()))
-            .unwrap(),
-    );
+    app.editor.open_pinned(&a).unwrap();
     app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
         .unwrap();
     std::fs::remove_file(&a).unwrap();

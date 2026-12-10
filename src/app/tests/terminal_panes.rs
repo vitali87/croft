@@ -2031,7 +2031,7 @@ fn the_pane_menu_copies_a_selection_and_pastes_clipboard_or_own_copy() {
     app.context_menu = None;
 
     // With a selection, Copy joins the menu and puts the selection on the clipboard.
-    app.terminals[0].feed_bytes_for_test(b"copy-me-540\r\n");
+    app.terminals[0].feed_bytes_for_test(b"\r\ncopy-me-540\r\n");
     let (lines, top) = app.terminals[0].grid_lines();
     let vrow = (top
         + lines

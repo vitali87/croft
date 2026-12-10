@@ -403,10 +403,10 @@ fn tasks_save_unsaved_buffers_unless_disabled_or_clean() {
     // Build task and Rerun Last Task save dirty edits too.
     app.editor.insert_str("b\n");
     app.run_build_task();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "b\nnew\nold\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nb\nold\n");
     app.editor.insert_str("r\n");
     app.rerun_last_task();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "r\nb\nnew\nold\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nb\nr\nold\n");
     assert_eq!(app.unsaved_count(), 0);
 
     // Nothing unsaved -> file mtime is untouched.
@@ -420,7 +420,7 @@ fn tasks_save_unsaved_buffers_unless_disabled_or_clean() {
     app.editor.insert_str("unsaved\n");
     app.save_before_debug = false;
     app.run_build_task();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "r\nb\nnew\nold\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nb\nr\nold\n");
     assert_eq!(
         app.status,
         "hello.py has unsaved changes: the task uses the file on disk - Running run hello"

@@ -154,7 +154,7 @@ fn run_debug_icon_overlay_clears_on_hide_move_and_session_takeover() {
     assert_eq!(app.overlays.run_debug.last_emitted(), None);
 
     // 2. Switching away arms one clear and flushing while hidden clears tracking silently.
-    app.run_debug.last_icon_cell = Some((10, 5));
+    app.run_debug.last_icon_cell = Some((6, 4));
     app.flush_run_debug_icon_overlay(&empty_buf);
     assert!(app.overlays.run_debug.was_emitted());
     app.set_sidebar_view(SidebarView::Explorer);

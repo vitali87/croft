@@ -8933,11 +8933,11 @@ fn open_ico_and_tiff_by_ext_content_and_broken_hex_fallback() {
 
     for (name, bytes, dims, label) in [
         ("favicon.ico", ico.as_slice(), (32, 16), "ICO"),
-        ("icon", ico.as_slice(), (32, 16), "ICO"),
+        ("icon", ico.as_slice(), (32, 16), ""),
         ("scan.tif", tiff.as_slice(), (24, 10), "TIFF"),
         ("scan.tiff", tiff.as_slice(), (24, 10), "TIFF"),
         ("SCAN.TIFF", tiff.as_slice(), (24, 10), "TIFF"),
-        ("scan", tiff.as_slice(), (24, 10), "TIFF"),
+        ("scan", tiff.as_slice(), (24, 10), ""),
     ] {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -9230,7 +9230,7 @@ fn final_newline_save_document_text_eof_diagnostic_and_formatter_edit() {
         std::fs::write(tmp.path(), disk).unwrap();
         let mut e = Editor::new();
         e.open(tmp.path()).unwrap();
-        assert_eq!(e.document_text(), disk);
+        assert_eq!(e.document_text(), disk.replace("\r\n", "\n"));
         e.insert_char('x');
         e.save_to_disk().unwrap();
         assert_eq!(

@@ -1557,9 +1557,8 @@ fn relay_terminal_paste_routes_clipboard_to_requesting_pane() {
     let workspace = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let mut app = App::new(workspace.path().to_path_buf()).unwrap();
-    app.split_terminal().unwrap();
-    app.active_terminal = 0;
     app.focus_pane(Pane::Terminal);
+    app.multiline_paste_warning = crate::prefs::MultilinePasteWarning::Always;
 
     // Local session reads through `clipboard_reader`, falling back to `last_copy()`.
     app.clipboard_reader = || Some(String::from("local-one\nlocal-two"));
@@ -1584,6 +1583,8 @@ fn relay_terminal_paste_routes_clipboard_to_requesting_pane() {
         std::fs::write(dir.join(".ok"), b"").unwrap();
     };
 
+    app.split_terminal().unwrap();
+    app.active_terminal = 0;
     app.clipboard_reader = || Some(String::from("stale-remote-one\nstale-remote-two"));
     with_relay_home(home.path(), || {
         // Without opting into a relay session, a local App stays local.

@@ -247,6 +247,7 @@ fn search_input_caret_selection_and_editing_shortcuts() {
 
     // Per-field carets and caret-aware paste across Query and Replace.
     app.search.query = String::from("ac");
+    app.handle_search_key(key(KeyCode::End, KeyModifiers::NONE));
     app.handle_search_key(key(KeyCode::Left, KeyModifiers::NONE));
     app.paste_clipboard_into_search(Some("b"));
     assert_eq!(app.search.query, "abc");

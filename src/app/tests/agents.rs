@@ -2849,17 +2849,15 @@ fn lsp_inline_completions_ghost_replacement_strikeout_and_staleness() {
     assert_eq!(app.editor.lines[0], "let x = pritn", "one undo step");
 
     // Ctrl+Right never takes part of a replacement.
-    app.editor.cursor_row = 0;
-    app.editor.cursor_col = 13;
-    app.editor.last_edit_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
-    let id = ask_server_inline(&mut app);
-    answer_server_inline(&mut app, id, "println!()", 8..13);
-    assert!(app.editor.live_ghost().is_some());
-    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+    let mut app2 = app_with_server_suggestions(tmp.path(), "let x = pritn");
+    let id = ask_server_inline(&mut app2);
+    answer_server_inline(&mut app2, id, "println!()", 8..13);
+    assert!(app2.editor.live_ghost().is_some());
+    app2.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
         .unwrap();
-    assert_eq!(app.editor.lines[0], "let x = pritn");
+    assert_eq!(app2.editor.lines[0], "let x = pritn");
     assert!(
-        app.editor
+        app2.editor
             .live_ghost()
             .is_none_or(|text| text == "println!()")
     );

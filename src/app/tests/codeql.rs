@@ -710,6 +710,7 @@ fn codeql_database_card_picker_sizing_and_sidebar_management() {
 
         // Valid folder DB: persists and computes folder size asynchronously with cache.
         let flask = make_codeql_db(tmp, "flask-db", "python");
+        app.tree.refresh_children(0);
         std::fs::write(flask.join("blob.bin"), vec![0u8; 4096]).unwrap();
         app.submit_codeql_database(CodeqlDbSource::Folder, &flask.display().to_string());
         assert!(
@@ -831,14 +832,13 @@ fn codeql_database_card_picker_sizing_and_sidebar_management() {
         assert_eq!(app.codeql.db_sort, Some(crate::codeql_db::DbSort::Name));
         assert_eq!(app.codeql.current_db, Some(1), "web is still current");
         assert_eq!(app.codeql.selected_database(), Some(1), "still on web");
-        app.run_command(Command::CodeqlSortDatabases);
-        assert_eq!(app.codeql.db_sort, Some(crate::codeql_db::DbSort::Language));
-
         press(&mut app, KeyCode::Char('e'));
         assert_eq!(app.sidebar_view, SidebarView::Explorer);
         assert_eq!(app.tree.nodes[app.tree.selected].path, flask);
         app.open_codeql_view();
         app.focus = Pane::Tree;
+        app.run_command(Command::CodeqlSortDatabases);
+        assert_eq!(app.codeql.db_sort, Some(crate::codeql_db::DbSort::Language));
 
         // Delete on user folder asks first, Esc keeps it, Enter forgets without deleting files.
         app.codeql.select_database_card();

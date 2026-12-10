@@ -411,9 +411,11 @@ fn run_selected_text_sends_selection_line_brackets_and_skips_confirm() {
         "total = sum(rows)\r"
     );
 
-    // Blank trailing line sends nothing, not even a bare Enter.
+    // Blank line and past-EOF cursor send nothing, not even a bare Enter.
+    app.editor.cursor_row = 2;
+    assert!(app.editor.lines[2].is_empty());
+    assert_eq!(unbracketed(&run_selected_text(&mut app)), "");
     app.editor.cursor_row = 6;
-    assert!(app.editor.lines[6].is_empty());
     assert_eq!(unbracketed(&run_selected_text(&mut app)), "");
 }
 

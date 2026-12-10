@@ -290,15 +290,15 @@ fn vim_insert_entries_and_visual_delete() {
 /// read `p` falls back to croft's own register or reports nothing to paste.
 #[test]
 fn vim_yank_and_put_with_clipboard_fallback() {
-    let (mut app, _t) = vim_app("dup\ntail");
-    type_keys(&mut app, "yyp");
-    assert_eq!(app.editor.lines, ["dup", "dup", "tail"]);
-
     let (mut app, _t) = vim_app("one");
     app.clipboard_reader = || None;
     type_char(&mut app, 'p');
     assert_eq!(app.editor.lines, ["one"]);
     assert_eq!(app.status, "Nothing to paste: the clipboard can't be read");
+
+    let (mut app, _t) = vim_app("dup\ntail");
+    type_keys(&mut app, "yyp");
+    assert_eq!(app.editor.lines, ["dup", "dup", "tail"]);
 
     let (mut app, _t) = vim_app("one\ntwo");
     app.clipboard_reader = || None;

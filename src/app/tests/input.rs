@@ -722,6 +722,7 @@ fn finder_drop_routes_by_focused_pane_and_sidebar_view() {
         term_src.exists(),
         "terminal drop must not move or delete source"
     );
+    app.pending_terminal_paste = None;
 
     // Editor focused: inserts the path into the editor, no scp.
     app.focus_pane(Pane::Editor);

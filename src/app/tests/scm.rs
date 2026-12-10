@@ -5359,7 +5359,7 @@ fn scrubber_protects_unsaved_edits_and_follows_tab_switches() {
     let repo = scrub_repo();
     std::fs::write(repo.path().join("new.txt"), "fresh\n").unwrap();
     let mut app = App::new(repo.path().to_path_buf()).unwrap();
-    app.editor.open(&repo.path().join("a.txt")).unwrap();
+    app.editor.open_pinned(&repo.path().join("a.txt")).unwrap();
     app.editor.lines.push(String::from("UNSAVED LIVE EDIT"));
     app.editor.dirty = true;
     let live = app.editor.lines.clone();
@@ -5377,7 +5377,9 @@ fn scrubber_protects_unsaved_edits_and_follows_tab_switches() {
     assert!(app.status.contains("history"), "{}", app.status);
 
     // Switching tabs while scrubbing renders the new file at the scrubbed commit.
-    app.editor.open(&repo.path().join("new.txt")).unwrap();
+    app.editor
+        .open_pinned(&repo.path().join("new.txt"))
+        .unwrap();
     draw(&mut app, 120, 30);
     let view = app.scrub.view.as_ref().expect("still scrubbing");
     assert!(
