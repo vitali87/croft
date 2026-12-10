@@ -1234,6 +1234,103 @@ fn missing_pre_launch_task_and_stale_selection_error_loudly() {
     assert_eq!(app.selected_debug_config, None, "stale selection cleared");
 }
 
+/// #1065: a task matcher whose `fileLocation` reads the disk (a `search`
+/// walks folders) never resolves on the UI loop: the scan returns at once
+/// with nothing installed, and the worker's result lands on a later drain.
+/// An install for the pane in the meantime retires it, so a result that
+/// comes back late never replaces fresher problems.
+#[test]
+fn a_search_file_location_resolves_off_the_ui_loop_and_a_late_result_is_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("packages/ui/src")).unwrap();
+    std::fs::write(tmp.path().join("packages/ui/src/main.c"), "int x;\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let search = crate::problem_matchers::from_tasks_json_in(
+        &serde_json::json!({ "base": "$gcc", "fileLocation": "search" }),
+        tmp.path(),
+    )
+    .map(std::sync::Arc::new);
+    app.assign_task_matcher(4, search);
+
+    let out = "src/main.c:1:5: error: boom\n";
+    assert!(
+        !app.apply_build_scan(4, Some(tmp.path()), "make", out),
+        "nothing is installed before the paths resolve"
+    );
+    assert!(app.problems.groups().is_empty());
+    wait_for_worker(&mut app);
+    assert!(app.drain_resolved_problems());
+    let groups = app.problems.groups().to_vec();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(
+        groups[0].path,
+        tmp.path().join("packages/ui/src/main.c"),
+        "found by the search"
+    );
+
+    // A second batch goes to the worker, then the pane installs a newer
+    // one before it is back: the late result must not replace it.
+    assert!(!app.apply_build_scan(4, Some(tmp.path()), "make", out));
+    assert!(app.install_build_diags(
+        4,
+        Some(tmp.path()),
+        Vec::new(),
+        crate::build_matchers::DEFAULT_TABSTOP
+    ));
+    assert!(app.problems.groups().is_empty(), "the newer, empty batch");
+    wait_for_worker(&mut app);
+    assert!(
+        !app.drain_resolved_problems(),
+        "a retired batch is never installed"
+    );
+    assert!(app.problems.groups().is_empty());
+}
+
+/// Waits for the problem-paths worker's result (#1065), then hands it back
+/// for [`App::drain_resolved_problems`].
+fn wait_for_worker(app: &mut App) {
+    let resolved = app
+        .problem_paths
+        .1
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the worker resolves the batch");
+    app.problem_paths.0.send(resolved).unwrap();
+}
+
+/// #1065: a `relative` location based on `src` names `../main.c` as
+/// `src/../main.c`. Worked out on the disk, on the worker, it is the
+/// `main.c` an open editor holds, so the Open Files scope shows its problem
+/// instead of hiding it behind a path no editor has.
+#[test]
+fn a_relative_parent_step_shows_under_the_open_files_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("main.c"), "int x;\n").unwrap();
+    let mut app = App::new(ws.to_path_buf()).unwrap();
+    app.editor.open_pinned(&ws.join("main.c")).unwrap();
+    app.problems.scope = crate::widgets::problems::ProblemScope::OpenFiles;
+    let relative = crate::problem_matchers::from_tasks_json_in(
+        &serde_json::json!({
+            "base": "$gcc",
+            "fileLocation": ["relative", "${workspaceFolder}/src"]
+        }),
+        ws,
+    )
+    .map(std::sync::Arc::new);
+    app.assign_task_matcher(4, relative);
+
+    assert!(
+        !app.apply_build_scan(4, Some(ws), "make", "../main.c:1:5: error: boom\n"),
+        "a `..` resolves on the worker, not the UI loop"
+    );
+    wait_for_worker(&mut app);
+    assert!(app.drain_resolved_problems());
+    let groups = app.problems.groups().to_vec();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(groups[0].path, ws.join("main.c"));
+}
+
 #[test]
 fn a_task_problem_matcher_owns_its_pane_and_watch_publishes_win() {
     let tmp = tempfile::tempdir().unwrap();

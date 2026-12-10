@@ -22,7 +22,7 @@
 //! and env resolve exactly as if the user typed it.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One runnable task. `label` names it in the picker, `command` is the
 /// line written to the pane, `source` says which manifest declared it,
@@ -168,6 +168,32 @@ impl Task {
         out
     }
 
+    /// The working directory this task runs in (`options.cwd` expanded against
+    /// `ctx`, resolved relative to `ctx.workspace_folder` when relative, or
+    /// `ctx.workspace_folder` itself when omitted) (#1065). `None` when croft
+    /// cannot know it: the `cd` hands a variable croft does not expand
+    /// (`${HOME}`) to the shell, which may put the task anywhere. A known one
+    /// is the very folder [`Self::command_line`] `cd`s into.
+    pub fn resolved_cwd(&self, ctx: &crate::dap::configs::SubstCtx) -> Option<PathBuf> {
+        let Some(v) = &self.vscode else {
+            return Some(ctx.workspace_folder.clone());
+        };
+        let Some(raw_cwd) = &v.cwd else {
+            return Some(ctx.workspace_folder.clone());
+        };
+        let mut answered;
+        let ctx = if v.answers.is_empty() {
+            ctx
+        } else {
+            answered = ctx.clone();
+            answered
+                .inputs
+                .extend(v.answers.iter().map(|(k, a)| (k.clone(), a.clone())));
+            &answered
+        };
+        known_cwd(raw_cwd, ctx)
+    }
+
     /// The line to type into the task's shell. A tasks.json entry gets its
     /// `${workspaceFolder}` / `${file}` variables expanded (the shell would
     /// otherwise expand them to nothing and run `/scripts/build.sh`), each
@@ -219,7 +245,15 @@ impl Task {
         }
         let mut setup = Vec::new();
         if let Some(cwd) = &v.cwd {
-            setup.push(format!("cd {}", expand_task_text(cwd, ctx, true)?));
+            // A folder croft knows goes in as the absolute path `${cwd}`
+            // names too (#1065): a relative `cd sub` searches the shell's
+            // CDPATH and can land in another `sub`. Only one croft cannot
+            // work out is left for the shell to expand.
+            let dir = match known_cwd(cwd, ctx) {
+                Some(dir) => quote_word(&dir.to_string_lossy()),
+                None => expand_task_text(cwd, ctx, true)?,
+            };
+            setup.push(format!("cd {dir}"));
         }
         for (key, value) in &v.env {
             setup.push(format!(
@@ -318,6 +352,35 @@ fn expand_task_value(raw: &str, ctx: &crate::dap::configs::SubstCtx) -> Result<S
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// The folder a task's `options.cwd` names, when croft can work it out
+/// (#1065): `raw` expanded against `ctx`, joined to the workspace folder
+/// when relative, as an absolute path with its `.` and `..` folded the way a
+/// shell's `cd` folds them. The task `cd`s into exactly this path, so it is
+/// where the task runs, whatever CDPATH or symlinks say. `None` when the
+/// shell would have to expand a variable croft does not know (`${HOME}`),
+/// or `raw` uses one croft refuses to run without.
+fn known_cwd(raw: &str, ctx: &crate::dap::configs::SubstCtx) -> Option<PathBuf> {
+    let expanded = expand_task_value(raw, ctx).ok()?;
+    if expanded.contains("${") {
+        return None;
+    }
+    let joined = ctx.workspace_folder.join(&expanded);
+    if !joined.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
 }
 
 /// The literal text of `raw` between its `${...}` variables.
@@ -2466,6 +2529,80 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
         std::fs::write(tmp.path().join(".vscode/tasks.json"), tasks_json).unwrap();
         tmp
+    }
+
+    /// #1065: a task's working directory is what croft can work out of
+    /// `options.cwd`; one that hands the shell a variable croft does not
+    /// expand (`${HOME}`) is unknown rather than a folder under the
+    /// workspace named `${HOME}`.
+    #[test]
+    fn a_task_cwd_the_shell_must_expand_is_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".vscode")).unwrap();
+        std::fs::write(
+            tmp.path().join(".vscode/tasks.json"),
+            r#"{"tasks": [
+                {"label": "sub", "command": "make", "options": {"cwd": "subproj"}},
+                {"label": "ws", "command": "make", "options": {"cwd": "${workspaceFolder}/web"}},
+                {"label": "home", "command": "make", "options": {"cwd": "${HOME}/project"}},
+                {"label": "none", "command": "make"}
+            ]}"#,
+        )
+        .unwrap();
+        let tasks = discover_tasks(tmp.path());
+        let task = |label: &str| tasks.iter().find(|t| t.label == label).unwrap();
+        let ctx = ctx_at(tmp.path());
+        assert_eq!(
+            task("sub").resolved_cwd(&ctx),
+            Some(tmp.path().join("subproj"))
+        );
+        assert_eq!(task("ws").resolved_cwd(&ctx), Some(tmp.path().join("web")));
+        assert_eq!(task("home").resolved_cwd(&ctx), None);
+        assert_eq!(
+            task("none").resolved_cwd(&ctx),
+            Some(tmp.path().to_path_buf())
+        );
+        assert!(
+            task("home")
+                .command_line(&ctx)
+                .unwrap()
+                .starts_with("(cd ${HOME}"),
+            "a folder croft cannot work out is still the shell's to expand"
+        );
+    }
+
+    /// #1065: a relative `options.cwd` runs the task in the folder its
+    /// matcher's `${cwd}` names, even when the shell's CDPATH holds another
+    /// folder of that name, which `cd sub` would otherwise enter.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_task_cwd_runs_where_its_matcher_looks_whatever_cdpath_says() {
+        let (_tmp, root) = tasks_workspace(
+            r#"{ "tasks": [ { "label": "where", "type": "shell", "command": "pwd",
+                              "options": { "cwd": "sub" } } ] }"#,
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir(elsewhere.path().join("sub")).unwrap();
+        let tasks = discover_tasks(&root);
+        let task = tasks.iter().find(|t| t.label == "where").unwrap();
+        let ctx = ctx_at(&root);
+        let line = task.command_line(&ctx).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &line])
+            .current_dir(&root)
+            .env("CDPATH", elsewhere.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("{}\n", root.join("sub").display()),
+            "{line}"
+        );
+        assert_eq!(
+            task.resolved_cwd(&ctx),
+            Some(root.join("sub")),
+            "the matcher's ${{cwd}} is the same folder"
+        );
     }
 
     fn ctx_at(root: &Path) -> crate::dap::configs::SubstCtx {
