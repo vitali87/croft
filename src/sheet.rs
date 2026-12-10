@@ -451,6 +451,28 @@ impl SheetData {
         self.recompute_widths();
     }
 
+    /// Overwrite many cells at once (#1125), each `(row, col, value)` with
+    /// `None` as the row for the header row: one revision bump and one
+    /// pass over the sheet for the column widths, where `set_cell` per
+    /// cell would re-measure the whole sheet for each. A row or column
+    /// outside the grid is left alone.
+    pub fn set_cells(&mut self, cells: Vec<(Option<usize>, usize, String)>) {
+        if cells.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        for (row, col, value) in cells {
+            let target = match row {
+                None => Some(&mut self.headers),
+                Some(r) => self.rows.get_mut(r),
+            };
+            if let Some(cell) = target.and_then(|r| r.get_mut(col)) {
+                *cell = value;
+            }
+        }
+        self.recompute_widths();
+    }
+
     pub fn cell(&self, row: usize, col: usize) -> &str {
         self.rows
             .get(row)
@@ -737,12 +759,17 @@ fn quoted_fields(raw: &[u8], delim: u8) -> Vec<bool> {
     }
 }
 
-/// Outcome of an xlsx edit save (#178).
+/// Outcome of an xlsx edit save (#178, #1125).
 pub struct XlsxSaveReport {
     pub written: usize,
     /// A1-style coordinates of formula cells left untouched because the
     /// caller did not consent to overwriting formulas.
     pub formula_skipped: Vec<String>,
+    /// Formula cells whose cached results the save cleared (#1125), as
+    /// `(sheet_name, row_1based, col_1based, formula)`, the formula without
+    /// its `=` and expanded for each cell of a shared formula (empty when
+    /// its text is unknown), so the open grid stops showing the old totals.
+    pub cleared_formulas: Vec<(String, u32, u32, String)>,
 }
 
 /// Write grid cell edits back into the workbook by patching only the edited
@@ -753,6 +780,11 @@ pub struct XlsxSaveReport {
 /// workbook is written in place. A cell that holds a FORMULA (`<f>`) is
 /// skipped unless `overwrite_formulas`, since the grid shows calamine's cached
 /// value and writing it back would destroy the formula silently.
+///
+/// Once any cell is written, every formula in the workbook loses its cached
+/// result (`<v>`) and `xl/workbook.xml` asks for a full recalculation on load
+/// (#1125): croft cannot recalculate, and a cached total left in place would
+/// be shown as current by every reader after the inputs changed.
 pub fn save_xlsx_edits(
     path: &Path,
     sheets: &[SheetData],
@@ -807,6 +839,41 @@ pub fn save_xlsx_edits(
         formula_skipped.extend(patch.formula_skipped);
         any_formula_overwritten |= patch.formula_overwritten;
         patched_xml.insert(entry_path, patch.xml);
+    }
+
+    // Any written cell can change what a formula anywhere in the workbook
+    // computes (#1125): drop every cached result and have the workbook
+    // recalculated when it is next opened.
+    let mut cleared_formulas = Vec::new();
+    if written > 0 {
+        let mut worksheets: Vec<(&String, &String)> = sheet_paths.iter().collect();
+        worksheets.sort();
+        for (sheet_name, entry_path) in worksheets {
+            let cleared = match patched_xml.get(entry_path) {
+                Some(xml) => clear_formula_caches(xml, sheet_name)?,
+                None => {
+                    let Ok(mut file) = archive.by_name(entry_path) else {
+                        continue;
+                    };
+                    let mut xml = Vec::new();
+                    file.read_to_end(&mut xml).map_err(|e| e.to_string())?;
+                    clear_formula_caches(&xml, sheet_name)?
+                }
+            };
+            if let Some((xml, cells)) = cleared {
+                patched_xml.insert(entry_path.clone(), xml);
+                cleared_formulas.extend(cells);
+            }
+        }
+        let wb_entry = resolve_zip_entry_name(&archive, "xl/workbook.xml")
+            .ok_or_else(|| "missing xl/workbook.xml in xlsx archive".to_string())?;
+        let mut wb_xml = Vec::new();
+        archive
+            .by_name(&wb_entry)
+            .map_err(|e| e.to_string())?
+            .read_to_end(&mut wb_xml)
+            .map_err(|e| e.to_string())?;
+        patched_xml.insert(wb_entry, ensure_workbook_full_calc_on_load(&wb_xml)?);
     }
 
     // Overwriting a formula cell leaves any existing `xl/calcChain.xml`
@@ -869,7 +936,309 @@ pub fn save_xlsx_edits(
     Ok(XlsxSaveReport {
         written,
         formula_skipped,
+        cleared_formulas,
     })
+}
+
+/// Set `fullCalcOnLoad="1"` on `<calcPr>` in `xl/workbook.xml` (#1125), so
+/// Excel and LibreOffice recalculate every formula when the saved workbook
+/// opens instead of trusting results croft could not recompute. A workbook
+/// without `<calcPr>` gains one where the schema orders it: before the first
+/// element that follows it, or at the end of `<workbook>`.
+fn ensure_workbook_full_calc_on_load(xml: &[u8]) -> Result<Vec<u8>, String> {
+    use quick_xml::events::{BytesStart, Event};
+
+    // The `CT_Workbook` children the schema puts after `calcPr`.
+    const AFTER_CALC_PR: &[&[u8]] = &[
+        b"oleSize",
+        b"customWorkbookViews",
+        b"pivotCaches",
+        b"smartTagPr",
+        b"smartTagTypes",
+        b"webPublishing",
+        b"fileRecoveryPr",
+        b"webPublishObjects",
+        b"extLst",
+    ];
+    fn with_full_calc(e: &BytesStart<'_>) -> BytesStart<'static> {
+        let mut calc = BytesStart::new(String::from_utf8_lossy(e.name().as_ref()).into_owned());
+        for attr in e.attributes().flatten() {
+            if attr.key.local_name().as_ref() != b"fullCalcOnLoad" {
+                calc.push_attribute(attr);
+            }
+        }
+        calc.push_attribute(("fullCalcOnLoad", "1"));
+        calc
+    }
+    let err = |e: &dyn std::fmt::Display| format!("xl/workbook.xml: {e}");
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut writer = quick_xml::Writer::new(Vec::with_capacity(xml.len() + 32));
+    let mut buf = Vec::new();
+    // Open elements; the root's children arrive at depth 1, and so does
+    // the root's own end tag.
+    let mut depth = 0usize;
+    let mut prefix = String::new();
+    let mut have_calc_pr = false;
+    loop {
+        let ev = reader.read_event_into(&mut buf).map_err(|e| err(&e))?;
+        if !have_calc_pr && depth == 1 {
+            let insert_here = match &ev {
+                Event::Start(e) | Event::Empty(e) => {
+                    AFTER_CALC_PR.contains(&e.local_name().as_ref())
+                }
+                Event::End(_) => true,
+                _ => false,
+            };
+            if insert_here {
+                have_calc_pr = true;
+                let mut calc = BytesStart::new(prefixed_tag(&prefix, "calcPr"));
+                calc.push_attribute(("fullCalcOnLoad", "1"));
+                writer
+                    .write_event(Event::Empty(calc))
+                    .map_err(|e| err(&e))?;
+            }
+        }
+        match ev {
+            Event::Eof => break,
+            Event::Empty(e) if depth == 1 && e.local_name().as_ref() == b"calcPr" => {
+                have_calc_pr = true;
+                writer.write_event(Event::Empty(with_full_calc(&e)))
+            }
+            Event::Start(e) if depth == 1 && e.local_name().as_ref() == b"calcPr" => {
+                have_calc_pr = true;
+                depth += 1;
+                writer.write_event(Event::Start(with_full_calc(&e)))
+            }
+            Event::Start(e) => {
+                if depth == 0 {
+                    prefix = xml_tag_prefix(e.name().as_ref());
+                }
+                depth += 1;
+                writer.write_event(Event::Start(e))
+            }
+            Event::End(e) => {
+                depth = depth.saturating_sub(1);
+                writer.write_event(Event::End(e))
+            }
+            other => writer.write_event(other),
+        }
+        .map_err(|e| err(&e))?;
+        buf.clear();
+    }
+    Ok(writer.into_inner())
+}
+
+/// Drop the cached result of every formula cell in one worksheet part
+/// (#1125): the `<v>` child goes, and so does the cell's `t`, which only
+/// typed that result; the `<f>` stays exactly as it was. Returns the new
+/// part and the cleared cells as `(sheet, row, col, formula)` (1-based,
+/// formula without `=`, a shared formula expanded to each cell), or
+/// `None` when the part holds no formula.
+#[allow(clippy::type_complexity)]
+fn clear_formula_caches(
+    xml: &[u8],
+    sheet_name: &str,
+) -> Result<Option<(Vec<u8>, Vec<(String, u32, u32, String)>)>, String> {
+    use quick_xml::events::{BytesEnd, BytesStart, Event};
+    use std::collections::HashMap;
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut writer = quick_xml::Writer::new(Vec::with_capacity(xml.len()));
+    let mut buf = Vec::new();
+    let mut cell_buf = Vec::new();
+    let mut cleared = Vec::new();
+    // Shared-formula anchors by `si`, for the cells that only point at one.
+    let mut masters: HashMap<String, SharedFormulaMaster> = HashMap::new();
+    let mut in_sheet_data = false;
+    let mut current_row_num = 0u32;
+    let mut next_col = 1u32;
+    let cell_ref = |e: &BytesStart<'_>, next_col: u32, row: u32| {
+        e.attributes()
+            .flatten()
+            .find(|a| a.key.as_ref() == b"r")
+            .and_then(|a| a.unescape_value().ok())
+            .and_then(|s| parse_cell_ref(&s))
+            .unwrap_or((next_col, row))
+    };
+
+    loop {
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| e.to_string())?;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if e.local_name().as_ref() == b"sheetData" => {
+                in_sheet_data = true;
+            }
+            Event::End(ref e) if e.local_name().as_ref() == b"sheetData" => {
+                in_sheet_data = false;
+            }
+            Event::Start(ref e) | Event::Empty(ref e)
+                if in_sheet_data && e.local_name().as_ref() == b"row" =>
+            {
+                current_row_num = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(current_row_num + 1);
+                next_col = 1;
+            }
+            Event::Empty(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
+                next_col = cell_ref(e, next_col, current_row_num).0 + 1;
+            }
+            Event::Start(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
+                let (col, row) = cell_ref(e, next_col, current_row_num);
+                next_col = col + 1;
+                let start = e.to_owned();
+                // The cell's children, and what its `<f>` says.
+                let mut children: Vec<Event<'static>> = Vec::new();
+                let mut formula: Option<(String, Option<String>, bool)> = None;
+                let mut in_f = false;
+                let mut depth = 1usize;
+                loop {
+                    let inner = reader
+                        .read_event_into(&mut cell_buf)
+                        .map_err(|e| e.to_string())?;
+                    match &inner {
+                        Event::Start(t) | Event::Empty(t)
+                            if depth == 1 && t.local_name().as_ref() == b"f" =>
+                        {
+                            let mut shared = None;
+                            let mut has_ref = false;
+                            let mut is_shared = false;
+                            for attr in t.attributes().flatten() {
+                                match attr.key.as_ref() {
+                                    b"t" => {
+                                        is_shared = attr
+                                            .unescape_value()
+                                            .is_ok_and(|v| v.as_ref() == "shared")
+                                    }
+                                    b"si" => {
+                                        shared = attr.unescape_value().ok().map(|v| v.into_owned())
+                                    }
+                                    b"ref" => has_ref = true,
+                                    _ => {}
+                                }
+                            }
+                            formula = Some((String::new(), shared.filter(|_| is_shared), has_ref));
+                            if matches!(inner, Event::Start(_)) {
+                                in_f = true;
+                                depth += 1;
+                            }
+                        }
+                        Event::Start(_) => depth += 1,
+                        Event::End(_) => {
+                            depth -= 1;
+                            in_f = false;
+                        }
+                        Event::Text(t) if in_f => {
+                            if let (Ok(s), Some(f)) = (t.xml_content(), formula.as_mut()) {
+                                f.0.push_str(&s);
+                            }
+                        }
+                        Event::CData(c) if in_f => {
+                            if let (Ok(s), Some(f)) = (c.xml_content(), formula.as_mut()) {
+                                f.0.push_str(&s);
+                            }
+                        }
+                        Event::GeneralRef(r) if in_f => {
+                            if let Some(f) = formula.as_mut() {
+                                append_xml_ref(&mut f.0, r);
+                            }
+                        }
+                        Event::Eof => return Err(String::from("worksheet ends inside a cell")),
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    children.push(inner.into_owned());
+                    cell_buf.clear();
+                }
+                cell_buf.clear();
+                let tag = String::from_utf8_lossy(start.name().as_ref()).into_owned();
+                let Some((text, shared, has_ref)) = formula else {
+                    writer
+                        .write_event(Event::Start(start))
+                        .map_err(|e| e.to_string())?;
+                    for child in children {
+                        writer.write_event(child).map_err(|e| e.to_string())?;
+                    }
+                    writer
+                        .write_event(Event::End(BytesEnd::new(tag)))
+                        .map_err(|e| e.to_string())?;
+                    buf.clear();
+                    continue;
+                };
+                let mut cleared_start = BytesStart::new(tag.clone());
+                for attr in start.attributes().flatten() {
+                    if attr.key.as_ref() != b"t" {
+                        cleared_start.push_attribute(attr);
+                    }
+                }
+                writer
+                    .write_event(Event::Start(cleared_start))
+                    .map_err(|e| e.to_string())?;
+                // Every child but `<v>` (and what it holds).
+                let mut child_depth = 0usize;
+                let mut skipping = false;
+                for child in children {
+                    let at_top = child_depth == 0;
+                    match &child {
+                        Event::Start(_) => child_depth += 1,
+                        Event::End(_) => child_depth -= 1,
+                        _ => {}
+                    }
+                    if at_top {
+                        skipping = match &child {
+                            Event::Start(t) | Event::Empty(t) => t.local_name().as_ref() == b"v",
+                            _ => false,
+                        };
+                    }
+                    if !skipping {
+                        writer.write_event(child).map_err(|e| e.to_string())?;
+                    }
+                }
+                writer
+                    .write_event(Event::End(BytesEnd::new(tag)))
+                    .map_err(|e| e.to_string())?;
+                let shown = match shared {
+                    Some(si) if has_ref && !text.is_empty() => {
+                        masters.insert(
+                            si,
+                            SharedFormulaMaster {
+                                col,
+                                row,
+                                formula: text.clone(),
+                            },
+                        );
+                        text
+                    }
+                    Some(si) if text.is_empty() => masters.get(&si).map_or_else(String::new, |m| {
+                        shift_excel_formula(
+                            &m.formula,
+                            i64::from(col) - i64::from(m.col),
+                            i64::from(row) - i64::from(m.row),
+                        )
+                    }),
+                    _ => text,
+                };
+                cleared.push((sheet_name.to_string(), row, col, shown));
+                buf.clear();
+                continue;
+            }
+            _ => {}
+        }
+        writer.write_event(ev).map_err(|e| e.to_string())?;
+        buf.clear();
+    }
+    if cleared.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((writer.into_inner(), cleared)))
 }
 
 /// Write `bytes` to a sibling temporary file in the same directory as `path`,
@@ -2345,16 +2714,32 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
         // A sheet whose cells cannot be streamed (a chart sheet, a broken
         // part) is skipped rather than built unmeasured, as one whose range
         // cannot be read is below.
+        // Formula cells with no cached result (#1125), `(row, col, formula)`:
+        // read in the same pass and counted in the extent, so the grid
+        // shows them, and makes room for them, within the cell budget.
+        let mut uncached: Vec<(u32, u32, String)> = Vec::new();
         let extent = match &mut workbook {
             calamine::Sheets::Xlsx(x) => {
                 let Ok(mut r) = x.worksheet_cells_reader(&name) else {
                     continue;
                 };
+                let mut shared = std::collections::HashMap::new();
                 let Ok(extent) = streamed_extent(|| {
-                    r.next_cell().map(|c| {
+                    r.next_cell_with_formula_metadata().map(|c| {
                         c.map(|c| {
-                            let (row, col) = c.get_position();
-                            (row, col, matches!(c.get_value(), calamine::DataRef::Empty))
+                            let (row, col) = c.pos;
+                            let empty = matches!(c.value, calamine::DataRef::Empty);
+                            let formula = c
+                                .formula
+                                .and_then(|f| xlsx_formula_text(&mut shared, c.pos, f, empty));
+                            let shown = match formula {
+                                Some(f) if (uncached.len() as u64) < MAX_SHEET_CELLS => {
+                                    uncached.push((row, col, f));
+                                    true
+                                }
+                                _ => false,
+                            };
+                            (row, col, empty && !shown)
                         })
                     })
                 }) else {
@@ -2387,10 +2772,13 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
             Ok(r) => r,
             Err(_) => continue,
         };
-        let origin = range.start().unwrap_or((0, 0));
+        let mut origin = range.start().unwrap_or((0, 0));
         let mut rows: Vec<Vec<String>> = Vec::with_capacity(range.height());
         for row in range.rows() {
             rows.push(row.iter().map(format_cell).collect());
+        }
+        if !uncached.is_empty() {
+            (origin, rows) = place_uncached_formulas(origin, rows, uncached);
         }
         let (headers, body) = split_header(rows);
         let col_widths = compute_col_widths(headers.as_ref(), &body);
@@ -2411,6 +2799,102 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
     }
     let _ = Data::Empty; // keeps the import explicit even if unused above
     Ok(out)
+}
+
+/// How a grid cell shows a formula whose result is not known (#1125):
+/// `=SUM(B3:B4)`, the way a spreadsheet's formula bar writes it. Empty for
+/// a formula whose text is not known either.
+pub fn formula_display(formula: &str) -> String {
+    if formula.is_empty() || formula.starts_with('=') {
+        formula.to_string()
+    } else {
+        format!("={formula}")
+    }
+}
+
+/// The formula text an xlsx cell shows when the file has no cached result
+/// for it (#1125), or `None` for a cell that has one or holds no formula.
+/// Each shared formula's anchor is remembered by its index as the cells
+/// stream past, so a later cell of the group gets its own expansion; an
+/// index is a key, never a size, so a crafted one allocates nothing.
+fn xlsx_formula_text(
+    shared: &mut std::collections::HashMap<usize, (String, (u32, u32))>,
+    pos: (u32, u32),
+    formula: calamine::XlsxFormulaMetadata,
+    uncached: bool,
+) -> Option<String> {
+    use calamine::XlsxFormulaMetadata as F;
+    let text = match formula {
+        F::Normal { formula } => formula,
+        F::Shared {
+            shared_index,
+            range,
+            formula,
+        } => {
+            let start = range.map_or(pos, |r| r.start);
+            shared.insert(shared_index, (formula.clone(), start));
+            formula
+        }
+        F::SharedDerived { shared_index } if uncached => {
+            let (template, start) = shared.get(&shared_index)?;
+            calamine::expand_shared_formula(template, *start, pos).ok()?
+        }
+        _ => return None,
+    };
+    (uncached && !text.trim().is_empty()).then_some(text)
+}
+
+/// Lay the formula cells that have no cached result into a sheet's grid
+/// as `=formula` (#1125). calamine's range spans the values only, so the
+/// grid grows to reach a formula outside it, on any side; the formulas
+/// were counted in the sheet's measured extent, so the grown grid is
+/// within the cell budget. Returns the grid's new origin and rows.
+fn place_uncached_formulas(
+    origin: (u32, u32),
+    rows: Vec<Vec<String>>,
+    formulas: Vec<(u32, u32, String)>,
+) -> ((u32, u32), Vec<Vec<String>>) {
+    let width = rows.first().map_or(0, Vec::len);
+    let values = !rows.is_empty() && width > 0;
+    let mut bounds = values.then(|| {
+        (
+            origin.0,
+            origin.1,
+            origin.0 + rows.len() as u32 - 1,
+            origin.1 + width as u32 - 1,
+        )
+    });
+    for &(r, c, _) in &formulas {
+        bounds = Some(match bounds {
+            None => (r, c, r, c),
+            Some((r0, c0, r1, c1)) => (r0.min(r), c0.min(c), r1.max(r), c1.max(c)),
+        });
+    }
+    let Some((r0, c0, r1, c1)) = bounds else {
+        return (origin, rows);
+    };
+    let (height, new_width) = ((r1 - r0) as usize + 1, (c1 - c0) as usize + 1);
+    let mut grid = if values && (r0, c0) == origin && (height, new_width) == (rows.len(), width) {
+        rows
+    } else {
+        let mut grid = vec![vec![String::new(); new_width]; height];
+        if values {
+            let (dr, dc) = ((origin.0 - r0) as usize, (origin.1 - c0) as usize);
+            for (ri, row) in rows.into_iter().enumerate() {
+                for (ci, cell) in row.into_iter().enumerate() {
+                    grid[dr + ri][dc + ci] = cell;
+                }
+            }
+        }
+        grid
+    };
+    for (r, c, formula) in formulas {
+        let cell = &mut grid[(r - r0) as usize][(c - c0) as usize];
+        if cell.is_empty() {
+            *cell = formula_display(&formula);
+        }
+    }
+    ((r0, c0), grid)
 }
 
 fn format_cell(d: &calamine::Data) -> String {
@@ -2922,6 +3406,250 @@ pub(crate) mod tests {
         let book3 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
         let ws3 = book3.sheet_by_name("Sheet1").unwrap();
         assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
+    }
+
+    /// #1125: editing an `.xlsx` input cell and saving must clear stale cached
+    /// `<v>` results on formula cells (across all sheets) while keeping their
+    /// `<f>` formulas intact, set `fullCalcOnLoad="1"` on `<calcPr>` in
+    /// `xl/workbook.xml`, and display the formula (`=SUM(...)`) instead of the
+    /// stale total when reopened.
+    #[test]
+    fn xlsx_edit_clears_stale_formula_caches_and_sets_full_calc_on_load() {
+        use std::io::Read as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("budget.xlsx");
+        let mut book = umya_spreadsheet::new_file();
+        let ws = book.sheet_mut(0).unwrap();
+        ws.set_name("Budget");
+        ws.cell_mut((1, 2)).set_value("Item");
+        ws.cell_mut((2, 2)).set_value("Amount");
+        ws.cell_mut((1, 3)).set_value("Laptops");
+        ws.cell_mut((2, 3)).set_value_number(4200.0);
+        ws.cell_mut((1, 4)).set_value("Cloud");
+        ws.cell_mut((2, 4)).set_value_number(1850.5);
+        ws.cell_mut((1, 5)).set_value("Total");
+        ws.cell_mut((2, 5))
+            .set_formula("SUM(B3:B4)")
+            .set_formula_result_number(6050.5);
+        umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+
+        let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        assert_eq!(view.sheets[0].cell(2, 1), "6050.5");
+        view.sheets[0].set_cell(0, 1, String::from("4500"));
+        let report = super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], false).unwrap();
+        assert_eq!(report.written, 1);
+        assert_eq!(report.cleared_formulas.len(), 1);
+        assert_eq!(report.cleared_formulas[0].0, "Budget");
+        assert_eq!(report.cleared_formulas[0].3, "SUM(B3:B4)");
+
+        // 1) xl/workbook.xml has fullCalcOnLoad="1" on <calcPr>.
+        let file = std::fs::File::open(&p).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut wb_xml = String::new();
+        archive
+            .by_name("xl/workbook.xml")
+            .unwrap()
+            .read_to_string(&mut wb_xml)
+            .unwrap();
+        assert!(
+            wb_xml.contains("fullCalcOnLoad=\"1\""),
+            "xl/workbook.xml must carry fullCalcOnLoad=\"1\": {wb_xml}"
+        );
+
+        // 2) Formula stays intact in umya, with its stale cached result cleared.
+        let book2 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+        let ws2 = book2.sheet_by_name("Budget").unwrap();
+        let total = ws2.cell((2u32, 5u32)).unwrap();
+        assert!(total.is_formula(), "formula must be preserved");
+        assert_eq!(total.formula(), "SUM(B3:B4)");
+        assert!(
+            total.value().is_empty(),
+            "stale cached total must be cleared, got {:?}",
+            total.value()
+        );
+
+        // 3) Reopening in croft surfaces the formula rather than stale 6050.5.
+        let reopened = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        assert_eq!(reopened.sheets[0].cell(0, 1), "4500");
+        assert_eq!(reopened.sheets[0].cell(2, 1), "=SUM(B3:B4)");
+    }
+
+    /// The text of one zip member of the workbook at `path`.
+    fn zip_member(path: &std::path::Path, name: &str) -> String {
+        use std::io::Read as _;
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let mut text = String::new();
+        archive
+            .by_name(name)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
+
+    /// #1125: a save clears the cached result of every formula, shared ones
+    /// included, keeps each `<f>` as written, reports each cell's own
+    /// formula, and asks for a recalculation where the workbook had no
+    /// `<calcPr>`. Reopened, formulas outside the values' extent still show.
+    #[test]
+    fn an_xlsx_save_clears_every_formula_cache_shared_ones_included() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("shared.xlsx");
+        xlsx_with(
+            &p,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>n</t></is></c><c r="B1"><f>SUM(A2:A3)</f><v>3</v></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2"><f t="shared" ref="B2:B3" si="0">A2*2</f><v>2</v></c></row><row r="3"><c r="A3"><v>2</v></c><c r="B3"><f t="shared" si="0"/><v>4</v></c><c r="C3" t="str"><f>"x"&amp;A3</f><v>x2</v></c></row>"#,
+        );
+        let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        assert_eq!(view.sheets[0].headers, ["n", "3", ""]);
+        view.sheets[0].set_cell(0, 0, String::from("5"));
+        let report = super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false).unwrap();
+        assert_eq!(report.written, 1);
+        let cleared: Vec<_> = report
+            .cleared_formulas
+            .iter()
+            .map(|(s, r, c, f)| (s.as_str(), *r, *c, f.as_str()))
+            .collect();
+        assert_eq!(
+            cleared,
+            [
+                ("Sheet1", 1, 2, "SUM(A2:A3)"),
+                ("Sheet1", 2, 2, "A2*2"),
+                ("Sheet1", 3, 2, "A3*2"),
+                ("Sheet1", 3, 3, "\"x\"&A3"),
+            ]
+        );
+
+        let sheet = zip_member(&p, "xl/worksheets/sheet1.xml");
+        assert_strict_xml_valid(sheet.as_bytes());
+        assert!(!sheet.contains("<v>3</v>"), "{sheet}");
+        assert!(
+            !sheet.contains("<v>4</v>") && !sheet.contains("x2"),
+            "{sheet}"
+        );
+        assert!(
+            !sheet.contains(r#"t="str""#),
+            "a cleared result keeps no type: {sheet}"
+        );
+        assert!(sheet.contains(r#"<f t="shared" si="0"/>"#), "{sheet}");
+        assert!(
+            sheet.contains("<f>&quot;x&quot;&amp;A3</f>") || sheet.contains(r#"<f>"x"&amp;A3</f>"#),
+            "{sheet}"
+        );
+        assert!(sheet.contains("<v>5</v>"), "the edit landed: {sheet}");
+        let workbook = zip_member(&p, "xl/workbook.xml");
+        assert!(
+            workbook.contains(r#"<calcPr fullCalcOnLoad="1"/></workbook>"#),
+            "{workbook}"
+        );
+
+        let reopened = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        let s = &reopened.sheets[0];
+        assert_eq!(s.origin, (0, 0));
+        assert_eq!(s.headers, ["n", "=SUM(A2:A3)", ""]);
+        assert_eq!(s.rows, [["5", "=A2*2", ""], ["2", "=A3*2", "=\"x\"&A3"]]);
+    }
+
+    /// #1125: a formula with no cached result above, left of, below or right
+    /// of every value widens the grid to reach it instead of vanishing.
+    #[test]
+    fn uncached_formulas_outside_the_values_widen_the_grid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("around.xlsx");
+        xlsx_with(
+            &p,
+            r#"<row r="1"><c r="A1"><f>B2+1</f></c></row><row r="2"><c r="B2"><v>1</v></c><c r="C2"><v>2</v></c></row><row r="4"><c r="D4"><f>C2*2</f></c></row>"#,
+        );
+        let view = super::open_sheet(&p).unwrap();
+        let s = &view.sheets[0];
+        assert_eq!(s.origin, (0, 0));
+        assert_eq!(s.headers, ["=B2+1", "", "", ""]);
+        assert_eq!(
+            s.rows,
+            [["", "1", "2", ""], ["", "", "", ""], ["", "", "", "=C2*2"],]
+        );
+        assert_eq!(s.col_count(), 4);
+    }
+
+    /// #1125 (review): formulas count toward the cell budget like values, so
+    /// two at opposite corners are refused before any grid is built for them.
+    #[test]
+    fn an_xlsx_with_uncached_formulas_at_opposite_corners_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("corner-formulas.xlsx");
+        xlsx_with(
+            &p,
+            r#"<row r="1"><c r="A1"><f>1+1</f></c></row><row r="1048576"><c r="XFD1048576"><f>2+2</f></c></row>"#,
+        );
+        let Err(err) = super::open_sheet(&p) else {
+            panic!("must be refused");
+        };
+        let err = err.to_string();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    /// #1125: a shared formula's index is only a key: one far past any real
+    /// group allocates nothing, and the group's cells still expand.
+    #[test]
+    fn a_huge_shared_formula_index_opens_and_expands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("si.xlsx");
+        xlsx_with(
+            &p,
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="shared" ref="B1:B2" si="4000000000">A1*3</f></c></row><row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="shared" si="4000000000"/></c></row>"#,
+        );
+        let view = super::open_sheet(&p).unwrap();
+        let s = &view.sheets[0];
+        assert_eq!(s.headers, ["1", "=A1*3"]);
+        assert_eq!(s.rows, [["2", "=A2*3"]]);
+    }
+
+    /// #1125: `fullCalcOnLoad="1"` joins an existing `<calcPr>` (replacing
+    /// any other value of it), or a new one goes where the schema orders it,
+    /// under the root's own prefix.
+    #[test]
+    fn full_calc_on_load_is_set_once_and_in_schema_order() {
+        let patch = |xml: &str| {
+            String::from_utf8(super::ensure_workbook_full_calc_on_load(xml.as_bytes()).unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            patch(r#"<workbook><sheets/><calcPr calcId="191029"/></workbook>"#),
+            r#"<workbook><sheets/><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>"#
+        );
+        assert_eq!(
+            patch(r#"<workbook><calcPr fullCalcOnLoad="0" calcId="1"></calcPr></workbook>"#),
+            r#"<workbook><calcPr calcId="1" fullCalcOnLoad="1"></calcPr></workbook>"#
+        );
+        assert_eq!(
+            patch(r#"<workbook><sheets/><definedNames/><pivotCaches/><extLst/></workbook>"#),
+            r#"<workbook><sheets/><definedNames/><calcPr fullCalcOnLoad="1"/><pivotCaches/><extLst/></workbook>"#
+        );
+        assert_eq!(
+            patch(r#"<x:workbook xmlns:x="urn:x"><x:sheets><x:sheet/></x:sheets></x:workbook>"#),
+            r#"<x:workbook xmlns:x="urn:x"><x:sheets><x:sheet/></x:sheets><x:calcPr fullCalcOnLoad="1"/></x:workbook>"#
+        );
+    }
+
+    /// #1125 (review): a batch of cell updates, header row included, bumps
+    /// the revision once and lays the columns out for the new text.
+    #[test]
+    fn set_cells_updates_header_and_body_in_one_revision() {
+        let mut s = super::sheet_data_from_parts(
+            String::from("S"),
+            vec![String::from("a"), String::from("1")],
+            vec![vec![String::from("b"), String::from("2")]],
+        );
+        let before = s.revision;
+        s.set_cells(vec![
+            (None, 1, String::from("=SUM(B2:B9999)")),
+            (Some(0), 1, String::from("=B1")),
+            (Some(5), 0, String::from("outside")),
+            (Some(0), 7, String::from("outside")),
+        ]);
+        assert_eq!(s.revision, before + 1);
+        assert_eq!(s.headers, ["a", "=SUM(B2:B9999)"]);
+        assert_eq!(s.rows, [["b", "=B1"]]);
+        assert!(s.col_widths[1] as usize >= "=SUM(B2:B9999)".len());
     }
 
     /// Strict XML well-formedness check (matching start/end tags, including prefixes).

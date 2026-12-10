@@ -747,6 +747,55 @@ fn xlsx_grid_editing_saves_cells_and_holds_formulas_for_consent() {
     assert_eq!(ws3.cell((2u32, 3u32)).unwrap().value(), "8");
 }
 
+/// #1125 (review): after a save, every formula whose cached total was
+/// cleared shows its formula in the open grid, the header row's included
+/// (a total above its inputs), and the columns widen for it.
+#[test]
+fn an_xlsx_save_shows_formulas_in_place_of_stale_totals_header_row_included() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("totals.xlsx");
+    let mut book = umya_spreadsheet::new_file();
+    let ws = book.sheet_mut(0).unwrap();
+    ws.cell_mut((1u32, 1u32)).set_value("Total");
+    ws.cell_mut((2u32, 1u32))
+        .set_formula("SUM(B2:B3)")
+        .set_formula_result_default("5");
+    ws.cell_mut((1u32, 2u32)).set_value("a");
+    ws.cell_mut((2u32, 2u32)).set_value_number(2);
+    ws.cell_mut((1u32, 3u32)).set_value("b");
+    ws.cell_mut((2u32, 3u32)).set_value_number(3);
+    ws.cell_mut((1u32, 4u32)).set_value("double");
+    ws.cell_mut((2u32, 4u32))
+        .set_formula("B2*2")
+        .set_formula_result_default("4");
+    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&p).unwrap();
+    {
+        let s = &app.editor.sheet.as_ref().unwrap().sheets[0];
+        assert_eq!(s.headers, ["Total", "5"]);
+        assert_eq!(s.cell(2, 1), "4");
+    }
+    // a's amount (0,1) becomes 7.
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_sheet_key(key(KeyCode::Char('7'), KeyModifiers::NONE));
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty, "saved: {}", app.status);
+
+    let s = &app.editor.sheet.as_ref().unwrap().sheets[0];
+    assert_eq!(
+        s.headers,
+        ["Total", "=SUM(B2:B3)"],
+        "the header row's total"
+    );
+    assert_eq!(s.cell(0, 1), "7");
+    assert_eq!(s.cell(2, 1), "=B2*2");
+    assert!(s.col_widths[1] as usize >= "=SUM(B2:B3)".len());
+}
+
 /// #1618: F2 is the spreadsheet "edit this cell" key, caret at the end, as
 /// docs/KEYBINDINGS.md says. Rename Symbol used to swallow it, so the next
 /// characters replaced the value instead of appending to it.

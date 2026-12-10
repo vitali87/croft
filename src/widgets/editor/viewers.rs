@@ -2025,6 +2025,40 @@ impl Editor {
                         report.formula_skipped.join(", ")
                     );
                 }
+                // The save dropped every formula's cached result (#1125):
+                // the grid shows those cells' formulas instead of totals
+                // that may no longer hold, header row included. A formula
+                // cell still holding a typed overwrite keeps it. One batch
+                // per sheet, so the columns are measured once.
+                let index: std::collections::HashMap<&str, usize> = view
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .map(|(si, s)| (s.name.as_str(), si))
+                    .collect();
+                let mut shown: std::collections::BTreeMap<usize, Vec<_>> = Default::default();
+                for (sheet_name, row_1based, col_1based, formula) in &report.cleared_formulas {
+                    let Some(&si) = index.get(sheet_name.as_str()) else {
+                        continue;
+                    };
+                    let (top, left) = view.sheets[si].origin;
+                    // The header row is the file's row `top + 1`.
+                    let (Some(r), Some(c)) = (
+                        row_1based.checked_sub(top + 1).map(|v| v as usize),
+                        col_1based.checked_sub(left + 1).map(|v| v as usize),
+                    ) else {
+                        continue;
+                    };
+                    let row = r.checked_sub(1);
+                    if row.is_some_and(|r| view.cell_edits.contains(&(si, r, c))) {
+                        continue;
+                    }
+                    let display = crate::sheet::formula_display(formula);
+                    shown.entry(si).or_default().push((row, c, display));
+                }
+                for (si, cells) in shown {
+                    view.sheets[si].set_cells(cells);
+                }
             }
         }
         let still_dirty = self.sheet.as_ref().is_some_and(|v| v.dirty);
