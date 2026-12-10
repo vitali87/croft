@@ -97,9 +97,9 @@ pub fn file_ref_at(text: &str, col: usize) -> Option<FileRef> {
             });
         }
     }
-    if let Some((path, _)) = pytest_node_at(text, col) {
+    if let Some(node) = pytest_node_at(text, col) {
         return Some(FileRef {
-            path,
+            path: node.path,
             line: 1,
             column: None,
             end_line: None,
@@ -108,28 +108,91 @@ pub fn file_ref_at(text: &str, col: usize) -> Option<FileRef> {
     None
 }
 
-/// A pytest node ID (`file.py::[Class::]test_fn[params]`) covering character
-/// index `col` in `text`: returns `(path, leaf_test_name)` (#991).
-pub fn pytest_node_at(text: &str, col: usize) -> Option<(String, String)> {
+/// A pytest node ID's parts (#991): its file, the classes the test sits
+/// in (outermost first), and the test function, its parameter ID dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PytestNode {
+    pub path: String,
+    pub classes: Vec<String>,
+    pub test: String,
+}
+
+/// The pytest node ID (`file.py::[Class::]test_fn[params]`) covering
+/// character index `col` in `text` (#991). The parameter ID goes before the
+/// node splits on `::`, since it may hold `::` itself
+/// (`test_total[price::usd]`).
+pub fn pytest_node_at(text: &str, col: usize) -> Option<PytestNode> {
     for c in PYTEST_NODE_RE.captures_iter(text) {
         let m = c.get(0).expect("whole match");
         let start = text[..m.start()].chars().count();
         let end = start + m.as_str().chars().count();
         if col >= start && col < end {
-            let path = c["path"].to_string();
             let node = &c["node"];
-            let leaf = node
-                .rsplit("::")
-                .next()
-                .unwrap_or(node)
-                .split('[')
-                .next()
-                .unwrap_or("")
-                .trim_end_matches([',', ';', ':', '.', ')', ']', '}']);
-            return Some((path, leaf.to_string()));
+            let node = node.split_once('[').map_or(node, |(name, _)| name);
+            let node = node.trim_end_matches([',', ';', ':', '.', ')', ']', '}']);
+            let mut names: Vec<String> = node
+                .split("::")
+                .filter(|name| !name.is_empty())
+                .map(String::from)
+                .collect();
+            let test = names.pop().unwrap_or_default();
+            return Some(PytestNode {
+                path: c["path"].to_string(),
+                classes: names,
+                test,
+            });
         }
     }
     None
+}
+
+/// The 0-based line in Python source `text` of `def <name>(` (or `async
+/// def`) inside the classes `classes` names, outermost first, each looked
+/// for within the one before (#991): two classes may each hold a
+/// `test_total`, and `TestB::test_total` is TestB's. A test a class takes
+/// from a base class is not in its body, so then the first such `def` in
+/// the file.
+pub fn python_def_line(text: &str, classes: &[String], name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let defines = |line: &str, keywords: &[&str], name: &str, opens: &[char]| {
+        let trimmed = line.trim_start();
+        keywords.iter().any(|kw| {
+            trimmed
+                .strip_prefix(kw)
+                .and_then(|rest| rest.strip_prefix(name))
+                .is_some_and(|after| after.trim_start().starts_with(opens))
+        })
+    };
+    let def_in = |scope: std::ops::Range<usize>| {
+        scope
+            .clone()
+            .find(|&i| defines(lines[i], &["def ", "async def "], name, &['(', '[']))
+    };
+    let mut scope = 0..lines.len();
+    for class in classes {
+        let Some(at) = scope
+            .clone()
+            .find(|&i| defines(lines[i], &["class "], class, &['(', ':', '[']))
+        else {
+            return def_in(0..lines.len());
+        };
+        // The body: every line after the header until one that is code
+        // again at the header's indent or less.
+        let body_end = (at + 1..scope.end)
+            .find(|&i| {
+                let trimmed = lines[i].trim_start();
+                !trimmed.is_empty()
+                    && !trimmed.starts_with('#')
+                    && indent(lines[i]) <= indent(lines[at])
+            })
+            .unwrap_or(scope.end);
+        scope = at + 1..body_end;
+    }
+    def_in(scope).or_else(|| def_in(0..lines.len()))
 }
 
 /// Candidate bare file paths covering character index `col` in `text`, in
@@ -500,7 +563,14 @@ mod tests {
             20,
         )
         .unwrap();
-        assert_eq!(node, ("tests/test_pricing.py".into(), "test_total".into()));
+        assert_eq!(
+            node,
+            PytestNode {
+                path: "tests/test_pricing.py".into(),
+                classes: vec!["TestCart".into()],
+                test: "test_total".into(),
+            }
+        );
         let r = at("FAILED tests/test_pricing.py::test_total", 20).unwrap();
         assert_eq!((r.path.as_str(), r.line), ("tests/test_pricing.py", 1));
         assert!(at("std::fmt::Display", 5).is_none());
@@ -516,5 +586,80 @@ mod tests {
             bare_path_candidates_at("diff --git a/shop/cart.py b/shop/cart.py", 16)
                 .contains(&String::from("shop/cart.py"))
         );
+    }
+
+    /// #991: a parameter ID holding `::` stays out of the test's name, and
+    /// nested classes come out outermost first.
+    #[test]
+    fn a_pytest_node_keeps_its_classes_and_drops_its_parameter_id() {
+        let node =
+            pytest_node_at("FAILED tests/test_pricing.py::test_total[price::usd]", 10).unwrap();
+        assert_eq!(node.path, "tests/test_pricing.py");
+        assert!(node.classes.is_empty(), "{node:?}");
+        assert_eq!(node.test, "test_total");
+        let node = pytest_node_at(
+            "tests/test_cart.py::TestOuter::TestInner::test_total[a::b-1] PASSED",
+            5,
+        )
+        .unwrap();
+        assert_eq!(node.classes, ["TestOuter", "TestInner"]);
+        assert_eq!(node.test, "test_total");
+    }
+
+    /// #991: a class-qualified node finds the method in that class, not the
+    /// first one of the name in the file.
+    #[test]
+    fn a_test_method_is_found_in_its_own_class() {
+        let src = "\
+class TestFirst:
+    def test_total(self):
+        assert True
+
+# a comment at the class's own indent stays in its body
+    def test_other(self):
+        pass
+
+
+class TestSecond(Base):
+    async def test_total(self):
+        assert True
+
+    class TestInner:
+        def test_total(self):
+            pass
+
+
+def test_total():
+    pass
+";
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            python_def_line(src, &names(&["TestFirst"]), "test_total"),
+            Some(1)
+        );
+        assert_eq!(
+            python_def_line(src, &names(&["TestFirst"]), "test_other"),
+            Some(5)
+        );
+        assert_eq!(
+            python_def_line(src, &names(&["TestSecond"]), "test_total"),
+            Some(10)
+        );
+        assert_eq!(
+            python_def_line(src, &names(&["TestSecond", "TestInner"]), "test_total"),
+            Some(14)
+        );
+        assert_eq!(python_def_line(src, &[], "test_total"), Some(1));
+        // A test the class inherits is not in its body: the file's first.
+        assert_eq!(
+            python_def_line(src, &names(&["TestSecond"]), "test_other"),
+            Some(5)
+        );
+        assert_eq!(
+            python_def_line(src, &names(&["TestMissing"]), "test_total"),
+            Some(1)
+        );
+        assert_eq!(python_def_line(src, &[], "test_absent"), None);
+        assert_eq!(python_def_line(src, &[], ""), None);
     }
 }

@@ -1316,11 +1316,11 @@ impl App {
         let Some((text, c)) = self.terminal().line_text_at(col, row) else {
             return false;
         };
-        if let Some((path, test_fn)) = crate::file_ref::pytest_node_at(&text, c)
-            && let Some(abs) = self.resolve_pane_path(self.active_terminal, &path)
+        if let Some(node) = crate::file_ref::pytest_node_at(&text, c)
+            && let Some(abs) = self.resolve_pane_path(self.active_terminal, &node.path)
             && abs.is_file()
         {
-            let line = find_python_def_line(&abs, &test_fn).unwrap_or(1);
+            let line = find_python_def_line(&abs, &node.classes, &node.test).unwrap_or(1);
             if self.open_resolved_file_ref(&abs, line, None, None) {
                 return true;
             }
@@ -2419,10 +2419,11 @@ pub(super) fn key_to_bytes(key: KeyEvent, app_cursor: bool) -> Vec<u8> {
     }
 }
 
-/// Find the 1-based line of `def <fn_name>(` or `async def <fn_name>(` inside
-/// a Python file (bounded to 1 MiB) so Ctrl+click on a pytest node ID lands
-/// straight on the test function (#991).
-fn find_python_def_line(path: &std::path::Path, fn_name: &str) -> Option<u32> {
+/// The 1-based line of the test a pytest node names in a Python file
+/// (bounded to 1 MiB): `def <fn_name>(` or `async def <fn_name>(` inside
+/// its `classes` ([`crate::file_ref::python_def_line`]), so Ctrl+click on a
+/// pytest node ID lands straight on the test function (#991).
+fn find_python_def_line(path: &std::path::Path, classes: &[String], fn_name: &str) -> Option<u32> {
     if fn_name.is_empty() {
         return None;
     }
@@ -2431,17 +2432,6 @@ fn find_python_def_line(path: &std::path::Path, fn_name: &str) -> Option<u32> {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim_start();
-        let rest = trimmed
-            .strip_prefix("def ")
-            .or_else(|| trimmed.strip_prefix("async def "));
-        if let Some(rest) = rest
-            && let Some(after) = rest.strip_prefix(fn_name)
-            && after.trim_start().starts_with('(')
-        {
-            return u32::try_from(idx + 1).ok();
-        }
-    }
-    None
+    let line = crate::file_ref::python_def_line(&text, classes, fn_name)?;
+    u32::try_from(line + 1).ok()
 }

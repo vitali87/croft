@@ -289,6 +289,12 @@ fn terminal_ctrl_click_opens_bare_paths_pytest_nodes_and_unicode_refs() {
         "def helper():\n    pass\n\ndef test_total():\n    assert True\n",
     )
     .unwrap();
+    std::fs::write(
+        root.join("tests/test_cart.py"),
+        "class TestFirst:\n    def test_total(self):\n        pass\n\n\
+         class TestSecond:\n    def test_total(self):\n        pass\n",
+    )
+    .unwrap();
 
     let mut app = App::new(root.to_path_buf()).unwrap();
     app.show_terminal = true;
@@ -297,7 +303,8 @@ fn terminal_ctrl_click_opens_bare_paths_pytest_nodes_and_unicode_refs() {
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     app.terminals[0].feed_bytes_for_test(
-        " M Makefile\r\nFAILED tests/test_pricing.py::test_total\r\nsee shop/données.py:2\r\n"
+        " M Makefile\r\nFAILED tests/test_pricing.py::test_total\r\nsee shop/données.py:2\r\n\
+         FAILED tests/test_cart.py::TestSecond::test_total[price::usd]\r\n"
             .as_bytes(),
     );
     term.draw(|f| app.render(f)).unwrap();
@@ -344,6 +351,22 @@ fn terminal_ctrl_click_opens_bare_paths_pytest_nodes_and_unicode_refs() {
         app.editor.path
     );
     assert_eq!(app.editor.cursor_row, 1, "jumps to line 2 (0-based 1)");
+
+    // The class picks which `test_total`, and the `::` inside the
+    // parameter ID is not taken for the test's name.
+    click(&mut app, "test_cart.py::TestSecond");
+    assert!(
+        app.editor
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("test_cart.py")),
+        "pytest node opens file: {:?}",
+        app.editor.path
+    );
+    assert_eq!(
+        app.editor.cursor_row, 5,
+        "TestSecond's `def test_total` (line 6), not TestFirst's"
+    );
 }
 
 #[test]
