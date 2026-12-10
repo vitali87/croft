@@ -4333,6 +4333,68 @@ fn grid_text_views_blank_a_tab_but_copy_keeps_it() {
     );
 }
 
+/// #1046: combining marks stored in `cell.zerowidth()` must survive terminal
+/// rendering, `grid_lines_ansi` (Open Scrollback / web client), and
+/// `row_text_and_cols` (with `text.chars().count() == colmap.len()`), while
+/// concealed (`SGR 8`) cells must not leak marks onto blanked cells.
+#[test]
+fn combining_marks_survive_terminal_render_ansi_export_and_row_text() {
+    let (_tmp, mut t) = quiet_pty();
+    let area = Rect::new(0, 0, 50, 10);
+    let mut buf = Buffer::empty(area);
+    (&mut t).render(area, &mut buf);
+
+    let nfd_cafe = "cafe\u{0301}";
+    let hindi = "नमस्ते दुनिया";
+    let payload = format!("\x1b[2J\x1b[H{nfd_cafe} {hindi}\r\n\x1b[8m{nfd_cafe}\x1b[0m\r\n");
+    t.feed_bytes_for_test(payload.as_bytes());
+    (&mut t).render(area, &mut buf);
+
+    // 1. Rendered buffer symbols keep base + combining marks on each cell.
+    let rendered_row0: String = (1..area.width - 1).map(|x| buf[(x, 1)].symbol()).collect();
+    assert!(
+        rendered_row0.contains(nfd_cafe),
+        "rendered row must keep NFD accent: {rendered_row0:?}"
+    );
+    assert!(
+        rendered_row0.contains(hindi),
+        "rendered row must keep Devanagari combining marks: {rendered_row0:?}"
+    );
+    // Concealed SGR 8 row must not leak combining marks onto the blank cells.
+    let rendered_row1: String = (1..area.width - 1).map(|x| buf[(x, 2)].symbol()).collect();
+    assert!(
+        !rendered_row1.contains('\u{0301}'),
+        "concealed cell must not leak combining marks: {rendered_row1:?}"
+    );
+
+    // 2. `grid_lines_ansi` (Open Scrollback / web) preserves marks in both plain and ANSI.
+    let ansi = t.grid_lines_ansi();
+    let (plain, coloured) = ansi
+        .iter()
+        .find(|(p, _)| p.contains("caf"))
+        .expect("exported row");
+    assert!(plain.contains(nfd_cafe), "plain export: {plain:?}");
+    assert!(plain.contains(hindi), "plain export: {plain:?}");
+    assert!(coloured.contains(nfd_cafe), "ansi export: {coloured:?}");
+    assert!(coloured.contains(hindi), "ansi export: {coloured:?}");
+
+    // 3. `row_text_and_cols` keeps marks and maintains 1:1 char -> grid col mapping.
+    let (row_text, colmap) = {
+        let term = t.term.lock();
+        row_text_and_cols(&term, 0)
+    };
+    assert!(row_text.contains(nfd_cafe), "row_text: {row_text:?}");
+    assert!(row_text.contains(hindi), "row_text: {row_text:?}");
+    assert_eq!(
+        row_text.chars().count(),
+        colmap.len(),
+        "every char including combining marks must map to its grid column"
+    );
+    // `e` and `\u{0301}` must map to the exact same grid column (col 3).
+    assert_eq!(colmap[3], 3);
+    assert_eq!(colmap[4], 3);
+}
+
 /// An alt-screen round trip (`git log`, vim, htop) used to wipe every
 /// arrival stamp (the alternate grid has no history, so the cursor's
 /// absolute id collapsed and looked like an ED 3 wipe) and then
