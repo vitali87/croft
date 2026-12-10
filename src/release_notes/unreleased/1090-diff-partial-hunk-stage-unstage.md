@@ -1,0 +1,3 @@
+fix: Stage (`S`) and Unstage (`U`) on a diff tab's hunk or selected lines work on a hunk that is already partly staged: `S` stages the rest and `U` takes out whatever part is staged, instead of failing with "patch does not apply" (#1090).
+fix: Stage and Unstage of a hunk or selected lines stop with a message and leave the index as it was when the file or HEAD changed since the diff was drawn, or when the index holds a change the diff does not show next to or inside the hunk, rather than staging the wrong lines (#1090).
+fix: A multi-line git error from staging a hunk shows its lines joined with `; ` in the status bar instead of run together (#1090).

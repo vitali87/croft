@@ -3602,6 +3602,184 @@ impl App {
     /// against HEAD, the same pair the gutter's bars come from. Refused
     /// with unsaved edits, since the patch is applied to the saved file.
     pub(super) fn editor_hunk_patch_at_caret(&mut self) -> Result<(String, String), &'static str> {
+        let ctx = self.editor_hunk_context_at_caret()?;
+        Ok((ctx.rel.clone(), ctx.diff.hunk_patch(&ctx.rel, ctx.range)))
+    }
+
+    /// `path` relative to the repository top level, where `git apply` runs
+    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
+    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
+    /// a same-named file at the top level.
+    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
+        relative_to_repo(path, &self.scm_root())
+    }
+
+    /// Stage only the hunk under the diff caret, or the selected lines (VS
+    /// Code's Stage Selected Ranges), into whatever the index already holds:
+    /// on a hunk staged in part it stages the rest (#1090).
+    pub fn stage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(crate::git::HunkAction::Stage);
+    }
+
+    /// Take only the hunk under the diff caret, or the selected lines, out of
+    /// the index again, whatever part of them is staged (#1090).
+    pub fn unstage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(crate::git::HunkAction::Unstage);
+    }
+
+    /// Shared body of [`Self::stage_hunk_at_caret`] and
+    /// [`Self::unstage_hunk_at_caret`]: the rows to act on, read off the open
+    /// Source Control diff (checked against the file and HEAD as they are
+    /// now) or the editor tab's change bars, applied to the live index by
+    /// [`crate::git::apply_hunk_to_index`] (#1090).
+    fn apply_index_hunk_action(&mut self, action: crate::git::HunkAction) {
+        use crate::git::{HunkAction, IndexEdit};
+        let target = match self.editor.diff.as_ref() {
+            None => self
+                .editor_hunk_context_at_caret()
+                .map_err(str::to_string)
+                .map(|mut ctx| HunkTarget {
+                    head: crate::git::FileLines::parse(&ctx.head_text),
+                    work: crate::git::FileLines::parse(&ctx.work_text),
+                    rows: std::mem::take(&mut ctx.diff.rows),
+                    picked: ctx.range,
+                    selected: false,
+                    rel: ctx.rel,
+                }),
+            Some(diff) => self.diff_tab_hunk_target(diff),
+        };
+        let target = match target {
+            Ok(target) => target,
+            Err(msg) => {
+                if msg == crate::git::REFUSE_STALE {
+                    self.redraw_open_head_diff();
+                }
+                self.status = msg;
+                return;
+            }
+        };
+        let rel = target.rel.as_str();
+        let what = if target.selected {
+            "selected lines"
+        } else {
+            "hunk"
+        };
+        let req = crate::git::HunkRequest {
+            rel,
+            head: &target.head,
+            work: &target.work,
+            rows: &target.rows,
+            picked: target.picked,
+            whole_hunks: !target.selected,
+            action,
+        };
+        match crate::git::apply_hunk_to_index(&self.scm_root(), &req) {
+            Ok(IndexEdit::Patch(_)) => {
+                self.status = match action {
+                    HunkAction::Stage => format!("Staged {what} in {rel}"),
+                    HunkAction::Unstage => format!("Unstaged {what} in {rel}"),
+                };
+                self.refresh_after_hunk_op();
+            }
+            Ok(IndexEdit::Unchanged) => {
+                self.status = match (action, target.selected) {
+                    (HunkAction::Stage, true) => {
+                        format!("Selected lines in {rel} are already staged")
+                    }
+                    (HunkAction::Stage, false) => format!("Hunk in {rel} is already staged"),
+                    (HunkAction::Unstage, true) => {
+                        format!("Selected lines in {rel} have no staged changes")
+                    }
+                    (HunkAction::Unstage, false) => format!("Hunk in {rel} has no staged changes"),
+                };
+            }
+            Err(err) => {
+                let flat = format_git_patch_error(&err);
+                self.status = match action {
+                    HunkAction::Stage => format!("Stage {what} failed: {flat}"),
+                    HunkAction::Unstage => format!("Unstage {what} failed: {flat}"),
+                };
+                if err == crate::git::REFUSE_STALE {
+                    self.redraw_open_head_diff();
+                }
+            }
+        }
+    }
+
+    /// What a hunk action in the open diff `diff` works on: the reader's
+    /// selection when it spans a changed row (VS Code's Stage Selected
+    /// Ranges), else the hunk under the caret, with HEAD's and the file's
+    /// texts read again, which the view must still show (#1090).
+    fn diff_tab_hunk_target(
+        &self,
+        diff: &crate::widgets::diff::DiffData,
+    ) -> Result<HunkTarget, String> {
+        if !diff.left_is_git_head {
+            return Err("Hunk actions need a working-tree diff from Source Control".into());
+        }
+        if diff.right_is_unsaved {
+            return Err("Save the file first: hunk actions apply to the file on disk".into());
+        }
+        // The patch is built from the decoded text, which would put UTF-8
+        // bytes into a blob stored in another encoding (#1242).
+        if diff.text_encoding != encoding_rs::UTF_8 {
+            return Err(format!(
+                "Hunk actions work on UTF-8 files only; this diff is {}: stage the whole file",
+                diff.text_encoding.name()
+            ));
+        }
+        let rel = self
+            .repo_relative_path(&diff.right_path)
+            .ok_or_else(|| String::from("File is outside the repository"))?;
+        let last = diff.rows.len().saturating_sub(1);
+        let sel = diff.selection.filter(|s| s.has_area()).and_then(|s| {
+            let (start, end) = s.normalized();
+            let (lo, hi) = (start.0.min(end.0), start.0.max(end.0).min(last));
+            let has_change = (lo..=hi).any(|i| {
+                !matches!(
+                    diff.rows.get(i),
+                    Some(crate::diff::DiffRow::Equal { .. }) | None
+                )
+            });
+            has_change.then_some((lo, hi))
+        });
+        let picked = sel
+            .or_else(|| diff.hunk_range_at(diff.action_row()))
+            .ok_or_else(|| String::from("No change hunk at the cursor"))?;
+        let (head, work) = current_view_texts(&self.scm_root(), &rel, diff)?;
+        Ok(HunkTarget {
+            rel,
+            head,
+            work,
+            rows: diff.rows.clone(),
+            picked,
+            selected: sel.is_some(),
+        })
+    }
+
+    /// Rebuild the open Source Control diff from the file and HEAD as they
+    /// are now, so a hunk action refused on a stale view leaves the current
+    /// one to pick from (#1090). Forced by the root the view is tagged with,
+    /// as a revert does, since a same-length write can keep its stamp.
+    fn redraw_open_head_diff(&mut self) {
+        let force_root = self
+            .editor
+            .diff
+            .as_ref()
+            .and_then(|d| match &d.source {
+                crate::widgets::diff::DiffSource::HeadVsWorking { root, .. } => Some(root.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.scm_root());
+        self.refresh_open_diff_views(
+            true,
+            std::slice::from_ref(&force_root),
+            &std::collections::BTreeSet::new(),
+        );
+    }
+
+    /// Context for an editor-tab hunk action.
+    fn editor_hunk_context_at_caret(&mut self) -> Result<EditorHunkContext, &'static str> {
         let Some(path) = self.editor.path.clone() else {
             return Err("Hunk actions need a file in a git repository");
         };
@@ -3647,93 +3825,13 @@ impl App {
             })
             .ok_or("No change at the cursor")?;
         let range = data.hunk_range_at(at).ok_or("No change at the cursor")?;
-        Ok((rel.clone(), data.hunk_patch(&rel, range)))
-    }
-
-    /// The workspace-relative path + patch for the SELECTED lines of the
-    /// open working-tree diff (VS Code's "Stage Selected Ranges"), or
-    /// `None` when there is no selection spanning a changed row, so the
-    /// caller falls back to the whole-hunk action.
-    pub(super) fn diff_selected_lines_patch(&self) -> Option<(String, String)> {
-        let diff = self.editor.diff.as_ref()?;
-        // Not UTF-8: left to the hunk path, which refuses it with a reason.
-        if !diff.left_is_git_head
-            || diff.right_is_unsaved
-            || diff.text_encoding != encoding_rs::UTF_8
-        {
-            return None;
-        }
-        let sel = diff.selection?;
-        if !sel.has_area() {
-            return None;
-        }
-        let rel = self.repo_relative_path(&diff.right_path)?;
-        let (start, end) = sel.normalized();
-        let patch = diff.selected_lines_patch(&rel, (start.0, end.0))?;
-        Some((rel, patch))
-    }
-
-    /// `path` relative to the repository top level, where `git apply` runs
-    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
-    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
-    /// a same-named file at the top level.
-    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
-        relative_to_repo(path, &self.scm_root())
-    }
-
-    /// Stage only the hunk under the diff caret (`git apply --cached`).
-    pub fn stage_hunk_at_caret(&mut self) {
-        // A selection spanning changed rows narrows the action to those
-        // lines (VS Code's "Stage Selected Ranges"); without one the whole
-        // hunk under the caret is staged, as before.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-                Ok(_) => {
-                    self.status = format!("Staged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Stage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-            Ok(_) => {
-                self.status = format!("Staged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Stage hunk failed: {err}"),
-        }
-    }
-
-    /// Remove only the hunk under the diff caret from the index
-    /// (`git apply --cached -R`). Errors surface verbatim, e.g. when the
-    /// hunk was never staged.
-    pub fn unstage_hunk_at_caret(&mut self) {
-        // Same selection-first rule as staging: the reverse patch removes
-        // exactly the selected lines from the index.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-                Ok(_) => {
-                    self.status = format!("Unstaged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Unstage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-            Ok(_) => {
-                self.status = format!("Unstaged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Unstage hunk failed: {err}"),
-        }
+        Ok(EditorHunkContext {
+            rel,
+            head_text: head,
+            work_text: disk,
+            diff: Box::new(data),
+            range,
+        })
     }
 
     /// Arm the revert-hunk confirm popup for the hunk under the caret.
@@ -4751,4 +4849,67 @@ pub(super) fn relative_to_repo(path: &Path, root: &Path) -> Option<String> {
             .collect::<Vec<_>>()
             .join("/"),
     )
+}
+
+/// Flatten multi-line `git apply` errors with `"; "` for single-line status bar
+/// display so lines do not run together (`list.txt:1error:`) (#1090). The full
+/// multi-line error is already logged to `OUTPUT › Git`.
+fn format_git_patch_error(err: &str) -> String {
+    err.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The hunk under an editor tab's caret (#1352), with the HEAD and on-disk
+/// texts its diff was built from.
+struct EditorHunkContext {
+    rel: String,
+    head_text: String,
+    work_text: String,
+    diff: Box<crate::widgets::diff::DiffData>,
+    range: (usize, usize),
+}
+
+/// What a Stage or Unstage hunk action works on: the HEAD and working-tree
+/// texts, the diff rows between them, and the picked rows (#1090).
+struct HunkTarget {
+    rel: String,
+    head: crate::git::FileLines,
+    work: crate::git::FileLines,
+    rows: Vec<crate::diff::DiffRow>,
+    picked: (usize, usize),
+    /// The rows are the reader's selection rather than a whole hunk.
+    selected: bool,
+}
+
+/// HEAD's and the working tree's texts for `rel` as they are now, provided
+/// the open view `diff` still shows exactly them: a view drawn from older
+/// text would put the reader's rows on other lines (#1090). Each comes back
+/// with its bytes as stored, byte-order mark included.
+fn current_view_texts(
+    root: &Path,
+    rel: &str,
+    diff: &crate::widgets::diff::DiffData,
+) -> Result<(crate::git::FileLines, crate::git::FileLines), String> {
+    let head = crate::git::read_bytes_at_head(root, rel)
+        .map_err(|_| String::from("This file has no version in HEAD"))?;
+    let work =
+        std::fs::read(&diff.right_path).map_err(|_| String::from("Could not read the file"))?;
+    let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, diff.text_encoding);
+    let shown = match (decode(&head), decode(&work)) {
+        (Some(h), Some(w)) => diff.shows(&h, &w),
+        _ => false,
+    };
+    if !shown {
+        return Err(crate::git::REFUSE_STALE.to_string());
+    }
+    match (String::from_utf8(head), String::from_utf8(work)) {
+        (Ok(h), Ok(w)) => Ok((
+            crate::git::FileLines::parse(&h),
+            crate::git::FileLines::parse(&w),
+        )),
+        _ => Err(crate::git::REFUSE_STALE.to_string()),
+    }
 }

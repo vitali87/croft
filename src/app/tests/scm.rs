@@ -9604,3 +9604,169 @@ fn initialize_repository_inside_a_repository_runs_no_git_init() {
         app.status
     );
 }
+
+/// #1090: after staging part of a hunk via Stage Selected Ranges, both `U`
+/// (unstage the staged portion) and `S` (stage the remaining unstaged portion)
+/// on that hunk — and selected-line unstaging against a partially staged index
+/// — must succeed instead of failing with "patch does not apply".
+#[test]
+fn partially_staged_hunk_supports_stage_and_unstage_hunk_and_selection() {
+    let (tmp, f) = repo_with_seed("alpha\nbeta\ngamma\ndelta\nepsilon\n");
+    let root = tmp.path();
+    std::fs::write(&f, "alpha\nBETA\nGAMMA\nDELTA\nepsilon\n").unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "seed.txt")
+    }));
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+
+    // 1. Select only the GAMMA row (row 2) and stage it.
+    {
+        let diff = app.editor.diff.as_mut().expect("diff tab open");
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+        diff.extend_selection_to(2, 5);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged selected lines in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\nGAMMA\ndelta\nepsilon\n"
+    );
+
+    // 2. Click inside the same hunk (row 1, zero-area selection) and press U:
+    // unstages the staged GAMMA portion cleanly.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
+    }
+    app.unstage_hunk_at_caret();
+    assert_eq!(app.status, "Unstaged hunk in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+        "U on partially staged hunk must unstage the staged portion"
+    );
+
+    // 3. Stage GAMMA again, then click row 2 (zero-area) and press S:
+    // stages the remaining BETA and DELTA lines cleanly.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+        diff.extend_selection_to(2, 5);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\nGAMMA\ndelta\nepsilon\n"
+    );
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged hunk in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nBETA\nGAMMA\nDELTA\nepsilon\n",
+        "S on partially staged hunk must stage the remaining lines"
+    );
+
+    // 4. Select only GAMMA when BETA+GAMMA+DELTA are all staged, and press U:
+    // unstages only GAMMA while leaving BETA and DELTA staged.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+        diff.extend_selection_to(2, 5);
+    }
+    app.unstage_hunk_at_caret();
+    assert_eq!(app.status, "Unstaged selected lines in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nBETA\ngamma\nDELTA\nepsilon\n",
+        "U on selected line must unstage only that line even with neighbouring staged edits"
+    );
+}
+
+/// Open `seed.txt`'s Source Control diff in `root` and put the caret on
+/// its first hunk.
+fn open_seed_diff(root: &std::path::Path) -> App {
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "seed.txt")
+    }));
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    assert!(app.editor.diff.is_some(), "diff tab open");
+    app
+}
+
+/// #1090 review: S on a diff drawn before the file changed on disk is
+/// refused and redraws the diff, rather than staging the new text in the
+/// place of what the reader saw; S on the redrawn diff then stages it.
+#[test]
+fn stage_hunk_refuses_a_view_older_than_the_file() {
+    let (tmp, f) = repo_with_seed("alpha\nbeta\ngamma\n");
+    let root = tmp.path();
+    std::fs::write(&f, "alpha\nBETA\ngamma\n").unwrap();
+    let mut app = open_seed_diff(root);
+    std::fs::write(&f, "alpha\nYYYY\ngamma\n").unwrap();
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, crate::git::REFUSE_STALE);
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\ngamma\n",
+        "nothing may reach the index"
+    );
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert!(
+        diff.shows("alpha\nbeta\ngamma\n", "alpha\nYYYY\ngamma\n"),
+        "the refusal redraws the view: {:?}",
+        diff.right_lines
+    );
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged hunk in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nYYYY\ngamma\n"
+    );
+}
+
+/// #1090 review: U on a diff drawn before HEAD moved is refused. Here a
+/// commit made elsewhere records `BETA` and stages `Y` while the view still
+/// shows `beta -> BETA`; unstaging off the old rows would drop `Y`.
+#[test]
+fn unstage_hunk_refuses_a_view_older_than_head() {
+    let (tmp, f) = repo_with_seed("alpha\nbeta\ngamma\n");
+    let root = tmp.path();
+    std::fs::write(&f, "alpha\nBETA\ngamma\n").unwrap();
+    let mut app = open_seed_diff(root);
+    git_ok(root, &["commit", "-qam", "beta"]);
+    std::fs::write(&f, "alpha\nY\ngamma\n").unwrap();
+    git_ok(root, &["add", "seed.txt"]);
+    std::fs::write(&f, "alpha\nBETA\ngamma\n").unwrap();
+    app.unstage_hunk_at_caret();
+    assert_eq!(app.status, crate::git::REFUSE_STALE);
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nY\ngamma\n",
+        "the staged Y stays"
+    );
+}
