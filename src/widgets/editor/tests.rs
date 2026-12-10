@@ -15061,10 +15061,16 @@ fn high_contrast_tab_labels_use_the_themes_foreground() {
         assert_eq!(label_fg("bar.rs"), want, "{id}: the active tab's label");
         assert_eq!(label_fg("foo.rs"), want, "{id}: an inactive tab's label");
     }
-    // Negative: the ordinary light theme keeps its own tab colours.
+    // Croft Light (#1024) maps its tab labels through `theme.ui` so the
+    // active tab isn't white-on-white, while keeping its softer dark ink
+    // rather than HC Light's pure black.
+    let light = crate::theme::Theme::from_id("light");
     let mut t = EditorTabs::new();
     t.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
-    t.editors[0].theme = crate::theme::Theme::from_id("light");
+    t.add_tab_with_path(std::path::PathBuf::from("/bar.py"));
+    for ed in t.editors.iter_mut() {
+        ed.theme = light;
+    }
     let area = Rect {
         x: 0,
         y: 0,
@@ -15074,7 +15080,23 @@ fn high_contrast_tab_labels_use_the_themes_foreground() {
     let mut buf = Buffer::empty(area);
     (&mut t).render(area, &mut buf);
     assert_eq!(
+        buf[(cell_of(&buf, area.width, "bar.py"), 0)].fg,
+        light.ui(TAB_ACTIVE_FG),
+        "Croft Light active tab label must be dark ink, not white on white"
+    );
+    assert_eq!(
         buf[(cell_of(&buf, area.width, "foo.rs"), 0)].fg,
+        light.ui(TAB_INACTIVE_FG),
+        "Croft Light inactive tab label must map through theme.ui"
+    );
+    // Negative: an ordinary dark theme keeps raw TAB_ACTIVE_FG.
+    let mut dark = EditorTabs::new();
+    dark.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
+    dark.editors[0].theme = crate::theme::Theme::from_id("dark-blue");
+    let mut dark_buf = Buffer::empty(area);
+    (&mut dark).render(area, &mut dark_buf);
+    assert_eq!(
+        dark_buf[(cell_of(&dark_buf, area.width, "foo.rs"), 0)].fg,
         TAB_ACTIVE_FG
     );
 }

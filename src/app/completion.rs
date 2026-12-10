@@ -644,7 +644,8 @@ impl App {
         // vim change both go in the change's own step, since Vim takes back
         // all an Insert added with one `u` (#934).
         let in_change = self.editor.undo_group_open();
-        let group = (item.resolve.is_some() && !in_change).then(next_remote_undo_group);
+        let group = ((item.resolve.is_some() || item.is_snippet) && !in_change)
+            .then(next_remote_undo_group);
         self.editor
             .apply_span_edits_as_in(&edits, crate::provenance::Seat::Generated, group);
         self.editor.cursor_row = caret_row.max(0) as usize;

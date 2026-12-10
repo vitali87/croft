@@ -1,0 +1,1 @@
+fix: move keyboard focus to the clicked pane when a left click outside an open palette or picker dismisses it, so clicking the terminal or editor after a palette or failed branch picker never leaves focus trapped in the Source Control commit box while still avoiding accidental tab closes or caret jumps (#966).
