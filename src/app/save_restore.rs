@@ -800,7 +800,9 @@ impl App {
         // Write the tab the save was ASKED for. The reply can land long after
         // the user moved on, and `write_current_to_disk` targets whatever is
         // active — which wrote an unrequested file and left this one dirty.
-        if self.editor.path.as_deref() == Some(path.as_path()) {
+        // A diff of the same file (Compare with Saved, #993) carries its
+        // path but no buffer to write, so it is not that tab.
+        if self.editor.path.as_deref() == Some(path.as_path()) && !self.editor.has_non_text_view() {
             self.write_current_to_disk();
         } else {
             self.write_tab_to_disk(&path);
@@ -1391,11 +1393,13 @@ impl App {
     /// Used by the deferred format-on-save write when the user has moved on.
     pub(super) fn write_tab_to_disk(&mut self, path: &std::path::Path) {
         use crate::widgets::editor::SaveOutcome;
+        // The editable buffer, not a diff or preview of the same file, which
+        // carries its path but refuses to be saved (#993).
         let found = self
             .editor_layout
             .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
-            .find(|e| e.path.as_deref() == Some(path));
+            .find(|e| e.path.as_deref() == Some(path) && !e.has_non_text_view());
         let Some(editor) = found else {
             // The tab was closed while the formatter was thinking; there is no
             // buffer left to write and the disk file is untouched.

@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// Why Compare with Saved refused a tab with no text buffer (#993).
+pub(super) const COMPARE_SAVED_TEXT_ONLY: &str =
+    "Compare with Saved: only text buffers can be compared";
+
 /// The history scrubber's own state (#371): where it stands, the
 /// historical view painted in place of the editor and what it was built
 /// for, its slider, and the texts, trees, names, views and outlines it
@@ -742,14 +746,17 @@ impl App {
             .open_diff_resolved(left, right, left_unsaved, right_unsaved)
     }
 
-    /// Encoding of an open non-diff text tab for `path` across all groups,
-    /// defaulting to UTF-8 when no tab holds it.
-    fn encoding_of_open_tab(&self, path: &Path) -> &'static encoding_rs::Encoding {
+    /// Every open non-diff tab holding `path`, in every split group, matched
+    /// by path or by canonical path.
+    fn open_tabs_of<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> impl Iterator<Item = &'a crate::widgets::editor::Editor> + 'a {
         let canon = std::fs::canonicalize(path).ok();
         self.editor_layout
             .all_groups(&self.editor)
             .flat_map(|g| g.iter_tabs())
-            .find(|tab| {
+            .filter(move |tab| {
                 tab.diff.is_none()
                     && tab.path.as_deref().is_some_and(|p| {
                         p == path
@@ -758,35 +765,44 @@ impl App {
                             })
                     })
             })
+    }
+
+    /// Encoding of an open non-diff text tab for `path` across all groups,
+    /// defaulting to UTF-8 when no tab holds it.
+    fn encoding_of_open_tab(&self, path: &Path) -> &'static encoding_rs::Encoding {
+        self.open_tabs_of(path)
+            .next()
             .map_or(encoding_rs::UTF_8, |tab| tab.encoding)
+    }
+
+    /// Whether `path` is open only in views without a text buffer (a sheet
+    /// grid, a hex view, an image): their pending edits have no text to diff,
+    /// so a comparison would show the disk against itself.
+    pub(super) fn only_non_text_tabs_hold(&self, path: &Path) -> bool {
+        let mut tabs = self.open_tabs_of(path).peekable();
+        tabs.peek().is_some() && tabs.all(|tab| tab.has_non_text_view())
     }
 
     /// Live buffer text of `path` from any open text tab (preferring dirty
     /// buffers across all split groups), plus whether that text is unsaved.
+    /// Both kinds are the text a save would write, line endings included,
+    /// so a clean CRLF buffer matches its file byte for byte.
     fn live_text_in_any_group(&self, path: &Path) -> Option<(String, bool)> {
         if let Some(unsaved) = self.unsaved_text_in_any_group(path) {
             return Some((unsaved, true));
         }
-        let canon = std::fs::canonicalize(path).ok();
-        self.editor_layout
-            .all_groups(&self.editor)
-            .flat_map(|g| g.iter_tabs())
-            .find(|tab| {
-                tab.diff.is_none()
-                    && !tab.has_non_text_view()
-                    && tab.path.as_deref().is_some_and(|p| {
-                        p == path
-                            || canon.as_deref().is_some_and(|c| {
-                                std::fs::canonicalize(p).ok().as_deref() == Some(c)
-                            })
-                    })
-            })
-            .map(|tab| (tab.document_text(), false))
+        self.open_tabs_of(path)
+            .find(|tab| !tab.has_non_text_view())
+            .map(|tab| (tab.content_for_disk(), false))
     }
 
     /// Diff the file on disk (read fresh, decoded with the buffer's encoding)
     /// against the live buffer for `path` (#993).
     pub(super) fn compare_file_with_saved(&mut self, path: &Path) {
+        if self.only_non_text_tabs_hold(path) {
+            self.status = String::from(COMPARE_SAVED_TEXT_ONLY);
+            return;
+        }
         let enc = self.encoding_of_open_tab(path);
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -821,7 +837,7 @@ impl App {
     /// the saved bytes on disk against the active buffer.
     pub(super) fn compare_active_file_with_saved(&mut self) {
         if self.editor.has_non_text_view() && self.editor.diff.is_none() {
-            self.status = String::from("Compare with Saved: only text buffers can be compared");
+            self.status = String::from(COMPARE_SAVED_TEXT_ONLY);
             return;
         }
         let Some(path) = self.editor.path.clone().filter(|_| !self.editor.scratch) else {

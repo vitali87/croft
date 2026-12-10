@@ -1750,3 +1750,101 @@ fn compare_active_file_with_saved_clipboard_and_disk_conflict_prompt() {
         clip_diff.right_lines
     );
 }
+
+/// #993: a clean CRLF buffer is compared in the line endings a save would
+/// write, so Compare with Saved on an untouched CRLF file shows no change
+/// and no "bytes differ" warning, the same as a dirty buffer would.
+#[test]
+fn compare_with_saved_matches_an_untouched_crlf_file() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("win.txt");
+    std::fs::write(&file, "alpha\r\nbeta\r\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    assert!(!app.editor.dirty);
+
+    app.run_command(Command::CompareActiveFileWithSaved);
+    let diff = app.editor.diff.as_ref().expect("compare opens a diff");
+    assert!(!diff.right_is_unsaved);
+    assert_eq!(diff.first_change_row(), None, "{:?}", diff.rows);
+    assert!(
+        !diff.bytes_differ_but_lines_equal,
+        "an untouched CRLF buffer matches its file byte for byte"
+    );
+}
+
+/// #993: `compare` in the changed-on-disk prompt for a CSV edited in the
+/// grid refuses instead of diffing the disk against itself, which read as
+/// "no changes" while the cell edits were still pending; the edits stay.
+#[test]
+fn conflict_prompt_compare_refuses_a_sheet_with_pending_cell_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("d.csv");
+    std::fs::write(&file, "name,qty\nwidget,3\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    assert!(app.editor.sheet.is_some(), "the CSV opens in the grid");
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_sheet(&mut app, "99");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.editor.dirty, "the cell edit is pending");
+    std::fs::write(&file, "name,qty\nwidget,7\ngadget,5\n").unwrap();
+    app.reload_open_file_after_external_change();
+    assert!(
+        matches!(
+            app.input_prompt.as_ref().map(|p| &p.purpose),
+            Some(crate::widgets::input_prompt::InputPurpose::ReloadConflict { .. })
+        ),
+        "the conflict prompt opens"
+    );
+
+    type_keys(&mut app, "compare");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none(), "the prompt is answered");
+    assert_eq!(app.editor.tab_count(), 1, "no diff tab opens");
+    assert!(app.editor.diff.is_none());
+    assert!(
+        app.status.contains("only text buffers can be compared"),
+        "{}",
+        app.status
+    );
+    assert!(app.editor.dirty, "the cell edit is kept");
+    let sheet = app.editor.sheet.as_ref().expect("still the grid");
+    assert_eq!(sheet.sheets[0].cell(0, 1), "99");
+}
+
+/// #993: a format-on-save that lands while Compare with Saved is in front
+/// writes the edited buffer, not the diff of the same file, which carries
+/// its path but has nothing to save.
+#[test]
+fn a_pending_format_save_writes_the_buffer_behind_a_compare_with_saved_diff() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("m.py");
+    std::fs::write(&file, "x=1\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor.insert_char('y');
+    assert!(app.editor.dirty);
+    // The save is waiting on its formatter...
+    app.save_after_format = Some(file.clone());
+    // ...when the user opens Compare with Saved for the same file.
+    app.run_command(Command::CompareActiveFileWithSaved);
+    assert!(app.editor.diff.is_some(), "the diff is in front");
+    assert_eq!(app.editor.path.as_deref(), Some(file.as_path()));
+
+    app.complete_pending_save();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "yx=1\n");
+    let buffer = app
+        .editor
+        .editors
+        .iter()
+        .find(|e| e.diff.is_none() && e.path.as_deref() == Some(file.as_path()))
+        .expect("the buffer tab is still open");
+    assert!(!buffer.dirty, "the buffer was saved");
+}
