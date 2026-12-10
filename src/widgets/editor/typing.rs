@@ -602,6 +602,19 @@ impl Editor {
         self.delete_cols_on_line(EditKind::DeleteForward, self.cursor_col, end);
     }
 
+    /// Remove chars from the caret up to `to` on the caret's line in one
+    /// edit and one undo step, the caret staying put. Vim's counted `x`
+    /// uses it so the span it measured and copied is exactly what goes:
+    /// deleting it a cluster at a time re-segments what is left, and two
+    /// regional indicators can pair up into a different cluster (#1041).
+    pub fn delete_forward_to(&mut self, to: usize) {
+        let from = self.cursor_col;
+        let to = to.min(self.line_char_len(self.cursor_row));
+        if from < to {
+            self.delete_cols_on_line(EditKind::DeleteForward, from, to);
+        }
+    }
+
     /// Remove chars `from..to` of the caret's line as one undo step, leaving
     /// the caret at `from`.
     pub(super) fn delete_cols_on_line(&mut self, kind: EditKind, from: usize, to: usize) {

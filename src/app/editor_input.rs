@@ -1990,15 +1990,16 @@ impl App {
         let col = self.editor.cursor_col;
         // Bounded by the clusters the line really has, so a huge count on a
         // short line does as much work as deleting to its end.
-        let (end, clusters) =
-            self.editor
-                .next_grapheme_col_n_at(row, col, count.max(1), chars.len());
-        if clusters > 0 {
+        let (end, _) = self
+            .editor
+            .next_grapheme_col_n_at(row, col, count.max(1), chars.len());
+        if col < end {
             let deleted: String = chars[col..end].iter().collect();
             self.copy_where_pasted(&deleted);
-            for _ in 0..clusters {
-                self.editor.delete_forward();
-            }
+            // The measured span goes in one edit: removing it a cluster at a
+            // time re-segments what is left, so what goes could differ from
+            // what was copied.
+            self.editor.delete_forward_to(end);
         }
         self.vim_clamp_normal_col();
     }

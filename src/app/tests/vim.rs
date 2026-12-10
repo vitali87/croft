@@ -910,6 +910,30 @@ fn vim_huge_counts_stop_at_the_end_of_the_line_or_buffer() {
     assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (2, 1));
 }
 
+/// #1041 review: counted `x` deletes exactly the text it copies, in one
+/// undo step. On `🇦x🇧🇨`, `l2x` takes `x` and the flag `🇧🇨`. Deleting
+/// one cluster at a time paired `🇦` with `🇧` once `x` was gone, so the
+/// second step took only `🇧`, leaving `🇦🇨` while the copy held `x🇧🇨`.
+#[test]
+fn vim_counted_x_deletes_exactly_what_it_copies() {
+    let line = "\u{1f1e6}x\u{1f1e7}\u{1f1e8}";
+    let (mut app, _t) = vim_app(line);
+    type_keys(&mut app, "l2x");
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some("x\u{1f1e7}\u{1f1e8}")
+    );
+    assert_eq!(app.editor.lines[0], "\u{1f1e6}");
+    assert_eq!(app.editor.cursor_col, 0);
+    type_char(&mut app, 'u');
+    assert_eq!(app.editor.lines[0], line, "one undo step restores it all");
+
+    // Plain text too: `3x` is one undo step, not one per character.
+    let (mut app, _t) = vim_app("abcdef");
+    type_keys(&mut app, "l3xu");
+    assert_eq!(app.editor.lines[0], "abcdef");
+}
+
 /// #1041 review: counted `l` and `h` on a long line of multi-code-point
 /// clusters land on cluster starts and walk the line once, not once per
 /// step.
