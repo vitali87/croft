@@ -137,7 +137,9 @@ fn clean_path(path: &Path) -> PathBuf {
 /// out of the link's target, so `/ws/link/../main.c` with `link ->
 /// /other/sub` is `/other/main.c`, not `/ws/main.c`. A `..` the disk cannot
 /// answer for (after a missing entry, or in a relative path) stays as
-/// written. Reads the disk: only the problem-paths worker calls it.
+/// written. Reads the disk only for such a `..` ([`steps_up`]), so a path
+/// holding one resolves on the problem-paths worker; any other path comes
+/// back as [`clean_path`] gives it, with no disk read.
 fn resolve_on_disk(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     let mut comps = path.components();
@@ -169,6 +171,15 @@ fn resolve_on_disk(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Whether [`resolve_on_disk`] reads the disk for `path`: it holds a `..`
+/// that [`clean_path`] keeps, in an absolute path (#1065).
+fn steps_up(path: &Path) -> bool {
+    path.is_absolute()
+        && clean_path(path)
+            .components()
+            .any(|c| c == Component::ParentDir)
 }
 
 /// A `fileLocation` directory with its variables expanded. `cwd` is the
@@ -655,18 +666,36 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
 }
 
 impl FileLocation {
-    /// Whether resolving paths against this location reads the disk: a
-    /// `search` walks its folders, and an `autoDetect` whose base is not the
-    /// workspace checks where each file is. The rest only join paths.
-    fn reads_disk(&self) -> bool {
+    /// Whether resolving `diags`' paths against this location reads the
+    /// disk: a `search` walks its folders, and an `autoDetect` whose base is
+    /// not the workspace checks where each file is. A plain join reads it
+    /// only for a path that steps up with `..` (`../main.c`), worked out on
+    /// the disk so it names the file as an open editor does (#1065).
+    fn reads_disk(&self, diags: &[BuildDiag]) -> bool {
         match self {
             FileLocation::Search { .. } => true,
+            FileLocation::AutoDetect { .. } if self.probes() => true,
+            FileLocation::AutoDetect { base, .. } | FileLocation::Relative(base) => {
+                !base.as_os_str().is_empty()
+                    && diags.iter().any(|d| {
+                        let p = Path::new(&d.file);
+                        !p.is_absolute() && steps_up(&base.join(p))
+                    })
+            }
+            FileLocation::Default | FileLocation::Absolute => false,
+        }
+    }
+
+    /// Whether this is an `autoDetect` whose base is not the workspace, so
+    /// it checks which of the two holds each file.
+    fn probes(&self) -> bool {
+        match self {
             FileLocation::AutoDetect { base, workspace } => {
                 !base.as_os_str().is_empty()
                     && !workspace.as_os_str().is_empty()
                     && clean_path(base) != clean_path(workspace)
             }
-            FileLocation::Default | FileLocation::Absolute | FileLocation::Relative(_) => false,
+            _ => false,
         }
     }
 
@@ -705,9 +734,13 @@ impl FileLocation {
                 if p.is_absolute() || base.as_os_str().is_empty() {
                     raw.to_string()
                 } else {
-                    // A join, no disk read: a `..` stays for the OS to
-                    // follow when the file opens (`link/../main.c`).
-                    clean_path(&base.join(p)).to_string_lossy().into_owned()
+                    // A join. A `..` in it is worked out on the disk, on the
+                    // worker ([`Self::reads_disk`]): `src/../main.c` is
+                    // `main.c`, as an open editor names it, and
+                    // `link/../main.c` steps out of the link's target.
+                    resolve_on_disk(&base.join(p))
+                        .to_string_lossy()
+                        .into_owned()
                 }
             }
             FileLocation::AutoDetect { base, workspace } => {
@@ -720,9 +753,10 @@ impl FileLocation {
                 let cand = clean_path(&base.join(p));
                 // When `base` and `workspace` are the same directory (or no
                 // separate workspace root is configured), `cand` is always the
-                // unique answer — no filesystem probe is needed at all.
-                if !self.reads_disk() {
-                    return cand.to_string_lossy().into_owned();
+                // unique answer — no probe, and only a `..` reads the disk,
+                // as for `relative`.
+                if !self.probes() {
+                    return resolve_on_disk(&cand).to_string_lossy().into_owned();
                 }
                 // Every file is checked, however many the batch names: this
                 // runs off the UI loop and the pane's reader, so the base
@@ -736,7 +770,7 @@ impl FileLocation {
                 if ws_cand.is_file() {
                     return resolve_on_disk(&ws_cand).to_string_lossy().into_owned();
                 }
-                cand.to_string_lossy().into_owned()
+                resolve_on_disk(&cand).to_string_lossy().into_owned()
             }
         }
     }
@@ -744,10 +778,10 @@ impl FileLocation {
 
 /// One scan's diagnostics, each run of them with the `fileLocation` its
 /// paths still resolve against (#1065). A matcher list (`["$tsc", {...}]`)
-/// gives one run per matcher, in order. Resolving a `search` or a probing
-/// `autoDetect` reads the disk, which neither the UI loop nor a pane's
-/// reader may wait on: they hand a batch that [`Self::reads_disk`] to a
-/// worker, which calls [`Self::resolve`].
+/// gives one run per matcher, in order. Resolving a `search`, a probing
+/// `autoDetect`, or a join that steps up with `..` reads the disk, which
+/// neither the UI loop nor a pane's reader may wait on: they hand a batch
+/// that [`Self::reads_disk`] to a worker, which calls [`Self::resolve`].
 #[derive(Clone, Debug, Default)]
 pub struct ScannedBatch {
     runs: Vec<(FileLocation, Vec<BuildDiag>)>,
@@ -778,7 +812,7 @@ impl ScannedBatch {
     pub fn reads_disk(&self) -> bool {
         self.runs
             .iter()
-            .any(|(loc, diags)| !diags.is_empty() && loc.reads_disk())
+            .any(|(loc, diags)| !diags.is_empty() && loc.reads_disk(diags))
     }
 
     /// The diagnostics with their paths resolved, in scan order.
@@ -2456,9 +2490,11 @@ mod tests {
 
     /// #1065: `link/../main.c` with `link -> other/sub` names
     /// `other/main.c`, the file beside the link's target, not the one beside
-    /// the link. A plain join keeps the `..` for the OS to follow, with no
-    /// disk read; the worker's `autoDetect` and `search` work it out on the
-    /// disk. `.` still goes, and a `..` after a real folder still folds.
+    /// the link. Every location works a `..` out on the disk, on the worker:
+    /// `.` goes, a `..` after a real folder folds (`src/../main.c` is the
+    /// `main.c` an open editor names), and one the disk cannot answer for,
+    /// after a missing folder, stays as joined. A join with no `..` reads no
+    /// disk.
     #[cfg(unix)]
     #[test]
     fn a_parent_step_out_of_a_symlinked_folder_keeps_to_the_links_target() {
@@ -2473,23 +2509,8 @@ mod tests {
         let out = "link/../main.c:1:1: x\n./real/./../main.c:1:1: y\n";
         let opened = |file: &str| std::fs::read_to_string(file).unwrap();
 
-        let relative = from_tasks_json_in(
-            &plain_matcher(serde_json::json!(["relative", "${workspaceFolder}/src"])),
-            &ws,
-        )
-        .unwrap();
-        let batch = relative.scan(out);
-        assert!(!batch.reads_disk(), "a join reads no disk");
-        let diags = batch.resolve();
-        assert_eq!(PathBuf::from(&diags[0].file), ws.join("src/link/../main.c"));
-        assert_eq!(opened(&diags[0].file), "beside the target\n");
-        assert_eq!(
-            PathBuf::from(&diags[1].file),
-            ws.join("src/real/../main.c"),
-            "`.` goes, `..` stays"
-        );
-
         for location in [
+            serde_json::json!(["relative", "${workspaceFolder}/src"]),
             serde_json::json!(["autoDetect", "${workspaceFolder}/src"]),
             serde_json::json!(["search", { "include": ["${workspaceFolder}/src"] }]),
         ] {
@@ -2502,12 +2523,41 @@ mod tests {
                 root.join("other/main.c"),
                 "{location}"
             );
+            assert_eq!(opened(&diags[0].file), "beside the target\n");
             assert_eq!(
                 PathBuf::from(&diags[1].file),
                 ws.join("src/main.c"),
                 "{location}: a real folder's `..` folds"
             );
         }
+
+        let relative = from_tasks_json_in(
+            &plain_matcher(serde_json::json!(["relative", "${workspaceFolder}/src"])),
+            &ws,
+        )
+        .unwrap();
+        assert_eq!(
+            PathBuf::from(&relative.scan("missing/../main.c:1:1: z\n").resolve()[0].file),
+            ws.join("src/missing/../main.c"),
+            "the disk cannot answer for a missing folder: the join stays"
+        );
+        let batch = relative.scan("./main.c:1:1: w\n");
+        assert!(!batch.reads_disk(), "a join with no `..` reads no disk");
+        assert_eq!(
+            PathBuf::from(&batch.resolve()[0].file),
+            ws.join("src/main.c")
+        );
+
+        // An `autoDetect` based on the workspace only joins, and works its
+        // `..` out the same way.
+        let joined =
+            from_tasks_json_in(&plain_matcher(serde_json::json!("autoDetect")), &ws).unwrap();
+        let batch = joined.scan("src/link/../main.c:1:1: v\n");
+        assert!(batch.reads_disk());
+        assert_eq!(
+            PathBuf::from(&batch.resolve()[0].file),
+            root.join("other/main.c")
+        );
     }
 
     /// #1065: a search folder croft cannot work out (`${cwd}` of a task

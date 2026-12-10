@@ -687,9 +687,10 @@ impl App {
     /// Install a scanned batch as pane `pane`'s PROBLEMS contribution, as
     /// [`Self::install_build_diags`] does. A batch whose task `fileLocation`
     /// reads the disk to resolve its paths (a `search`, a probing
-    /// `autoDetect`; #1065) resolves on a worker instead, never on the UI
-    /// loop, and is installed by [`Self::drain_resolved_problems`] when it
-    /// comes back, unless the pane installed something newer meanwhile.
+    /// `autoDetect`, a `..` to work out; #1065) resolves on a worker
+    /// instead, never on the UI loop, and is installed by
+    /// [`Self::drain_resolved_problems`] when it comes back, unless the pane
+    /// installed something newer meanwhile.
     /// Returns whether PROBLEMS changed now.
     pub(super) fn install_scanned_diags(
         &mut self,

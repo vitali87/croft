@@ -1251,15 +1251,6 @@ fn a_search_file_location_resolves_off_the_ui_loop_and_a_late_result_is_dropped(
     )
     .map(std::sync::Arc::new);
     app.assign_task_matcher(4, search);
-    // Waits for the worker's result, then hands it back to the drain.
-    let wait_for_worker = |app: &mut App| {
-        let resolved = app
-            .problem_paths
-            .1
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the worker resolves the batch");
-        app.problem_paths.0.send(resolved).unwrap();
-    };
 
     let out = "src/main.c:1:5: error: boom\n";
     assert!(
@@ -1293,6 +1284,51 @@ fn a_search_file_location_resolves_off_the_ui_loop_and_a_late_result_is_dropped(
         "a retired batch is never installed"
     );
     assert!(app.problems.groups().is_empty());
+}
+
+/// Waits for the problem-paths worker's result (#1065), then hands it back
+/// for [`App::drain_resolved_problems`].
+fn wait_for_worker(app: &mut App) {
+    let resolved = app
+        .problem_paths
+        .1
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the worker resolves the batch");
+    app.problem_paths.0.send(resolved).unwrap();
+}
+
+/// #1065: a `relative` location based on `src` names `../main.c` as
+/// `src/../main.c`. Worked out on the disk, on the worker, it is the
+/// `main.c` an open editor holds, so the Open Files scope shows its problem
+/// instead of hiding it behind a path no editor has.
+#[test]
+fn a_relative_parent_step_shows_under_the_open_files_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("main.c"), "int x;\n").unwrap();
+    let mut app = App::new(ws.to_path_buf()).unwrap();
+    app.editor.open_pinned(&ws.join("main.c")).unwrap();
+    app.problems.scope = crate::widgets::problems::ProblemScope::OpenFiles;
+    let relative = crate::problem_matchers::from_tasks_json_in(
+        &serde_json::json!({
+            "base": "$gcc",
+            "fileLocation": ["relative", "${workspaceFolder}/src"]
+        }),
+        ws,
+    )
+    .map(std::sync::Arc::new);
+    app.assign_task_matcher(4, relative);
+
+    assert!(
+        !app.apply_build_scan(4, Some(ws), "make", "../main.c:1:5: error: boom\n"),
+        "a `..` resolves on the worker, not the UI loop"
+    );
+    wait_for_worker(&mut app);
+    assert!(app.drain_resolved_problems());
+    let groups = app.problems.groups().to_vec();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(groups[0].path, ws.join("main.c"));
 }
 
 #[test]
