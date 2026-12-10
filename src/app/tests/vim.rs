@@ -793,3 +793,183 @@ class Cart:
         .unwrap();
     assert_eq!(app.editor.lines[0], "bar baz");
 }
+
+/// Type `keys`, then Enter: one `/` or `?` search, or an operator over one.
+fn vim_search_keys(app: &mut App, keys: &str) {
+    type_keys(app, keys);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+}
+
+/// #1043: in Visual mode a search is a motion, as in Vim: the selection
+/// reaches the match, so the operator after it covers the span through the
+/// match, in Visual Line mode the lines through it, and `n` extends it on.
+#[test]
+fn vim_visual_search_extends_the_selection_to_the_match() {
+    let (mut app, _t) = vim_app("foo bar");
+    vim_search_keys(&mut app, "v/bar");
+    type_char(&mut app, 'd');
+    assert_eq!(app.editor.lines, vec!["ar"]);
+
+    let (mut app, _t) = vim_app("abcd target");
+    vim_search_keys(&mut app, "vl/target");
+    type_char(&mut app, 'd');
+    assert_eq!(app.editor.lines, vec!["arget"]);
+
+    let (mut app, _t) = vim_app("foo bar bar x");
+    vim_search_keys(&mut app, "v/bar");
+    type_keys(&mut app, "nd");
+    assert_eq!(app.editor.lines, vec!["ar x"]);
+
+    let (mut app, _t) = vim_app("one\ntwo\nbar x\nfour");
+    vim_search_keys(&mut app, "V/bar");
+    type_char(&mut app, 'd');
+    assert_eq!(app.editor.lines, vec!["four"]);
+}
+
+/// #1043: `c/bar<Enter>NEW<Esc>` is one change, as `cw` is: one `u` takes
+/// back both the deletion and the typed text.
+#[test]
+fn vim_change_to_a_search_match_undoes_as_one_step() {
+    let (mut app, _t) = vim_app("foo bar baz");
+    vim_search_keys(&mut app, "c/bar");
+    type_keys(&mut app, "NEW");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines, vec!["NEWbar baz"]);
+    type_char(&mut app, 'u');
+    assert_eq!(app.editor.lines, vec!["foo bar baz"]);
+}
+
+/// #1043: an operator over a search that lands in column 1 of a later line
+/// follows Vim's `:help exclusive-linewise`: started past the first
+/// non-blank it stops at the end of the line before and keeps that line
+/// break; started at or before it, it takes the whole lines.
+#[test]
+fn vim_operator_to_a_match_at_a_line_start_follows_vims_exclusive_rule() {
+    let (mut app, _t) = vim_app("abcdef\nstop rest");
+    vim_search_keys(&mut app, "lld/^stop");
+    assert_eq!(app.editor.lines, vec!["ab", "stop rest"]);
+
+    // An empty line before the match: the span ends at its start, so the
+    // line break before it goes, as in Vim.
+    let (mut app, _t) = vim_app("abcdef\n\nstop rest");
+    vim_search_keys(&mut app, "lld/^stop");
+    assert_eq!(app.editor.lines, vec!["ab", "stop rest"]);
+
+    // Inside the indent: linewise.
+    let (mut app, _t) = vim_app("  abcdef\nstop rest");
+    vim_search_keys(&mut app, "ld/^stop");
+    assert_eq!(app.editor.lines, vec!["stop rest"]);
+
+    // Backward, the caret in column 1 is the span's end.
+    let (mut app, _t) = vim_app("xx foo\nabc\ndef");
+    vim_search_keys(&mut app, "jjd?foo");
+    assert_eq!(app.editor.lines, vec!["xx ", "def"]);
+    let (mut app, _t) = vim_app("foo x\nabc\ndef");
+    vim_search_keys(&mut app, "jjd?foo");
+    assert_eq!(app.editor.lines, vec!["def"]);
+
+    // A match on the same line stays characterwise.
+    let (mut app, _t) = vim_app("foo bar baz");
+    vim_search_keys(&mut app, "d/baz");
+    assert_eq!(app.editor.lines, vec!["baz"]);
+}
+
+/// #1043: `\<` holds only where a word starts and `\>` only where one ends,
+/// and in very magic mode a bare `<` / `>` is that boundary while `\<` is
+/// the character.
+#[test]
+fn vim_search_word_start_and_end_stay_distinct() {
+    let (mut app, _t) = vim_app("keep this");
+    vim_search_keys(&mut app, r"d/\< ");
+    assert_eq!(app.editor.lines, vec!["keep this"]);
+    assert_eq!(app.status, r"Pattern not found: \< ");
+
+    let (mut app, _t) = vim_app("keep item then <item>");
+    vim_search_keys(&mut app, r"d/\v<item>");
+    assert_eq!(app.editor.lines, vec!["item then <item>"]);
+
+    let (mut app, _t) = vim_app("keep item <item");
+    vim_search_keys(&mut app, r"d/\v\<item");
+    assert_eq!(app.editor.lines, vec!["<item"]);
+}
+
+/// Guard (#1043): with Vim's default 'cpoptions' flag `c`, a search goes on
+/// from the end of the match under the caret, so matches never overlap:
+/// `n` after `/ana` in `banana` wraps back to column 1, and `/aa` from
+/// column 0 of `aaa` comes back to column 0, as in Vim.
+#[test]
+fn vim_search_skips_matches_overlapping_the_one_under_the_caret() {
+    let (mut app, _t) = vim_app("banana");
+    vim_search_keys(&mut app, "/ana");
+    assert_eq!(app.editor.active_search_match, Some((0, 1, 3)));
+    type_char(&mut app, 'n');
+    assert_eq!(app.editor.active_search_match, Some((0, 1, 3)));
+
+    let (mut app, _t) = vim_app("aaa");
+    vim_search_keys(&mut app, "/aa");
+    assert_eq!(app.editor.cursor_col, 0);
+    vim_search_keys(&mut app, "$?aa");
+    assert_eq!(app.editor.cursor_col, 0);
+}
+
+/// #1043: a huge count on `n` comes back at once, landing where the count
+/// takes it round the matches.
+#[test]
+fn vim_huge_search_count_returns_at_once() {
+    let (mut app, _t) = vim_app("a needle\nb needle\nc needle");
+    vim_search_keys(&mut app, "/needle");
+    assert_eq!(app.editor.cursor_row, 0);
+    // 999999999999 hops round three matches: 999999999999 % 3 == 0.
+    type_keys(&mut app, "999999999999n");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 2));
+    type_keys(&mut app, "1000000000000n");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 2));
+}
+
+/// #1043: a half-typed `d/needle` is dropped when the tab it was typed in
+/// closes, so Enter can never run it against the tab that takes over.
+#[test]
+fn vim_search_operator_is_dropped_when_its_tab_closes() {
+    let (mut app, tmp) = vim_app("prefix needle");
+    let other = tmp.path().join("other.txt");
+    std::fs::write(&other, "other needle").unwrap();
+    app.editor.open_pinned(&other).unwrap();
+    type_keys(&mut app, "d/needle");
+    assert_eq!(app.vim.command_line().as_deref(), Some("/needle"));
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
+        .unwrap();
+    assert_eq!(
+        app.editor.path.as_deref(),
+        Some(tmp.path().join("buf.txt").as_path())
+    );
+    assert_eq!(app.vim.mode(), crate::vim::VimMode::Normal);
+    assert_eq!(app.vim.command_line(), None);
+    assert!(!app.vim.has_half_typed_command());
+    type_char(&mut app, 'l');
+    assert_eq!(app.editor.lines, vec!["prefix needle"]);
+    assert_eq!(app.editor.cursor_col, 1);
+}
+
+/// #1043: a half-typed `d/z` is dropped when focus moves to another split,
+/// and kept while the split it was typed in stays focused.
+#[test]
+fn vim_search_operator_is_dropped_when_focus_moves_to_another_split() {
+    let (mut app, _t) = vim_app("keep z");
+    app.split_editor();
+    let focus_left = key(KeyCode::Left, KeyModifiers::SUPER | KeyModifiers::ALT);
+    app.handle_key(focus_left).unwrap();
+    assert_eq!(app.editor_layout.active_dfs_index(), 0);
+    type_keys(&mut app, "d/z");
+    app.handle_key(key(KeyCode::Right, KeyModifiers::SUPER | KeyModifiers::ALT))
+        .unwrap();
+    assert_eq!(app.editor_layout.active_dfs_index(), 1);
+    assert_eq!(app.vim.mode(), crate::vim::VimMode::Normal);
+    assert!(!app.vim.has_half_typed_command());
+    assert_eq!(app.editor.lines, vec!["keep z"]);
+
+    // Typed and finished in the same split, it still applies.
+    vim_search_keys(&mut app, "d/z");
+    assert_eq!(app.editor.lines, vec!["z"]);
+}

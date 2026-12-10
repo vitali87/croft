@@ -2075,7 +2075,7 @@ impl App {
         self.editor
             .set_search_highlight(Some(compiled.regex_source), opts);
         let start = (self.editor.cursor_row, self.editor.cursor_col);
-        match self.vim_find_match(dir, &compiled.regex, count) {
+        match crate::vim::find_vim_match(&self.editor.lines, &compiled.regex, dir, start, count) {
             Some((row, col, match_len)) => {
                 if let Some(op) = op {
                     if (row, col) != start {
@@ -2084,11 +2084,7 @@ impl App {
                         } else {
                             ((row, col), start)
                         };
-                        self.editor.selection = Some(crate::widgets::editor::EditorSelection {
-                            anchor: lo,
-                            head: hi,
-                        });
-                        self.vim_apply_operator_to_selection(op, lo);
+                        self.vim_operate_exclusive(op, lo, hi);
                     }
                     self.editor.active_search_match = None;
                     return;
@@ -2096,6 +2092,9 @@ impl App {
                 self.editor.cursor_row = row;
                 self.editor.cursor_col = col;
                 self.editor.ensure_cursor_col_visible();
+                // In Visual mode the search is a motion: the selection
+                // reaches the match, so `v/bar<Enter>d` deletes through it.
+                self.vim_sync_visual_selection();
                 // Record the hit the cursor jumped to so the renderer paints it
                 // in the distinct active colour (orange) while the remaining
                 // matches keep the regular yellow.
@@ -2112,66 +2111,33 @@ impl App {
         }
     }
 
-    pub(super) fn vim_find_match(
-        &self,
-        dir: crate::vim::SearchDir,
-        re: &regex::Regex,
-        count: usize,
-    ) -> Option<(usize, usize, usize)> {
-        use crate::vim::SearchDir;
-        let lines = &self.editor.lines;
-        if lines.is_empty() {
-            return None;
+    /// Apply `op` over `lo..hi`, the span of an exclusive charwise motion
+    /// (`d/foo`), with Vim's rule for one that ends in column 1 of a later
+    /// line (`:help exclusive-linewise`): the span stops at the end of the
+    /// line before, keeping its line break, and when it starts at or before
+    /// the first non-blank it covers those whole lines instead. A change is
+    /// one undo step with the text typed after it, as `cw` is (#934).
+    fn vim_operate_exclusive(
+        &mut self,
+        op: crate::vim::Op,
+        lo: (usize, usize),
+        mut hi: (usize, usize),
+    ) {
+        if op == crate::vim::Op::Change {
+            self.editor.begin_undo_group();
         }
-        let total = lines.len();
-        let (mut cr, mut cc) = (self.editor.cursor_row, self.editor.cursor_col);
-        let mut landed = None;
-        for _ in 0..count.max(1) {
-            let next = match dir {
-                SearchDir::Forward => (0..=total).find_map(|off| {
-                    let row = (cr + off) % total;
-                    let line = &lines[row];
-                    re.find_iter(line).find_map(|m| {
-                        let col = line[..m.start()].chars().count();
-                        if off == 0 && col <= cc {
-                            return None;
-                        }
-                        if off == total && col > cc {
-                            return None;
-                        }
-                        let len = line[m.start()..m.end()].chars().count();
-                        Some((row, col, len))
-                    })
-                }),
-                SearchDir::Backward => (0..=total).find_map(|off| {
-                    let row = (cr + total - (off % total)) % total;
-                    let line = &lines[row];
-                    let matches: Vec<(usize, usize)> = re
-                        .find_iter(line)
-                        .map(|m| {
-                            (
-                                line[..m.start()].chars().count(),
-                                line[m.start()..m.end()].chars().count(),
-                            )
-                        })
-                        .collect();
-                    matches.into_iter().rev().find_map(|(col, len)| {
-                        if off == 0 && col >= cc {
-                            return None;
-                        }
-                        if off == total && col < cc {
-                            return None;
-                        }
-                        Some((row, col, len))
-                    })
-                }),
-            };
-            let (row, col, len) = next?;
-            cr = row;
-            cc = col;
-            landed = Some((row, col, len));
+        if hi.1 == 0 && hi.0 > lo.0 {
+            if lo.1 <= self.vim_first_non_blank(lo.0) {
+                self.vim_operate_lines(op, lo.0, hi.0 - lo.0);
+                return;
+            }
+            hi = (hi.0 - 1, self.vim_line_len(hi.0 - 1));
         }
-        landed
+        self.editor.selection = Some(crate::widgets::editor::EditorSelection {
+            anchor: lo,
+            head: hi,
+        });
+        self.vim_apply_operator_to_selection(op, lo);
     }
 
     pub(super) fn vim_sync_visual_selection(&mut self) {
@@ -2188,6 +2154,44 @@ impl App {
             });
         }
     }
+
+    /// The editor a half-typed Vim command belongs to, taken before a key or
+    /// click runs: `None` when no command is half typed.
+    pub(super) fn vim_command_editor(&self) -> Option<VimCommandEditor> {
+        (self.vim.enabled && self.vim.has_half_typed_command()).then(|| VimCommandEditor {
+            group: self.editor_group_identity(),
+            tab: self.editor.active_index(),
+            path: self.editor.path.clone(),
+            untitled: self.editor.untitled,
+        })
+    }
+
+    /// Cancel the half-typed Vim command when the key or click that just ran
+    /// took the active editor away from `typed_in`, the one it was typed in
+    /// (#1043): another tab, a closed tab or another split. Vim's command
+    /// line keeps every key, so it never sees this; here the shortcuts that
+    /// switch tabs run ahead of it, and `d/foo` finished after one deleted
+    /// from a buffer it was never typed in.
+    pub(super) fn cancel_vim_command_left_behind(&mut self, typed_in: Option<VimCommandEditor>) {
+        let Some(typed_in) = typed_in else {
+            return;
+        };
+        if self.vim.has_half_typed_command()
+            && self.vim_command_editor().as_ref() != Some(&typed_in)
+        {
+            self.vim.cancel_half_typed_command();
+        }
+    }
+}
+
+/// Where a half-typed Vim command was typed: the focused editor group, its
+/// active tab and that tab's file.
+#[derive(PartialEq, Eq)]
+pub(super) struct VimCommandEditor {
+    group: (usize, usize),
+    tab: usize,
+    path: Option<std::path::PathBuf>,
+    untitled: Option<usize>,
 }
 
 impl App {
