@@ -126,22 +126,47 @@ pub(super) fn release_lost_session_terminal() {
 /// network change), printing progress. Each attempt is bounded by the master's
 /// `ConnectTimeout`, then backs off; the user presses Ctrl+C to stop and fall
 /// back to the local shell. Returns the fresh control once the host answers.
+///
+/// [`RemoteSignalGuard`] catches that Ctrl+C (and `SIGHUP`/`SIGTERM`), so
+/// nothing kills croft any more: every attempt and every wait between them
+/// stops as soon as one has been caught (#1006).
 pub(super) fn reconnect_master(host: &str) -> Option<SshControl> {
     const MAX_ATTEMPTS: u32 = 30;
     for attempt in 1..=MAX_ATTEMPTS {
+        if remote_signal_received().is_some() {
+            return None;
+        }
         println!(
             "Connection lost. Reconnecting to {host}\u{2026} (attempt {attempt}; Ctrl+C to stop)"
         );
         match SshControl::start(host) {
+            // Dropped, a master that came up as the signal landed is closed.
+            Ok(_) if remote_signal_received().is_some() => return None,
             Ok(ssh) => {
                 println!("Reconnected to {host}; resuming session.");
                 return Some(ssh);
             }
-            Err(_) => std::thread::sleep(std::time::Duration::from_secs(2)),
+            Err(_) => sleep_unless_signaled(std::time::Duration::from_secs(2)),
         }
     }
-    eprintln!("Could not reconnect to {host}; returning to the local shell.");
+    if remote_signal_received().is_none() {
+        eprintln!("Could not reconnect to {host}; returning to the local shell.");
+    }
     None
+}
+
+/// Wait `delay`, or less once [`RemoteSignalGuard`] has caught a signal: it
+/// may land on any thread, so the flag is looked at every 50 ms, as
+/// [`wait_child_or_signal`] does.
+fn sleep_unless_signaled(delay: std::time::Duration) {
+    let deadline = std::time::Instant::now() + delay;
+    while remote_signal_received().is_none() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+    }
 }
 
 /// Drive the remote croft session to completion, auto-reconnecting when the
