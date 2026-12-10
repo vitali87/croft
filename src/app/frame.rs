@@ -2308,7 +2308,7 @@ impl App {
         // The shell's grey history suggestion is part of its typed line, so
         // it is drawn with the panes, under every pop-up (#2667).
         self.paint_terminal_suggestion(frame);
-        // Ambient radial backdrop pass (Croft Presentability): washes every
+        // Ambient radial backdrop pass (Croft Present): washes every
         // pane's resting background across the workbench before pop-ups draw
         // (so modal scrims dim the glowing panes and picture occlusion notes
         // see the final pane cells). On Kitty, deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`)
