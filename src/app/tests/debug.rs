@@ -1699,6 +1699,7 @@ fn a_member_that_fails_to_start_is_not_counted_as_started() {
         fail: None,
         prepared: std::sync::atomic::AtomicUsize::new(0),
         looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+        rust_asked: std::sync::Mutex::new(Vec::new()),
     }));
     assert!(live.is_empty(), "neither member can start: {live:?}");
     assert!(
@@ -1721,6 +1722,7 @@ fn a_member_that_fails_to_start_is_not_counted_as_started() {
         fail: None,
         prepared: std::sync::atomic::AtomicUsize::new(0),
         looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+        rust_asked: std::sync::Mutex::new(Vec::new()),
     }));
     drop(release);
     assert!(
