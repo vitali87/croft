@@ -275,6 +275,21 @@ impl Editor {
                 .any(|a| a.row == row && a.close_col == col && a.open_col < col && a.ch == c)
     }
 
+    /// Whether the quote `c` typed at `(row, col)` is escaped by an odd run
+    /// of backslashes before it (#986). Only where a backslash escapes that
+    /// quote: Bash, YAML and TOML single quotes and Go backticks take it as
+    /// text, so `'a\'` there is a whole string and its quote still steps over.
+    pub(super) fn quote_escaped_at(&self, row: usize, col: usize, c: char) -> bool {
+        if !is_pair_quote(c) || !backslash_escapes(c, self.lang) {
+            return false;
+        }
+        let Some(line) = self.lines.get(row) else {
+            return false;
+        };
+        let before = &line[..self.byte_index(row, col)];
+        before.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 1
+    }
+
     /// Consume the innermost tracked auto-closer `c` at `(row, col)` when the
     /// user types over it (#986).
     pub(super) fn consume_auto_closer_at(&mut self, row: usize, col: usize, c: char) -> bool {
@@ -331,6 +346,30 @@ impl Editor {
         self.auto_closers_seq = self.edit_seq;
     }
 
+    /// Carry tracked auto-closers through span edits just applied (#986): a
+    /// completion's text and its auto-import, a format or a peer's edit. A
+    /// pair keeps type-over while no edit touched its opener or its closer
+    /// and both are still on one row, as VS Code's tracked ranges do; both
+    /// move with the text. `prev_seq` is `edit_seq` before the edits.
+    pub(super) fn follow_auto_closers(&mut self, prev_seq: u64, applied: &[(TextSpanEdit, usize)]) {
+        if self.auto_closers_seq != prev_seq {
+            self.auto_closers.clear();
+        }
+        let edits: Vec<TextSpanEdit> = applied.iter().map(|(e, _)| e.clone()).collect();
+        let touched = |p: (usize, usize)| edits.iter().any(|e| e.start <= p && p < e.end);
+        self.auto_closers.retain_mut(|a| {
+            let (open, close) = ((a.row, a.open_col), (a.row, a.close_col));
+            if touched(open) || touched(close) {
+                return false;
+            }
+            let open = crate::text_edit::map_through_span_edits(open, &edits);
+            let close = crate::text_edit::map_through_span_edits(close, &edits);
+            (a.row, a.open_col, a.close_col) = (open.0, open.1, close.1);
+            open.0 == close.0 && open.1 < close.1
+        });
+        self.auto_closers_seq = self.edit_seq;
+    }
+
     /// Shift currently valid auto-closers in place after a single-line edit on
     /// `row`. In single-caret mode (`!keep_other_rows`), edits outside a pair's
     /// `(open_col, close_col]` range drop that pair; in multi-caret mode,
@@ -380,13 +419,11 @@ impl Editor {
         }
         let next = line.chars().nth(self.cursor_col);
         let before = &line[..self.byte_index(self.cursor_row, self.cursor_col)];
-        let escaped_quote =
-            is_pair_quote(c) && before.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 1;
         // Type-over (#986): only step over a closer/quote that croft itself
         // auto-inserted (VS Code `editor.autoClosingOvertype: "auto"`), and
         // never swallow an escaped quote (`\"` / `\'`).
         if (is_pair_closer(c) || is_pair_quote(c))
-            && !escaped_quote
+            && !self.quote_escaped_at(self.cursor_row, self.cursor_col, c)
             && next == Some(c)
             && self.has_auto_closer_at(self.cursor_row, self.cursor_col, c)
         {
@@ -564,6 +601,19 @@ impl Editor {
     /// [`Self::apply_span_edits_as_in`]: a snippet completion's body goes in
     /// the step of the edit that accepted it (#928).
     pub fn insert_str_as_in(&mut self, s: &str, seat: crate::provenance::Seat, group: Option<u64>) {
+        let text = normalize_newlines(s);
+        // The span a one-line insert replaces, for the tracked auto-closers
+        // (#986): text pasted inside an auto-closed pair keeps its closer
+        // one to type over, as a typed character does.
+        let prev_seq = self.edit_seq;
+        let closer_span = match self.selection.filter(|s| s.has_area()) {
+            Some(sel) => {
+                let ((sr, sc), (er, ec)) = sel.normalised();
+                (sr == er).then_some((sr, sc, ec - sc))
+            }
+            None => Some((self.cursor_row, self.cursor_col, 0)),
+        }
+        .filter(|_| !text.contains('\n'));
         self.pin_on_edit();
         self.push_undo_step(EditKind::Paste, group);
         // A selection is deleted FIRST, and the map has to learn about that
@@ -587,12 +637,21 @@ impl Editor {
         // CRLF and bare CR are line breaks too: only `\n` was, so a paste
         // from Windows text (or a terminal sending CR) left a raw `\r` inside
         // lines, which a save then wrote as `\r\r\n`.
-        for c in normalize_newlines(s).chars() {
+        for c in text.chars() {
             if c == '\n' {
                 self.insert_newline_raw();
             } else {
                 self.insert_char_raw(c);
             }
+        }
+        match closer_span {
+            Some((row, start_col, removed)) => {
+                let inserted = text.chars().count();
+                self.adjust_auto_closers_for_edit(
+                    prev_seq, row, start_col, removed, inserted, false,
+                );
+            }
+            None => self.auto_closers.clear(),
         }
         self.bookmark_sync_paused = false;
         self.sync_bookmarks_to_buffer();

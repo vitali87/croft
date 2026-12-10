@@ -6580,7 +6580,8 @@ fn backspace_after_mixed_pairing_keeps_the_pair_already_there() {
 }
 
 /// #1597 / #986: stepping over an auto-inserted closer at every caret records
-/// no undo step, so one Undo reverts the edit before it.
+/// no undo step, so one Undo reverts the edit before it: the typing burst
+/// `(z` that put the closer there, one step as it is with one caret.
 #[test]
 fn type_over_at_every_caret_records_no_undo_step() {
     let mut e = editor_with("print\nprint");
@@ -6588,10 +6589,12 @@ fn type_over_at_every_caret_records_no_undo_step() {
     e.carets = vec![EditorSelection::new(1, 5)];
     e.multi_insert_char('(');
     e.multi_insert_char('z');
+    let steps = e.undo_stack.len();
     e.multi_insert_char(')');
     assert_eq!(e.lines, vec!["print(z)", "print(z)"]);
+    assert_eq!(e.undo_stack.len(), steps, "the type-over records no step");
     assert!(e.undo());
-    assert_eq!(e.lines, vec!["print()", "print()"]);
+    assert_eq!(e.lines, vec!["print", "print"]);
 }
 
 /// Negative (#1597): carets moved after the pairing disarm the pair
@@ -22678,6 +22681,108 @@ fn type_over_never_swallows_preexisting_quotes_or_brackets() {
     e.move_left();
     e.insert_char(')');
     assert_eq!(e.lines[0], "())");
+}
+
+/// #986: with carets inside their auto-inserted pairs on two rows, moving
+/// them all (Left, then Right) keeps every pair's closer to type over. The
+/// pairs are pruned once every caret has moved: pruned while each caret
+/// was parked as the primary, the first row's pair was dropped and its `)`
+/// doubled.
+#[test]
+fn moving_every_caret_inside_its_pair_keeps_each_closer_to_type_over() {
+    let mut e = editor_with("print\nprint");
+    e.cursor_col = 5;
+    e.carets = vec![EditorSelection::new(1, 5)];
+    e.multi_insert_char('(');
+    e.multi_insert_char('x');
+    e.multi_move(CaretMotion::Left, false);
+    e.multi_move(CaretMotion::Right, false);
+    e.multi_insert_char(')');
+    assert_eq!(e.lines, vec!["print(x)", "print(x)"]);
+
+    // Negative: carets that leave their pairs disarm them.
+    e.multi_insert_char('(');
+    e.multi_move(CaretMotion::Right, false);
+    e.multi_move(CaretMotion::Left, false);
+    e.multi_insert_char(')');
+    assert_eq!(e.lines, vec!["print(x)())", "print(x)())"]);
+}
+
+/// #986: text pasted, or a completion accepted, inside an auto-closed pair
+/// leaves its closer one to type over, as typing there does: `foo(`, paste
+/// `bar`, `)` gives `foo(bar)`, not `foo(bar))`. A completion's auto-import
+/// on another row moves the pair with its text.
+#[test]
+fn a_paste_or_completion_inside_an_auto_closed_pair_keeps_its_closer() {
+    let mut e = editor_with("");
+    for c in "foo(".chars() {
+        e.insert_char(c);
+    }
+    e.paste_str("bar", true);
+    e.insert_char(')');
+    assert_eq!(e.lines[0], "foo(bar)");
+    assert_eq!(e.cursor_col, 8);
+
+    let mut e = editor_with("use a;");
+    e.lines.push(String::new());
+    (e.cursor_row, e.cursor_col) = (1, 0);
+    for c in "foo(b".chars() {
+        e.insert_char(c);
+    }
+    assert_eq!(e.lines[1], "foo(b)");
+    let edit = |start, end, new_text: &str| TextSpanEdit {
+        start,
+        end,
+        new_text: new_text.to_string(),
+        utf16: false,
+    };
+    // The completion's text over the typed `b`, and its import above.
+    e.apply_span_edits_as(
+        &[
+            edit((1, 4), (1, 5), "bar"),
+            edit((0, 0), (0, 0), "use b;\n"),
+        ],
+        crate::provenance::Seat::Generated,
+    );
+    assert_eq!(e.lines, vec!["use b;", "use a;", "foo(bar)"]);
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 7));
+    e.insert_char(')');
+    assert_eq!(e.lines[2], "foo(bar)");
+    assert_eq!(e.cursor_col, 8);
+
+    // Negative: an edit that rewrites the closer itself drops it.
+    let mut e = editor_with("");
+    e.insert_char('(');
+    e.apply_span_edits_as(
+        &[edit((0, 1), (0, 2), ")")],
+        crate::provenance::Seat::Generated,
+    );
+    e.insert_char(')');
+    assert_eq!(e.lines[0], "())");
+}
+
+/// #986: a backslash stops a quote's type-over only where it escapes that
+/// quote. In Bash single quotes and Go backticks it is text, so `'a\'` is a
+/// whole string and its closing quote steps over the auto-inserted one; in
+/// a C-like string `\"` is an escaped quote and goes in.
+#[test]
+fn a_backslash_stops_type_over_only_where_it_escapes_the_quote() {
+    for (lang, open, body) in [
+        (Some(LangKind::Bash), "echo '", "a\\'"),
+        (Some(LangKind::Go), "s := `", "a\\`"),
+    ] {
+        let mut e = typed_in(lang, open);
+        let quote = open.chars().last().unwrap();
+        assert_eq!(e.lines[0], format!("{open}{quote}"), "{lang:?}: it pairs");
+        for c in body.chars() {
+            e.insert_char(c);
+        }
+        let text = format!("{open}{body}");
+        assert_eq!(e.lines[0], text, "{lang:?}");
+        assert_eq!(e.cursor_col, text.chars().count(), "{lang:?}");
+    }
+    let e = typed_in(Some(LangKind::Rust), "let s = \"a\\\"");
+    assert_eq!(e.lines[0], "let s = \"a\\\"\"");
 }
 
 #[test]

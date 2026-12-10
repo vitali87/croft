@@ -332,6 +332,11 @@ impl Editor {
         let count = all.len();
         let page = self.page_size();
         let mut next_goals: Vec<Option<(usize, usize, usize)>> = Vec::with_capacity(count);
+        // The tracked auto-closers (#986) sit out the walk and are pruned
+        // once every caret has moved: a one-caret mover sees only the caret
+        // parked on it and the others' old places, so it dropped the pair
+        // the original primary was still inside.
+        let closers = std::mem::take(&mut self.auto_closers);
         for (i, sel) in all.iter_mut().enumerate() {
             // Park the editor on this caret and let the one-caret mover do
             // the walking; the selection (when extending) keeps its anchor.
@@ -374,6 +379,8 @@ impl Editor {
         }
         self.vertical_goal = None;
         self.set_selections(&all);
+        self.auto_closers = closers;
+        self.prune_auto_closers_for_caret();
         if vertical {
             let surviving = self.caret_selections();
             if surviving.len() == all.len() {
@@ -647,6 +654,7 @@ impl Editor {
             && self.caret_places().into_iter().all(|(row, col)| {
                 self.lines.get(row).and_then(|l| l.chars().nth(col)) == Some(c)
                     && self.has_auto_closer_at(row, col, c)
+                    && !self.quote_escaped_at(row, col, c)
             })
     }
 
