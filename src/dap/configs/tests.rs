@@ -2387,13 +2387,14 @@ fn cargo_builds_the_program_or_says_why_not() {
     );
 }
 
-/// #998: `lldb_request` injects rustc's LLDB pretty-printer `initCommands` for
-/// Cargo/Rust configs (merging ahead of user `initCommands`) and leaves plain
-/// non-Rust configs untouched.
+/// #998: an lldb config debugs Rust, so its launch loads rustc's LLDB
+/// formatters, when CodeLLDB's `cargo` block builds it or its program sits
+/// in a Cargo project; a plain C program does not. The request itself keeps
+/// only the config's own `initCommands`: the launch adds the formatters once
+/// a job has asked `rustc` for them, off the UI thread.
 #[test]
-fn lldb_request_loads_rust_formatters_for_cargo_configs_only() {
-    let rust_cmds = crate::dap::session::rust_lldb_init_commands(None);
-    let mut cfg = config(
+fn an_lldb_config_debugs_rust_for_cargo_builds_and_cargo_projects_only() {
+    let cfg = config(
         r#"[{
             "name": "Cargo Bin",
             "type": "lldb",
@@ -2403,23 +2404,32 @@ fn lldb_request_loads_rust_formatters_for_cargo_configs_only() {
     );
     let mut rc = resolve(&cfg, &ctx()).unwrap();
     rc.program = Some(String::from("/w/target/debug/rc"));
+    assert!(lldb_debugs_rust(&rc));
     let req = lldb_request(&rc);
-    let init = req["arguments"]["initCommands"]
-        .as_array()
-        .expect("initCommands array");
-    if !rust_cmds.is_empty() {
-        assert_eq!(init[0].as_str(), Some(rust_cmds[0].as_str()));
-        assert_eq!(init[1].as_str(), Some(rust_cmds[1].as_str()));
-        assert_eq!(
-            init[2].as_str(),
-            Some("settings set target.x86-disassembly-flavor intel")
-        );
-    }
+    assert_eq!(
+        req["arguments"]["initCommands"],
+        json!(["settings set target.x86-disassembly-flavor intel"])
+    );
+    assert!(req["arguments"].get("cargo").is_none(), "{req}");
 
-    cfg = config(r#"[{ "name": "C Bin", "type": "lldb", "program": "/t/debug/c_app" }]"#);
-    let plain = lldb_request(&resolve(&cfg, &ctx()).unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let crate_dir = tmp.path().join("app");
+    std::fs::create_dir_all(crate_dir.join("target/debug")).unwrap();
+    std::fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let built = crate_dir.join("target/debug/app");
+    let cfg = config(&format!(
+        r#"[{{ "name": "Built", "type": "lldb", "program": {} }}]"#,
+        json!(built.to_string_lossy())
+    ));
+    assert!(lldb_debugs_rust(&resolve(&cfg, &ctx()).unwrap()));
+
+    let cfg = config(r#"[{ "name": "C Bin", "type": "lldb", "program": "/t/debug/c_app" }]"#);
+    let plain = resolve(&cfg, &ctx()).unwrap();
+    assert!(!lldb_debugs_rust(&plain));
     assert!(
-        plain["arguments"].get("initCommands").is_none(),
-        "non-Rust target must not inject Rust formatters: {plain}"
+        lldb_request(&plain)["arguments"]
+            .get("initCommands")
+            .is_none(),
+        "a non-Rust target gets no Rust formatters"
     );
 }

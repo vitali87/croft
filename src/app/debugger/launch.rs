@@ -427,11 +427,20 @@ impl App {
                         }
                     }
                 }
+                let mut request = configs::lldb_request(&rc);
+                if configs::lldb_debugs_rust(&rc) {
+                    let Some(formatters) = self.rust_formatters_or_park(&cwd, || {
+                        ParkedLaunch::Resolved(Box::new(rc.clone()), slot)
+                    }) else {
+                        return;
+                    };
+                    request = crate::dap::session::with_lldb_init_commands(request, &formatters);
+                }
                 crate::dap::session::DapSession::launch_with(
                     &adapter,
                     &[],
                     &cwd,
-                    configs::lldb_request(&rc),
+                    request,
                     breakpoints,
                 )
             }

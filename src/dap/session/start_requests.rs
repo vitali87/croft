@@ -139,22 +139,35 @@ pub fn rust_lldb_init_commands_for_sysroot(sysroot: &Path) -> Vec<String> {
     ]
 }
 
+/// How long asking `rustc` for its sysroot may take: rustup can first have
+/// to install the toolchain a `rust-toolchain.toml` names. Past it the
+/// launch goes ahead without the formatters.
+const RUST_SYSROOT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Resolve the active `rustc` sysroot (honoring `rust-toolchain.toml` in `cwd`
 /// when `cwd` exists on disk) and return its LLDB formatter `initCommands` (#998).
+/// It waits on `rustc`, so it runs on a job, never in a UI turn.
 pub fn rust_lldb_init_commands(cwd: Option<&Path>) -> Vec<String> {
-    let mut cmd = std::process::Command::new("rustc");
-    cmd.args(["--print", "sysroot"])
-        .stdin(std::process::Stdio::null());
+    let mut cmd = crate::proc::command("rustc");
+    cmd.args(["--print", "sysroot"]);
     if let Some(dir) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    let Ok(out) = cmd.output() else {
+    let ran = crate::proc::Bounded {
+        stdout: crate::proc::Keep::All { cap: 64 * 1024 },
+        stderr: crate::proc::Keep::Nothing,
+        apart: crate::proc::Apart::Session,
+        limit: RUST_SYSROOT_LIMIT,
+        retry_busy: true,
+    }
+    .run(&mut cmd);
+    let Ok(ran) = ran else {
         return Vec::new();
     };
-    if !out.status.success() {
+    if !ran.status.success() {
         return Vec::new();
     }
-    let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let sysroot = ran.stdout.text().trim().to_string();
     if sysroot.is_empty() {
         return Vec::new();
     }
@@ -363,6 +376,43 @@ mod tests {
         assert_eq!(
             init_custom[1],
             "command script import /custom/lldb_lookup.py"
+        );
+    }
+
+    /// The sysroot comes from the `rustc` that runs in the launch's folder,
+    /// started through `proc` (so a test can stand one in), and a `rustc`
+    /// that fails or names no sysroot loads nothing.
+    #[test]
+    fn rust_lldb_init_commands_asks_the_folders_rustc_for_its_sysroot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("toolchain");
+        let etc = sysroot.join("lib/rustlib/etc");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(etc.join("lldb_lookup.py"), "# lookup\n").unwrap();
+        std::fs::write(etc.join("lldb_commands"), "# cmds\n").unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // The stand-in answers only in the project folder, as rustup picks
+        // a toolchain by the folder it runs in.
+        crate::proc::stand_in_script(
+            tmp.path(),
+            "rustc",
+            &format!(
+                "[ \"$1 $2\" = \"--print sysroot\" ] || exit 1\n\
+                 [ \"$(pwd -P)\" = \"{}\" ] || exit 1\n\
+                 echo '{}'\n",
+                project.canonicalize().unwrap().display(),
+                sysroot.display()
+            ),
+        );
+        assert_eq!(
+            rust_lldb_init_commands(Some(&project)),
+            rust_lldb_init_commands_for_sysroot(&sysroot)
+        );
+        assert_eq!(rust_lldb_init_commands(Some(&project)).len(), 2);
+        assert!(
+            rust_lldb_init_commands(Some(tmp.path())).is_empty(),
+            "a failing rustc loads nothing"
         );
     }
 

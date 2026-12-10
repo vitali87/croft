@@ -172,8 +172,13 @@ impl App {
         if crate::dap::session::is_rust_lldb_target(Some(label_path), Some(&cwd))
             || crate::dap::session::is_rust_lldb_target(Some(binary), Some(&cwd))
         {
-            let cmds = crate::dap::session::rust_lldb_init_commands(Some(&cwd));
-            request = crate::dap::session::with_lldb_init_commands(request, &cmds);
+            let Some(formatters) = self.rust_formatters_or_park(&cwd, || ParkedLaunch::Built {
+                binary: binary.to_path_buf(),
+                label: label_path.to_path_buf(),
+            }) else {
+                return;
+            };
+            request = crate::dap::session::with_lldb_init_commands(request, &formatters);
         }
         match crate::dap::session::DapSession::launch_with(
             &adapter,

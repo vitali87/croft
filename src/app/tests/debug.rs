@@ -5391,6 +5391,9 @@ fn debug_until_local(app: &mut App, local: &str, secs: u64) -> Option<String> {
     while std::time::Instant::now() < deadline {
         app.drain_terminal_bells();
         app.poll_dap();
+        // A launch parked on a setup job (the Rust formatters, #998) starts
+        // when the tick settles it.
+        app.poll_debug_setups();
         if let Some(v) = app
             .debug
             .sessions
@@ -6729,6 +6732,9 @@ struct HeldTooling {
     /// Looks ready as soon as preparing starts, before it is done, as the
     /// debug venv's `python` is there before debugpy is installed.
     looks_ready_early: std::sync::atomic::AtomicBool,
+    /// The folders asked for their Rust formatters (#998), held like a
+    /// preparing until released.
+    rust_asked: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 impl crate::dap::install::DebugTooling for HeldTooling {
@@ -6751,6 +6757,14 @@ impl crate::dap::install::DebugTooling for HeldTooling {
         }
         *self.ready.lock().unwrap() = Some(self.will_be.clone());
         Ok(())
+    }
+
+    fn rust_formatters(&self, cwd: &Path) -> Vec<String> {
+        self.rust_asked.lock().unwrap().push(cwd.to_path_buf());
+        let _ = self.release.lock().unwrap().recv();
+        vec![String::from(
+            "command script import \"/sysroot/lib/rustlib/etc/lldb_lookup.py\"",
+        )]
     }
 }
 
@@ -6780,6 +6794,7 @@ fn app_with_held_tooling(
         fail: fail.map(String::from),
         prepared: std::sync::atomic::AtomicUsize::new(0),
         looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+        rust_asked: std::sync::Mutex::new(Vec::new()),
     });
     app.debug.tooling = tooling.clone();
     (tmp, app, tooling, tx)
@@ -7037,6 +7052,77 @@ fn compound_with_members_waiting_for_setup(
     app.debug.sessions.focus(0);
     poll_until_shrinks(&mut app, 1);
     (tmp, app, release)
+}
+
+/// #998: F5 on an lldb config for a Rust program never waits on `rustc` in
+/// the key press: the launch parks while a job asks the program's folder
+/// for its toolchain's LLDB formatters, and starts once the job answers. A
+/// program outside any Cargo project starts at once, asking nothing.
+#[test]
+fn a_rust_lldb_launch_waits_for_its_formatters_off_the_ui_thread() {
+    let (_tmp, mut app, tooling, release) = app_with_held_tooling(
+        "main.rs",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    let root = app.active_workspace_root();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let program = root.join("target/debug/app");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::copy("/bin/true", &program).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let c_program = elsewhere.path().join("c_app");
+    std::fs::copy("/bin/true", &c_program).unwrap();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        serde_json::json!({ "configurations": [
+            { "name": "Rs", "type": "lldb", "request": "launch",
+              "program": "${workspaceFolder}/target/debug/app" },
+            { "name": "C", "type": "lldb", "request": "launch",
+              "program": c_program, "cwd": elsewhere.path() }
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    launch_named_1424(&mut app, "Rs");
+    if lldb_dap_path().is_none() {
+        assert!(
+            app.status.starts_with("lldb-dap not found"),
+            "{}",
+            app.status
+        );
+        return;
+    }
+    assert_eq!(app.status, "Loading the Rust formatters for the debugger…");
+    assert!(
+        app.debug.sessions.is_empty(),
+        "nothing starts while it waits"
+    );
+    assert_eq!(app.parked_setup_launches(), 1);
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert_eq!(*tooling.rust_asked.lock().unwrap(), vec![root.clone()]);
+    assert!(
+        app.status.starts_with("Debugging Rs"),
+        "it started once the formatters were known: {}",
+        app.status
+    );
+    assert!(!app.debug.sessions.is_empty());
+    assert!(
+        app.debug.rust_formatters.is_none(),
+        "the answer was for that launch alone"
+    );
+    app.debug_stop();
+
+    launch_named_1424(&mut app, "C");
+    assert!(app.status.starts_with("Debugging C"), "{}", app.status);
+    assert_eq!(
+        tooling.rust_asked.lock().unwrap().len(),
+        1,
+        "C asks nothing"
+    );
+    app.debug_stop();
 }
 
 /// #2803 review: with `stopAll`, a member ending stops the members still

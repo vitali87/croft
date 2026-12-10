@@ -25,12 +25,13 @@ pub fn parse_ps_processes(output: &str, skip: i64) -> Vec<(i64, String)> {
 /// lldb-vscode. Attach targets `pid`.
 pub fn lldb_request(rc: &ResolvedConfig) -> Value {
     let mut args = base_arguments(rc);
-    let has_cargo = args.remove("cargo").is_some();
+    // CodeLLDB's build step (#1392), done before the launch; not lldb-dap's.
+    args.remove("cargo");
     if !rc.env.is_empty() {
         let pairs: Vec<String> = rc.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         args.insert("env".into(), json!(pairs));
     }
-    let req = match rc.request {
+    match rc.request {
         RequestKind::Launch => request_value("launch", args),
         RequestKind::Attach => {
             if let Some(pid) = rc.process_id {
@@ -41,18 +42,18 @@ pub fn lldb_request(rc: &ResolvedConfig) -> Value {
             args.remove("stopOnEntry");
             request_value("attach", args)
         }
-    };
-    let is_rust = has_cargo
+    }
+}
+
+/// Whether an lldb config debugs Rust, so its launch loads rustc's LLDB
+/// formatters (#998): CodeLLDB's `cargo` block builds one, or its program or
+/// `cwd` is in a Cargo project.
+pub fn lldb_debugs_rust(rc: &ResolvedConfig) -> bool {
+    rc.extra.contains_key("cargo")
         || crate::dap::session::is_rust_lldb_target(
             rc.program.as_deref().map(Path::new),
             rc.cwd.as_deref(),
-        );
-    if is_rust {
-        let cmds = crate::dap::session::rust_lldb_init_commands(rc.cwd.as_deref());
-        crate::dap::session::with_lldb_init_commands(req, &cmds)
-    } else {
-        req
-    }
+        )
 }
 
 /// Whether an lldb `attach` names something to attach to (#1419): a

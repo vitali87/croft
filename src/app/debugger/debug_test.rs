@@ -272,6 +272,12 @@ impl App {
             return;
         };
         let root = self.tree.root.clone();
+        let Some(formatters) = self.rust_formatters_or_park(&root, || ParkedLaunch::TestBinary {
+            binary: binary.to_path_buf(),
+            name: name.to_string(),
+        }) else {
+            return;
+        };
         let breakpoints: BTreeMap<PathBuf, Vec<crate::dap::session::SourceBreakpoint>> = self
             .editor
             .breakpoints
@@ -281,9 +287,10 @@ impl App {
         // The bare name is libtest's substring filter (run-at-cursor has no
         // full module path); --nocapture keeps output visible.
         let args = vec![name.to_string(), String::from("--nocapture")];
-        let mut request = crate::dap::session::lldb_test_launch_request(binary, &args);
-        let cmds = crate::dap::session::rust_lldb_init_commands(Some(&root));
-        request = crate::dap::session::with_lldb_init_commands(request, &cmds);
+        let request = crate::dap::session::with_lldb_init_commands(
+            crate::dap::session::lldb_test_launch_request(binary, &args),
+            &formatters,
+        );
         match crate::dap::session::DapSession::launch_with(
             &adapter,
             &[],
