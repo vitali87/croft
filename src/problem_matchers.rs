@@ -133,37 +133,50 @@ fn clean_path(path: &Path) -> PathBuf {
     out
 }
 
-fn expand_location_dir(raw: &str, workspace: &Path, cwd: &Path) -> PathBuf {
+/// A `fileLocation` directory with its variables expanded. `cwd` is the
+/// task's working directory, `None` when only its shell can work it out
+/// (`"cwd": "${HOME}/proj"`): a directory naming `${cwd}` is then unknown
+/// too, and gives `None`.
+fn expand_location_dir(raw: &str, workspace: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
     let ws = workspace.to_string_lossy();
-    let cwd_str = cwd.to_string_lossy();
-    let expanded = raw
+    let mut expanded = raw
         .replace("${workspaceFolder}", &ws)
-        .replace("${workspaceRoot}", &ws)
-        .replace("${cwd}", &cwd_str);
+        .replace("${workspaceRoot}", &ws);
+    if expanded.contains("${cwd}") {
+        expanded = expanded.replace("${cwd}", &cwd?.to_string_lossy());
+    }
     let p = PathBuf::from(&expanded);
-    if p.is_absolute() || workspace.as_os_str().is_empty() {
+    Some(if p.is_absolute() || workspace.as_os_str().is_empty() {
         clean_path(&p)
     } else {
         clean_path(&workspace.join(p))
-    }
+    })
 }
 
-fn parse_dir_list(v: Option<&serde_json::Value>, workspace: &Path, cwd: &Path) -> Vec<PathBuf> {
+fn parse_dir_list(
+    v: Option<&serde_json::Value>,
+    workspace: &Path,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
     match v {
-        Some(serde_json::Value::String(s)) => vec![expand_location_dir(s, workspace, cwd)],
+        Some(serde_json::Value::String(s)) => {
+            expand_location_dir(s, workspace, cwd).into_iter().collect()
+        }
         Some(serde_json::Value::Array(items)) => items
             .iter()
             .filter_map(|i| i.as_str())
-            .map(|s| expand_location_dir(s, workspace, cwd))
+            .filter_map(|s| expand_location_dir(s, workspace, cwd))
             .collect(),
         _ => Vec::new(),
     }
 }
 
+/// `None` for a shape croft does not know, and for a base directory it
+/// cannot work out, so captured paths keep resolving against the pane.
 fn parse_file_location(
     v: &serde_json::Value,
     workspace: &Path,
-    cwd: &Path,
+    cwd: Option<&Path>,
 ) -> Option<FileLocation> {
     match v {
         serde_json::Value::String(s) => match s.as_str() {
@@ -191,19 +204,17 @@ fn parse_file_location(
             match mode {
                 "absolute" => Some(FileLocation::Absolute),
                 "relative" => {
-                    let base = items
-                        .get(1)
-                        .and_then(|v| v.as_str())
-                        .map(|s| expand_location_dir(s, workspace, cwd))
-                        .unwrap_or_else(|| workspace.to_path_buf());
+                    let base = match items.get(1).and_then(|v| v.as_str()) {
+                        Some(dir) => expand_location_dir(dir, workspace, cwd)?,
+                        None => workspace.to_path_buf(),
+                    };
                     Some(FileLocation::Relative(base))
                 }
                 "autoDetect" => {
-                    let base = items
-                        .get(1)
-                        .and_then(|v| v.as_str())
-                        .map(|s| expand_location_dir(s, workspace, cwd))
-                        .unwrap_or_else(|| workspace.to_path_buf());
+                    let base = match items.get(1).and_then(|v| v.as_str()) {
+                        Some(dir) => expand_location_dir(dir, workspace, cwd)?,
+                        None => workspace.to_path_buf(),
+                    };
                     Some(FileLocation::AutoDetect {
                         base,
                         workspace: workspace.to_path_buf(),
@@ -243,16 +254,56 @@ fn strip_tail_components(path: &Path, count: usize) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+type DirId = (u64, u64);
+#[cfg(not(unix))]
+type DirId = PathBuf;
+
+#[cfg(unix)]
+fn dir_identity(path: &Path) -> Option<DirId> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
     meta.is_dir().then_some((meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn dir_identity(path: &Path) -> Option<PathBuf> {
+fn dir_identity(path: &Path) -> Option<DirId> {
     let canon = path.canonicalize().ok()?;
     canon.is_dir().then_some(canon)
+}
+
+/// The directories a search walked through to reach one, from its include
+/// root down (#1065). A link back to one of them is a cycle and ends that
+/// branch; a second path to a directory elsewhere (`alias -> real`) is
+/// walked too, since a diagnostic can name either.
+struct Ancestry {
+    id: DirId,
+    parent: Option<std::rc::Rc<Ancestry>>,
+}
+
+fn ancestry_holds(mut chain: Option<&std::rc::Rc<Ancestry>>, id: &DirId) -> bool {
+    while let Some(node) = chain {
+        if node.id == *id {
+            return true;
+        }
+        chain = node.parent.as_ref();
+    }
+    false
+}
+
+/// `chain` extended by `dir`, or `None` when `dir` is already on it. A
+/// directory whose identity cannot be read keeps `chain` as it is.
+fn descend(
+    chain: &Option<std::rc::Rc<Ancestry>>,
+    dir: &Path,
+) -> Option<Option<std::rc::Rc<Ancestry>>> {
+    match dir_identity(dir) {
+        Some(id) if ancestry_holds(chain.as_ref(), &id) => None,
+        Some(id) => Some(Some(std::rc::Rc::new(Ancestry {
+            id,
+            parent: chain.clone(),
+        }))),
+        None => Some(chain.clone()),
+    }
 }
 
 /// Split a normalized relative path into `(leading_parent_dirs, tail, tail_component_count)`.
@@ -375,17 +426,17 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
         .filter(|(idx, t)| resolved[*idx].is_none() && t.tail.file_name().is_some())
         .count();
     if remaining > 0 {
-        let mut queue: VecDeque<(usize, PathBuf)> = VecDeque::new();
-        let mut deferred_queue: VecDeque<(usize, PathBuf)> = VecDeque::new();
-        // Track visited directory identities per include root so overlapping
-        // includes (e.g. `["/ws", "/ws/pkg"]`) still traverse nested folders
-        // under the outer root while breaking symlink cycles within each root.
-        let mut visited_dirs: Vec<HashSet<_>> = vec![HashSet::new(); roots.len()];
+        type Walk = (usize, PathBuf, Option<std::rc::Rc<Ancestry>>);
+        let mut queue: VecDeque<Walk> = VecDeque::new();
+        let mut deferred_queue: VecDeque<Walk> = VecDeque::new();
+        // Each directory carries the identities of those above it, so a
+        // symlink cycle ends where it loops while every lexical path to a
+        // directory (an alias beside its target, overlapping includes such
+        // as `["/ws", "/ws/pkg"]`) is still walked.
         for (i, r) in roots.iter().enumerate() {
-            if let Some(id) = dir_identity(r) {
-                visited_dirs[i].insert(id);
+            if let Some(chain) = descend(&None, r) {
+                queue.push_back((i, r.clone(), chain));
             }
-            queue.push_back((i, r.clone()));
         }
 
         // For nested `../...` targets: `(root_idx, up_count)` -> ancestor
@@ -397,7 +448,9 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
         let mut pending_parent_hits: Vec<(usize, usize, PathBuf, PathBuf)> = Vec::new();
 
         let mut visited = 0usize;
-        while let Some((root_idx, dir)) = queue.pop_front().or_else(|| deferred_queue.pop_front()) {
+        while let Some((root_idx, dir, chain)) =
+            queue.pop_front().or_else(|| deferred_queue.pop_front())
+        {
             if remaining == 0 || visited >= MAX_DIRS || started.elapsed() >= TIME_BUDGET {
                 break;
             }
@@ -416,7 +469,7 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
-            let mut subdirs: Vec<(bool, PathBuf)> = Vec::new();
+            let mut subdirs: Vec<(bool, PathBuf, Option<std::rc::Rc<Ancestry>>)> = Vec::new();
             let mut matched_files: Vec<(OsString, PathBuf)> = Vec::new();
             for entry in entries.filter_map(Result::ok) {
                 let name = entry.file_name();
@@ -429,10 +482,10 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
                     }
                     let sub = entry.path();
                     if !is_excluded_path(&sub, exclude)
-                        && dir_identity(&sub).is_none_or(|id| visited_dirs[root_idx].insert(id))
+                        && let Some(sub_chain) = descend(&chain, &sub)
                     {
                         let defer = matches!(name.to_str(), Some("node_modules" | "target"));
-                        subdirs.push((defer, sub));
+                        subdirs.push((defer, sub, sub_chain));
                     }
                 } else if ft.is_symlink() {
                     let path = entry.path();
@@ -440,9 +493,13 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
                         continue;
                     }
                     if let Some(id) = dir_identity(&path) {
-                        if name.to_str() != Some(".git") && visited_dirs[root_idx].insert(id) {
+                        if name.to_str() != Some(".git") && !ancestry_holds(chain.as_ref(), &id) {
                             let defer = matches!(name.to_str(), Some("node_modules" | "target"));
-                            subdirs.push((defer, path));
+                            let sub_chain = Some(std::rc::Rc::new(Ancestry {
+                                id,
+                                parent: chain.clone(),
+                            }));
+                            subdirs.push((defer, path, sub_chain));
                         }
                     } else if by_basename.contains_key(&name) && path.is_file() {
                         matched_files.push((name, path));
@@ -495,11 +552,11 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
                 break;
             }
             subdirs.sort_by(|a, b| a.1.cmp(&b.1));
-            for (defer, sub) in subdirs {
+            for (defer, sub, sub_chain) in subdirs {
                 if defer {
-                    deferred_queue.push_back((root_idx, sub));
+                    deferred_queue.push_back((root_idx, sub, sub_chain));
                 } else {
-                    queue.push_back((root_idx, sub));
+                    queue.push_back((root_idx, sub, sub_chain));
                 }
             }
         }
@@ -530,8 +587,25 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
 }
 
 impl FileLocation {
+    /// Whether resolving paths against this location reads the disk: a
+    /// `search` walks its folders, and an `autoDetect` whose base is not the
+    /// workspace checks where each file is. The rest only join paths.
+    fn reads_disk(&self) -> bool {
+        match self {
+            FileLocation::Search { .. } => true,
+            FileLocation::AutoDetect { base, workspace } => {
+                !base.as_os_str().is_empty()
+                    && !workspace.as_os_str().is_empty()
+                    && clean_path(base) != clean_path(workspace)
+            }
+            FileLocation::Default | FileLocation::Absolute | FileLocation::Relative(_) => false,
+        }
+    }
+
     /// Resolve every diagnostic's file path in `diags`, memoizing repeated
-    /// filenames (#1065).
+    /// filenames (#1065). May read the disk (see [`Self::reads_disk`]), so
+    /// the UI loop and a pane's reader never call it for such a location:
+    /// [`ScannedBatch`] carries the work to a worker.
     fn resolve_batch(&self, diags: &mut [BuildDiag]) {
         if *self == FileLocation::Default || diags.is_empty() {
             return;
@@ -540,10 +614,6 @@ impl FileLocation {
             resolve_search_batch(include, exclude, diags);
             return;
         }
-        let started = std::time::Instant::now();
-        const MAX_AUTODETECT_PROBES: usize = 256;
-        const AUTODETECT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
-        let mut probes = 0usize;
         let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for d in diags.iter_mut() {
             if let Some(cached) = cache.get(&d.file) {
@@ -551,26 +621,13 @@ impl FileLocation {
                 continue;
             }
             let raw = d.file.clone();
-            let resolved = self.resolve_non_search(
-                &raw,
-                &mut probes,
-                MAX_AUTODETECT_PROBES,
-                started,
-                AUTODETECT_BUDGET,
-            );
+            let resolved = self.resolve_non_search(&raw);
             cache.insert(raw, resolved.clone());
             d.file = resolved;
         }
     }
 
-    fn resolve_non_search(
-        &self,
-        raw: &str,
-        probes: &mut usize,
-        max_probes: usize,
-        started: std::time::Instant,
-        budget: std::time::Duration,
-    ) -> String {
+    fn resolve_non_search(&self, raw: &str) -> String {
         let p = Path::new(raw);
         match self {
             FileLocation::Default | FileLocation::Absolute | FileLocation::Search { .. } => {
@@ -594,16 +651,12 @@ impl FileLocation {
                 // When `base` and `workspace` are the same directory (or no
                 // separate workspace root is configured), `cand` is always the
                 // unique answer — no filesystem probe is needed at all.
-                if workspace.as_os_str().is_empty() || clean_path(base) == clean_path(workspace) {
+                if !self.reads_disk() {
                     return cand.to_string_lossy().into_owned();
                 }
-                // Keep UI / PTY threads bounded on slow or network mounts: once
-                // the probe/time cap is reached, leave `raw` untouched instead
-                // of blocking or guessing an unchecked path under `base`.
-                if *probes >= max_probes || started.elapsed() >= budget {
-                    return raw.to_string();
-                }
-                *probes += 1;
+                // Every file is checked, however many the batch names: this
+                // runs off the UI loop and the pane's reader, so the base
+                // stays preferred for the last diagnostic as for the first.
                 if cand.is_file() {
                     return cand.to_string_lossy().into_owned();
                 }
@@ -614,6 +667,56 @@ impl FileLocation {
                 cand.to_string_lossy().into_owned()
             }
         }
+    }
+}
+
+/// One scan's diagnostics, each run of them with the `fileLocation` its
+/// paths still resolve against (#1065). A matcher list (`["$tsc", {...}]`)
+/// gives one run per matcher, in order. Resolving a `search` or a probing
+/// `autoDetect` reads the disk, which neither the UI loop nor a pane's
+/// reader may wait on: they hand a batch that [`Self::reads_disk`] to a
+/// worker, which calls [`Self::resolve`].
+#[derive(Clone, Debug, Default)]
+pub struct ScannedBatch {
+    runs: Vec<(FileLocation, Vec<BuildDiag>)>,
+}
+
+impl ScannedBatch {
+    /// Diagnostics whose paths need no resolving.
+    pub fn resolved(diags: Vec<BuildDiag>) -> Self {
+        Self {
+            runs: vec![(FileLocation::Default, diags)],
+        }
+    }
+
+    /// The diagnostics as captured, paths not yet resolved.
+    pub fn diags(&self) -> impl Iterator<Item = &BuildDiag> {
+        self.runs.iter().flat_map(|(_, diags)| diags)
+    }
+
+    pub fn len(&self) -> usize {
+        self.runs.iter().map(|(_, diags)| diags.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether [`Self::resolve`] reads the disk.
+    pub fn reads_disk(&self) -> bool {
+        self.runs
+            .iter()
+            .any(|(loc, diags)| !diags.is_empty() && loc.reads_disk())
+    }
+
+    /// The diagnostics with their paths resolved, in scan order.
+    pub fn resolve(self) -> Vec<BuildDiag> {
+        let mut out = Vec::with_capacity(self.len());
+        for (loc, mut diags) in self.runs {
+            loc.resolve_batch(&mut diags);
+            out.extend(diags);
+        }
+        out
     }
 }
 
@@ -696,18 +799,27 @@ impl CompiledMatcher {
     }
 
     /// Scan a whole output block (a finished command, or a watch window).
+    /// Resolves the paths in place, so it may read the disk: the UI loop and
+    /// a pane's reader use [`Self::scan`].
     pub fn scan_batch(&self, output: &str) -> Vec<BuildDiag> {
-        let mut out = self.scan_batch_own(output);
-        for m in &self.also {
-            out.extend(m.scan_batch(output));
-        }
-        out
+        self.scan(output).resolve()
     }
 
-    /// [`Self::scan_batch`] for this matcher alone, without the rest of its
-    /// list.
+    /// Scan a whole output block, leaving the `fileLocation` paths to
+    /// resolve (#1065).
+    pub fn scan(&self, output: &str) -> ScannedBatch {
+        let mut batch = ScannedBatch {
+            runs: vec![(self.file_location.clone(), self.scan_batch_own(output))],
+        };
+        for m in &self.also {
+            batch.runs.extend(m.scan(output).runs);
+        }
+        batch
+    }
+
+    /// [`Self::scan`] for this matcher alone, without the rest of its list.
     fn scan_batch_own(&self, output: &str) -> Vec<BuildDiag> {
-        let mut out = if self.patterns.is_empty() {
+        if self.patterns.is_empty() {
             let mut diags = crate::build_matchers::scan(output);
             if let Some(tag) = self.builtin_filter {
                 diags.retain(|d| d.source == tag);
@@ -724,9 +836,7 @@ impl CompiledMatcher {
                 }
             }
             diags
-        };
-        self.file_location.resolve_batch(&mut out);
-        out
+        }
     }
 
     /// Try the full pattern sequence anchored at `lines[start]`. On success
@@ -1131,15 +1241,18 @@ pub fn from_tasks_json(value: &serde_json::Value) -> Option<CompiledMatcher> {
 /// Like [`from_tasks_json`], resolving `fileLocation` variables such as
 /// `${workspaceFolder}` against `workspace` (#1065).
 pub fn from_tasks_json_in(value: &serde_json::Value, workspace: &Path) -> Option<CompiledMatcher> {
-    from_tasks_json_with_cwd(value, workspace, workspace)
+    from_tasks_json_with_cwd(value, workspace, Some(workspace))
 }
 
 /// Like [`from_tasks_json_in`], also expanding `${cwd}` in `fileLocation`
-/// against the task's actual working directory `cwd` (#1065).
+/// against the task's actual working directory `cwd` (#1065). With no `cwd`
+/// (one only the task's shell can work out), a `fileLocation` that names
+/// `${cwd}` is left out, and its paths resolve against the pane as without
+/// one.
 pub fn from_tasks_json_with_cwd(
     value: &serde_json::Value,
     workspace: &Path,
-    cwd: &Path,
+    cwd: Option<&Path>,
 ) -> Option<CompiledMatcher> {
     match value {
         serde_json::Value::String(s) => {
@@ -1184,7 +1297,7 @@ pub fn from_tasks_json_with_cwd(
 fn from_vscode_object(
     o: &serde_json::Map<String, serde_json::Value>,
     workspace: &Path,
-    cwd: &Path,
+    cwd: Option<&Path>,
 ) -> Option<CompiledMatcher> {
     let base = o.get("base").and_then(|b| b.as_str()).and_then(well_known);
     let file_location = o
@@ -1336,7 +1449,7 @@ impl WatchEngine {
         line: &str,
         set: &WatchSet,
         pane_matcher: Option<&Arc<CompiledMatcher>>,
-    ) -> Option<Vec<BuildDiag>> {
+    ) -> Option<ScannedBatch> {
         if let Some(start) = &mut self.start
             && !start.live
         {
@@ -1352,9 +1465,11 @@ impl WatchEngine {
                 .expect("active window implies background");
             if bg.ends.is_match(line) {
                 let output = window.join("\n");
-                let diags = matcher.scan_batch(&output);
+                // Paths resolve where the batch is installed, never on the
+                // pane's reader (#1065).
+                let batch = matcher.scan(&output);
                 self.active = None;
-                return Some(diags);
+                return Some(batch);
             }
             if window.len() < WATCH_WINDOW_CAP {
                 window.push(line.to_string());
@@ -1452,7 +1567,7 @@ impl WatchEngine {
         now: std::time::Instant,
         set: &WatchSet,
         pane_matcher: Option<&Arc<CompiledMatcher>>,
-    ) -> Vec<Vec<BuildDiag>> {
+    ) -> Vec<ScannedBatch> {
         if self.deadline().is_none_or(|d| now < d) {
             return Vec::new();
         }
@@ -1706,7 +1821,9 @@ mod tests {
         assert!(feed(&mut engine, "stray line").is_none());
         assert!(feed(&mut engine, "Starting compilation in watch mode...").is_none());
         assert!(feed(&mut engine, "src/app.ts(4,10): error TS2322: bad type.").is_none());
-        let batch = feed(&mut engine, "Found 1 error. Watching for file changes.").unwrap();
+        let batch = feed(&mut engine, "Found 1 error. Watching for file changes.")
+            .unwrap()
+            .resolve();
         assert_eq!(batch.len(), 1, "{batch:?}");
         assert_eq!(batch[0].file, "src/app.ts");
         // Next cycle: clean compile publishes an EMPTY batch, which is what
@@ -1736,7 +1853,7 @@ mod tests {
         assert!(engine.feed("stale.c: old error", &watch, None).is_none());
         assert!(engine.feed("BUILD START", &watch, None).is_none());
         assert!(engine.feed("fresh.c: new error", &watch, None).is_none());
-        let batch = engine.feed("BUILD END", &watch, None).unwrap();
+        let batch = engine.feed("BUILD END", &watch, None).unwrap().resolve();
         assert_eq!(
             batch.len(),
             1,
@@ -1772,7 +1889,10 @@ mod tests {
         engine.assign(Some(&task), std::time::Instant::now());
         engine.mark(true, Some(&task));
         assert!(engine.feed("a.c:1:2: boom", &watch, Some(&task)).is_none());
-        let batch = engine.feed("BUILD END", &watch, Some(&task)).unwrap();
+        let batch = engine
+            .feed("BUILD END", &watch, Some(&task))
+            .unwrap()
+            .resolve();
         assert_eq!(batch.len(), 1, "{batch:?}");
         assert_eq!(batch[0].file, "a.c");
         // The next cycle is an ordinary one: no begins, no window.
@@ -1845,7 +1965,10 @@ mod tests {
         assert!(engine.feed("BUILD START", &watch, Some(&task)).is_none());
         engine.mark(true, Some(&task));
         assert!(engine.feed("b.c:1:2: boom", &watch, Some(&task)).is_none());
-        let batch = engine.feed("BUILD END", &watch, Some(&task)).unwrap();
+        let batch = engine
+            .feed("BUILD END", &watch, Some(&task))
+            .unwrap()
+            .resolve();
         assert_eq!(batch[0].file, "b.c", "{batch:?}");
     }
 
@@ -2101,7 +2224,7 @@ mod tests {
                 "file": 1, "line": 2, "column": 3, "message": 4
             }
         });
-        let cwd_m = from_tasks_json_with_cwd(&cwd_val, &ws, &task_cwd).expect("cwd matcher");
+        let cwd_m = from_tasks_json_with_cwd(&cwd_val, &ws, Some(&task_cwd)).expect("cwd matcher");
         let diags = cwd_m.scan_batch("src/a.c:1:1: oops");
         assert_eq!(PathBuf::from(&diags[0].file), task_cwd.join("src/a.c"));
 
@@ -2178,5 +2301,113 @@ mod tests {
             ws.join("packages/ui/src/main.c"),
             "overlapping include roots must not hide nested files from the outer root"
         );
+    }
+
+    fn plain_matcher(file_location: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "owner": "cc",
+            "fileLocation": file_location,
+            "pattern": {
+                "regexp": r"^([^:]+):(\d+):(\d+): (.+)$",
+                "file": 1, "line": 2, "column": 3, "message": 4
+            }
+        })
+    }
+
+    /// #1065: a symlink beside its target (`alias -> real`) is a second
+    /// path to the same folder, not a cycle, so a diagnostic naming either
+    /// path resolves to it, whichever the folder listing gives first.
+    #[cfg(unix)]
+    #[test]
+    fn search_resolves_both_a_folder_and_a_symlink_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("packages/real/src")).unwrap();
+        std::fs::write(ws.join("packages/real/src/a.c"), "int a;\n").unwrap();
+        std::os::unix::fs::symlink(ws.join("packages/real"), ws.join("packages/alias")).unwrap();
+        // A link back up still ends its branch.
+        std::os::unix::fs::symlink(ws.join("packages"), ws.join("packages/real/up")).unwrap();
+        let m = from_tasks_json_in(
+            &plain_matcher(
+                serde_json::json!(["search", { "include": ["${workspaceFolder}/packages"] }]),
+            ),
+            ws,
+        )
+        .unwrap();
+        let diags = m.scan_batch("alias/src/a.c:1:1: one\nreal/src/a.c:1:1: two\n");
+        assert_eq!(
+            PathBuf::from(&diags[0].file),
+            ws.join("packages/alias/src/a.c")
+        );
+        assert_eq!(
+            PathBuf::from(&diags[1].file),
+            ws.join("packages/real/src/a.c")
+        );
+    }
+
+    /// #1065: with the task's working directory unknown (its `cwd` hands the
+    /// shell a variable), a `fileLocation` naming `${cwd}` is left out and
+    /// paths resolve against the pane as without one; a known one still
+    /// applies.
+    #[test]
+    fn a_cwd_file_location_needs_a_known_task_cwd() {
+        let ws = Path::new("/ws");
+        let m = from_tasks_json_with_cwd(
+            &plain_matcher(serde_json::json!(["relative", "${cwd}"])),
+            ws,
+            None,
+        )
+        .unwrap();
+        assert_eq!(m.scan_batch("src/a.c:1:1: x")[0].file, "src/a.c");
+        let m = from_tasks_json_with_cwd(
+            &plain_matcher(serde_json::json!(["relative", "${cwd}"])),
+            ws,
+            Some(Path::new("/ws/subproj")),
+        )
+        .unwrap();
+        assert_eq!(
+            PathBuf::from(&m.scan_batch("src/a.c:1:1: x")[0].file),
+            PathBuf::from("/ws/subproj/src/a.c")
+        );
+        let m = from_tasks_json_with_cwd(
+            &plain_matcher(serde_json::json!(["relative", "subproj"])),
+            ws,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            PathBuf::from(&m.scan_batch("src/a.c:1:1: x")[0].file),
+            PathBuf::from("/ws/subproj/src/a.c"),
+            "an explicit base croft knows is kept"
+        );
+    }
+
+    /// #1065: `autoDetect` prefers its base for every diagnostic in a
+    /// batch, the 300th distinct file as much as the first.
+    #[test]
+    fn auto_detect_prefers_its_base_however_many_files_come_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("main.c"), "int ws;\n").unwrap();
+        std::fs::write(ws.join("src/main.c"), "int src;\n").unwrap();
+        let m = from_tasks_json_in(
+            &plain_matcher(serde_json::json!(["autoDetect", "${workspaceFolder}/src"])),
+            ws,
+        )
+        .unwrap();
+        let mut output = String::new();
+        for i in 0..300 {
+            output.push_str(&format!("missing_{i}.c:1:1: x\n"));
+        }
+        output.push_str("main.c:1:1: last\n");
+        let batch = m.scan(&output);
+        assert!(batch.reads_disk(), "a base apart from the workspace probes");
+        let diags = batch.resolve();
+        assert_eq!(PathBuf::from(&diags[300].file), ws.join("src/main.c"));
+        // A base that is the workspace only joins, with no disk read.
+        let joined =
+            from_tasks_json_in(&plain_matcher(serde_json::json!("autoDetect")), ws).unwrap();
+        assert!(!joined.scan("main.c:1:1: x\n").reads_disk());
     }
 }

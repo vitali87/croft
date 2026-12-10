@@ -3049,6 +3049,20 @@ pub struct App {
     /// that one scan is skipped (the flag clears with it — the pane's next
     /// ordinary command scans normally).
     watch_published_panes: std::collections::HashSet<u64>,
+    /// Problem batches whose `fileLocation` paths a worker is resolving
+    /// (#1065), as they come back. See [`App::install_scanned_diags`].
+    problem_paths: (
+        std::sync::mpsc::Sender<bottom_panel::ResolvedProblems>,
+        std::sync::mpsc::Receiver<bottom_panel::ResolvedProblems>,
+    ),
+    /// Each pane whose latest batch is still resolving, with that batch's
+    /// ticket. Any install for the pane retires it, so a result that comes
+    /// back late never replaces newer problems.
+    problem_paths_pending: std::collections::HashMap<u64, u64>,
+    /// The last ticket handed out.
+    problem_paths_ticket: u64,
+    /// The problem-paths worker's queue, started with its first batch.
+    problem_paths_jobs: Option<std::sync::mpsc::Sender<bottom_panel::ProblemPathsJob>>,
     /// Broadcast input (Cmd+K I, iTerm2's Cmd+Opt+I): while on, shell-bound
     /// keystrokes and pastes in the terminal go to every pane instead of
     /// just the focused one. Session-scoped; never persisted.
@@ -4323,6 +4337,10 @@ impl App {
             watch_set,
             task_matcher_by_pane: std::collections::HashMap::new(),
             watch_published_panes: std::collections::HashSet::new(),
+            problem_paths: std::sync::mpsc::channel(),
+            problem_paths_pending: std::collections::HashMap::new(),
+            problem_paths_ticket: 0,
+            problem_paths_jobs: None,
             broadcast_input: false,
             pending_broadcast_enable: false,
             pending_terminal_paste: None,

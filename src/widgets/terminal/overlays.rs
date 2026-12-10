@@ -113,7 +113,7 @@ impl PtyTerminal {
         &self,
     ) -> Vec<(
         Option<std::path::PathBuf>,
-        Vec<crate::build_matchers::BuildDiag>,
+        crate::problem_matchers::ScannedBatch,
     )> {
         self.watch_rx.try_iter().collect()
     }

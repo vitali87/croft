@@ -170,13 +170,15 @@ impl Task {
 
     /// The working directory this task runs in (`options.cwd` expanded against
     /// `ctx`, resolved relative to `ctx.workspace_folder` when relative, or
-    /// `ctx.workspace_folder` itself when omitted) (#1065).
-    pub fn resolved_cwd(&self, ctx: &crate::dap::configs::SubstCtx) -> PathBuf {
+    /// `ctx.workspace_folder` itself when omitted) (#1065). `None` when croft
+    /// cannot know it: the `cd` hands a variable croft does not expand
+    /// (`${HOME}`) to the shell, which may put the task anywhere.
+    pub fn resolved_cwd(&self, ctx: &crate::dap::configs::SubstCtx) -> Option<PathBuf> {
         let Some(v) = &self.vscode else {
-            return ctx.workspace_folder.clone();
+            return Some(ctx.workspace_folder.clone());
         };
         let Some(raw_cwd) = &v.cwd else {
-            return ctx.workspace_folder.clone();
+            return Some(ctx.workspace_folder.clone());
         };
         let mut answered;
         let ctx = if v.answers.is_empty() {
@@ -188,15 +190,16 @@ impl Task {
                 .extend(v.answers.iter().map(|(k, a)| (k.clone(), a.clone())));
             &answered
         };
-        let Ok(expanded) = expand_task_value(raw_cwd, ctx) else {
-            return ctx.workspace_folder.clone();
-        };
+        let expanded = expand_task_value(raw_cwd, ctx).ok()?;
+        if expanded.contains("${") {
+            return None;
+        }
         let p = PathBuf::from(&expanded);
-        if p.is_absolute() {
+        Some(if p.is_absolute() {
             p
         } else {
             ctx.workspace_folder.join(p)
-        }
+        })
     }
 
     /// The line to type into the task's shell. A tasks.json entry gets its
@@ -2497,6 +2500,39 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
         std::fs::write(tmp.path().join(".vscode/tasks.json"), tasks_json).unwrap();
         tmp
+    }
+
+    /// #1065: a task's working directory is what croft can work out of
+    /// `options.cwd`; one that hands the shell a variable croft does not
+    /// expand (`${HOME}`) is unknown rather than a folder under the
+    /// workspace named `${HOME}`.
+    #[test]
+    fn a_task_cwd_the_shell_must_expand_is_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".vscode")).unwrap();
+        std::fs::write(
+            tmp.path().join(".vscode/tasks.json"),
+            r#"{"tasks": [
+                {"label": "sub", "command": "make", "options": {"cwd": "subproj"}},
+                {"label": "ws", "command": "make", "options": {"cwd": "${workspaceFolder}/web"}},
+                {"label": "home", "command": "make", "options": {"cwd": "${HOME}/project"}},
+                {"label": "none", "command": "make"}
+            ]}"#,
+        )
+        .unwrap();
+        let tasks = discover_tasks(tmp.path());
+        let task = |label: &str| tasks.iter().find(|t| t.label == label).unwrap();
+        let ctx = ctx_at(tmp.path());
+        assert_eq!(
+            task("sub").resolved_cwd(&ctx),
+            Some(tmp.path().join("subproj"))
+        );
+        assert_eq!(task("ws").resolved_cwd(&ctx), Some(tmp.path().join("web")));
+        assert_eq!(task("home").resolved_cwd(&ctx), None);
+        assert_eq!(
+            task("none").resolved_cwd(&ctx),
+            Some(tmp.path().to_path_buf())
+        );
     }
 
     fn ctx_at(root: &Path) -> crate::dap::configs::SubstCtx {
