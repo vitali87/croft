@@ -1783,14 +1783,41 @@ impl RunDebugPanel {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use crate::ansi_text::AnsiLine;
 
-    /// #2748: a rebuild that adds or drops rows above the keyboard's row
-    /// keeps the keyboard on that row, and one that drops the row itself
-    /// hands the keys back to the prompt, so the next Enter or Delete never
-    /// lands on an unrelated row.
+    /// Every row of `line` wrapped to `width`.
+    fn wrap_console_line(line: &str, width: usize) -> Vec<String> {
+        wrap_console_line_tail(&AnsiLine::plain(line), width, usize::MAX)
+            .iter()
+            .map(row_text)
+            .collect()
+    }
+
+    /// A wrapped row's text, its runs joined.
+    fn row_text(row: &ConsoleRow) -> String {
+        row.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    /// Console lines with no colour in them.
+    fn plain_lines<S: Into<String>>(lines: impl IntoIterator<Item = S>) -> Vec<AnsiLine> {
+        lines.into_iter().map(AnsiLine::plain).collect()
+    }
+
+    fn buffer_to_string(buf: &Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(buf.area.x + x, buf.area.y + y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// #2748: `replace_rows` keeps `row_cursor` on its thread, frame, or
+    /// breakpoint when rows shift above it, and hands keys back to the prompt
+    /// (`None`) when the row disappears or the previous cursor was out of bounds.
     #[test]
     fn the_row_cursor_follows_its_row_across_a_rebuild() {
         let row = |indent, kind| DebugRow { indent, kind };
@@ -1805,13 +1832,19 @@ mod tests {
             name: format!("f{id}"),
             location: String::from("s.py:1"),
         };
-        let header = || DebugRowKind::Header {
-            title: String::from("CALL STACK"),
+        let header = |title: &str| {
+            row(
+                0,
+                DebugRowKind::Header {
+                    title: String::from(title),
+                },
+            )
         };
+
         let mut panel = RunDebugPanel::new();
         panel.debug_active = true;
         panel.debug_rows = vec![
-            row(0, header()),
+            header("CALL STACK"),
             row(1, thread(1, true)),
             row(2, frame(11)),
             row(2, frame(12)),
@@ -1820,32 +1853,57 @@ mod tests {
             row(1, DebugRowKind::WatchAdd),
         ];
         panel.row_cursor = Some(5);
-        // Thread 2 picked: thread 1's frames go, thread 2's come.
         panel.replace_rows(vec![
-            row(0, header()),
+            header("CALL STACK"),
             row(1, thread(1, false)),
             row(1, thread(2, true)),
             row(2, frame(21)),
             row(1, DebugRowKind::WatchAdd),
         ]);
         assert_eq!(panel.row_cursor, Some(2), "still on thread 2");
-        // A stop with new frames: the cursor's frame is gone.
+
+        // Frame vanishes on next stop -> keys return to prompt.
         panel.row_cursor = Some(3);
         panel.replace_rows(vec![
-            row(0, header()),
+            header("CALL STACK"),
             row(1, thread(2, true)),
             row(2, frame(31)),
             row(1, DebugRowKind::WatchAdd),
         ]);
-        assert_eq!(
-            panel.row_cursor, None,
-            "its frame is gone: the prompt has the keys"
-        );
+        assert_eq!(panel.row_cursor, None, "gone frame returns keys to prompt");
+
+        // Breakpoint cursor follows path+line when an earlier breakpoint is removed.
+        let breakpoints = |lines: &[usize]| {
+            let mut rows = vec![header("BREAKPOINTS")];
+            rows.extend(lines.iter().enumerate().map(|(index, &line)| {
+                row(
+                    1,
+                    DebugRowKind::Breakpoint {
+                        index,
+                        path: PathBuf::from("/w/s.py"),
+                        line,
+                    },
+                )
+            }));
+            rows
+        };
+        panel.debug_rows = breakpoints(&[3, 7, 9]);
+        panel.row_cursor = Some(2);
+        panel.replace_rows(breakpoints(&[7, 9]));
+        assert_eq!(panel.row_cursor, Some(1), "still on line 7, now first");
+        panel.replace_rows(breakpoints(&[9]));
+        assert_eq!(panel.row_cursor, None, "deleted breakpoint clears cursor");
+
+        // Out-of-bounds cursor from a stale list safely hands keys back.
+        panel.debug_rows = vec![header("WATCH")];
+        panel.row_cursor = Some(4);
+        panel.replace_rows(vec![header("WATCH"), row(1, DebugRowKind::WatchAdd)]);
+        assert_eq!(panel.row_cursor, None, "out-of-bounds cursor clears");
     }
 
-    /// #2748: two fields named alike under different objects are different
-    /// rows. A rebuild (the panel rebuilds on every poll) keeps the
-    /// keyboard on the second, not the first that shares its name.
+    /// #2748: `replace_rows` disambiguates same-named variables by parent chain
+    /// and sibling index, including twin siblings and twin parents whose
+    /// children arrive lazily.
     #[test]
     fn same_named_fields_under_different_parents_stay_apart() {
         let variable = |indent, name: &str, reference| DebugRow {
@@ -1857,128 +1915,6 @@ mod tests {
                 name: name.into(),
                 value: String::from("1"),
                 type_name: String::from("int"),
-                evaluate_name: None,
-            },
-        };
-        let rows = || {
-            vec![
-                DebugRow {
-                    indent: 0,
-                    kind: DebugRowKind::Header {
-                        title: String::from("VARIABLES"),
-                    },
-                },
-                variable(2, "first", 7),
-                variable(3, "value", 0),
-                variable(2, "second", 8),
-                variable(3, "value", 0),
-            ]
-        };
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_rows = rows();
-        panel.row_cursor = Some(4);
-        panel.replace_rows(rows());
-        assert_eq!(panel.row_cursor, Some(4), "still second's `value`");
-    }
-
-    /// #2748: a breakpoint row is its breakpoint, not its place in the list.
-    /// One removed above it leaves the keyboard on the same breakpoint, and
-    /// when its own breakpoint goes the prompt has the keys again.
-    #[test]
-    fn the_row_cursor_follows_its_breakpoint() {
-        let header = DebugRow {
-            indent: 0,
-            kind: DebugRowKind::Header {
-                title: String::from("BREAKPOINTS"),
-            },
-        };
-        let breakpoints = |lines: &[usize]| {
-            let mut rows = vec![header.clone()];
-            rows.extend(lines.iter().enumerate().map(|(index, &line)| DebugRow {
-                indent: 1,
-                kind: DebugRowKind::Breakpoint {
-                    index,
-                    path: PathBuf::from("/w/s.py"),
-                    line,
-                },
-            }));
-            rows
-        };
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_rows = breakpoints(&[3, 7, 9]);
-        panel.row_cursor = Some(2);
-        panel.replace_rows(breakpoints(&[7, 9]));
-        assert_eq!(panel.row_cursor, Some(1), "still line 7, now first");
-        panel.replace_rows(breakpoints(&[9]));
-        assert_eq!(
-            panel.row_cursor, None,
-            "line 7 is gone: the prompt has the keys"
-        );
-    }
-
-    /// #2748: an adapter can list two siblings with the same name and no
-    /// expression of their own. The keyboard on the second stays on the
-    /// second, told apart by order as VS Code's variable ids are.
-    #[test]
-    fn the_row_cursor_stays_on_the_second_of_two_twins() {
-        let rows = || {
-            let variable = |name: &str| DebugRow {
-                indent: 2,
-                kind: DebugRowKind::Variable {
-                    reference: 0,
-                    expandable: false,
-                    expanded: false,
-                    name: name.into(),
-                    value: String::from("1"),
-                    type_name: String::from("int"),
-                    evaluate_name: None,
-                },
-            };
-            vec![
-                DebugRow {
-                    indent: 0,
-                    kind: DebugRowKind::Header {
-                        title: String::from("VARIABLES"),
-                    },
-                },
-                DebugRow {
-                    indent: 1,
-                    kind: DebugRowKind::Scope {
-                        name: String::from("Locals"),
-                        index: 0,
-                        open: None,
-                    },
-                },
-                variable("x"),
-                variable("x"),
-                variable("y"),
-            ]
-        };
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_rows = rows();
-        panel.row_cursor = Some(3);
-        panel.replace_rows(rows());
-        assert_eq!(panel.row_cursor, Some(3), "still the second `x`");
-    }
-
-    /// #2748: twins are counted at every depth. Two same-named parents each
-    /// hold an `x`; the keyboard is on the second parent's `x` while the
-    /// first parent's children are still loading. When they arrive, the
-    /// keyboard stays under the second parent.
-    #[test]
-    fn the_row_cursor_stays_under_the_second_of_two_twin_parents() {
-        let variable = |indent: u8, name: &str| DebugRow {
-            indent,
-            kind: DebugRowKind::Variable {
-                reference: if indent == 2 { 7 } else { 0 },
-                expandable: indent == 2,
-                expanded: indent == 2,
-                name: name.into(),
-                value: String::new(),
-                type_name: String::new(),
                 evaluate_name: None,
             },
         };
@@ -2000,65 +1936,318 @@ mod tests {
                 },
             ]
         };
-        let mut loading = top();
-        loading.extend([variable(2, "p"), variable(2, "p"), variable(3, "x")]);
-        let mut loaded = top();
-        loaded.extend([
-            variable(2, "p"),
-            variable(3, "x"),
-            variable(2, "p"),
-            variable(3, "x"),
-        ]);
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_rows = loading;
-        panel.row_cursor = Some(4);
-        panel.replace_rows(loaded);
-        assert_eq!(panel.row_cursor, Some(5), "still the second `p`'s `x`");
-    }
 
-    /// #2748: a cursor past the old rows' end (a list shortened behind its
-    /// back) gives the keys to the prompt instead of crashing.
-    #[test]
-    fn a_cursor_past_the_old_rows_hands_the_keys_back() {
-        let header = DebugRow {
-            indent: 0,
-            kind: DebugRowKind::Header {
-                title: String::from("WATCH"),
-            },
+        // Same field name under distinct parents.
+        let diff_parents = || {
+            vec![
+                DebugRow {
+                    indent: 0,
+                    kind: DebugRowKind::Header {
+                        title: String::from("VARIABLES"),
+                    },
+                },
+                variable(2, "first", 7),
+                variable(3, "value", 0),
+                variable(2, "second", 8),
+                variable(3, "value", 0),
+            ]
         };
         let mut panel = RunDebugPanel::new();
         panel.debug_active = true;
-        panel.debug_rows = vec![header.clone()];
+        panel.debug_rows = diff_parents();
         panel.row_cursor = Some(4);
-        panel.replace_rows(vec![
-            header,
-            DebugRow {
-                indent: 1,
-                kind: DebugRowKind::WatchAdd,
-            },
+        panel.replace_rows(diff_parents());
+        assert_eq!(panel.row_cursor, Some(4), "stays on second's `value`");
+
+        // Same-named twin siblings stay distinct by order.
+        let twin_siblings = || {
+            let mut r = top();
+            r.extend([
+                variable(2, "x", 0),
+                variable(2, "x", 0),
+                variable(2, "y", 0),
+            ]);
+            r
+        };
+        panel.debug_rows = twin_siblings();
+        panel.row_cursor = Some(3);
+        panel.replace_rows(twin_siblings());
+        assert_eq!(panel.row_cursor, Some(3), "stays on second twin `x`");
+
+        // Twin parents: loading children under the first keeps cursor under the second.
+        let mut loading = top();
+        loading.extend([
+            variable(2, "p", 7),
+            variable(2, "p", 7),
+            variable(3, "x", 0),
         ]);
-        assert_eq!(panel.row_cursor, None);
+        let mut loaded = top();
+        loaded.extend([
+            variable(2, "p", 7),
+            variable(3, "x", 0),
+            variable(2, "p", 7),
+            variable(3, "x", 0),
+        ]);
+        panel.debug_rows = loading;
+        panel.row_cursor = Some(4);
+        panel.replace_rows(loaded);
+        assert_eq!(panel.row_cursor, Some(5), "stays under second twin `p`");
     }
 
-    /// Every row of `line` wrapped to `width`.
-    fn wrap_console_line(line: &str, width: usize) -> Vec<String> {
-        wrap_console_line_tail(&AnsiLine::plain(line), width, usize::MAX)
-            .iter()
-            .map(row_text)
-            .collect()
+    /// #2751: clicks arriving before the next frame still hit the rows drawn on
+    /// screen after keyboard scrolling (`last_debug_scroll`) and follow rebuilt
+    /// rows to their new index or `None` once removed (`replaced_debug_rows`).
+    #[test]
+    fn a_click_before_the_next_frame_meets_the_drawn_rows() {
+        let header = DebugRow {
+            indent: 0,
+            kind: DebugRowKind::Header {
+                title: String::from("VARIABLES"),
+            },
+        };
+        let var = |name: String| DebugRow {
+            indent: 1,
+            kind: DebugRowKind::Variable {
+                reference: 0,
+                expandable: false,
+                expanded: false,
+                name: name.clone(),
+                value: String::from("1"),
+                type_name: String::from("int"),
+                evaluate_name: Some(name),
+            },
+        };
+        let area = Rect::new(0, 0, 40, 16);
+
+        // Keyboard scroll in the same burst before redraw.
+        let mut panel = RunDebugPanel::new();
+        panel.debug_active = true;
+        panel.debug_rows = std::iter::once(header.clone())
+            .chain((0..30).map(|i| var(format!("v{i}"))))
+            .collect();
+        panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
+        let shown = panel.last_debug_rows_shown;
+        assert!(shown > 1 && shown < panel.debug_rows.len());
+        let y0 = panel.last_debug_row_y0;
+        let top = panel.debug_row_at(y0).expect("row drawn at top");
+        panel.row_cursor = Some(top + shown - 1);
+        let before = panel.debug_scroll;
+        panel.move_row_cursor(1);
+        assert!(panel.debug_scroll > before, "key scrolled the rows");
+        assert_eq!(
+            panel.debug_row_at(y0),
+            Some(top),
+            "click matches last-drawn scroll, not new scroll"
+        );
+
+        // Multiple rebuilds in the same burst before redraw.
+        let rows = |names: &[&str]| -> Vec<DebugRow> {
+            std::iter::once(header.clone())
+                .chain(names.iter().map(|n| var((*n).to_string())))
+                .collect()
+        };
+        let name_at = |p: &RunDebugPanel, y| {
+            p.debug_row_at(y).map(|i| match &p.debug_rows[i].kind {
+                DebugRowKind::Variable { name, .. } => name.clone(),
+                _ => String::from("not a variable"),
+            })
+        };
+        let mut panel = RunDebugPanel::new();
+        panel.debug_active = true;
+        panel.replace_rows(rows(&["v0", "v1", "v2", "v3"]));
+        panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
+        let y = (panel.last_debug_row_y0..area.height)
+            .find(|&y| name_at(&panel, y).as_deref() == Some("v2"))
+            .expect("v2 is drawn");
+
+        panel.replace_rows(rows(&["w", "v0", "v1", "v2", "v3"]));
+        assert_eq!(name_at(&panel, y).as_deref(), Some("v2"), "shifted down");
+        panel.replace_rows(rows(&["w", "v0", "v1", "v3"]));
+        assert_eq!(name_at(&panel, y), None, "v2 removed -> click misses");
     }
 
-    /// A wrapped row's text, its runs joined.
-    fn row_text(row: &ConsoleRow) -> String {
-        row.iter().map(|(t, _)| t.as_str()).collect()
+    /// #867: console soft-wrapping respects display width (wide CJK, 4-space
+    /// tabs, empty/fit/exact/zero-width bounds), tail-only wrapping matches
+    /// full wrapping across widths and caps, huge lines stay bounded, and
+    /// `console_rows` keeps newest rows and REPL echo styling across wraps.
+    #[test]
+    fn wrapping_a_lines_tail_matches_the_tail_of_wrapping_it_whole() {
+        // Display width, tabs, exact fit, and zero-width edge cases.
+        let wide = "界".repeat(20);
+        let wide_rows = wrap_console_line(&wide, 25);
+        assert_eq!(
+            wide_rows
+                .iter()
+                .map(|r| r.chars().count())
+                .collect::<Vec<_>>(),
+            [12, 8]
+        );
+        assert_eq!(wide_rows.concat(), wide);
+        let wrap_cases: &[(&str, &str, usize, &[&str])] = &[
+            ("tab indent", "\tif x:", 8, &["    if x", ":"]),
+            ("empty", "", 8, &[""]),
+            ("fits", "short", 26, &["short"]),
+            ("exact fit", "12345678", 8, &["12345678"]),
+            ("zero width", "ab", 0, &["a", "b"]),
+        ];
+        for &(label, input, width, expected) in wrap_cases {
+            assert_eq!(wrap_console_line(input, width), expected, "{label}");
+        }
+
+        // Tail-only wrapping matches slicing full wrap across widths and keep counts.
+        let lines = [
+            String::new(),
+            String::from("short"),
+            String::from("\tif x:\n"),
+            "y".repeat(30) + "END",
+            "界".repeat(9) + "x",
+            format!("\t{}\t{}", "a".repeat(17), "界b".repeat(7)),
+        ];
+        for line in &lines {
+            for width in [0, 1, 3, 8, 25] {
+                let whole = wrap_console_line(line, width);
+                for keep in 0..=whole.len() + 2 {
+                    let tail = &whole[whole.len().saturating_sub(keep)..];
+                    assert_eq!(
+                        wrap_console_line_tail(&AnsiLine::plain(line.as_str()), width, keep)
+                            .iter()
+                            .map(row_text)
+                            .collect::<Vec<_>>(),
+                        tail,
+                        "{line:?} at {width} keeping {keep}"
+                    );
+                }
+            }
+        }
+
+        // `console_rows` caps to newest rows (including a 2M-char line) and propagates REPL echo.
+        let mut panel = RunDebugPanel {
+            console_tail: plain_lines([String::from("older"), "y".repeat(30) + "END"]),
+            ..Default::default()
+        };
+        let rows = panel.console_rows(10, 3);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(row_text(&rows[2].0), "END");
+        assert!(!rows.iter().any(|(r, _)| row_text(r).contains("older")));
+
+        panel.console_tail =
+            plain_lines([String::from("before"), "a".repeat(2_000_000) + "THE END"]);
+        let rows = panel.console_rows(10, 3);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(row_text(&rows[2].0), "THE END");
+        assert_eq!(row_text(&rows[1].0), "a".repeat(10));
+
+        panel.console_tail = plain_lines([format!("❯ {}", "e".repeat(20))]);
+        let rows = panel.console_rows(10, 6);
+        assert!(rows.len() > 1 && rows.iter().all(|(_, echo)| *echo));
     }
 
-    /// Console lines with no colour in them.
-    fn plain_lines<S: Into<String>>(lines: impl IntoIterator<Item = S>) -> Vec<AnsiLine> {
-        lines.into_iter().map(AnsiLine::plain).collect()
+    /// #867 / #1501: debug console and REPL rendering — empty ghost placeholder,
+    /// bottom-anchored console hugging `DEBUG CONSOLE`, full wrapping in both
+    /// paused and post-session retained states, and ANSI SGR colours surviving wrap.
+    #[test]
+    fn paused_state_renders_console_tail_and_repl_prompt() {
+        let row_at = |buf: &Buffer, y: u16, xs: std::ops::Range<u16>| -> String {
+            xs.map(|x| buf[(x, y)].symbol()).collect()
+        };
+        let area = Rect::new(0, 0, 40, 24);
+
+        // Empty REPL shows placeholder; populated REPL + bottom-anchored console.
+        let mut panel = RunDebugPanel::new();
+        panel.debug_active = true;
+        panel.debug_status = String::from("Paused (breakpoint)");
+        panel.debug_rows = vec![DebugRow {
+            indent: 0,
+            kind: DebugRowKind::Header {
+                title: "CALL STACK".into(),
+            },
+        }];
+        let mut buf = Buffer::empty(area);
+        panel.draw(&ViewCx::default(), area, &mut buf);
+        assert!(
+            buffer_to_string(&buf).contains("Evaluate expression"),
+            "empty REPL shows ghost placeholder"
+        );
+
+        panel.console_tail = plain_lines(["hello from program", "42"]);
+        panel.repl_input = String::from("x + 1");
+        let mut buf = Buffer::empty(area);
+        panel.draw(&ViewCx::default(), area, &mut buf);
+        let dump = buffer_to_string(&buf);
+        assert!(dump.contains("hello from program"), "{dump}");
+        assert!(dump.contains("❯ x + 1"), "{dump}");
+        let label_y = (0..area.height)
+            .find(|&y| row_at(&buf, y, 0..area.width).contains("DEBUG CONSOLE"))
+            .expect("DEBUG CONSOLE label present");
+        assert!(
+            row_at(&buf, label_y - 1, 0..area.width).contains("42"),
+            "newest console line hugs label"
+        );
+
+        // Long wrapped line keeps every character visible above the label.
+        let long = "ValueError: 12345 is not one of the permitted choices \
+                    (alpha, beta, gamma, delta) - END";
+        let narrow = Rect::new(0, 0, 30, 24);
+        panel.console_tail = plain_lines(["short", long]);
+        let mut buf = Buffer::empty(narrow);
+        panel.draw(&ViewCx::default(), narrow, &mut buf);
+        let label_y = (0..narrow.height)
+            .find(|&y| row_at(&buf, y, 0..narrow.width).contains("DEBUG CONSOLE"))
+            .expect("label present");
+        let wrapped_rows = long.chars().count().div_ceil(26) as u16;
+        let wrapped: String = (label_y - wrapped_rows..label_y)
+            .map(|y| row_at(&buf, y, 2..28))
+            .collect();
+        assert_eq!(wrapped.trim_end(), long, "every wrapped char visible");
+        assert!(row_at(&buf, label_y - wrapped_rows - 1, 0..narrow.width).contains("short"));
+
+        // ANSI SGR colours paint over console base and survive wrapping.
+        let mut style = crate::ansi_text::AnsiStyle::default();
+        panel.console_tail = vec![crate::ansi_text::parse_line(
+            "\x1b[31mFAILED\x1b[0m ok \x1b[32mgreen-run-that-is-too-long-for-the-panel-TAIL\x1b[0m",
+            &mut style,
+        )];
+        let mut buf = Buffer::empty(area);
+        panel.draw(&ViewCx::default(), area, &mut buf);
+        let find = |text: &str| {
+            (0..area.height)
+                .find_map(|y| {
+                    let row = row_at(&buf, y, 0..area.width);
+                    row.find(text).map(|i| (row[..i].chars().count() as u16, y))
+                })
+                .unwrap_or_else(|| panic!("{text:?} missing:\n{}", buffer_to_string(&buf)))
+        };
+        let ansi = |i: usize| {
+            let (r, g, b) = crate::theme::Theme::default().ansi()[i];
+            Color::Rgb(r, g, b)
+        };
+        let (x, y) = find("FAILED");
+        assert_eq!(buf[(x, y)].fg, ansi(1), "red");
+        assert_eq!(
+            buf[(x + 7, y)].fg,
+            crate::theme::Theme::default().ui(DBG_LOC),
+            "reset back to console colour"
+        );
+        let (gx, gy) = find("green");
+        let (tx, ty) = find("TAIL");
+        assert_eq!(buf[(gx, gy)].fg, ansi(2));
+        assert!(ty > gy, "green run wrapped");
+        assert_eq!(buf[(tx, ty)].fg, ansi(2), "wrapped tail stays green");
+
+        // Idle retained console after session exit wraps too.
+        let mut ended = RunDebugPanel::new();
+        ended.session_ended = true;
+        ended.console_tail = plain_lines(["x".repeat(60) + "END"]);
+        let tall = Rect::new(0, 0, 30, 30);
+        let mut buf = Buffer::empty(tall);
+        ended.draw(&ViewCx::default(), tall, &mut buf);
+        let dump = buffer_to_string(&buf);
+        assert!(dump.contains("END"), "retained tail visible:\n{dump}");
+        assert_eq!(dump.matches('x').count(), 60, "{dump}");
     }
 
+    /// Paused debug tree renders call-stack/variables headers, frame location,
+    /// expandable chevrons, hides the empty-state button, and maps row clicks.
     #[test]
     fn paused_state_renders_call_stack_and_variables_and_maps_clicks() {
         let mut panel = RunDebugPanel::new();
@@ -2119,852 +2308,27 @@ mod tests {
                 },
             },
         ];
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 24,
-        };
+        let area = Rect::new(0, 0, 40, 24);
         let mut buf = Buffer::empty(area);
         panel.draw(&ViewCx::default(), area, &mut buf);
         let dump = buffer_to_string(&buf);
-        assert!(dump.contains("CALL STACK"), "call stack header:\n{dump}");
-        assert!(dump.contains("VARIABLES"), "variables header:\n{dump}");
-        assert!(dump.contains("isValid"), "frame name:\n{dump}");
-        assert!(dump.contains("app.py:12"), "frame location:\n{dump}");
-        assert!(dump.contains("x = 1"), "variable row:\n{dump}");
-        assert!(
-            dump.contains("▸ obj = <Foo>"),
-            "expandable chevron:\n{dump}"
-        );
-        // The empty-state Run button must NOT be laid out while debugging.
+        for expected in [
+            "CALL STACK",
+            "VARIABLES",
+            "isValid",
+            "app.py:12",
+            "x = 1",
+            "▸ obj = <Foo>",
+        ] {
+            assert!(dump.contains(expected), "{expected} missing:\n{dump}");
+        }
         assert_eq!(panel.last_button_area, Rect::default());
-        // Click mapping: first row sits at last_debug_row_y0.
         let y0 = panel.last_debug_row_y0;
         assert_eq!(panel.debug_row_at(y0), Some(0));
         assert_eq!(panel.debug_row_at(y0 + 1), Some(1));
         assert_eq!(panel.debug_row_at(y0.saturating_sub(1)), None);
     }
 
-    /// #867 review: only the rows the console shows are built. Wrapping
-    /// just a line's last `keep` rows gives exactly the tail of wrapping the
-    /// whole line, for tabs, wide glyphs, an empty line and any `keep`.
-    #[test]
-    fn wrapping_a_lines_tail_matches_the_tail_of_wrapping_it_whole() {
-        let wide = "界".repeat(9) + "x";
-        let lines = [
-            String::new(),
-            String::from("short"),
-            String::from("\tif x:\n"),
-            "y".repeat(30) + "END",
-            wide,
-            format!("\t{}\t{}", "a".repeat(17), "界b".repeat(7)),
-        ];
-        for line in &lines {
-            for width in [0, 1, 3, 8, 25] {
-                let whole = wrap_console_line(line, width);
-                for keep in 0..=whole.len() + 2 {
-                    let tail = &whole[whole.len().saturating_sub(keep)..];
-                    assert_eq!(
-                        wrap_console_line_tail(&AnsiLine::plain(line.as_str()), width, keep)
-                            .iter()
-                            .map(row_text)
-                            .collect::<Vec<_>>(),
-                        tail,
-                        "{line:?} at {width} keeping {keep}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// #867 review guard: a single enormous line still shows its last rows,
-    /// and only those are built, however long the line is.
-    #[test]
-    fn a_huge_console_line_shows_its_last_rows() {
-        let mut panel = RunDebugPanel::default();
-        let huge = "a".repeat(2_000_000) + "THE END";
-        panel.console_tail = plain_lines([String::from("before"), huge]);
-        let rows = panel.console_rows(10, 3);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(row_text(&rows[2].0), "THE END");
-        assert_eq!(row_text(&rows[1].0), "a".repeat(10));
-    }
-
-    #[test]
-    fn paused_state_renders_console_tail_and_repl_prompt() {
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_status = String::from("Paused (breakpoint)");
-        panel.debug_rows = vec![DebugRow {
-            indent: 0,
-            kind: DebugRowKind::Header {
-                title: "CALL STACK".into(),
-            },
-        }];
-        panel.console_tail = plain_lines(["hello from program", "42"]);
-        panel.repl_input = String::from("x + 1");
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let dump = buffer_to_string(&buf);
-        assert!(
-            dump.contains("hello from program"),
-            "console output:\n{dump}"
-        );
-        assert!(dump.contains("❯ x + 1"), "repl prompt with input:\n{dump}");
-        assert!(
-            dump.contains("DEBUG CONSOLE"),
-            "input field must carry a label:\n{dump}"
-        );
-        // Bottom-anchored: the newest console line ("42") must sit on the row
-        // directly above the DEBUG CONSOLE label, with no gap floating it up.
-        let row_text = |y: u16| -> String {
-            (0..area.width)
-                .map(|x| buf[(x, y)].symbol())
-                .collect::<String>()
-        };
-        let label_y = (0..area.height)
-            .find(|&y| row_text(y).contains("DEBUG CONSOLE"))
-            .expect("label present");
-        assert!(
-            row_text(label_y - 1).contains("42"),
-            "newest console line must hug the label (row above it):\nlabel-1: {:?}",
-            row_text(label_y - 1)
-        );
-    }
-
-    /// #1501: the console paints the colours a program's SGR sequences set,
-    /// over the console's own colour, and a wrapped run keeps its colour on
-    /// both rows.
-    #[test]
-    fn console_rows_paint_program_colours() {
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_status = String::from("Paused");
-        let mut style = crate::ansi_text::AnsiStyle::default();
-        panel.console_tail = vec![crate::ansi_text::parse_line(
-            "\x1b[31mFAILED\x1b[0m ok \x1b[32mgreen-run-that-is-too-long-for-the-panel-TAIL\x1b[0m",
-            &mut style,
-        )];
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let find = |text: &str| {
-            (0..area.height)
-                .find_map(|y| {
-                    let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
-                    row.find(text).map(|i| (row[..i].chars().count() as u16, y))
-                })
-                .unwrap_or_else(|| panic!("{text:?} on screen:\n{}", buffer_to_string(&buf)))
-        };
-        let ansi = |i: usize| {
-            let (r, g, b) = crate::theme::Theme::default().ansi()[i];
-            Color::Rgb(r, g, b)
-        };
-        let (x, y) = find("FAILED");
-        assert_eq!(buf[(x, y)].fg, ansi(1), "red");
-        assert_eq!(
-            buf[(x + 7, y)].fg,
-            crate::theme::Theme::default().ui(DBG_LOC),
-            "back to the console's own"
-        );
-        let (x, y) = find("green");
-        assert_eq!(buf[(x, y)].fg, ansi(2));
-        let (x2, y2) = find("TAIL");
-        assert!(y2 > y, "the green run wrapped");
-        assert_eq!(
-            buf[(x2, y2)].fg,
-            ansi(2),
-            "and is green on its next row too"
-        );
-    }
-
-    /// #867: program output wider than the sidebar was cut at its edge, with
-    /// no wrap and no scroll. A long line now wraps onto the rows above the
-    /// label, every character of it on screen, still anchored to the label.
-    #[test]
-    fn a_long_console_line_wraps_with_all_its_text_visible() {
-        let long = "ValueError: 12345 is not one of the permitted choices \
-                    (alpha, beta, gamma, delta) - END";
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_status = String::from("Paused (exception)");
-        panel.debug_rows = vec![DebugRow {
-            indent: 0,
-            kind: DebugRowKind::Header {
-                title: "CALL STACK".into(),
-            },
-        }];
-        panel.console_tail = plain_lines(["short", long]);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let cells = |y: u16, from: u16, to: u16| -> String {
-            (from..to).map(|x| buf[(x, y)].symbol()).collect::<String>()
-        };
-        let label_y = (0..area.height)
-            .find(|&y| cells(y, 0, area.width).contains("DEBUG CONSOLE"))
-            .expect("label present");
-        // Text runs from one cell inside the border for the inner width
-        // less a margin: columns 2..28 of a 30-wide panel.
-        let width = 26usize;
-        let rows = long.chars().count().div_ceil(width) as u16;
-        let wrapped: String = (label_y - rows..label_y).map(|y| cells(y, 2, 28)).collect();
-        assert_eq!(wrapped.trim_end(), long, "every character is on screen");
-        assert!(
-            cells(label_y - rows - 1, 0, area.width).contains("short"),
-            "the line before it sits above its first row"
-        );
-    }
-
-    /// #867: the idle panel's retained console wraps the same way.
-    #[test]
-    fn the_retained_console_wraps_too() {
-        let long = "x".repeat(60) + "END";
-        let mut panel = RunDebugPanel::new();
-        panel.session_ended = true;
-        panel.console_tail = plain_lines([long.clone()]);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 30,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let dump = buffer_to_string(&buf);
-        assert!(
-            dump.contains("END"),
-            "the line's tail is on screen:\n{dump}"
-        );
-        assert_eq!(dump.matches('x').count(), 60, "{dump}");
-    }
-
-    /// Wrapping counts display columns: a double-width glyph fills two, and
-    /// never straddles the edge.
-    #[test]
-    fn console_wrapping_measures_display_width() {
-        let wide = "界".repeat(20);
-        let rows = wrap_console_line(&wide, 25);
-        assert_eq!(
-            rows.iter().map(|r| r.chars().count()).collect::<Vec<_>>(),
-            vec![12, 8]
-        );
-        assert_eq!(rows.concat(), wide);
-        assert_eq!(
-            wrap_console_line("\tif x:", 8),
-            vec![String::from("    if x"), String::from(":")],
-            "a tab is four columns and indentation is kept"
-        );
-        assert_eq!(wrap_console_line("", 8), vec![String::new()]);
-    }
-
-    /// #867 guard: a line that fits is left alone. One exactly as wide as
-    /// the console is a single row, not a row and an empty one, and a
-    /// zero-width console still ends (a character per row) instead of
-    /// looping.
-    #[test]
-    fn a_console_line_that_fits_is_not_wrapped() {
-        assert_eq!(wrap_console_line("short", 26), vec![String::from("short")]);
-        assert_eq!(
-            wrap_console_line("12345678", 8),
-            vec![String::from("12345678")]
-        );
-        assert_eq!(
-            wrap_console_line("ab", 0),
-            vec![String::from("a"), String::from("b")]
-        );
-    }
-
-    /// #867 guard: wrapping does not grow the paused console past its cap.
-    /// The newest rows are the ones kept, the long line's tail among them,
-    /// and older lines give way first.
-    #[test]
-    fn wrapped_console_rows_keep_the_newest_within_the_cap() {
-        let mut panel = RunDebugPanel::new();
-        panel.console_tail = plain_lines([String::from("older"), "y".repeat(30) + "END"]);
-        let rows = panel.console_rows(10, 3);
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        // 33 columns at width 10: three full rows of `y`, then `END`.
-        assert_eq!(
-            rows.last().map(|(r, _)| row_text(r)),
-            Some(String::from("END"))
-        );
-        assert!(
-            !rows.iter().any(|(r, _)| row_text(r).contains("older")),
-            "{rows:?}"
-        );
-        // A REPL echo keeps its accent on every one of its rows.
-        panel.console_tail = plain_lines([format!("❯ {}", "e".repeat(20))]);
-        let rows = panel.console_rows(10, 6);
-        assert!(
-            rows.len() > 1 && rows.iter().all(|(_, echo)| *echo),
-            "{rows:?}"
-        );
-    }
-
-    #[test]
-    fn empty_repl_shows_a_ghost_placeholder() {
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_status = String::from("Paused");
-        panel.debug_rows = vec![DebugRow {
-            indent: 0,
-            kind: DebugRowKind::Header {
-                title: "VARIABLES".into(),
-            },
-        }];
-        // repl_input left empty
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let dump = buffer_to_string(&buf);
-        assert!(
-            dump.contains("Evaluate expression"),
-            "empty REPL must show a placeholder hint:\n{dump}"
-        );
-    }
-
-    #[test]
-    fn button_label_says_run_and_debug_when_no_file_is_active() {
-        let panel = RunDebugPanel::new();
-        assert_eq!(panel.button_label(), "Run and Debug");
-    }
-
-    #[test]
-    fn button_label_includes_filename_when_a_file_is_active() {
-        let mut panel = RunDebugPanel::new();
-        panel.set_active_file(Some(PathBuf::from("/work/script.py")));
-        assert_eq!(panel.button_label(), "Run script.py");
-    }
-
-    #[test]
-    fn button_label_says_debug_for_compiled_source() {
-        let mut panel = RunDebugPanel::new();
-        panel.set_active_file(Some(PathBuf::from("/work/main.rs")));
-        panel.run_is_debug = true;
-        assert_eq!(panel.button_label(), "Debug main.rs");
-    }
-
-    #[test]
-    fn config_row_label_names_the_selection_or_counts_the_configs() {
-        let mut panel = RunDebugPanel::new();
-        assert_eq!(panel.config_row_label(), None, "no configs, no row");
-        panel.config_count = 2;
-        assert_eq!(
-            panel.config_row_label().as_deref(),
-            Some("⚙ 2 debug entries ▾")
-        );
-        panel.config_count = 1;
-        assert_eq!(
-            panel.config_row_label().as_deref(),
-            Some("⚙ 1 debug entry ▾"),
-            "singular reads correctly rather than \"1 debug configs\""
-        );
-        panel.config_count = 2;
-        panel.selected_config = Some(String::from("Run API"));
-        assert_eq!(panel.config_row_label().as_deref(), Some("⚙ Run API ▾"));
-    }
-
-    #[test]
-    fn click_button_is_inside_recorded_button_area() {
-        let mut panel = RunDebugPanel::new();
-        panel.last_button_area = Rect {
-            x: 10,
-            y: 5,
-            width: 12,
-            height: 3,
-        };
-        assert!(panel.click_button(10, 5));
-        assert!(panel.click_button(21, 7));
-        assert!(!panel.click_button(22, 5));
-        assert!(!panel.click_button(15, 8));
-    }
-
-    #[test]
-    fn rendering_lays_out_button_area_inside_panel() {
-        let mut panel = RunDebugPanel::new();
-        panel.set_active_file(Some(PathBuf::from("/work/run_me.rs")));
-        panel.runnable = true;
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let b = panel.last_button_area;
-        assert!(b.width > 0 && b.height > 0, "button area must be laid out");
-        assert!(b.x >= area.x && b.x + b.width <= area.x + area.width);
-        assert!(b.y >= area.y && b.y < area.y + area.height);
-    }
-
-    #[test]
-    fn non_runnable_file_shows_a_note_and_no_button() {
-        // An open file croft can't run/debug (e.g. .git/config) must not offer a
-        // Run button that would just fail.
-        let mut panel = RunDebugPanel::new();
-        panel.set_active_file(Some(PathBuf::from("/repo/.git/config")));
-        panel.runnable = false;
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        assert_eq!(
-            panel.last_button_area,
-            Rect::default(),
-            "no Run button for a non-runnable file"
-        );
-        let mut dump = String::new();
-        for y in 0..area.height {
-            for x in 0..area.width {
-                dump.push_str(buf[(x, y)].symbol());
-            }
-        }
-        // The note wraps across rows in the narrow panel, so assert an
-        // intra-line fragment rather than the whole phrase.
-        assert!(
-            dump.contains("can't be run") && dump.contains("debugged"),
-            "must explain why there's no button: {dump:?}"
-        );
-    }
-
-    #[test]
-    fn non_runnable_file_still_renders_launch_config_row_and_hit_rect() {
-        let mut panel = RunDebugPanel::new();
-        panel.set_active_file(Some(PathBuf::from("/repo/README.md")));
-        panel.runnable = false;
-        panel.config_count = 2;
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        assert_eq!(
-            panel.last_button_area,
-            Rect::default(),
-            "primary Run button stays hidden for a non-runnable file"
-        );
-        assert!(
-            panel.last_config_area.width > 0 && panel.last_config_area.height == 1,
-            "launch.json config row must still lay out a clickable area"
-        );
-        let mut dump = String::new();
-        for y in 0..area.height {
-            for x in 0..area.width {
-                dump.push_str(buf[(x, y)].symbol());
-            }
-        }
-        assert!(
-            dump.contains("2 debug entries"),
-            "config count row must stay visible on non-runnable files: {dump:?}"
-        );
-    }
-
-    /// #2751: a click read after a key that scrolled the rows, in the same
-    /// burst and so before the next frame, meets the rows the last frame
-    /// drew: the screen still shows them, and the key has already moved the
-    /// scroll by one.
-    #[test]
-    fn a_click_before_the_next_frame_meets_the_drawn_rows() {
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_rows = std::iter::once(DebugRow {
-            indent: 0,
-            kind: DebugRowKind::Header {
-                title: String::from("VARIABLES"),
-            },
-        })
-        .chain((0..30).map(|i| DebugRow {
-            indent: 1,
-            kind: DebugRowKind::Variable {
-                reference: 0,
-                expandable: false,
-                expanded: false,
-                name: format!("v{i}"),
-                value: String::from("1"),
-                type_name: String::from("int"),
-                evaluate_name: Some(format!("v{i}")),
-            },
-        }))
-        .collect();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 16,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let shown = panel.last_debug_rows_shown;
-        assert!(
-            shown > 1 && shown < panel.debug_rows.len(),
-            "rows to scroll"
-        );
-        let y0 = panel.last_debug_row_y0;
-        let top = panel.debug_row_at(y0).expect("a row is drawn at the top");
-        panel.row_cursor = Some(top + shown - 1);
-        let before = panel.debug_scroll;
-        panel.move_row_cursor(1);
-        assert!(panel.debug_scroll > before, "the key scrolled the rows");
-        assert_eq!(
-            panel.debug_row_at(y0),
-            Some(top),
-            "the row drawn at the top, not the one scrolled there"
-        );
-    }
-
-    /// #2751: a click that rebuilds the rows (a scope opened, a watch
-    /// removed) and a second click read in the same burst: the second meets
-    /// the row drawn on its line where the rebuild put it, and nothing once
-    /// it is gone, however many rebuilds came between.
-    #[test]
-    fn a_click_after_a_rebuild_meets_the_drawn_row() {
-        let header = DebugRow {
-            indent: 0,
-            kind: DebugRowKind::Header {
-                title: String::from("VARIABLES"),
-            },
-        };
-        let var = |name: &str| DebugRow {
-            indent: 1,
-            kind: DebugRowKind::Variable {
-                reference: 0,
-                expandable: false,
-                expanded: false,
-                name: name.to_string(),
-                value: String::from("1"),
-                type_name: String::from("int"),
-                evaluate_name: Some(name.to_string()),
-            },
-        };
-        let rows = |names: &[&str]| -> Vec<DebugRow> {
-            std::iter::once(header.clone())
-                .chain(names.iter().map(|n| var(n)))
-                .collect()
-        };
-        let name_at = |panel: &RunDebugPanel, y| {
-            panel
-                .debug_row_at(y)
-                .map(|i| match &panel.debug_rows[i].kind {
-                    DebugRowKind::Variable { name, .. } => name.clone(),
-                    _ => String::from("not a variable"),
-                })
-        };
-        let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.replace_rows(rows(&["v0", "v1", "v2", "v3"]));
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 16,
-        };
-        panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
-        let y = (panel.last_debug_row_y0..area.height)
-            .find(|&y| name_at(&panel, y).as_deref() == Some("v2"))
-            .expect("v2 is drawn");
-
-        panel.replace_rows(rows(&["w", "v0", "v1", "v2", "v3"]));
-        assert_eq!(
-            name_at(&panel, y).as_deref(),
-            Some("v2"),
-            "the row drawn there, a row down now, not v1"
-        );
-        panel.replace_rows(rows(&["w", "v0", "v1", "v3"]));
-        assert_eq!(
-            name_at(&panel, y),
-            None,
-            "v2 is gone, so the click meets none"
-        );
-    }
-
-    fn buffer_to_string(buf: &Buffer) -> String {
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(buf.area.x + x, buf.area.y + y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    }
-
-    #[test]
-    fn empty_state_renders_centred_title_and_description_and_chunky_button() {
-        let mut panel = RunDebugPanel::new();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 36,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let dump = buffer_to_string(&buf);
-        assert!(
-            dump.contains("RUN AND DEBUG"),
-            "headline must be present: \n{dump}"
-        );
-        assert!(
-            dump.contains("Open a file"),
-            "body copy must be present: \n{dump}"
-        );
-        assert!(
-            !dump.lines().next().unwrap().contains("RUN AND DEBUG"),
-            "title bar must NOT sit on the top border row (mockup has no title bar): \n{dump}"
-        );
-        let button = panel.last_button_area;
-        assert!(
-            button.height >= 3,
-            "button must be at least 3 rows tall to feel chunky like the mockup; got height={}",
-            button.height
-        );
-        // The OSC-1337 icon block must be reserved ABOVE the button.
-        let icon = panel.last_icon_cell.expect("icon block must be reserved");
-        assert!(
-            button.y > icon.1,
-            "button must sit below the icon (icon top y={}, button.y={})",
-            icon.1,
-            button.y
-        );
-    }
-
-    #[test]
-    fn icon_block_reserves_an_osc_1337_overlay_cell_with_a_glyph_fallback() {
-        // The headline icon is a 6x3-cell OSC-1337 image overlay (the
-        // codicon `debug-alt` PNG, same one the activity-bar slot uses),
-        // emitted post-frame by App::flush_run_debug_icon_overlay. The
-        // widget's job is to (1) reserve the icon block via
-        // last_icon_cell and (2) paint the codicon glyph as a text
-        // fallback for terminals without OSC-1337 support; iTerm2
-        // overwrites those cells with the rasterised image.
-        let mut panel = RunDebugPanel::new();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 36,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let (ix, iy) = panel
-            .last_icon_cell
-            .expect("icon overlay cell must be reserved on a tall enough panel");
-        let icon_w = RUN_DEBUG_ICON_CELLS_W;
-        let icon_h = RUN_DEBUG_ICON_CELLS_H;
-        let glyph_x = ix + icon_w / 2;
-        let glyph_y = iy + icon_h / 2;
-        let cell = buf[(glyph_x, glyph_y)].symbol().to_string();
-        assert_eq!(
-            cell,
-            crate::icons::ACTIVITY_RUN_DEBUG.to_string(),
-            "glyph fallback must be the cod-debug-alt codicon at the centre of the icon block"
-        );
-    }
-
-    #[test]
-    fn run_and_debug_button_uses_rounded_border_corners() {
-        let mut cx = ViewCx::default();
-        // The line-art corners are the boxed themes'; Croft Loch's soft
-        // slab is checked below.
-        let mut panel = RunDebugPanel::new();
-        cx.theme = crate::theme::Theme::BLACK;
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 36,
-            height: 24,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&cx, area, &mut buf);
-        let b = panel.last_button_area;
-        assert!(b.height >= 3 && b.width >= 4, "button must be laid out");
-        let tl = buf[(b.x, b.y)].symbol().to_string();
-        let tr = buf[(b.x + b.width - 1, b.y)].symbol().to_string();
-        let bl = buf[(b.x, b.y + b.height - 1)].symbol().to_string();
-        let br = buf[(b.x + b.width - 1, b.y + b.height - 1)]
-            .symbol()
-            .to_string();
-        assert_eq!(
-            tl, "╭",
-            "top-left button corner must be rounded; got {tl:?}"
-        );
-        assert_eq!(
-            tr, "╮",
-            "top-right button corner must be rounded; got {tr:?}"
-        );
-        assert_eq!(
-            bl, "╰",
-            "bottom-left button corner must be rounded; got {bl:?}"
-        );
-        assert_eq!(
-            br, "╯",
-            "bottom-right button corner must be rounded; got {br:?}"
-        );
-    }
-
-    /// Croft Loch: the Run and Debug button is the shared one-row pill, the
-    /// brand teal face on its middle row between half-block caps, the rows
-    /// above and below left as the panel's surface, rather than `╭╮╰╯` arcs
-    /// on the chrome; the pointer anywhere on its three-row target lifts it.
-    #[test]
-    fn croft_loch_run_and_debug_button_is_a_one_row_pill() {
-        let mut cx = ViewCx::default();
-        let mut panel = RunDebugPanel::new();
-        cx.theme = crate::theme::Theme::LOCH;
-        let area = Rect::new(0, 0, 36, 24);
-        let mut buf = Buffer::empty(area);
-        panel.draw(&cx, area, &mut buf);
-        let b = panel.last_button_area;
-        assert!(b.height == 3 && b.width >= 4, "button must be laid out");
-        let teal = crate::gradient::rgb_color(crate::gradient::PRIMARY_BTN_BG);
-        let face_y = b.y + 1;
-        assert_eq!(buf[(b.x, face_y)].symbol(), "\u{2590}");
-        assert_eq!(buf[(b.x, face_y)].fg, teal);
-        assert_eq!(buf[(b.right() - 1, face_y)].symbol(), "\u{258c}");
-        assert_eq!(buf[(b.x + b.width / 2, face_y)].bg, teal);
-        for y in [b.y, b.bottom() - 1] {
-            for x in b.x..b.right() {
-                assert_eq!(buf[(x, y)].symbol(), " ", "no band at ({x}, {y})");
-                assert_ne!(buf[(x, y)].bg, teal, "no slab at ({x}, {y})");
-            }
-        }
-        cx.pointer = Some((b.x + 1, b.y));
-        let mut buf = Buffer::empty(area);
-        panel.draw(&cx, area, &mut buf);
-        assert_ne!(buf[(b.x + b.width / 2, face_y)].bg, teal, "the face lifts");
-    }
-
-    #[test]
-    fn rendering_at_narrow_widths_does_not_panic() {
-        // Repro for the user-reported crash: dragging the sidebar
-        // splitter all the way to the left squeezed Run-and-Debug to a
-        // few cells wide and ratatui panicked with `index outside of
-        // buffer`. The cause was `inner.width - button_w` wrapping to a
-        // huge u16 when the "Run and Debug" label (13 chars) was wider
-        // than `inner.width`. Render the panel at every width from 0 up
-        // to a reasonable maximum and assert nothing crashes.
-        for width in 0u16..40 {
-            for height in 0u16..30 {
-                let mut panel = RunDebugPanel::new();
-                panel.set_active_file(Some(PathBuf::from("/work/run_me.rs")));
-                let area = Rect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                };
-                if area.width == 0 || area.height == 0 {
-                    continue;
-                }
-                let mut buf = Buffer::empty(area);
-                panel.draw(&ViewCx::default(), area, &mut buf);
-            }
-        }
-    }
-
-    /// #944: a feedback message wider than the panel wraps onto as many
-    /// rows as it needs, and nothing is painted past the panel's right edge
-    /// into the editor beside it.
-    #[test]
-    fn long_feedback_wraps_inside_the_panel() {
-        let msg =
-            "config \"Run server\": a go launch needs a \"program\" (a package directory or file)";
-        let mut panel = RunDebugPanel::new();
-        panel.set_active_file(Some(PathBuf::from("/work/run_me.py")));
-        panel.runnable = true;
-        panel.feedback = Some(String::from(msg));
-        panel.feedback_is_error = true;
-        let panel_area = Rect {
-            x: 0,
-            y: 0,
-            width: 28,
-            height: 40,
-        };
-        // A wider buffer stands in for the editor to the panel's right.
-        let mut buf = Buffer::empty(Rect {
-            width: 60,
-            ..panel_area
-        });
-        panel.draw(&ViewCx::default(), panel_area, &mut buf);
-        let row_text = |y: u16, xs: std::ops::Range<u16>| -> String {
-            xs.map(|x| buf[(x, y)].symbol().to_string()).collect()
-        };
-        for y in 0..40 {
-            assert_eq!(
-                row_text(y, 28..60).trim(),
-                "",
-                "row {y} painted past the panel"
-            );
-        }
-        let shown: Vec<String> = (0..40)
-            .map(|y| row_text(y, 0..28))
-            .filter(|r| r.contains("config") || r.contains("launch") || r.contains("file)"))
-            .collect();
-        assert!(shown.len() >= 2, "the message wraps: {shown:?}");
-        let words: String = (0..40)
-            .map(|y| row_text(y, 1..27).trim().to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            words.contains("directory or file)"),
-            "the end is shown: {words}"
-        );
-    }
-
-    #[test]
-    fn feedback_wraps_on_words_and_splits_a_word_wider_than_a_row() {
-        assert_eq!(wrap_feedback("aa bb cc", 5), vec!["aa bb", "cc"]);
-        assert_eq!(wrap_feedback("abcdefgh", 3), vec!["abc", "def", "gh"]);
-        assert_eq!(wrap_feedback("", 10), Vec::<String>::new());
-    }
-
-    #[test]
-    fn small_panel_skips_icon_block_to_keep_button_visible() {
-        let mut panel = RunDebugPanel::new();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 12,
-        };
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        assert!(
-            panel.last_button_area.height >= 3,
-            "button must remain laid out when the panel collapses the icon block"
-        );
-    }
     /// #250: the BREAKPOINTS list shows at rest (no session) under the
     /// button, and a click maps to the row or to its remove `✕`.
     #[test]
@@ -2984,12 +2348,7 @@ mod tests {
                 detail: Some("if x > 1".into()),
             },
         ];
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 44,
-            height: 30,
-        };
+        let area = Rect::new(0, 0, 44, 30);
         let mut buf = Buffer::empty(area);
         panel.draw(&ViewCx::default(), area, &mut buf);
         let dump = buffer_to_string(&buf);
@@ -3005,8 +2364,27 @@ mod tests {
         assert_eq!(panel.breakpoint_at(3, y + 10), None);
     }
 
+    /// #113 / #2753: WATCH renders changed, unavailable, pending, and add rows,
+    /// preserves true expression indices when scrolled, and follows expressions
+    /// across sequential remove clicks before the next frame.
     #[test]
     fn watch_section_renders_states_and_maps_remove_clicks() {
+        let watch = |index: usize,
+                     expression: &str,
+                     value: &str,
+                     available: bool,
+                     changed: bool,
+                     pending: bool| DebugRow {
+            indent: 1,
+            kind: DebugRowKind::Watch {
+                index,
+                expression: expression.into(),
+                value: value.into(),
+                available,
+                changed,
+                pending,
+            },
+        };
         let mut panel = RunDebugPanel::new();
         panel.debug_active = true;
         panel.debug_status = String::from("Paused (breakpoint)");
@@ -3017,125 +2395,258 @@ mod tests {
                     title: "WATCH".into(),
                 },
             },
-            DebugRow {
-                indent: 1,
-                kind: DebugRowKind::Watch {
-                    index: 0,
-                    expression: "t".into(),
-                    value: "9.99".into(),
-                    available: true,
-                    changed: true,
-                    pending: false,
-                },
-            },
-            DebugRow {
-                indent: 1,
-                kind: DebugRowKind::Watch {
-                    index: 1,
-                    expression: "self.missing".into(),
-                    value: "NameError".into(),
-                    available: false,
-                    changed: false,
-                    pending: false,
-                },
-            },
-            DebugRow {
-                indent: 1,
-                kind: DebugRowKind::Watch {
-                    index: 2,
-                    expression: "len(cart)".into(),
-                    value: String::new(),
-                    available: true,
-                    changed: false,
-                    pending: true,
-                },
-            },
+            watch(0, "t", "9.99", true, true, false),
+            watch(1, "self.missing", "NameError", false, false, false),
+            watch(2, "len(cart)", "", true, false, true),
             DebugRow {
                 indent: 1,
                 kind: DebugRowKind::WatchAdd,
             },
         ];
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 44,
-            height: 20,
-        };
+        let area = Rect::new(0, 0, 44, 20);
         let mut buf = Buffer::empty(area);
         panel.draw(&ViewCx::default(), area, &mut buf);
         let dump = buffer_to_string(&buf);
-        assert!(dump.contains("WATCH"), "watch header:\n{dump}");
-        assert!(dump.contains("t = 9.99"), "watched value:\n{dump}");
-        assert!(
-            dump.contains("self.missing = <not available>"),
-            "a rejected expression must degrade, not show the adapter error:\n{dump}"
-        );
+        assert!(dump.contains("WATCH"), "{dump}");
+        assert!(dump.contains("t = 9.99"), "{dump}");
+        assert!(dump.contains("self.missing = <not available>"), "{dump}");
         assert!(
             !dump.contains("NameError"),
-            "the raw adapter error must not leak into the row:\n{dump}"
+            "raw adapter error must not leak"
         );
-        assert!(dump.contains("+ Add Expression"), "add affordance:\n{dump}");
-        // Every watch row recorded a remove ✕ at the right edge, mapped by
-        // render order.
+        assert!(dump.contains("+ Add Expression"), "{dump}");
+
         assert_eq!(panel.watch_remove_rects.len(), 3);
         let watches = ["t", "self.missing", "len(cart)"].map(String::from);
-        let (y, x, idx, _) = panel.watch_remove_rects[1].clone();
-        assert_eq!(idx, 1, "the second watch row maps to index 1");
-        assert_eq!(panel.watch_remove_at(x, y, &watches), Some(1));
-        assert_eq!(panel.watch_remove_at(x, y + 5, &watches), None);
+        let (y0, x0, ..) = panel.watch_remove_rects[0];
+        let (y1, x1, idx1, ..) = panel.watch_remove_rects[1];
+        assert_eq!(idx1, 1);
+        assert_eq!(panel.watch_remove_at(x1, y1, &watches), Some(1));
+        assert_eq!(panel.watch_remove_at(x1, y1 + 5, &watches), None);
 
-        // Scrolled: the header and the first watch row are skipped. The
-        // first VISIBLE watch row must still map to expression index 1 —
-        // a render-order counter restarted at 0 here and the ✕ removed
-        // the wrong expression (#113 review).
-        panel.debug_scroll = 2;
-        let mut buf = Buffer::empty(area);
-        panel.draw(&ViewCx::default(), area, &mut buf);
-        let (y, x, idx, _) = panel.watch_remove_rects[0].clone();
+        // #2753: after first watch is removed in same burst, second ✕ still resolves to its watch.
+        let after_first_removed = ["self.missing", "len(cart)"].map(String::from);
         assert_eq!(
-            idx, 1,
-            "after scrolling past the first watch row, the first visible one keeps its true index"
+            panel.watch_remove_at(x1, y1, &after_first_removed),
+            Some(0),
+            "second ✕ follows `self.missing` to index 0"
         );
-        assert_eq!(panel.watch_remove_at(x, y, &watches), Some(1));
+        assert_eq!(
+            panel.watch_remove_at(x0, y0, &after_first_removed),
+            None,
+            "removed first watch misses"
+        );
+
+        // #113: scrolling past the first watch keeps the first visible row's true index.
+        panel.debug_scroll = 2;
+        panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
+        let (sy, sx, sidx, ..) = panel.watch_remove_rects[0];
+        assert_eq!(sidx, 1);
+        assert_eq!(panel.watch_remove_at(sx, sy, &watches), Some(1));
     }
 
-    /// #2753: two remove clicks read in one burst: once the first watch is
-    /// gone, the second `✕` still removes the watch it was drawn for, now
-    /// one place up, and the first `✕` meets nothing.
+    /// Button labels follow active file and debug mode, config row labels track
+    /// selection/pluralisation, and `click_button` checks recorded bounds.
     #[test]
-    fn a_remove_click_after_another_meets_the_drawn_watch() {
-        let watch = |index: usize, expression: &str| DebugRow {
-            indent: 1,
-            kind: DebugRowKind::Watch {
-                index,
-                expression: expression.into(),
-                value: "1".into(),
-                available: true,
-                changed: false,
-                pending: false,
-            },
-        };
+    fn labels_and_button_hit_area_follow_active_file_and_configs() {
+        for (file, is_debug, expected) in [
+            (None, false, "Run and Debug"),
+            (Some("/work/script.py"), false, "Run script.py"),
+            (Some("/work/main.rs"), true, "Debug main.rs"),
+        ] {
+            let mut panel = RunDebugPanel::new();
+            panel.set_active_file(file.map(PathBuf::from));
+            panel.run_is_debug = is_debug;
+            assert_eq!(panel.button_label(), expected);
+        }
+
         let mut panel = RunDebugPanel::new();
-        panel.debug_active = true;
-        panel.debug_rows = vec![watch(0, "a"), watch(1, "b"), watch(2, "c")];
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 44,
-            height: 20,
-        };
-        panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
-        let cell = |i: usize| {
-            let (y, x, ..) = panel.watch_remove_rects[i];
-            (x, y)
-        };
-        let ((ax, ay), (bx, by)) = (cell(0), cell(1));
-        let after_a = ["b", "c"].map(String::from);
+        assert_eq!(panel.config_row_label(), None);
+        panel.config_count = 1;
         assert_eq!(
-            panel.watch_remove_at(bx, by, &after_a),
-            Some(0),
-            "b, now first, not c"
+            panel.config_row_label().as_deref(),
+            Some("⚙ 1 debug entry ▾")
         );
-        assert_eq!(panel.watch_remove_at(ax, ay, &after_a), None, "a is gone");
+        panel.config_count = 2;
+        assert_eq!(
+            panel.config_row_label().as_deref(),
+            Some("⚙ 2 debug entries ▾")
+        );
+        panel.selected_config = Some(String::from("Run API"));
+        assert_eq!(panel.config_row_label().as_deref(), Some("⚙ Run API ▾"));
+
+        panel.last_button_area = Rect::new(10, 5, 12, 3);
+        assert!(panel.click_button(10, 5));
+        assert!(panel.click_button(21, 7));
+        assert!(!panel.click_button(22, 5));
+        assert!(!panel.click_button(15, 8));
+    }
+
+    /// Idle empty state lays out headline, body, chunky button inside panel
+    /// bounds, OSC-1337 icon cell with codicon fallback above the button, and
+    /// collapses the icon on short panels to keep the button visible.
+    #[test]
+    fn empty_state_renders_icon_title_button_and_collapses_icon_when_short() {
+        let area = Rect::new(0, 0, 36, 24);
+        let mut panel = RunDebugPanel::new();
+        let mut buf = Buffer::empty(area);
+        panel.draw(&ViewCx::default(), area, &mut buf);
+        let dump = buffer_to_string(&buf);
+        assert!(dump.contains("RUN AND DEBUG"), "{dump}");
+        assert!(dump.contains("Open a file"), "{dump}");
+        assert!(!dump.lines().next().unwrap().contains("RUN AND DEBUG"));
+
+        let b = panel.last_button_area;
+        assert!(b.height >= 3 && b.width > 0);
+        assert!(b.x >= area.x && b.x + b.width <= area.x + area.width);
+        assert!(b.y >= area.y && b.y < area.y + area.height);
+
+        let (ix, iy) = panel.last_icon_cell.expect("icon overlay reserved");
+        assert!(b.y > iy, "button sits below icon");
+        assert_eq!(
+            buf[(
+                ix + RUN_DEBUG_ICON_CELLS_W / 2,
+                iy + RUN_DEBUG_ICON_CELLS_H / 2
+            )]
+                .symbol(),
+            crate::icons::ACTIVITY_RUN_DEBUG.to_string(),
+            "codicon glyph fallback centred in icon block"
+        );
+
+        // Runnable active file lays out button inside panel bounds.
+        panel.set_active_file(Some(PathBuf::from("/work/run_me.rs")));
+        panel.runnable = true;
+        let wide_area = Rect::new(0, 0, 40, 24);
+        panel.draw(&ViewCx::default(), wide_area, &mut Buffer::empty(wide_area));
+        assert!(panel.last_button_area.width > 0 && panel.last_button_area.height >= 3);
+
+        // Short panel drops icon first so the button stays visible.
+        let mut short_panel = RunDebugPanel::new();
+        let short = Rect::new(0, 0, 30, 12);
+        short_panel.draw(&ViewCx::default(), short, &mut Buffer::empty(short));
+        assert!(short_panel.last_icon_cell.is_none());
+        assert!(short_panel.last_button_area.height >= 3);
+    }
+
+    /// #2943: a non-runnable file hides the primary Run button and explains why,
+    /// while still rendering a clickable `launch.json` config row when present.
+    #[test]
+    fn non_runnable_file_hides_button_but_keeps_note_and_config_row() {
+        let area = Rect::new(0, 0, 40, 24);
+        let mut panel = RunDebugPanel::new();
+        panel.set_active_file(Some(PathBuf::from("/repo/.git/config")));
+        panel.runnable = false;
+        let mut buf = Buffer::empty(area);
+        panel.draw(&ViewCx::default(), area, &mut buf);
+        assert_eq!(panel.last_button_area, Rect::default());
+        assert_eq!(panel.last_config_area, Rect::default());
+        let dump = buffer_to_string(&buf);
+        assert!(
+            dump.contains("can't be run") && dump.contains("debugged"),
+            "{dump}"
+        );
+
+        panel.set_active_file(Some(PathBuf::from("/repo/README.md")));
+        panel.config_count = 2;
+        let mut buf = Buffer::empty(area);
+        panel.draw(&ViewCx::default(), area, &mut buf);
+        assert_eq!(panel.last_button_area, Rect::default());
+        let cfg = panel.last_config_area;
+        assert!(cfg.width > 0 && cfg.height == 1);
+        assert!(panel.click_config(cfg.x, cfg.y));
+        assert!(buffer_to_string(&buf).contains("2 debug entries"));
+    }
+
+    /// Primary button chrome: boxed themes draw rounded `╭╮╰╯` corners, while
+    /// Croft Loch draws a one-row half-block pill that lifts under hover.
+    #[test]
+    fn button_chrome_matches_boxed_and_croft_loch_themes() {
+        let area = Rect::new(0, 0, 36, 24);
+
+        let mut panel = RunDebugPanel::new();
+        let mut cx = ViewCx {
+            theme: crate::theme::Theme::BLACK,
+            ..ViewCx::default()
+        };
+        let mut buf = Buffer::empty(area);
+        panel.draw(&cx, area, &mut buf);
+        let b = panel.last_button_area;
+        assert!(b.height >= 3 && b.width >= 4);
+        assert_eq!(buf[(b.x, b.y)].symbol(), "╭");
+        assert_eq!(buf[(b.x + b.width - 1, b.y)].symbol(), "╮");
+        assert_eq!(buf[(b.x, b.y + b.height - 1)].symbol(), "╰");
+        assert_eq!(buf[(b.x + b.width - 1, b.y + b.height - 1)].symbol(), "╯");
+
+        cx.theme = crate::theme::Theme::LOCH;
+        let mut buf = Buffer::empty(area);
+        panel.draw(&cx, area, &mut buf);
+        let b = panel.last_button_area;
+        assert!(b.height == 3 && b.width >= 4);
+        let teal = crate::gradient::rgb_color(crate::gradient::PRIMARY_BTN_BG);
+        let face_y = b.y + 1;
+        assert_eq!(buf[(b.x, face_y)].symbol(), "\u{2590}");
+        assert_eq!(buf[(b.x, face_y)].fg, teal);
+        assert_eq!(buf[(b.right() - 1, face_y)].symbol(), "\u{258c}");
+        assert_eq!(buf[(b.x + b.width / 2, face_y)].bg, teal);
+        for y in [b.y, b.bottom() - 1] {
+            for x in b.x..b.right() {
+                assert_eq!(buf[(x, y)].symbol(), " ", "no band at ({x}, {y})");
+                assert_ne!(buf[(x, y)].bg, teal, "no slab at ({x}, {y})");
+            }
+        }
+        cx.pointer = Some((b.x + 1, b.y));
+        let mut buf = Buffer::empty(area);
+        panel.draw(&cx, area, &mut buf);
+        assert_ne!(buf[(b.x + b.width / 2, face_y)].bg, teal, "the face lifts");
+    }
+
+    /// #944: `wrap_feedback` breaks on words and splits over-wide tokens, and
+    /// rendered feedback wraps cleanly inside the panel without bleeding right.
+    #[test]
+    fn long_feedback_wraps_inside_the_panel() {
+        assert_eq!(wrap_feedback("aa bb cc", 5), ["aa bb", "cc"]);
+        assert_eq!(wrap_feedback("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(wrap_feedback("", 10), Vec::<String>::new());
+
+        let msg =
+            "config \"Run server\": a go launch needs a \"program\" (a package directory or file)";
+        let mut panel = RunDebugPanel::new();
+        panel.set_active_file(Some(PathBuf::from("/work/run_me.py")));
+        panel.runnable = true;
+        panel.feedback = Some(String::from(msg));
+        panel.feedback_is_error = true;
+        let panel_area = Rect::new(0, 0, 28, 40);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 40));
+        panel.draw(&ViewCx::default(), panel_area, &mut buf);
+        let slice_row = |y: u16, xs: std::ops::Range<u16>| -> String {
+            xs.map(|x| buf[(x, y)].symbol()).collect()
+        };
+        for y in 0..40 {
+            assert_eq!(slice_row(y, 28..60).trim(), "", "row {y} bled past panel");
+        }
+        let shown: Vec<String> = (0..40)
+            .map(|y| slice_row(y, 0..28))
+            .filter(|r| r.contains("config") || r.contains("launch") || r.contains("file)"))
+            .collect();
+        assert!(shown.len() >= 2, "feedback wraps: {shown:?}");
+        let words: String = (0..40)
+            .map(|y| slice_row(y, 1..27).trim().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(words.contains("directory or file)"), "{words}");
+    }
+
+    /// Guard against width/height underflow panics when the sidebar is squeezed
+    /// across every small dimension from 1x1 up to 39x29.
+    #[test]
+    fn rendering_at_narrow_widths_does_not_panic() {
+        for width in 1u16..40 {
+            for height in 1u16..30 {
+                let mut panel = RunDebugPanel::new();
+                panel.set_active_file(Some(PathBuf::from("/work/run_me.rs")));
+                let area = Rect::new(0, 0, width, height);
+                panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
+            }
+        }
     }
 }
