@@ -3184,13 +3184,16 @@ pub struct App {
     /// True while the zoxide popup is picking a folder to ADD to the
     /// workspace (#147) rather than re-rooting; reset on close.
     pub zoxide_add_folder: bool,
-    /// The job listing the folder a path typed into the popup names, with
-    /// the query it lists for (#949); let go of when the query changes.
-    zoxide_path_scan: Option<crate::jobs::Job<(String, Vec<PathBuf>)>>,
-    /// The job checking that a path typed into the popup is a folder, with
-    /// the text it checks (#949): Enter with no row waits on it, and
-    /// closing the popup or editing the text lets go of it.
-    zoxide_path_check: Option<(String, crate::jobs::Job<Option<PathBuf>>)>,
+    /// Lists the folder a path typed into the popup names (#949): one
+    /// thread for the newest query, which a mount that does not answer
+    /// holds up without a thread per key piling on.
+    zoxide_path_lister: PathLister,
+    /// Checks that a path typed into the popup is a folder, for an Enter
+    /// with no row (#949): one thread for the newest Enter.
+    zoxide_path_checker: PathChecker,
+    /// The text an Enter waits on [`Self::zoxide_path_checker`] for
+    /// (#949); closing the popup or editing the text lets go of it.
+    zoxide_path_check: Option<String>,
     pub branch_picker: Option<crate::widgets::branch_picker::BranchPicker>,
     /// Why the branch picker is open, so its Enter dispatches the right
     /// verb (checkout vs merge vs rebase vs delete vs create-from base).
@@ -4369,7 +4372,8 @@ impl App {
             watch_baseline_pending: false,
             zoxide_jump: None,
             zoxide_add_folder: false,
-            zoxide_path_scan: None,
+            zoxide_path_lister: path_lister(),
+            zoxide_path_checker: path_checker(),
             zoxide_path_check: None,
             branch_picker: None,
             branch_purpose: BranchPurpose::Checkout,

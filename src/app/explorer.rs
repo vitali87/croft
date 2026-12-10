@@ -1709,7 +1709,8 @@ impl App {
 
     pub(super) fn close_zoxide_jump(&mut self) {
         self.zoxide_add_folder = false;
-        self.zoxide_path_scan = None;
+        self.zoxide_path_lister.forget();
+        self.zoxide_path_checker.forget();
         self.zoxide_path_check = None;
         if self.zoxide_jump.take().is_some() {
             self.overlays.popup_clear.request();
@@ -1742,9 +1743,10 @@ impl App {
         if self
             .zoxide_path_check
             .as_ref()
-            .is_some_and(|(checked, _)| *checked != needle)
+            .is_some_and(|checked| *checked != needle)
         {
             self.zoxide_path_check = None;
+            self.zoxide_path_checker.forget();
         }
         // The background install may have advanced (Running -> Done/Failed)
         // since the popup opened; keep the unavailable message current.
@@ -1752,34 +1754,28 @@ impl App {
         jump.install_note = crate::zoxide::install_outcome();
         if crate::widgets::zoxide_jump::looks_like_path(&needle) {
             // Listing the folder a path names reads every entry, and the
-            // folder can be huge or on a slow mount: a job lists it, and a
-            // newer query lets go of it (#949). Until it answers the list
-            // is empty, so Enter never takes a stale row.
+            // folder can be huge or on a slow mount: one thread lists it,
+            // only ever for the newest query (#949). A query typed while it
+            // is busy waits for it in place of the one before, so a mount
+            // that does not answer holds up one thread, not one per key.
+            // Until it answers the list is empty, so Enter never takes a
+            // stale row.
             jump.set_path_results(Vec::new());
             jump.listing = true;
-            let zoxide = jump.available;
-            let base = self.tree.root.clone();
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let job = crate::jobs::Job::spawn_stoppable(
-                "path-complete",
-                crate::jobs::Start::Now,
-                move |unwanted| {
-                    let paths = list_typed_path(&needle, &base, home.as_deref(), zoxide, unwanted);
-                    (needle, paths)
-                },
-            );
-            self.zoxide_path_scan = match job {
-                Ok(job) => Some(job),
-                Err(e) => {
-                    jump.listing = false;
-                    self.status = format!("Could not list the folder: {e}");
-                    None
-                }
+            let typed = TypedPath {
+                text: needle,
+                base: self.tree.root.clone(),
+                home: std::env::var_os("HOME").map(PathBuf::from),
+                zoxide: jump.available,
             };
+            if let Err(e) = self.zoxide_path_lister.ask(typed) {
+                jump.listing = false;
+                self.status = format!("Could not list the folder: {e}");
+            }
             return;
         }
         jump.listing = false;
-        self.zoxide_path_scan = None;
+        self.zoxide_path_lister.forget();
         match crate::zoxide::query(&needle) {
             Some(paths) if paths.is_empty() && !needle.trim().is_empty() => {
                 let ranked = crate::zoxide::fuzzy_rank(&needle, &jump.all_dirs);
@@ -1793,23 +1789,20 @@ impl App {
         }
     }
 
-    /// Show the listing of a typed path's folder once its job has it
+    /// Show the listing of a typed path's folder once the lister has it
     /// (#949). Whether anything changed.
     pub(super) fn poll_zoxide_paths(&mut self) -> bool {
-        let Some(job) = self.zoxide_path_scan.as_ref() else {
-            return false;
-        };
-        let listed = match job.poll() {
+        let listed = match self.zoxide_path_lister.poll() {
             crate::jobs::Poll::Pending => return false,
             crate::jobs::Poll::Done(listed) => Some(listed),
             crate::jobs::Poll::Died => None,
         };
-        self.zoxide_path_scan = None;
         let Some(jump) = self.zoxide_jump.as_mut() else {
             return false;
         };
         jump.listing = false;
-        // A job is let go of when the query changes, so this is the
+        // Only the newest query's listing is handed back, and closing the
+        // popup or a query that is not a path lets go of it, so this is the
         // current query's; the check keeps it so.
         if let Some((needle, paths)) = listed
             && needle == jump.query
@@ -1951,9 +1944,12 @@ impl App {
 
     /// Jump to (or add) the highlighted directory and dismiss the popup:
     /// Enter's action, shared with a mouse click on a result row. With no
-    /// row, a typed path is checked on a job, which can wait on a slow mount,
-    /// and the Enter waits for it ([`App::poll_zoxide_path_check`]) while
-    /// keys, Esc included, carry on (#949).
+    /// row, a typed path is checked off the input thread, which can wait on
+    /// a slow mount, and the Enter waits for it
+    /// ([`App::poll_zoxide_path_check`]) while keys, Esc included, carry on
+    /// (#949). The checks share one thread, which takes only the newest
+    /// Enter's, so Enters on a mount that does not answer hold up one
+    /// thread between them.
     pub(super) fn apply_zoxide_jump_selection(&mut self) {
         let Some(jump) = self.zoxide_jump.as_ref() else {
             return;
@@ -1974,26 +1970,21 @@ impl App {
         }
         let query = jump.query.clone();
         if !crate::widgets::zoxide_jump::looks_like_path(&query)
-            || self
-                .zoxide_path_check
-                .as_ref()
-                .is_some_and(|(checked, _)| *checked == query)
+            || self.zoxide_path_check.as_ref() == Some(&query)
         {
             return;
         }
         let verb = zoxide_jump_verb(self.zoxide_add_folder);
-        let base = self.tree.root.clone();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let typed = query.clone();
-        let job = crate::jobs::Job::spawn("path-check", crate::jobs::Start::Now, move || {
-            crate::widgets::zoxide_jump::expand_path_query(&typed, &base, home.as_deref())
-                .filter(|p| p.is_dir())
-                .map(|p| p.canonicalize().unwrap_or(p))
-        });
-        match job {
-            Ok(job) => {
+        let typed = TypedPath {
+            text: query.clone(),
+            base: self.tree.root.clone(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            zoxide: false,
+        };
+        match self.zoxide_path_checker.ask(typed) {
+            Ok(()) => {
                 self.status = format!("{verb}: checking '{}'\u{2026}", query.trim());
-                self.zoxide_path_check = Some((query, job));
+                self.zoxide_path_check = Some(query);
             }
             Err(e) => self.status = format!("{verb}: could not check '{}': {e}", query.trim()),
         }
@@ -2003,16 +1994,15 @@ impl App {
     /// jump to the folder, or say it is not one and leave the popup open.
     /// Whether anything changed.
     pub(super) fn poll_zoxide_path_check(&mut self) -> bool {
-        let Some((query, job)) = self.zoxide_path_check.as_ref() else {
-            return false;
-        };
-        let checked = match job.poll() {
+        let checked = match self.zoxide_path_checker.poll() {
             crate::jobs::Poll::Pending => return false,
             crate::jobs::Poll::Done(checked) => Some(checked),
             crate::jobs::Poll::Died => None,
         };
+        let Some(query) = self.zoxide_path_check.take() else {
+            return false;
+        };
         let query = query.trim().to_string();
-        self.zoxide_path_check = None;
         // Closing the popup or editing its text lets go of the check, so
         // this answers the Enter on the text the popup still shows.
         if self.zoxide_jump.is_none() {
@@ -3415,9 +3405,57 @@ pub(super) fn moved_path(path: &Path, renames: &[crate::lsp::manager::FileRename
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+/// A path typed into the jump popup, with what it is read against (#949).
+pub(super) struct TypedPath {
+    pub(super) text: String,
+    /// The folder a relative path starts from: the Explorer's root.
+    pub(super) base: PathBuf,
+    /// What `~` stands for.
+    pub(super) home: Option<PathBuf>,
+    /// Whether zoxide is there to add its matches to a listing.
+    pub(super) zoxide: bool,
+}
+
+/// Lists the folder a typed path names, handing back the text it listed
+/// for with the folders (#949).
+pub(super) type PathLister = crate::jobs::Latest<TypedPath, (String, Vec<PathBuf>)>;
+
+/// Checks that a typed path is a folder, handing back the folder (#949).
+pub(super) type PathChecker = crate::jobs::Latest<TypedPath, Option<PathBuf>>;
+
+/// The jump popup's folder lister: one thread, for the newest query only
+/// (#949). No thread starts until a path is typed.
+pub(super) fn path_lister() -> PathLister {
+    crate::jobs::Latest::new("path-complete", |typed: TypedPath, unwanted| {
+        let paths = list_typed_path(
+            &typed.text,
+            &typed.base,
+            typed.home.as_deref(),
+            typed.zoxide,
+            unwanted,
+        );
+        (typed.text, paths)
+    })
+}
+
+/// The jump popup's check that Enter's typed path is a folder: one thread,
+/// for the newest Enter only (#949).
+pub(super) fn path_checker() -> PathChecker {
+    crate::jobs::Latest::new("path-check", |typed: TypedPath, _| {
+        crate::widgets::zoxide_jump::expand_path_query(
+            &typed.text,
+            &typed.base,
+            typed.home.as_deref(),
+        )
+        .filter(|p| p.is_dir())
+        .map(|p| p.canonicalize().unwrap_or(p))
+    })
+}
+
 /// The directories a typed path completes to (#949), with zoxide's matches
 /// for the same text after them when zoxide is there, each folder once. It
-/// reads the filesystem and may run zoxide, so it runs on a job.
+/// reads the filesystem and may run zoxide, so it runs on the popup's
+/// lister thread ([`path_lister`]).
 fn list_typed_path(
     needle: &str,
     base: &Path,
