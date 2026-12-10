@@ -7829,6 +7829,50 @@ fn python_keywords_end_at_unicode_identifier_boundaries() {
     assert_eq!(e.lines[2], "elif ready:", "a real `elif` still dedents");
 }
 
+/// #1067: a header whose triple-quoted string closes on the colon's own
+/// line is read from where that string closes, and resolves back to the
+/// `if` that opened it, so Enter after its colon indents the body. A caret
+/// still inside the string keeps the line's indentation.
+#[test]
+fn python_enter_after_a_header_closing_a_multiline_string_indents() {
+    let enter_at = |text: &str, col: Option<usize>| {
+        let mut e = editor_with(text);
+        e.lang = Some(LangKind::Python);
+        e.cursor_row = e.lines.len() - 1;
+        e.cursor_col = col.unwrap_or_else(|| e.line_char_len(e.cursor_row));
+        e.insert_newline();
+        e
+    };
+
+    let e = enter_at("if value == \"\"\"expected\ndata\"\"\":", None);
+    assert_eq!(e.lines[2], "    ", "the string closed before the colon");
+
+    let e = enter_at("if check(value, \"\"\"expected\ndata\"\"\"):", None);
+    assert_eq!(e.lines[2], "    ", "a bracket after the string's close");
+
+    let e = enter_at(
+        "if check(value, \"\"\"expected\ndata\"\"\", (1,\n    2)):",
+        None,
+    );
+    assert_eq!(
+        e.lines[3], "        ",
+        "brackets opened after the string's close resolve to the `if`"
+    );
+
+    let e = enter_at("if value == \"\"\"expected\n    data\"\"\":", Some(6));
+    assert_eq!(
+        e.lines[1..],
+        ["    da", "    ta\"\"\":"],
+        "a caret still inside the string keeps the indentation"
+    );
+
+    let e = enter_at("if value == \"\"\"expected\ndata\"\"\" + \"\"\"more:", None);
+    assert_eq!(
+        e.lines[2], "",
+        "a caret inside a string opened after the close"
+    );
+}
+
 #[test]
 fn shift_tab_dedents_current_line_when_no_selection() {
     let mut e = editor_with("        pass");

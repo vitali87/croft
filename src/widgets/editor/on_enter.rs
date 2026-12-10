@@ -654,19 +654,22 @@ fn python_dedent_clause(before_colon: &str) -> Option<PythonClause> {
     }
 }
 
-/// Per-line mask for `0..=upto_row` where `mask[r]` is `true` iff physical line
-/// `r` begins inside an unclosed Python triple-quoted string (`"""` or `'''`)
-/// opened on an earlier line (#1067). Independent of background syntax
-/// highlighting, so auto-dedent / Enter never rewrite string contents or pick
-/// fake openers inside multiline strings.
-fn python_multiline_string_starts(lines: &[String], upto_row: usize) -> Vec<bool> {
+/// Per-line string state for `0..=upto_row`: `starts[r]` is the quote byte of
+/// the Python triple-quoted string (`"""` or `'''`) that physical line `r`
+/// begins inside, opened on an earlier line, or None (#1067). Independent of
+/// background syntax highlighting, so auto-dedent / Enter never rewrite
+/// string contents or pick fake openers inside multiline strings.
+fn python_multiline_string_starts(lines: &[String], upto_row: usize) -> Vec<Option<u8>> {
     let count = lines.len().min(upto_row.saturating_add(1));
     let mut starts = Vec::with_capacity(count);
     let mut triple: Option<u8> = None;
     for line in lines.iter().take(count) {
-        starts.push(triple.is_some());
+        starts.push(triple);
+        let Some(mut i) = python_string_close(line, triple) else {
+            continue;
+        };
+        triple = None;
         let bytes = line.as_bytes();
-        let mut i = 0;
         let mut single: Option<u8> = None;
         while i < bytes.len() {
             let b = bytes[i];
@@ -716,8 +719,47 @@ fn python_multiline_string_starts(lines: &[String], upto_row: usize) -> Vec<bool
 fn python_in_multiline_string(lines: &[String], row: usize) -> bool {
     python_multiline_string_starts(lines, row)
         .get(row)
-        .copied()
-        .unwrap_or(false)
+        .is_some_and(Option::is_some)
+}
+
+/// Byte offset on `line` where its code starts, given `entry`, the quote of
+/// a triple-quoted string the line begins inside (#1067): 0 with no such
+/// string, just past the quotes that close it, or None while it runs on
+/// past the line's end.
+fn python_string_close(line: &str, entry: Option<u8>) -> Option<usize> {
+    let Some(q) = entry else {
+        return Some(0);
+    };
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i..].starts_with(&[q, q, q]) {
+            return Some(i + 3);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The code on `line`, which begins inside the triple-quoted string `entry`
+/// when that is set, read from where that string closes up to a `#`
+/// comment, and whether it ends inside a string (#1067). A line the string
+/// runs on past has no code.
+fn python_line_code(line: &str, entry: Option<u8>) -> (&str, bool) {
+    match python_string_close(line, entry) {
+        Some(start) => python_code_before_comment(&line[start..]),
+        None => ("", true),
+    }
+}
+
+/// The code on physical line `r` (see [`python_line_code`]), with `in_str`
+/// its string state from [`python_multiline_string_starts`].
+fn python_code_at<'a>(lines: &'a [String], in_str: &[Option<u8>], r: usize) -> &'a str {
+    python_line_code(&lines[r], in_str.get(r).copied().flatten()).0
 }
 
 /// If `code`, the code on physical line `row`, closes more brackets (`)`,
@@ -726,7 +768,7 @@ fn python_in_multiline_string(lines: &[String], row: usize) -> bool {
 /// goes as far back as the opener is, so a header of any length resolves.
 fn python_bracket_header_start(
     lines: &[String],
-    in_str: &[bool],
+    in_str: &[Option<u8>],
     row: usize,
     code: &str,
 ) -> Option<usize> {
@@ -735,11 +777,7 @@ fn python_bracket_header_start(
         return None;
     }
     for r in (0..row).rev() {
-        if in_str.get(r).copied().unwrap_or(false) {
-            continue;
-        }
-        let (prev_code, _) = python_code_before_comment(&lines[r]);
-        balance += python_bracket_close_minus_open(prev_code);
+        balance += python_bracket_close_minus_open(python_code_at(lines, in_str, r));
         if balance <= 0 {
             return Some(r);
         }
@@ -749,22 +787,33 @@ fn python_bracket_header_start(
 
 /// The first physical line of the statement that physical line `row`, whose
 /// code is `code`, ends or continues (#1067): back over the lines a bracket
-/// closed on `row` was opened on, and over lines that end in a `\`
-/// continuation, so the closing `):` of an `if (` header and an `enabled:`
-/// line after `if ready and \` both resolve to their `if` line. A line
-/// inside a triple-quoted string (`in_str`) is never taken for a `\`
+/// closed on `row` was opened on, over lines that end in a `\`
+/// continuation, and over a triple-quoted string the line begins inside to
+/// the line that opened it. So the closing `):` of an `if (` header, an
+/// `enabled:` line after `if ready and \` and the `data""":` that closes
+/// the string of `if value == """expected` all resolve to their `if` line.
+/// A line inside a triple-quoted string is never taken for a `\`
 /// continuation.
-fn python_statement_start(lines: &[String], in_str: &[bool], row: usize, code: &str) -> usize {
-    let mut start = python_bracket_header_start(lines, in_str, row, code).unwrap_or(row);
-    while let Some(prev) = start.checked_sub(1)
-        && !in_str.get(prev).copied().unwrap_or(false)
-        && python_code_before_comment(&lines[prev])
-            .0
-            .trim_end()
-            .ends_with('\\')
-    {
-        let (prev_code, _) = python_code_before_comment(&lines[prev]);
-        start = python_bracket_header_start(lines, in_str, prev, prev_code).unwrap_or(prev);
+fn python_statement_start(
+    lines: &[String],
+    in_str: &[Option<u8>],
+    row: usize,
+    code: &str,
+) -> usize {
+    let mut start = row;
+    let mut code = code;
+    loop {
+        start = python_bracket_header_start(lines, in_str, start, code).unwrap_or(start);
+        let Some(prev) = start.checked_sub(1) else {
+            break;
+        };
+        let prev_code = python_code_at(lines, in_str, prev);
+        let continues_string = in_str.get(start).copied().flatten().is_some();
+        if !continues_string && !prev_code.trim_end().ends_with('\\') {
+            break;
+        }
+        start = prev;
+        code = prev_code;
     }
     start
 }
@@ -803,14 +852,11 @@ fn python_matching_opener_indent(
     let mut r = row;
     while r > 0 {
         r -= 1;
-        if in_str[r] {
+        let code = python_code_at(lines, &in_str, r);
+        if code.trim().is_empty() {
             continue;
         }
-        let trimmed = lines[r].trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        r = python_statement_start(lines, &in_str, r, python_code_before_comment(&lines[r]).0);
+        r = python_statement_start(lines, &in_str, r, code);
         let line = &lines[r];
         let ws = leading_ws(line);
         let w = visual_indent_width(ws, tab_width);
@@ -834,14 +880,11 @@ fn python_matching_opener_indent(
     let mut r = row;
     while r > 0 {
         r -= 1;
-        if in_str[r] {
+        let code = python_code_at(lines, &in_str, r);
+        if code.trim().is_empty() {
             continue;
         }
-        let trimmed = lines[r].trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        r = python_statement_start(lines, &in_str, r, python_code_before_comment(&lines[r]).0);
+        r = python_statement_start(lines, &in_str, r, code);
         let line = &lines[r];
         let ws = leading_ws(line);
         let w = visual_indent_width(ws, tab_width);
@@ -935,23 +978,37 @@ fn python_bracket_close_minus_open(code: &str) -> isize {
     delta
 }
 
-/// Whether `code_trimmed` (ending in `:`) opens a Python suite, including
-/// multi-line headers whose closing `):`, `]:`, or `}:` sits on a continuation
-/// line, and headers continued with a trailing `\` (#1067).
-fn python_colon_opens_block(lines: &[String], row: usize, code_trimmed: &str) -> bool {
-    if python_leading_keyword(code_trimmed).is_some_and(is_python_block_keyword) {
+/// Whether `code_trimmed` (ending in `:`), the code on `row` up to the caret,
+/// opens a Python suite, including multi-line headers whose closing `):`,
+/// `]:`, or `}:` sits on a continuation line, headers continued with a
+/// trailing `\`, and headers whose triple-quoted string closes on the
+/// colon's line (#1067). `in_str` is the string state of lines `0..=row`.
+fn python_colon_opens_block(
+    lines: &[String],
+    in_str: &[Option<u8>],
+    row: usize,
+    code_trimmed: &str,
+) -> bool {
+    // On a line that closes a string, the code after it continues the
+    // statement that opened the string rather than starting one.
+    let continues_string = in_str.get(row).copied().flatten().is_some();
+    if !continues_string
+        && python_leading_keyword(code_trimmed).is_some_and(is_python_block_keyword)
+    {
         return true;
     }
-    let in_str = python_multiline_string_starts(lines, row);
-    let header_r = python_statement_start(lines, &in_str, row, code_trimmed);
+    let header_r = python_statement_start(lines, in_str, row, code_trimmed);
     if header_r == row {
         return false;
     }
-    let (code, _) = python_code_before_comment(&lines[header_r]);
-    python_leading_keyword(code).is_some_and(is_python_block_keyword)
+    python_leading_keyword(python_code_at(lines, in_str, header_r))
+        .is_some_and(is_python_block_keyword)
 }
 
 /// Compute the indentation for the line Enter opens in Python (#1067):
+/// - reads the caret's line from where a triple-quoted string it begins
+///   inside closes, keeping the indentation while the caret is still in a
+///   string;
 /// - strips trailing `# …` comments outside strings so `# note:` does not
 ///   indent and `if ok:  # check` does;
 /// - indents after opening brackets (`(`, `[`, `{`) or compound-statement
@@ -967,17 +1024,18 @@ pub(super) fn python_newline_indent(
     unit: &str,
     in_multiline: bool,
 ) -> String {
-    if in_multiline || python_in_multiline_string(lines, row) {
+    if in_multiline {
         return leading.to_string();
     }
-    let (code, in_quote) = python_code_before_comment(prefix);
+    let in_str = python_multiline_string_starts(lines, row);
+    let (code, in_quote) = python_line_code(prefix, in_str.get(row).copied().flatten());
     if in_quote {
         return leading.to_string();
     }
     let code_trimmed = code.trim_end();
     if let Some(last) = code_trimmed.chars().next_back()
         && (matches!(last, '(' | '[' | '{')
-            || (last == ':' && python_colon_opens_block(lines, row, code_trimmed)))
+            || (last == ':' && python_colon_opens_block(lines, &in_str, row, code_trimmed)))
     {
         return format!("{leading}{unit}");
     }
