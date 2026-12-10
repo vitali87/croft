@@ -1,0 +1,1 @@
+fix: Go to File (and Command Palette / Symbol Picker fuzzy matching) now splits queries on whitespace so space-separated terms match independently in any order (e.g. `test orders`, `orders test`, `vscode launch`, `wrap toggle`) while preserving `:line` suffixes and filenames containing spaces (#979).
