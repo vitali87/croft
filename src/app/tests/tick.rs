@@ -189,6 +189,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.screencast.expire",
     "app.poll_zoxide_install",
     "app.poll_zoxide_paths",
+    "app.poll_zoxide_path_check",
     "crate::lsp::install::take_status",
     "crate::lsp::install::take_just_installed",
     "app.lsp.last_seen.retain",

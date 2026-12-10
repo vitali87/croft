@@ -2172,6 +2172,105 @@ fn add_folder_to_workspace_accepts_typed_paths_without_zoxide() {
     );
 }
 
+/// Wait for the check of a path typed into the jump popup to land (#949).
+fn settle_path_check(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.poll_zoxide_path_check() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the typed path's check never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Open Add Folder to Workspace on a host without zoxide and type `text`
+/// into it, leaving the folder listing the typing started unanswered.
+fn type_into_add_folder(app: &mut App, text: &str) {
+    app.open_add_folder_picker();
+    app.zoxide_jump.as_mut().unwrap().set_results(None);
+    for c in text.chars() {
+        app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let jump = app.zoxide_jump.as_ref().unwrap();
+    assert!(jump.listing && jump.results.is_empty());
+}
+
+/// #949 review: Enter on a typed path while its folder is still being
+/// listed (no row to take) checks the path on a job, as the path can be on
+/// a mount that does not answer: the key press returns at once, the popup
+/// stays open, and the folder is added once the check says it is one.
+#[test]
+fn enter_on_a_typed_path_waits_for_a_check_off_the_input_thread() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let extra = tmp.path().join("extra_repo");
+    std::fs::create_dir_all(&webproj).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    let canon_extra = extra.canonicalize().unwrap();
+    let mut app = App::new(webproj).unwrap();
+
+    type_into_add_folder(&mut app, "../extra_repo");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_some(), "Enter waits for the check");
+    assert!(app.zoxide_path_check.is_some(), "a job checks the path");
+    assert!(!app.roots.iter().any(|r| r == canon_extra.as_path()));
+    assert!(app.status.contains("checking"), "{}", app.status);
+    // A second Enter on the same text waits on the same check.
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_some());
+
+    settle_path_check(&mut app);
+    assert!(
+        app.zoxide_jump.is_none(),
+        "the checked folder closes the popup"
+    );
+    assert!(
+        app.roots.iter().any(|r| r == canon_extra.as_path()),
+        "the checked folder is added: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+}
+
+/// #949 review: Esc cancels an Enter still waiting on its check, editing
+/// the text drops it, and a typed path that is not a folder says so and
+/// leaves the popup open.
+#[test]
+fn a_waiting_typed_path_check_yields_to_esc_and_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let extra = tmp.path().join("extra_repo");
+    std::fs::create_dir_all(&webproj).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    let canon_extra = extra.canonicalize().unwrap();
+    let mut app = App::new(webproj).unwrap();
+
+    // Esc while the check is out closes the popup and adds nothing.
+    type_into_add_folder(&mut app, "../extra_repo");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_zoxide_jump_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_none(), "Esc closes at once");
+    assert!(app.zoxide_path_check.is_none(), "Esc lets go of the check");
+    assert!(!app.poll_zoxide_path_check());
+    assert!(!app.roots.iter().any(|r| r == canon_extra.as_path()));
+
+    // Typing after Enter means the Enter was for other text.
+    type_into_add_folder(&mut app, "../extra_rep");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_zoxide_jump_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
+    assert!(app.zoxide_path_check.is_none(), "an edit drops the Enter");
+    assert!(app.zoxide_jump.is_some());
+
+    // A path that is not a folder is reported once checked.
+    app.close_zoxide_jump();
+    type_into_add_folder(&mut app, "../no_such_folder");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    settle_path_check(&mut app);
+    assert!(app.zoxide_jump.is_some(), "the popup stays for another try");
+    assert!(app.status.contains("not a directory"), "{}", app.status);
+    assert!(!app.roots.iter().any(|r| r == canon_extra.as_path()));
+}
+
 /// #1345: the Explorer hides a `files.exclude` folder, and only that:
 /// `search.exclude` leaves the fixtures listed, as in VS Code.
 #[test]

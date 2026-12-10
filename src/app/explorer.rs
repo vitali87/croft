@@ -1710,6 +1710,7 @@ impl App {
     pub(super) fn close_zoxide_jump(&mut self) {
         self.zoxide_add_folder = false;
         self.zoxide_path_scan = None;
+        self.zoxide_path_check = None;
         if self.zoxide_jump.take().is_some() {
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
@@ -1736,6 +1737,15 @@ impl App {
             return;
         };
         let needle = jump.query.clone();
+        // An Enter still waiting on its check was for other text, so it no
+        // longer applies (#949).
+        if self
+            .zoxide_path_check
+            .as_ref()
+            .is_some_and(|(checked, _)| *checked != needle)
+        {
+            self.zoxide_path_check = None;
+        }
         // The background install may have advanced (Running -> Done/Failed)
         // since the popup opened; keep the unavailable message current.
         jump.install_state = crate::zoxide::install_state();
@@ -1940,23 +1950,15 @@ impl App {
     }
 
     /// Jump to (or add) the highlighted directory and dismiss the popup:
-    /// Enter's action, shared with a mouse click on a result row.
+    /// Enter's action, shared with a mouse click on a result row. With no
+    /// row, a typed path is checked on a job, which can wait on a slow mount,
+    /// and the Enter waits for it ([`App::poll_zoxide_path_check`]) while
+    /// keys, Esc included, carry on (#949).
     pub(super) fn apply_zoxide_jump_selection(&mut self) {
         let Some(jump) = self.zoxide_jump.as_ref() else {
             return;
         };
-        let query = jump.query.clone();
-        let path = jump.selected_path().map(|p| p.to_path_buf()).or_else(|| {
-            if !crate::widgets::zoxide_jump::looks_like_path(&query) {
-                return None;
-            }
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            crate::widgets::zoxide_jump::expand_path_query(&query, &self.tree.root, home.as_deref())
-                .filter(|p| p.is_dir())
-        });
-        if let Some(path) = path {
-            let add = self.zoxide_add_folder;
-            self.close_zoxide_jump();
+        if let Some(path) = jump.selected_path().map(Path::to_path_buf) {
             // A zoxide row is a bare line from its database, so it can name a
             // directory in a spelling nothing else in croft uses (a symlinked
             // `/var/…` for `/private/var/…`). Normalise it here, where the
@@ -1967,18 +1969,73 @@ impl App {
             // path must not, since its callers rely on the root being exactly
             // what they passed.
             let path = path.canonicalize().unwrap_or(path);
-            if add {
-                self.add_workspace_folder(path);
-            } else {
-                self.change_workspace_root(path);
+            self.enter_zoxide_jump_folder(path);
+            return;
+        }
+        let query = jump.query.clone();
+        if !crate::widgets::zoxide_jump::looks_like_path(&query)
+            || self
+                .zoxide_path_check
+                .as_ref()
+                .is_some_and(|(checked, _)| *checked == query)
+        {
+            return;
+        }
+        let verb = zoxide_jump_verb(self.zoxide_add_folder);
+        let base = self.tree.root.clone();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let typed = query.clone();
+        let job = crate::jobs::Job::spawn("path-check", crate::jobs::Start::Now, move || {
+            crate::widgets::zoxide_jump::expand_path_query(&typed, &base, home.as_deref())
+                .filter(|p| p.is_dir())
+                .map(|p| p.canonicalize().unwrap_or(p))
+        });
+        match job {
+            Ok(job) => {
+                self.status = format!("{verb}: checking '{}'\u{2026}", query.trim());
+                self.zoxide_path_check = Some((query, job));
             }
-        } else if crate::widgets::zoxide_jump::looks_like_path(&query) {
-            let verb = if self.zoxide_add_folder {
-                "Add Folder"
-            } else {
-                "Jump"
-            };
-            self.status = format!("{verb}: not a directory — '{}'", query.trim());
+            Err(e) => self.status = format!("{verb}: could not check '{}': {e}", query.trim()),
+        }
+    }
+
+    /// Finish the Enter that waited on a typed path's check (#949): add or
+    /// jump to the folder, or say it is not one and leave the popup open.
+    /// Whether anything changed.
+    pub(super) fn poll_zoxide_path_check(&mut self) -> bool {
+        let Some((query, job)) = self.zoxide_path_check.as_ref() else {
+            return false;
+        };
+        let checked = match job.poll() {
+            crate::jobs::Poll::Pending => return false,
+            crate::jobs::Poll::Done(checked) => Some(checked),
+            crate::jobs::Poll::Died => None,
+        };
+        let query = query.trim().to_string();
+        self.zoxide_path_check = None;
+        // Closing the popup or editing its text lets go of the check, so
+        // this answers the Enter on the text the popup still shows.
+        if self.zoxide_jump.is_none() {
+            return false;
+        }
+        let verb = zoxide_jump_verb(self.zoxide_add_folder);
+        match checked {
+            Some(Some(path)) => self.enter_zoxide_jump_folder(path),
+            Some(None) => self.status = format!("{verb}: not a directory — '{query}'"),
+            None => self.status = format!("{verb}: could not check '{query}'"),
+        }
+        true
+    }
+
+    /// Close the popup, then add `path` as a workspace folder or re-root
+    /// onto it, as the popup was opened to do.
+    fn enter_zoxide_jump_folder(&mut self, path: PathBuf) {
+        let add = self.zoxide_add_folder;
+        self.close_zoxide_jump();
+        if add {
+            self.add_workspace_folder(path);
+        } else {
+            self.change_workspace_root(path);
         }
     }
 
@@ -3386,4 +3443,9 @@ fn list_typed_path(
         }
     }
     paths
+}
+
+/// What the jump popup's Enter does, for its status messages (#949).
+fn zoxide_jump_verb(add_folder: bool) -> &'static str {
+    if add_folder { "Add Folder" } else { "Jump" }
 }
