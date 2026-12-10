@@ -7789,6 +7789,46 @@ fn python_auto_indent_resolves_backslash_and_long_headers() {
     );
 }
 
+/// #1067: a keyword ends where Python's identifiers do, so a letter such
+/// as `é`, or a combining accent, after `pass` or `elif` makes the whole
+/// word a name. Enter after `passé = 1` keeps the body's indent and the
+/// colon of `elifé:` leaves it inside its `if`, while a real `pass`,
+/// `return` and `elif` still dedent.
+#[test]
+fn python_keywords_end_at_unicode_identifier_boundaries() {
+    let python = |text: &str| {
+        let mut e = editor_with(text);
+        e.lang = Some(LangKind::Python);
+        e.cursor_row = e.lines.len() - 1;
+        e.cursor_col = e.line_char_len(e.cursor_row);
+        e
+    };
+
+    let mut e = python("def f():\n    passé = 1");
+    e.insert_newline();
+    assert_eq!(e.lines[2], "    ", "`passé` is a name, not `pass`");
+
+    let mut e = python("def f():\n    pass\u{301} = 1");
+    e.insert_newline();
+    assert_eq!(e.lines[2], "    ", "a combining accent continues the name");
+
+    let mut e = python("def f():\n    pass");
+    e.insert_newline();
+    assert_eq!(e.lines[2], "", "a real `pass` still ends the body");
+
+    let mut e = python("def f():\n    return 1");
+    e.insert_newline();
+    assert_eq!(e.lines[2], "", "a real `return` still ends the body");
+
+    let mut e = python("if enabled:\n    elifé");
+    e.insert_char(':');
+    assert_eq!(e.lines[1], "    elifé:", "`elifé` is a name, not `elif`");
+
+    let mut e = python("if enabled:\n    work()\n    elif ready");
+    e.insert_char(':');
+    assert_eq!(e.lines[2], "elif ready:", "a real `elif` still dedents");
+}
+
 #[test]
 fn shift_tab_dedents_current_line_when_no_selection() {
     let mut e = editor_with("        pass");

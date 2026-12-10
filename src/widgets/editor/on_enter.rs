@@ -589,23 +589,27 @@ fn python_brackets_balanced(code: &str) -> bool {
     depth == 0
 }
 
-fn is_py_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+/// The identifier `s` starts with, empty when it starts with none. A name
+/// runs on through every XID_Continue character, as Python's grammar
+/// defines identifiers, so `passé` and `elifé` are whole names and never
+/// the keyword they start with (#1067).
+fn python_ident_prefix(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !unicode_ident::is_xid_continue(c))
+        .unwrap_or(s.len());
+    &s[..end]
 }
 
 /// Leading Python statement keyword on `line`, resolving `async def` /
 /// `async for` / `async with` to their inner keyword.
 fn python_leading_keyword(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
-    let len = trimmed.bytes().take_while(|&b| is_py_ident_byte(b)).count();
-    if len == 0 {
+    let word = python_ident_prefix(trimmed);
+    if word.is_empty() {
         return None;
     }
-    let word = &trimmed[..len];
     if word == "async" {
-        let rest = trimmed[len..].trim_start();
-        let next_len = rest.bytes().take_while(|&b| is_py_ident_byte(b)).count();
-        let next = &rest[..next_len];
+        let next = python_ident_prefix(trimmed[word.len()..].trim_start());
         if matches!(next, "def" | "for" | "with") {
             return Some(next);
         }
@@ -636,16 +640,14 @@ fn is_python_block_keyword(kw: &str) -> bool {
 /// as a dedentable clause (`else`, `elif`, `except`, `finally`).
 fn python_dedent_clause(before_colon: &str) -> Option<PythonClause> {
     let trimmed = before_colon.trim();
-    let len = trimmed.bytes().take_while(|&b| is_py_ident_byte(b)).count();
-    let word = &trimmed[..len];
-    let rest = &trimmed[len..];
+    let word = python_ident_prefix(trimmed);
+    // The name ran on as far as it could, so `rest` never continues it.
+    let rest = &trimmed[word.len()..];
     match word {
         "else" if rest.trim().is_empty() => Some(PythonClause::Else),
         "finally" if rest.trim().is_empty() => Some(PythonClause::Finally),
-        "elif" if !rest.is_empty() && !is_py_ident_byte(rest.as_bytes()[0]) => {
-            Some(PythonClause::Elif)
-        }
-        "except" if rest.is_empty() || matches!(rest.as_bytes()[0], b' ' | b'\t' | b'*' | b'(') => {
+        "elif" if !rest.is_empty() => Some(PythonClause::Elif),
+        "except" if rest.is_empty() || rest.starts_with([' ', '\t', '*', '(']) => {
             Some(PythonClause::Except)
         }
         _ => None,
