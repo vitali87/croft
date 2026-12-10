@@ -5116,6 +5116,600 @@ fn format_on_save_in_a_prettier_project_writes_prettiers_output() {
     );
 }
 
+/// #1089: with both Auto Save on Focus Change and Format on Save enabled,
+/// moving focus to the terminal, switching tabs, or losing window focus
+/// formats every due dirty buffer before writing it.
+#[cfg(unix)]
+#[test]
+fn auto_save_on_focus_change_formats_when_format_on_save_is_on() {
+    let tmp = prettier_project(true, PRETTIER_STUB);
+    let file = tmp.path().join("app.ts");
+    let other = tmp.path().join("other.ts");
+    std::fs::write(&other, "export const c = \"c\";\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save_on_focus_change = true;
+    app.format_on_save = true;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    // Prime the initial focus signature (launch never writes on its own).
+    assert!(!app.tick_auto_save());
+
+    // 1. Edit app.ts, then move focus to the terminal pane.
+    app.editor.cursor_row = 1;
+    app.editor.cursor_col = 0;
+    for ch in "// ".chars() {
+        app.editor.insert_char(ch);
+    }
+    assert!(app.editor.dirty);
+    app.focus_pane(Pane::Terminal);
+    assert!(app.tick_auto_save());
+    assert_eq!(app.save_after_format.as_deref(), Some(file.as_path()));
+    wait_for_prettier(&mut app);
+    assert!(!app.editor.dirty);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from './a'\n// export const b = 'b'\n",
+        "focus change to terminal must format before saving; status {:?}",
+        app.status
+    );
+
+    // 2. Edit app.ts again (reintroducing quotes + semicolons), then switch
+    // to other.ts: the background tab formats and saves while other.ts stays
+    // untouched.
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+    app.editor.lines[1] = String::from("export const b = \"b2\";");
+    app.editor.mark_dirty();
+    app.editor.open_pinned(&other).unwrap();
+    assert!(app.tick_auto_save());
+    wait_for_prettier(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from './a'\nexport const b = 'b2'\n",
+        "switching tabs must format the blurred tab before saving"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&other).unwrap(),
+        "export const c = \"c\";\n",
+        "the active clean tab must not be rewritten"
+    );
+
+    // 3. Edit BOTH app.ts and other.ts, then lose window focus: both files
+    // format and save sequentially via the queue.
+    app.editor.lines[0] = String::from("export const c = \"c2\";");
+    app.editor.mark_dirty();
+    app.editor.open_pinned(&file).unwrap();
+    app.editor.lines[1] = String::from("export const b = \"b3\";");
+    app.editor.mark_dirty();
+    assert!(app.on_window_focus_lost());
+    wait_for_prettier(&mut app);
+    wait_for_prettier(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from './a'\nexport const b = 'b3'\n",
+        "window focus loss formats the active file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&other).unwrap(),
+        "export const c = 'c2'\n",
+        "window focus loss formats queued background files too"
+    );
+}
+
+/// #1089: `afterDelay` auto-save must keep skipping Format on Save (matching
+/// VS Code), and a failing formatter during focus-change auto-save must still
+/// save the buffer unformatted so edits are never lost.
+#[cfg(unix)]
+#[test]
+fn after_delay_skips_format_and_failing_focus_formatter_still_saves() {
+    let tmp = prettier_project(true, PRETTIER_STUB);
+    let file = tmp.path().join("app.ts");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = true;
+    app.auto_save_on_focus_change = false;
+    app.format_on_save = true;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+
+    app.editor.cursor_row = 1;
+    app.editor.cursor_col = 0;
+    for ch in "// ".chars() {
+        app.editor.insert_char(ch);
+    }
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(5));
+    assert!(app.tick_auto_save());
+    assert!(
+        app.prettier_job.is_none(),
+        "afterDelay must not spawn Prettier"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from \"./a\";\n// export const b = \"b\";\n",
+        "afterDelay writes unformatted"
+    );
+
+    // Failing formatter on focus-change auto-save still writes the buffer.
+    let tmp_fail = prettier_project(true, "echo 'boom' >&2; exit 1");
+    let fail_file = tmp_fail.path().join("app.ts");
+    let mut app_fail = App::new(tmp_fail.path().to_path_buf()).unwrap();
+    app_fail.auto_save_on_focus_change = true;
+    app_fail.format_on_save = true;
+    app_fail.editor.open_pinned(&fail_file).unwrap();
+    app_fail.focus_pane(Pane::Editor);
+    app_fail.tick_auto_save();
+
+    app_fail.editor.cursor_row = 1;
+    app_fail.editor.cursor_col = 0;
+    for ch in "// ".chars() {
+        app_fail.editor.insert_char(ch);
+    }
+    app_fail.focus_pane(Pane::Terminal);
+    assert!(app_fail.tick_auto_save());
+    wait_for_prettier(&mut app_fail);
+    assert!(!app_fail.editor.dirty);
+    assert_eq!(
+        std::fs::read_to_string(&fail_file).unwrap(),
+        "import { a } from \"./a\";\n// export const b = \"b\";\n",
+        "failing formatter must still save unformatted"
+    );
+}
+
+/// #1089: when the same file is open in two splits — dirty in an inactive
+/// split and clean in the focused split — focus-change auto-save must format
+/// and save the dirty split instead of being shadowed by the clean copy.
+#[cfg(unix)]
+#[test]
+fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_split() {
+    let tmp = prettier_project(true, PRETTIER_STUB);
+    let file = tmp.path().join("app.ts");
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save_on_focus_change = true;
+    app.format_on_save = true;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    // Prime focus before editing.
+    assert!(!app.tick_auto_save());
+
+    // Edit the first split, then split the editor: the new focused split reads
+    // the clean on-disk copy while the dirty copy moves to the inactive split.
+    app.editor.lines[1] = String::from("export const b = \"dirty\";");
+    app.editor.mark_dirty();
+    let dirty_buf_id = app.editor.buffer_id;
+    app.split_editor();
+    assert!(!app.editor.dirty, "focused split holds clean disk copy");
+    assert_ne!(
+        app.editor.buffer_id, dirty_buf_id,
+        "split must create a distinct buffer_id"
+    );
+    assert!(
+        app.editor_layout
+            .inactive_groups()
+            .flat_map(|g| g.editors.iter())
+            .any(|e| e.buffer_id == dirty_buf_id && e.dirty),
+        "inactive split still holds the dirty buffer"
+    );
+
+    // Leaving the focused split triggers focus-change auto-save on the dirty
+    // inactive split without the clean focused copy shadowing it.
+    app.focus_pane(Pane::Terminal);
+    assert!(app.tick_auto_save());
+    assert_eq!(app.save_after_format.as_deref(), Some(file.as_path()));
+    assert_eq!(app.save_after_format_buffer, Some(dirty_buf_id));
+    wait_for_prettier(&mut app);
+
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "import { a } from './a'\nexport const b = 'dirty'\n",
+        "dirty inactive split must be formatted and saved; status {:?}",
+        app.status
+    );
+    assert!(
+        app.editor_layout
+            .inactive_groups()
+            .flat_map(|g| g.editors.iter())
+            .find(|e| e.buffer_id == dirty_buf_id)
+            .is_some_and(|e| !e.dirty),
+        "dirty inactive split must be marked clean after save"
+    );
+}
+
+/// An app with `file` open in two splits, a dirty copy in the inactive split
+/// and its clean on-disk copy focused, and focus-change auto-save's LSP
+/// format-on-save in flight for the dirty copy (#1089). The language server
+/// is told to format Rust, so no real one has to answer first. Returns the
+/// app and the dirty copy's `buffer_id`.
+fn split_format_on_save_in_flight(tmp: &tempfile::TempDir, file: &std::path::Path) -> (App, u64) {
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let lsp = crate::lsp::LspManager::new(tmp.path().to_path_buf()).unwrap();
+    lsp.set_formatting_support_for_test(crate::lsp::Language::RUST, true);
+    app.lsp.manager = Some(lsp);
+    app.auto_save_on_focus_change = true;
+    app.format_on_save = true;
+    app.editor.open_pinned(file).unwrap();
+    app.focus_pane(Pane::Editor);
+    assert!(!app.tick_auto_save());
+
+    // Edit the first split, then split so the focused split holds the clean
+    // on-disk copy while the dirty copy moves to the inactive split.
+    app.editor.lines[0] = String::from("fn main() { let dirty = 2; }");
+    app.editor.mark_dirty();
+    let dirty_buf_id = app.editor.buffer_id;
+    app.split_editor();
+    assert!(!app.editor.dirty);
+
+    // Focus change triggers LSP format-on-save targeting `dirty_buf_id`.
+    app.focus_pane(Pane::Terminal);
+    assert!(app.tick_auto_save());
+    assert_eq!(app.format_request_buffer, Some(dirty_buf_id));
+    (app, dirty_buf_id)
+}
+
+/// #1089: when LSP formatting targets a dirty inactive split behind a clean
+/// focused split of the same file, `sync_lsp()` must hold that path back until
+/// the format request settles so the clean focused split cannot overwrite the
+/// server's text mid-format and cause `land_format` to clobber unsaved edits.
+#[test]
+fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
+
+    let (mut app, _) = split_format_on_save_in_flight(&tmp, &file);
+    assert_eq!(
+        app.format_request_held_path.as_deref(),
+        Some(file.as_path()),
+        "in-flight non-primary split format must hold the path back from sync_lsp"
+    );
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&file)
+            .as_deref(),
+        Some("fn main() { let dirty = 2; }\n")
+    );
+
+    // Calling `sync_lsp()` while formatting is still in flight must NOT
+    // overwrite the server with the clean focused split's text.
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&file)
+            .as_deref(),
+        Some("fn main() { let dirty = 2; }\n"),
+        "sync_lsp must not clobber the server's text with the clean split mid-format"
+    );
+
+    // Once formatting lands, the hold releases and the next `sync_lsp()`
+    // resyncs the primary split cleanly.
+    app.land_format(Some(Vec::new()), false, Some(file.clone()), None);
+    assert!(app.format_request_held_path.is_none());
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&file)
+            .as_deref(),
+        Some("fn main() { let clean = 1; }\n")
+    );
+}
+
+/// The text the language server was last sent for `path`.
+fn server_text(app: &App, path: &std::path::Path) -> Option<String> {
+    app.lsp.manager.as_ref()?.synced_text_for_test(path)
+}
+
+/// #1089 (review): restarting the language servers abandons a split's
+/// format-on-save and saves it as typed; the hold it put on the file ends
+/// with it, so the new servers are sent the file.
+#[test]
+fn restarting_language_servers_mid_split_format_releases_its_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
+    let (mut app, _) = split_format_on_save_in_flight(&tmp, &file);
+    assert!(app.format_request_held_path.is_some());
+
+    app.restart_language_servers();
+    assert!(app.format_request_held_path.is_none(), "{}", app.status);
+    assert!(app.save_after_format.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn main() { let dirty = 2; }\n",
+        "the abandoned format-on-save still saved"
+    );
+    app.sync_lsp();
+    assert_eq!(
+        server_text(&app, &file).as_deref(),
+        Some("fn main() { let clean = 1; }\n"),
+        "the restarted servers get the file's primary copy"
+    );
+}
+
+/// #1089 (review): neither Format Document nor Format Selection on the
+/// focused copy replaces a split's format-on-save still in flight: the
+/// server holds that split's text, and its save would lose its formatting.
+#[test]
+fn explicit_formatting_waits_for_another_splits_format_on_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
+    let (mut app, dirty_buf_id) = split_format_on_save_in_flight(&tmp, &file);
+    let request = app.format_request_id;
+
+    app.focus_pane(Pane::Editor);
+    app.start_format_document();
+    assert!(app.status.contains("format on save"), "{}", app.status);
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (0, 0),
+        head: (0, 4),
+    });
+    app.format_selection();
+    assert!(app.status.contains("format on save"), "{}", app.status);
+
+    assert_eq!(app.format_request_id, request);
+    assert_eq!(app.format_request_buffer, Some(dirty_buf_id));
+    assert_eq!(
+        app.format_request_held_path.as_deref(),
+        Some(file.as_path())
+    );
+    assert_eq!(
+        server_text(&app, &file).as_deref(),
+        Some("fn main() { let dirty = 2; }\n")
+    );
+}
+
+/// #1089 (review): the server is sent the formatted tab's own text right
+/// before the request. `sync_lsp` tells two splits apart by edit count
+/// alone, so it can leave another split's text there; an answer computed
+/// from that would be applied to this tab.
+#[test]
+fn formatting_sends_the_target_tabs_own_text_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.lsp.manager = Some(crate::lsp::LspManager::new(tmp.path().to_path_buf()).unwrap());
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_lsp();
+    // Another split's text on the server, at the focused tab's edit count.
+    let fooled = |app: &mut App| {
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .change_doc(file.clone(), String::from("fn main() { let other = 3; }\n"));
+        app.lsp.last_seen.insert(file.clone(), app.editor.edit_seq);
+        app.sync_lsp();
+        assert_eq!(
+            server_text(app, &file).as_deref(),
+            Some("fn main() { let other = 3; }\n")
+        );
+    };
+
+    fooled(&mut app);
+    app.start_format_document();
+    assert_eq!(
+        server_text(&app, &file).as_deref(),
+        Some("fn main() { let clean = 1; }\n")
+    );
+    assert!(app.format_request_id.is_some());
+    assert!(
+        app.format_request_held_path.is_none(),
+        "the focused copy is primary"
+    );
+
+    fooled(&mut app);
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (0, 0),
+        head: (0, 4),
+    });
+    app.format_selection();
+    assert_eq!(
+        server_text(&app, &file).as_deref(),
+        Some("fn main() { let clean = 1; }\n")
+    );
+    assert!(app.format_request_selection);
+}
+
+/// #1089 (review): while an approval check has a proposal's text on the
+/// server, nothing formats the file there: Format Document waits, and a
+/// format-on-save writes the buffer as typed, leaving the proposal alone.
+#[test]
+fn formatting_leaves_an_approval_checks_text_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let lsp = crate::lsp::LspManager::new(tmp.path().to_path_buf()).unwrap();
+    lsp.set_formatting_support_for_test(crate::lsp::Language::RUST, true);
+    app.lsp.manager = Some(lsp);
+    app.format_on_save = true;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_lsp();
+    let now = std::time::Instant::now();
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: now,
+        started: now,
+        path: file.clone(),
+        opened: false,
+        by_server: Default::default(),
+    });
+    let proposal = "fn main() { let proposed = 4; }\n";
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .change_doc(file.clone(), proposal.to_string());
+
+    app.start_format_document();
+    assert!(app.status.contains("approval check"), "{}", app.status);
+    assert!(app.format_request_id.is_none());
+    assert_eq!(server_text(&app, &file).as_deref(), Some(proposal));
+
+    app.editor.lines[0] = String::from("fn main() { let typed = 5; }");
+    app.editor.mark_dirty();
+    app.save();
+    assert!(app.format_request_id.is_none());
+    assert!(app.save_after_format.is_none(), "{}", app.status);
+    assert!(!app.editor.dirty, "{}", app.status);
+    assert!(app.status.contains("without formatting"), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn main() { let typed = 5; }\n"
+    );
+    assert_eq!(server_text(&app, &file).as_deref(), Some(proposal));
+}
+
+/// #1089 (review): while one split waits on its format-on-save, an automatic
+/// write leaves the file's other splits alone: the deferred write would meet
+/// the disk they changed and report a conflict croft caused itself.
+#[test]
+fn auto_save_spares_other_splits_of_a_file_awaiting_format_on_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = true;
+    app.auto_save_on_focus_change = false;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    let waiting = app.editor.buffer_id;
+    app.split_editor();
+    assert_ne!(app.editor.buffer_id, waiting);
+    // The split it is waiting on stands for a Cmd+S whose formatter has
+    // not answered yet.
+    app.arm_deferred_save_for(file.clone(), Some(waiting), false);
+
+    app.editor.lines[0] = String::from("fn main() { let other = 2; }");
+    app.editor.mark_dirty();
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(5));
+    app.tick_auto_save();
+    assert!(app.editor.dirty, "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn main() { let clean = 1; }\n"
+    );
+
+    // Once nothing waits on the file, the split is written as usual.
+    app.save_after_format = None;
+    app.save_after_format_buffer = None;
+    app.tick_auto_save();
+    assert!(!app.editor.dirty, "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn main() { let other = 2; }\n"
+    );
+}
+
+/// #1089: timing out a slow Prettier job during queued focus-change auto-save
+/// must drop that job so it cannot prematurely complete the next queued file,
+/// and a mismatched Prettier completion never completes another file's save.
+#[cfg(unix)]
+#[test]
+fn timed_out_prettier_job_cannot_complete_later_queued_focus_save() {
+    // Slow for app.ts, instant for other.ts.
+    let script = r#"
+case "$2" in
+  *app.ts) sleep 0.4 ;;
+esac
+sed -e "s/\"/'/g" -e 's/;$//'
+"#;
+    let tmp = prettier_project(true, script);
+    let a = tmp.path().join("app.ts");
+    let b = tmp.path().join("other.ts");
+    std::fs::write(&b, "export const c = \"c\";\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save_on_focus_change = true;
+    app.format_on_save = true;
+    app.editor.open_pinned(&a).unwrap();
+    app.editor.lines[1] = String::from("export const b = \"slow\";");
+    app.editor.mark_dirty();
+    app.editor.open_pinned(&b).unwrap();
+    app.editor.lines[0] = String::from("export const c = \"queued\";");
+    app.editor.mark_dirty();
+    // Put a.ts active so sweep collects a.ts first (first in tab list) and
+    // queues b.ts behind it on window focus loss.
+    app.editor.select(0);
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+
+    assert!(app.on_window_focus_lost());
+    assert_eq!(app.save_after_format.as_deref(), Some(a.as_path()));
+    assert_eq!(
+        app.prettier_job.as_ref().map(|j| j.path.as_path()),
+        Some(a.as_path())
+    );
+
+    // Force a.ts's format-on-save to time out before its slow Prettier exits.
+    let overdue =
+        std::time::Instant::now() + FORMAT_ON_SAVE_TIMEOUT + std::time::Duration::from_millis(50);
+    assert!(app.drain_lsp_format_at(overdue));
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "import { a } from \"./a\";\nexport const b = \"slow\";\n",
+        "timed-out a.ts writes unformatted"
+    );
+    assert_eq!(
+        app.save_after_format.as_deref(),
+        Some(b.as_path()),
+        "timeout must advance the queue to b.ts"
+    );
+    assert_eq!(
+        app.prettier_job.as_ref().map(|j| j.path.as_path()),
+        Some(b.as_path()),
+        "stale Prettier job for a.ts must be replaced by b.ts"
+    );
+
+    // Now b.ts formats and saves cleanly.
+    wait_for_prettier(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "export const c = 'queued'\n",
+        "queued b.ts must format and save cleanly"
+    );
+    assert!(app.save_after_format.is_none());
+
+    // Direct guard: a Prettier job finishing for a.ts while b.ts is armed must
+    // never complete b.ts's deferred save.
+    app.editor.open_pinned(&b).unwrap();
+    app.editor.lines[0] = String::from("export const c = \"guard\";");
+    app.editor.mark_dirty();
+    app.arm_deferred_save();
+    let bin = crate::prettier::for_file(&a).unwrap();
+    app.prettier_job = Some(crate::prettier::Job::spawn(
+        bin,
+        a.clone(),
+        String::from("import { a } from \"./a\";\n"),
+    ));
+    app.prettier_job_buffer = None;
+    wait_for_prettier(&mut app);
+    assert_eq!(
+        app.save_after_format.as_deref(),
+        Some(b.as_path()),
+        "unrelated Prettier completion must not consume b.ts's pending save"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "export const c = 'queued'\n",
+        "b.ts must remain unwritten until its own formatter answers"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn without_a_prettier_config_the_language_server_still_formats() {

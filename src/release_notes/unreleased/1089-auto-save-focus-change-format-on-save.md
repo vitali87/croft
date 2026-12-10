@@ -1,0 +1,1 @@
+fix: Auto Save on Focus Change, window focus loss included, now runs Format on Save when both are on, formatting the split that lost focus even when another split shows the same file; `afterDelay` auto-save still saves without formatting.

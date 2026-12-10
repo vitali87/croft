@@ -296,6 +296,10 @@ impl Drop for Editor {
 }
 
 pub struct Editor {
+    /// Process-unique identifier for this tab instance, so deferred operations
+    /// such as format-on-save target the exact split copy even when the same
+    /// file is open in multiple splits (#1089).
+    pub(crate) buffer_id: u64,
     pub path: Option<PathBuf>,
     pub lines: Vec<String>,
     /// Which seat wrote each line (#349), for the gutter overlay and the
@@ -1167,7 +1171,9 @@ pub struct Editor {
 
 impl Editor {
     pub fn new() -> Self {
+        static NEXT_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            buffer_id: NEXT_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path: None,
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),

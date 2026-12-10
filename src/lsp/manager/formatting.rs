@@ -103,6 +103,15 @@ impl LspManager {
     pub fn language_supports_formatting(&self, lang: Language) -> Option<bool> {
         self.language_supports(lang, |s| &s.formatting)
     }
+
+    /// Test hook: record whether `lang`'s server formats, as its initialize
+    /// reply would, without starting one.
+    #[cfg(test)]
+    pub fn set_formatting_support_for_test(&self, lang: Language, supported: bool) {
+        if let Ok(mut support) = self.capability_support.lock() {
+            support.formatting.insert(lang, supported);
+        }
+    }
 }
 
 impl WorkerState {
