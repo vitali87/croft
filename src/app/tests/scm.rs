@@ -3107,6 +3107,34 @@ fn a_click_outside_the_commit_dropdown_closes_it_and_goes_on() {
     assert_eq!(app.status, "Refreshed Source Control");
 }
 
+#[test]
+fn git_feedback_leaves_changes_accessible_with_commits_expanded() {
+    let (tmp, mut app) = scm_with_two_changes();
+    let history = crate::git::layout_graph(crate::git::commit_graph(tmp.path(), 1));
+    app.commit_graph.set_rows(vec![history[0].clone(); 30]);
+    app.source_control.commit_feedback = Some(format!("pushed: {}", "long-branch-name".repeat(8)));
+    assert!(app.source_control.focus_list());
+    draw(&mut app, 110, 36);
+
+    assert!(app.commit_graph.last_area.height > 2);
+    let actions = app
+        .source_control
+        .last_row_actions
+        .expect("selected change is visible");
+    assert_eq!(
+        app.source_control.entries[actions.entry_idx].path,
+        "seed.txt"
+    );
+    assert_eq!(
+        app.source_control
+            .click_stage_action(actions.stage.x, actions.stage.y),
+        Some(actions.entry_idx)
+    );
+    let refresh = app.source_control.header_refresh_btn;
+    left_click(&mut app, refresh.x, refresh.y);
+    assert!(app.source_control.commit_feedback.is_none());
+}
+
 /// #871 step 4: Source Control with `seed.txt` modified and `scratch.txt`
 /// new, and `seed.txt` open in the editor with the editor focused.
 fn scm_with_seed_open() -> (tempfile::TempDir, App) {
@@ -5158,6 +5186,216 @@ fn copy_commit_hash_for_line_copies_the_lines_commit() {
     app.run_command(crate::widgets::command_palette::Command::GitCopyLineCommitHash);
     assert_eq!(app.status, "Line 3 has uncommitted changes");
     assert_eq!(crate::clipboard::last_copy().as_deref(), Some(head.trim()));
+}
+
+/// #1079: inserting a line at the top of a blamed file refreshes inline blame
+/// both while dirty (after the edit debounce via `git blame --contents -`) and
+/// immediately on save (resetting `blame_fetched`), so untouched committed
+/// lines keep their annotation without switching tabs.
+#[test]
+fn inline_blame_refreshes_after_inserting_a_line_while_dirty_and_on_save() {
+    let tmp = make_committed_repo();
+    let p = tmp.path();
+    let f = p.join("f.py");
+    std::fs::write(&f, "alpha = 1\nbeta = 2\ngamma = 3\n").unwrap();
+    assert!(git_succeeds(p, &["add", "f.py"]));
+    assert!(git_succeeds(
+        p,
+        &[
+            "commit",
+            "-qm",
+            "add alpha beta gamma",
+            "--author=Alice <alice@example.com>",
+        ]
+    ));
+
+    let mut app = App::new(p.to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_row = 0;
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "initial blame",
+        || {
+            app.drain_blame();
+            app.editor.blame_lines.is_some()
+        },
+    );
+    assert!(
+        app.editor
+            .current_line_blame_annotation()
+            .is_some_and(|s| s.contains("Alice") && s.contains("add alpha beta gamma")),
+        "precondition: line 1 shows Alice's blame"
+    );
+
+    // Insert a new first line without saving yet.
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    for ch in "import os".chars() {
+        app.editor.insert_char(ch);
+    }
+    app.editor.insert_newline();
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines[1], "alpha = 1");
+
+    // Simulate debounce elapsing so live `--contents -` blame fires while dirty.
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "live dirty blame",
+        || {
+            app.drain_blame();
+            app.editor.blame_lines.as_ref().map(|b| b.len()) == Some(4)
+        },
+    );
+    app.editor.cursor_row = 0;
+    assert_eq!(
+        app.editor.current_line_blame_annotation().as_deref(),
+        Some("Uncommitted changes"),
+        "newly inserted line shows Uncommitted changes while dirty"
+    );
+    app.editor.cursor_row = 1;
+    assert!(
+        app.editor
+            .current_line_blame_annotation()
+            .is_some_and(|s| s.contains("Alice") && s.contains("add alpha beta gamma")),
+        "shifted committed line keeps Alice's blame while dirty: {:?}",
+        app.editor.current_line_blame_annotation()
+    );
+
+    // Insert another line and immediately save (before debounce): save must
+    // invalidate `blame_fetched` so `sync_blame` refreshes right away.
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    for ch in "import sys".chars() {
+        app.editor.insert_char(ch);
+    }
+    app.editor.insert_newline();
+    assert_eq!(app.editor.lines.len(), 5);
+    app.save();
+    assert!(!app.editor.dirty);
+    assert!(
+        app.blame_fetched.is_none(),
+        "saving the active file must invalidate blame_fetched"
+    );
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "post-save blame",
+        || {
+            app.drain_blame();
+            app.editor.blame_lines.as_ref().map(|b| b.len()) == Some(5)
+        },
+    );
+    app.editor.cursor_row = 2;
+    assert_eq!(app.editor.lines[2], "alpha = 1");
+    assert!(
+        app.editor
+            .current_line_blame_annotation()
+            .is_some_and(|s| s.contains("Alice") && s.contains("add alpha beta gamma")),
+        "committed line shows Alice's blame again after save: {:?}",
+        app.editor.current_line_blame_annotation()
+    );
+}
+
+/// #1079: live dirty blame preserves CRLF line endings (so untouched lines in
+/// a CRLF-committed file keep their commit attribution instead of turning into
+/// "Uncommitted changes") and keeps at most one blame job in flight at a time.
+#[test]
+fn live_blame_preserves_crlf_and_coalesces_overlapping_requests() {
+    let tmp = make_committed_repo();
+    let p = tmp.path();
+    assert!(git_succeeds(p, &["config", "core.autocrlf", "false"]));
+    let f = p.join("win.txt");
+    std::fs::write(&f, "line1\r\nline2\r\nline3\r\n").unwrap();
+    assert!(git_succeeds(p, &["add", "win.txt"]));
+    assert!(git_succeeds(
+        p,
+        &[
+            "commit",
+            "-qm",
+            "crlf commit",
+            "--author=Bob <bob@example.com>",
+        ]
+    ));
+
+    let mut app = App::new(p.to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "initial crlf blame",
+        || {
+            app.drain_blame();
+            app.editor.blame_lines.is_some()
+        },
+    );
+
+    // Edit only line 1 without saving; untouched lines 2 & 3 must keep Bob's
+    // commit attribution because CRLF endings are preserved in `--contents -`.
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 5;
+    app.editor.insert_char('!');
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+    app.sync_blame();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "dirty crlf blame",
+        || {
+            app.drain_blame();
+            app.blame_in_flight.is_none()
+        },
+    );
+    app.editor.cursor_row = 0;
+    assert_eq!(
+        app.editor.current_line_blame_annotation().as_deref(),
+        Some("Uncommitted changes")
+    );
+    app.editor.cursor_row = 1;
+    assert!(
+        app.editor
+            .current_line_blame_annotation()
+            .is_some_and(|s| s.contains("Bob") && s.contains("crlf commit")),
+        "untouched CRLF line 2 must keep Bob's blame: {:?}",
+        app.editor.current_line_blame_annotation()
+    );
+
+    // Single-flight coalescing: while a blame job is in flight, repeated edits
+    // queue a single follow-up instead of spawning overlapping git processes.
+    app.blame_in_flight = Some(app.blame_gen);
+    let gen_before = app.blame_gen;
+    app.editor.cursor_row = 0;
+    app.editor.insert_char('?');
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+    app.sync_blame();
+    assert_eq!(
+        app.blame_gen, gen_before,
+        "must not spawn overlapping blame while one is in flight"
+    );
+    assert!(app.blame_refetch_queued, "follow-up refresh must be queued");
+
+    // When the in-flight job settles, `drain_blame` launches the queued refresh.
+    let _ = app
+        .blame_tx
+        .send((gen_before, f.clone(), crate::git::Blame::default()));
+    app.drain_blame();
+    assert!(
+        app.blame_gen > gen_before && !app.blame_refetch_queued,
+        "queued refresh should start once in-flight job completes"
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "coalesced follow-up blame",
+        || {
+            app.drain_blame();
+            app.blame_in_flight.is_none()
+        },
+    );
 }
 
 /// #1556: the pointer resting on line 2's inline blame shows its commit's

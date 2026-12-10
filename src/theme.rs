@@ -103,6 +103,14 @@ impl SyntaxPalette {
         tag: (0xf0, 0x8c, 0x8c),
         fg: (0xd3, 0xd9, 0xd8),
     };
+
+    /// Croft Present's code palette: Croft Loch's tones with a hair
+    /// brighter comment ink so every role clears 4.5:1 even over the brightest
+    /// top-left teal and bottom-right amber corners of the ambient glow.
+    pub const PRESENT: SyntaxPalette = SyntaxPalette {
+        comment: (0x7e, 0x90, 0x8e),
+        ..SyntaxPalette::LOCH
+    };
 }
 
 /// The layered surfaces a `surfaces` theme paints in place of pane boxes
@@ -143,10 +151,83 @@ impl Surfaces {
     }
 }
 
+/// Dual-corner radial ambient glow painted across pane backgrounds
+/// (Croft Present): a cool teal aura anchored at the top-left and a
+/// warm amber aura anchored at the bottom-right, settling to the obsidian
+/// canvas through the middle. Evaluated per cell with a C2-smooth polynomial
+/// radial kernel `(1 - d^2)^3` (zero `sqrt` calls, zero allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbientGlow {
+    /// Peak additive RGB of the top-left radial glow on pure black.
+    pub top_left: (u8, u8, u8),
+    /// Peak additive RGB of the bottom-right radial glow on pure black.
+    pub bottom_right: (u8, u8, u8),
+}
+
+impl AmbientGlow {
+    /// Croft's presentation glow: cool teal in the top-left and warm amber
+    /// (a low-intensity relative of [`BRAND_ORANGE`]) in the bottom-right.
+    pub const DEFAULT: AmbientGlow = AmbientGlow {
+        top_left: (0x10, 0x28, 0x26),
+        bottom_right: (0x24, 0x14, 0x0a),
+    };
+
+    /// Smooth C2 radial falloff in `0.0..=1.0` for normalized offset `(dx, dy)`
+    /// from a glow center (`0.0` outside the unit ellipse, `1.0` at center).
+    #[inline]
+    fn radial_weight(dx: f32, dy: f32) -> f32 {
+        let d2 = dx * dx + dy * dy;
+        if d2 >= 1.0 {
+            0.0
+        } else {
+            let w = 1.0 - d2;
+            w * w * w
+        }
+    }
+
+    /// Sample the additive glow RGB at normalized frame coordinates
+    /// `u, v in 0.0..=1.0` (top-left `(0, 0)` to bottom-right `(1, 1)`).
+    #[inline]
+    pub fn sample(self, u: f32, v: f32) -> (u8, u8, u8) {
+        let w_tl = Self::radial_weight((u - 0.14) / 0.62, (v - 0.06) / 0.68);
+        let w_br = Self::radial_weight((u - 0.88) / 0.66, (v - 0.94) / 0.68);
+        let ch = |tl: u8, br: u8| {
+            (f32::from(tl) * w_tl + f32::from(br) * w_br)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (
+            ch(self.top_left.0, self.bottom_right.0),
+            ch(self.top_left.1, self.bottom_right.1),
+            ch(self.top_left.2, self.bottom_right.2),
+        )
+    }
+
+    /// Apply the ambient glow at `(u, v)` onto a resting surface color `base`
+    /// scaled by `strength` (`1.0` on the obsidian canvas, attenuated on
+    /// elevated chrome so surface separation stays crisp everywhere).
+    #[inline]
+    pub fn apply_to_surface(
+        self,
+        base: (u8, u8, u8),
+        u: f32,
+        v: f32,
+        strength: f32,
+    ) -> (u8, u8, u8) {
+        let g = self.sample(u, v);
+        let add = |b: u8, d: u8| {
+            (f32::from(b) + f32::from(d) * strength)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (add(base.0, g.0), add(base.1, g.1), add(base.2, g.2))
+    }
+}
+
 /// A complete IDE color palette. `Copy` and cheap to pass by value: the strings
 /// are interned to `&'static` when loaded from a manifest, and the colors are
 /// plain bytes. Equality is by value, so a registry-loaded theme compares equal
-/// to the matching [`Theme::LOCH`]/[`Theme::BLACK`]/[`Theme::DARK_BLUE`] const.
+/// to the matching [`Theme::LOCH`]/[`Theme::PRESENT`]/[`Theme::BLACK`]/[`Theme::DARK_BLUE`] const.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     id: &'static str,
@@ -176,6 +257,9 @@ pub struct Theme {
     high_contrast: bool,
     /// Layered surfaces instead of boxed panes: see [`Theme::surfaces`].
     surfaces: Option<Surfaces>,
+    /// Dual-corner radial ambient glow across pane backgrounds: see
+    /// [`Theme::ambient_glow`].
+    ambient_glow: Option<AmbientGlow>,
 }
 
 impl Theme {
@@ -205,6 +289,7 @@ impl Theme {
         tab_pill: (0x3c, 0x8a, 0x7e),
         high_contrast: false,
         surfaces: None,
+        ambient_glow: None,
     };
 
     /// Croft Loch — the default: Croft Black's canvas and teal drawn as
@@ -239,6 +324,40 @@ impl Theme {
             hairline: (0x23, 0x28, 0x2a),
             muted: (0x7d, 0x87, 0x86),
         }),
+        ambient_glow: None,
+    };
+
+    /// Croft Present — Croft's presentation look: layered obsidian
+    /// surfaces bathed in a subtle teal-to-amber ambient radial glow across
+    /// every pane background, with the brand gradient along the focused pane's
+    /// top edge. Values mirror the bundled manifest.
+    pub const PRESENT: Theme = Theme {
+        id: "present",
+        label: "Croft Present",
+        bg: (0x00, 0x00, 0x00),
+        accent: (0x4f, 0xb1, 0xa6),
+        selection: (0x26, 0x4f, 0x4a),
+        search: (0x0b, 0x0d, 0x0e),
+        button: (0x0e, 0x7e, 0x76),
+        gradient: true,
+        osk_key: (0x20, 0x24, 0x2b),
+        osk_special: (0x14, 0x16, 0x1b),
+        osk_armed: (0x0e, 0x7e, 0x76),
+        ansi: VSCODE_ANSI,
+        syntax: SyntaxPalette::PRESENT,
+        tab_strip: (0x0e, 0x10, 0x11),
+        tab_inactive: (0x0e, 0x10, 0x11),
+        tab_active: (0x00, 0x00, 0x00),
+        tab_hover: (0x1b, 0x1d, 0x1e),
+        tab_pill: (0x2e, 0x30, 0x31),
+        high_contrast: false,
+        surfaces: Some(Surfaces {
+            chrome: (0x0e, 0x10, 0x11),
+            raised: (0x15, 0x18, 0x19),
+            hairline: (0x23, 0x28, 0x2a),
+            muted: (0x8a, 0x96, 0x95),
+        }),
+        ambient_glow: Some(AmbientGlow::DEFAULT),
     };
 
     /// Croft Dark (Blue) — the historical look. Const mirror of the manifest,
@@ -265,6 +384,7 @@ impl Theme {
         tab_pill: (0x4e, 0x9a, 0xff),
         high_contrast: false,
         surfaces: None,
+        ambient_glow: None,
     };
 
     /// Every available theme in pick-list order, loaded once from the bundled +
@@ -344,6 +464,7 @@ impl Theme {
             tab_pill: hex_or(&d.tab_close_pill, accent),
             high_contrast: d.high_contrast,
             surfaces: d.surfaces.then(|| surfaces_from_decl(d)),
+            ambient_glow: d.ambient_glow.then(|| ambient_glow_from_decl(d)),
             gradient: d.gradient,
             osk_key: parse_hex(&d.osk_key),
             osk_special: parse_hex(&d.osk_special),
@@ -387,11 +508,18 @@ impl Theme {
     /// Resolve a persisted `id` to a theme, falling back to the default for
     /// anything unrecognized (forward/backward-compatible prefs).
     pub fn from_id(id: &str) -> Self {
-        Theme::all()
-            .iter()
-            .find(|t| t.id == id)
-            .copied()
-            .unwrap_or_else(Theme::default_theme)
+        let all = Theme::all();
+        if let Some(theme) = all.iter().find(|t| t.id == id) {
+            return *theme;
+        }
+        // Keep configs persisted under the old `"presentability"` id loading
+        // Croft Present after the rename.
+        if id == "presentability"
+            && let Some(theme) = all.iter().find(|t| t.id == "present")
+        {
+            return *theme;
+        }
+        Theme::default_theme()
     }
 
     /// Stable on-disk identifier, persisted in the prefs file.
@@ -446,6 +574,12 @@ impl Theme {
         self.surfaces
     }
 
+    /// Dual-corner radial ambient glow painted across pane backgrounds (Croft
+    /// Present), or `None` for a flat background.
+    pub fn ambient_glow(self) -> Option<AmbientGlow> {
+        self.ambient_glow
+    }
+
     /// Adapt a hardcoded dark-chrome color to the active theme. On every
     /// dark theme but a high contrast or `surfaces` one this is the identity,
     /// so wrapping a legacy constant in `theme.ui(..)` is byte-for-byte
@@ -478,6 +612,34 @@ impl Theme {
             return rgb(c);
         }
         light_ui(dark)
+    }
+
+    /// Adapt a foreground-only icon color (file-type devicons, folder and
+    /// symbol icons) to the active theme (#1024). Unlike [`Theme::ui`], which
+    /// must distinguish dark background fills from light foregrounds on light
+    /// themes, an icon color is always foreground text — so dark saturated
+    /// hues like Python blue (`#3572a5`) or HTML orange (`#e44d26`) keep their
+    /// hue and are darkened only as needed to reach readable contrast on light
+    /// surfaces instead of being washed into pale background fills.
+    pub fn icon_fg(self, dark: Color) -> Color {
+        if !self.is_light() {
+            return self.ui(dark);
+        }
+        let Color::Rgb(r, g, b) = dark else {
+            return self.ui(dark);
+        };
+        let ratio = if self.high_contrast { 7.0 } else { 4.5 };
+        let bg = if self.high_contrast {
+            (0xff, 0xff, 0xff)
+        } else {
+            self.bg
+        };
+        // Check against both the editor canvas and the slightly shaded
+        // sidebar/status chrome (~9% darker than canvas, e.g. #e8e8e8 on
+        // Croft Light) so file icons read cleanly across every light panel.
+        let chrome_bg = blend((0x00, 0x00, 0x00), 0.09, bg);
+        let raised = raise_contrast((r, g, b), bg, (0x00, 0x00, 0x00), ratio);
+        rgb(raise_contrast(raised, chrome_bg, (0x00, 0x00, 0x00), ratio))
     }
 
     /// [`Theme::ui`] for a dark `surfaces` theme. croft's hardcoded chrome is
@@ -590,7 +752,7 @@ fn light_ui(dark: Color) -> Color {
         // else (Reset, the legible named colors, indexed) passes through.
         return match dark {
             Color::White => Color::Rgb(0x1f, 0x1f, 0x1f),
-            Color::Yellow | Color::LightYellow => Color::Rgb(0xbf, 0x88, 0x03),
+            Color::Yellow | Color::LightYellow => Color::Rgb(0x8a, 0x5b, 0x00),
             Color::Green | Color::LightGreen => Color::Rgb(0x10, 0x7c, 0x10),
             Color::Cyan | Color::LightCyan => Color::Rgb(0x05, 0x98, 0xbc),
             Color::Gray => Color::Rgb(0x61, 0x61, 0x61),
@@ -653,10 +815,9 @@ fn light_vocab((r, g, b): (u8, u8, u8)) -> Option<(u8, u8, u8)> {
         (0x4e, 0x9a, 0xff) => (0x00, 0x5f, 0xb8),
         (0x88, 0xc0, 0xd0) => (0x00, 0x5f, 0xb8),
         // -- status hues (dark-tuned pastels -> saturated-on-white) ----
-        (0xff, 0xd7, 0x4a) => (0xbf, 0x88, 0x03),
-        (0xe5, 0xc0, 0x7b) => (0xbf, 0x88, 0x03),
-        (0xeb, 0xcb, 0x8b) => (0xbf, 0x88, 0x03),
-        (0xcc, 0xa7, 0x00) => (0xbf, 0x88, 0x03),
+        (0xe5, 0xc0, 0x7b) => (0x8a, 0x5b, 0x00),
+        (0xeb, 0xcb, 0x8b) => (0x8a, 0x5b, 0x00),
+        (0xcc, 0xa7, 0x00) => (0x8a, 0x5b, 0x00),
         (0xff, 0xa5, 0x00) => (0xc0, 0x6c, 0x00),
         (0xff, 0x9d, 0x2f) => (0xc0, 0x6c, 0x00),
         (0xe0, 0x9a, 0x4e) => (0xc0, 0x6c, 0x00),
@@ -669,12 +830,12 @@ fn light_vocab((r, g, b): (u8, u8, u8)) -> Option<(u8, u8, u8)> {
         // The luminance flip would land both on one dull plum, losing hover.
         (0xdb, 0x61, 0xa2) => (0xbf, 0x39, 0x89),
         (0xf7, 0x78, 0xba) => (0x99, 0x28, 0x6e),
-        // Fills that carry BLACK text (the editor block cursor, the
-        // active search-match band): they must stay light so the black
-        // glyph keeps its contrast, not be darkened as if they were
-        // foregrounds (review round 1).
+        // Fills that carry BLACK text (the editor block cursor, search-match
+        // bands, quick-select badges): they must stay light enough for black
+        // glyphs to keep >= 4.5:1 contrast, not be darkened as foregrounds.
         (0xae, 0xc6, 0xff) => (0xad, 0xd6, 0xff),
         (0xff, 0x8c, 0x2a) => (0xff, 0x8c, 0x2a),
+        (0xff, 0xd7, 0x4a) => (0xbf, 0x88, 0x03),
         _ => return None,
     })
 }
@@ -709,7 +870,8 @@ impl Theme {
     /// built-in dark theme has a light accent, so black text is unchanged
     /// there; a dark accent (Croft Light's #005fb8) flips to white.
     pub fn accent_contrast_fg(self) -> Color {
-        if luma(self.accent) < 128.0 {
+        if contrast_ratio((0xff, 0xff, 0xff), self.accent) >= contrast_ratio((0, 0, 0), self.accent)
+        {
             Color::White
         } else {
             Color::Black
@@ -1257,6 +1419,7 @@ fn blend(fg: (u8, u8, u8), alpha: f32, bg: (u8, u8, u8)) -> (u8, u8, u8) {
 fn parse_hex(s: &str) -> (u8, u8, u8) {
     let h = s.strip_prefix('#').unwrap_or(s);
     if h.len() == 6
+        && h.is_ascii()
         && let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&h[0..2], 16),
             u8::from_str_radix(&h[2..4], 16),
@@ -1297,6 +1460,15 @@ fn surfaces_from_decl(d: &crate::lsp::manifest::ThemeDecl) -> Surfaces {
     }
 }
 
+/// An `ambient_glow` theme's corner glow peaks, defaulting any omitted corner
+/// to Croft's presentation teal and warm amber ([`AmbientGlow::DEFAULT`]).
+fn ambient_glow_from_decl(d: &crate::lsp::manifest::ThemeDecl) -> AmbientGlow {
+    AmbientGlow {
+        top_left: hex_or(&d.glow_top_left, AmbientGlow::DEFAULT.top_left),
+        bottom_right: hex_or(&d.glow_bottom_right, AmbientGlow::DEFAULT.bottom_right),
+    }
+}
+
 /// Parse an optional `#rrggbb`, falling back to `default` when the string is
 /// empty (the field was omitted in the manifest) — lets a theme override only
 /// the syntax colors it cares about and inherit Base16 for the rest.
@@ -1329,6 +1501,10 @@ mod tests {
         assert_eq!(parse_hex("#1e222e"), (0x1e, 0x22, 0x2e));
         assert_eq!(parse_hex("000000"), (0, 0, 0));
         assert_eq!(parse_hex("nonsense"), (0, 0, 0));
+        // Six UTF-8 bytes whose byte offset 2 falls mid-character must degrade
+        // safely instead of panicking on slice indexing.
+        assert_eq!(parse_hex("a€ab"), (0, 0, 0));
+        assert_eq!(parse_hex("#a€ab"), (0, 0, 0));
     }
 
     #[test]
@@ -1349,6 +1525,11 @@ mod tests {
             Theme::from_id("loch"),
             Theme::LOCH,
             "manifest == const LOCH"
+        );
+        assert_eq!(
+            Theme::from_id("present"),
+            Theme::PRESENT,
+            "manifest == const PRESENT"
         );
     }
 
@@ -1417,9 +1598,9 @@ mod tests {
         }
         // These are imports of external editor palettes, not croft's own brand:
         // they must use the flat-accent look, never the teal gradient chrome.
-        // Croft Black and Croft Loch are the brand.
+        // Croft Black, Croft Loch, and Croft Present are the brand.
         for t in Theme::all() {
-            if !matches!(t.id(), "black" | "loch") {
+            if !matches!(t.id(), "black" | "loch" | "present") {
                 assert!(!t.gradient(), "`{}` must not use gradient chrome", t.id());
             }
         }
@@ -2023,11 +2204,172 @@ mod tests {
     }
 
     #[test]
-    fn only_croft_loch_draws_surfaces() {
+    fn only_croft_surface_themes_draw_surfaces() {
         for t in Theme::all() {
-            assert_eq!(t.surfaces().is_some(), t.id() == "loch", "{}", t.id());
+            assert_eq!(
+                t.surfaces().is_some(),
+                matches!(t.id(), "loch" | "present"),
+                "{}",
+                t.id()
+            );
         }
         assert_eq!(Theme::BLACK.surfaces(), None);
+    }
+
+    #[test]
+    fn only_croft_present_carries_ambient_glow() {
+        for t in Theme::all() {
+            assert_eq!(
+                t.ambient_glow().is_some(),
+                t.id() == "present",
+                "{}",
+                t.id()
+            );
+        }
+        assert_eq!(Theme::LOCH.ambient_glow(), None);
+        assert_eq!(Theme::BLACK.ambient_glow(), None);
+    }
+
+    #[test]
+    fn croft_present_carries_ambient_glow_and_readable_palette() {
+        let p = Theme::from_id("present");
+        assert_eq!(p.id(), "present");
+        assert_eq!(p.label(), "Croft Present");
+        // Persisted configs written before the rename still resolve cleanly.
+        assert_eq!(Theme::from_id("presentability"), Theme::PRESENT);
+        assert_eq!(p.editor_bg_rgb(), (0x00, 0x00, 0x00));
+        assert!(p.gradient(), "the brand gradient marks focus");
+        let s = p.surfaces().expect("Croft Present draws surfaces");
+        let glow = p
+            .ambient_glow()
+            .expect("Croft Present carries ambient glow");
+        assert_eq!(glow, AmbientGlow::DEFAULT);
+        assert_eq!(p.tab_active_bg(), p.editor_bg());
+        assert_eq!(p.tab_strip_bg(), s.chrome());
+
+        // Every syntax role clears WCAG 4.5:1 on pure black AND on the
+        // brightest top-left teal and bottom-right amber glow corners.
+        let canvas_peaks = [
+            p.editor_bg_rgb(),
+            glow.apply_to_surface(p.editor_bg_rgb(), 0.14, 0.06, 1.0),
+            glow.apply_to_surface(p.editor_bg_rgb(), 0.88, 0.94, 1.0),
+        ];
+        let syn = p.syntax();
+        for (role, ink) in [
+            ("comment", syn.comment),
+            ("keyword", syn.keyword),
+            ("string", syn.string),
+            ("constant", syn.constant),
+            ("function", syn.function),
+            ("type", syn.type_),
+            ("tag", syn.tag),
+            ("fg", syn.fg),
+        ] {
+            for bg in canvas_peaks {
+                let ratio = contrast_ratio(ink, bg);
+                assert!(ratio >= 4.5, "{role} on {bg:?} reads at {ratio:.2}:1");
+            }
+        }
+        // Muted chrome text clears 4.5:1 even at the brightest chrome corners.
+        for bg in [
+            s.chrome,
+            glow.apply_to_surface(s.chrome, 0.14, 0.06, 0.78),
+            glow.apply_to_surface(s.chrome, 0.88, 0.94, 0.78),
+        ] {
+            let ratio = contrast_ratio(s.muted, bg);
+            assert!(ratio >= 4.5, "muted chrome on {bg:?} reads at {ratio:.2}:1");
+        }
+    }
+
+    #[test]
+    fn ambient_glow_peaks_at_corners_and_settles_in_center() {
+        let g = AmbientGlow::DEFAULT;
+        let tl = g.sample(0.14, 0.06);
+        let br = g.sample(0.88, 0.94);
+        let center = g.sample(0.50, 0.50);
+        let tr = g.sample(1.0, 0.0);
+        let bl = g.sample(0.0, 1.0);
+        // Top-left is cool teal (G, B > R); bottom-right is warm amber (R > G > B).
+        assert_eq!(tl, g.top_left);
+        assert!(tl.1 > tl.0 && tl.2 > tl.0, "TL reads teal: {tl:?}");
+        assert_eq!(br, g.bottom_right);
+        assert!(br.0 > br.1 && br.1 > br.2, "BR reads warm amber: {br:?}");
+        // Opposite corners and center stay near obsidian black.
+        assert_eq!(tr, (0, 0, 0));
+        assert_eq!(bl, (0, 0, 0));
+        assert!(luma(center) < 3.0, "center stays calm obsidian: {center:?}");
+    }
+
+    #[test]
+    fn third_party_theme_can_declare_ambient_glow_with_defaults_or_custom_peaks() {
+        let manifest = r##"
+id = "custom-glow"
+name = "Custom Glow"
+api_version = 1
+
+[[themes]]
+id = "aurora-default"
+label = "Aurora Default"
+background = "#000000"
+accent = "#4fb1a6"
+selection = "#264f4a"
+search = "#0b0d0e"
+button = "#0e7e76"
+surfaces = true
+ambient_glow = true
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#0e7e76"
+
+[[themes]]
+id = "aurora-custom"
+label = "Aurora Custom"
+background = "#050508"
+accent = "#88aaff"
+selection = "#223344"
+search = "#101218"
+button = "#3355aa"
+ambient_glow = true
+glow_top_left = "#112233"
+glow_bottom_right = "#331122"
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#3355aa"
+
+[[themes]]
+id = "aurora-malformed"
+label = "Aurora Malformed"
+background = "#050508"
+accent = "#88aaff"
+selection = "#223344"
+search = "#101218"
+button = "#3355aa"
+ambient_glow = true
+glow_top_left = "a€ab"
+glow_bottom_right = "#a€ab"
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#3355aa"
+"##;
+        let m = crate::lsp::manifest::parse(manifest).expect("parses");
+        let default_glow = Theme::from_decl(&m.themes[0]);
+        assert_eq!(default_glow.ambient_glow(), Some(AmbientGlow::DEFAULT));
+        let custom_glow = Theme::from_decl(&m.themes[1]);
+        assert_eq!(
+            custom_glow.ambient_glow(),
+            Some(AmbientGlow {
+                top_left: (0x11, 0x22, 0x33),
+                bottom_right: (0x33, 0x11, 0x22),
+            })
+        );
+        let malformed_glow = Theme::from_decl(&m.themes[2]);
+        assert_eq!(
+            malformed_glow.ambient_glow(),
+            Some(AmbientGlow {
+                top_left: (0, 0, 0),
+                bottom_right: (0, 0, 0),
+            })
+        );
     }
 
     #[test]
@@ -2156,5 +2498,64 @@ osk_armed = "#3366cc"
         for c in [Color::White, Color::Rgb(0x9d, 0xa5, 0xb4), Color::Reset] {
             assert_eq!(t.ui(c), light_ui(c));
         }
+    }
+
+    /// #1024: on Croft Light, file icons (Python blue, HTML orange, JS yellow,
+    /// default grey) keep readable >= 4.5:1 contrast via `icon_fg` instead of
+    /// being washed into pale `#dee5eb` / `#f3e1dc` fills, and status-bar
+    /// yellow/dirty hues reach >= 4.5:1 against `#e8e8e8`.
+    #[test]
+    fn croft_light_icon_fg_and_status_amber_meet_wcag_aa() {
+        let light = Theme::from_id("light");
+        let surfaces = [(0xff, 0xff, 0xff), (0xf3, 0xf3, 0xf3), (0xe8, 0xe8, 0xe8)];
+        for (name, ext) in [
+            ("app.py", ".py"),
+            ("index.html", ".html"),
+            ("app.js", ".js"),
+            ("main.rs", ".rs"),
+            ("notes.txt", ".txt"),
+            ("sheet.xlsx", ".xlsx"),
+        ] {
+            let icon = crate::icons::for_path(name, ext);
+            let Color::Rgb(r, g, b) = light.icon_fg(icon.color) else {
+                panic!("{name}: expected rgb icon color");
+            };
+            for bg in surfaces {
+                let ratio = contrast_ratio((r, g, b), bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: icon color ({r:#x},{g:#x},{b:#x}) on {bg:?} had contrast {ratio:.2} < 4.5"
+                );
+            }
+        }
+        // Status amber (git dirty / warning yellow) on Croft Light status bar #e8e8e8.
+        for dark_amber in [
+            Color::Yellow,
+            Color::Rgb(0xeb, 0xcb, 0x8b),
+            Color::Rgb(0xe5, 0xc0, 0x7b),
+            Color::Rgb(0xcc, 0xa7, 0x00),
+        ] {
+            let Color::Rgb(r, g, b) = light.ui(dark_amber) else {
+                panic!("expected rgb amber");
+            };
+            let ratio = contrast_ratio((r, g, b), (0xe8, 0xe8, 0xe8));
+            assert!(
+                ratio >= 4.5,
+                "amber {dark_amber:?} -> ({r:#x},{g:#x},{b:#x}) contrast {ratio:.2} < 4.5 on #e8e8e8"
+            );
+        }
+        // Search-highlight gold carries BLACK text, so it must keep >= 4.5:1
+        // contrast against black on Croft Light.
+        let Color::Rgb(gr, gg, gb) = light.ui(Color::Rgb(0xff, 0xd7, 0x4a)) else {
+            panic!("expected rgb search highlight gold");
+        };
+        assert!(
+            contrast_ratio((0, 0, 0), (gr, gg, gb)) >= 4.5,
+            "black text on light search-highlight gold ({gr:#x},{gg:#x},{gb:#x}) must meet WCAG AA"
+        );
+        // Negative: dark themes pass icon colors straight through `ui`.
+        let black = Theme::BLACK;
+        let py = crate::icons::for_path("app.py", ".py").color;
+        assert_eq!(black.icon_fg(py), black.ui(py));
     }
 }

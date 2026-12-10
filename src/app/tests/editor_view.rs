@@ -2156,6 +2156,72 @@ fn minimap_rebakes_for_typing_at_most_every_few_hundred_ms() {
     );
 }
 
+/// Under Croft Present, the first frame skips the full-canvas raster
+/// glow pass so launch latency stays flat; once `startup_gate` opens,
+/// `tick_minimap` requests one redraw and the rebake applies the glow.
+#[test]
+fn present_defers_minimap_glow_past_first_frame_and_rebakes_on_tick() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.apply_theme(crate::theme::Theme::from_id("present"));
+    app.cell_pixel = Some((8, 16));
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.last_frame_area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    app.editor.lines = (0..80).map(|i| format!("line {i}")).collect();
+    let strip = ratatui::layout::Rect {
+        x: 112,
+        y: 1,
+        width: 6,
+        height: 36,
+    };
+
+    // First frame (`first_frame_pending == true`): bakes without the glow pass.
+    app.update_minimap_overlay_deferring(strip, true);
+    let first_payload = app
+        .minimap_image_payload()
+        .map(|(o, _)| o.to_string())
+        .expect("minimap bakes on first frame");
+    assert!(app.minimap.glow_deferred, "glow pass marked deferred");
+    assert!(
+        app.minimap.base.as_ref().unwrap().sig.7.is_none(),
+        "first frame skips the full-canvas glow pass"
+    );
+    assert!(
+        !app.tick_minimap_with_pending(true),
+        "tick does not fire while the first frame is still pending"
+    );
+
+    // Once the first frame finishes (`startup_gate::open`), tick requests one
+    // follow-up draw immediately (not throttled by MINIMAP_EDIT_REBAKE).
+    assert!(
+        app.tick_minimap_with_pending(false),
+        "tick requests redraw once first frame completes"
+    );
+    assert!(
+        !app.tick_minimap_with_pending(false),
+        "deferred glow triggers at most one redraw"
+    );
+
+    // Second frame rebakes with the ambient glow applied.
+    app.update_minimap_overlay_deferring(strip, false);
+    assert!(!app.minimap.glow_deferred);
+    let base = app.minimap.base.as_ref().unwrap();
+    assert!(base.sig.7.is_some(), "second frame applies ambient glow");
+    // Bottom-right corner of the minimap strip sits in the warm amber glow,
+    // so its background pixel is tinted above pure black (0, 0, 0).
+    let br_idx = (((base.h - 1) * base.w + (base.w - 1)) * 4) as usize;
+    assert!(
+        base.rgba[br_idx] > 10 && base.rgba[br_idx] > base.rgba[br_idx + 2],
+        "bottom-right minimap pixel glows warm amber: {:?}",
+        &base.rgba[br_idx..br_idx + 4]
+    );
+    assert_ne!(
+        app.minimap_image_payload().map(|(o, _)| o.to_string()),
+        Some(first_payload),
+        "rebaked minimap payload reflects the ambient glow"
+    );
+}
+
 /// #850: a syntax pass that outlives its keystroke lands through the tick,
 /// in the focused group and in a split's other group alike, with the colors
 /// a whole-buffer pass gives, and the minimap strip re-bakes in them.

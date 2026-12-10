@@ -149,7 +149,8 @@ fn read_member(z: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<Str
 fn extract_image(
     z: &mut zip::ZipArchive<std::fs::File>,
     member: &str,
-    scratch: &Path,
+    scratch: &mut dyn FnMut() -> Option<PathBuf>,
+    used_scratch: &mut Option<PathBuf>,
 ) -> Option<PathBuf> {
     let mut bytes = Vec::new();
     let m = z.by_name(member).ok()?;
@@ -159,30 +160,38 @@ fn extract_image(
         return None;
     }
     image::load_from_memory(&bytes).ok()?;
+    let dir = match used_scratch {
+        Some(existing) => existing.clone(),
+        None => {
+            let fresh = scratch()?;
+            *used_scratch = Some(fresh.clone());
+            fresh
+        }
+    };
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     let ext = Path::new(member)
         .extension()
         .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
         .unwrap_or("png");
-    let path = scratch.join(format!("doc-{:016x}.{ext}", h.finish()));
-    if !path.is_file() {
-        std::fs::create_dir_all(scratch).ok()?;
-        std::fs::write(&path, &bytes).ok()?;
-    }
+    let path = dir.join(format!("doc-{:016x}.{ext}", h.finish()));
+    crate::paths::write_private_no_follow(&dir, &path, &bytes).ok()?;
     Some(path)
 }
 
-/// Convert the document into markdown text plus the scratch dir images
-/// resolve against. `None` when the file is not a recognisable
-/// docx/odt/doc.
-pub fn to_markdown(path: &Path, scratch: &Path) -> Option<String> {
+/// Convert the document into markdown text, requesting a scratch directory
+/// lazily only when an embedded image is actually extracted.
+pub fn to_markdown_lazy(
+    path: &Path,
+    scratch: &mut dyn FnMut() -> Option<PathBuf>,
+) -> Option<(String, Option<PathBuf>)> {
     // A Word 97-2003 `.doc` is a compound file, read by its own walker
     // (#1979). Decided by the bytes, not the name: a `.doc` that is really
     // a docx goes on to the zip route below.
     if is_word97(path) {
-        return crate::word97::to_markdown(path);
+        return crate::word97::to_markdown(path).map(|md| (md, None));
     }
     let meta = std::fs::metadata(path).ok()?;
     // Before the open, not after: the constructor below is where the
@@ -192,14 +201,25 @@ pub fn to_markdown(path: &Path, scratch: &Path) -> Option<String> {
     }
     let f = std::fs::File::open(path).ok()?;
     let mut z = zip::ZipArchive::new(f).ok()?;
+    let mut used_scratch = None;
     if let Some(xml) = read_member(&mut z, "word/document.xml") {
         let rels = read_member(&mut z, "word/_rels/document.xml.rels").unwrap_or_default();
-        return Some(docx_to_md(&xml, &rels, &mut z, scratch));
+        let md = docx_to_md(&xml, &rels, &mut z, scratch, &mut used_scratch);
+        return Some((md, used_scratch));
     }
     if let Some(xml) = read_member(&mut z, "content.xml") {
-        return Some(odt_to_md(&xml, &mut z, scratch));
+        let md = odt_to_md(&xml, &mut z, scratch, &mut used_scratch);
+        return Some((md, used_scratch));
     }
     None
+}
+
+/// Convert the document into markdown text plus the scratch dir images
+/// resolve against. `None` when the file is not a recognisable
+/// docx/odt/doc.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn to_markdown(path: &Path, scratch: &Path) -> Option<String> {
+    to_markdown_lazy(path, &mut || Some(scratch.to_path_buf())).map(|(md, _)| md)
 }
 
 /// Map r:embed relationship ids to media member names.
@@ -326,7 +346,8 @@ fn docx_to_md(
     xml: &str,
     rels: &str,
     z: &mut zip::ZipArchive<std::fs::File>,
-    scratch: &Path,
+    scratch: &mut dyn FnMut() -> Option<PathBuf>,
+    used_scratch: &mut Option<PathBuf>,
 ) -> String {
     let targets = rel_targets(rels);
     let mut md = String::new();
@@ -381,7 +402,7 @@ fn docx_to_md(
                         if a.key.local_name().as_ref() == b"embed"
                             && let Ok(id) = a.decode_and_unescape_value(dec)
                             && let Some(member) = targets.get(id.as_ref())
-                            && let Some(p) = extract_image(z, member, scratch)
+                            && let Some(p) = extract_image(z, member, scratch, used_scratch)
                         {
                             para.push_str(&format!("![image]({})", p.display()));
                         }
@@ -457,7 +478,12 @@ fn docx_to_md(
     md
 }
 
-fn odt_to_md(xml: &str, z: &mut zip::ZipArchive<std::fs::File>, scratch: &Path) -> String {
+fn odt_to_md(
+    xml: &str,
+    z: &mut zip::ZipArchive<std::fs::File>,
+    scratch: &mut dyn FnMut() -> Option<PathBuf>,
+    used_scratch: &mut Option<PathBuf>,
+) -> String {
     let mut md = String::new();
     let mut r = quick_xml::Reader::from_str(xml);
     let dec = r.decoder();
@@ -511,7 +537,7 @@ fn odt_to_md(xml: &str, z: &mut zip::ZipArchive<std::fs::File>, scratch: &Path) 
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == b"href"
                             && let Ok(v) = a.decode_and_unescape_value(dec)
-                            && let Some(p) = extract_image(z, v.as_ref(), scratch)
+                            && let Some(p) = extract_image(z, v.as_ref(), scratch, used_scratch)
                         {
                             para.push_str(&format!("![image]({})", p.display()));
                         }
@@ -928,5 +954,88 @@ mod tests {
         z.write_all(b"x").unwrap();
         z.finish().unwrap();
         assert!(to_markdown(&p, tmp.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_image_refuses_planted_dangling_symlink_and_symlinked_scratch() {
+        use std::hash::{Hash as _, Hasher as _};
+        // Build a minimal 1x1 PNG.
+        let mut png = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        png.hash(&mut h);
+        let expected_name = format!("doc-{:016x}.png", h.finish());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let doc = tmp.path().join("img.docx");
+        {
+            let f = std::fs::File::create(&doc).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let o = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("word/document.xml", o).unwrap();
+            z.write_all(
+                br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body><w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>"#,
+            )
+            .unwrap();
+            z.start_file("word/_rels/document.xml.rels", o).unwrap();
+            z.write_all(
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="media/image1.png"/></Relationships>"#,
+            )
+            .unwrap();
+            z.start_file("word/media/image1.png", o).unwrap();
+            z.write_all(&png).unwrap();
+            z.finish().unwrap();
+        }
+
+        // Case 1: planted dangling symlink at the predicted hash name is refused.
+        let scratch = tmp.path().join("scratch-1");
+        std::fs::create_dir(&scratch).unwrap();
+        let victim = tmp.path().join("victim.txt");
+        std::os::unix::fs::symlink(&victim, scratch.join(&expected_name)).unwrap();
+        let md = to_markdown(&doc, &scratch).unwrap();
+        assert!(
+            !victim.exists(),
+            "dangling symlink target must not be created"
+        );
+        assert!(
+            !md.contains(&expected_name),
+            "refused image must not appear: {md}"
+        );
+
+        // Case 2: symlinked scratch directory is refused.
+        let real_target = tmp.path().join("real-target");
+        std::fs::create_dir(&real_target).unwrap();
+        let sym_scratch = tmp.path().join("sym-scratch");
+        std::os::unix::fs::symlink(&real_target, &sym_scratch).unwrap();
+        let md2 = to_markdown(&doc, &sym_scratch).unwrap();
+        assert!(
+            !real_target.join(&expected_name).exists(),
+            "symlinked scratch dir must not be written through"
+        );
+        assert!(!md2.contains(&expected_name), "{md2}");
+
+        // Control: clean scratch directory extracts safely with mode 0600.
+        let clean = tmp.path().join("clean");
+        let md3 = to_markdown(&doc, &clean).unwrap();
+        let extracted = clean.join(&expected_name);
+        assert!(
+            extracted.is_file(),
+            "control extraction must succeed: {md3}"
+        );
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::symlink_metadata(&extracted)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 }

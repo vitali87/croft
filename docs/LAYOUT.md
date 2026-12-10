@@ -84,6 +84,7 @@ The gear's Color Theme picker offers:
   * The brand gradient along the focused pane's top edge.
   * A card-style Command Palette with keycap shortcuts.
   * Every pane and click target exactly where the other themes put it.
+* **Croft Present:** Croft Loch's layered obsidian surfaces bathed in a subtle dual-corner ambient radial glow (cool teal top-left, warm amber bottom-right) across every pane background, with the teal-to-amber brand gradient along the focused pane's top edge.
 * **Croft Dark (Blue)** (`#1e222e`).
 * **Croft Light.**
 * **Ten editor-inspired dark themes:** One Dark Pro, Dracula, Monokai, Nord, Gruvbox Dark, Tokyo Night, Catppuccin Mocha, Solarized Dark, GitHub Dark, Darcula.

@@ -6173,3 +6173,112 @@ fn running_servers_omits_server_once_its_exit_flag_flips() {
         vec![("rust-analyzer".to_string(), Some(1001))]
     );
 }
+
+/// #978: `build_client_capabilities()` must declare `snippetSupport: true` so
+/// servers that gate `completionProvider` on it (`vscode-json-language-server`,
+/// `vscode-css-language-server`, `vscode-html-language-server`) register
+/// completions on handshake.
+#[test]
+fn client_capabilities_advertise_snippet_support_for_completion_servers() {
+    let caps = build_client_capabilities();
+    let snippet_support = caps
+        .text_document
+        .as_ref()
+        .and_then(|td| td.completion.as_ref())
+        .and_then(|c| c.completion_item.as_ref())
+        .and_then(|ci| ci.snippet_support);
+    assert_eq!(
+        snippet_support,
+        Some(true),
+        "textDocument.completion.completionItem.snippetSupport must be true"
+    );
+
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let script = root.join("snippet_gated_server.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("utf-8").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def write_msg(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        ci = (
+            msg.get("params", {})
+            .get("capabilities", {})
+            .get("textDocument", {})
+            .get("completion", {})
+            .get("completionItem", {})
+        )
+        caps = {}
+        if ci.get("snippetSupport") is True:
+            caps["completionProvider"] = {"triggerCharacters": ['"', ":"]}
+        write_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": caps}})
+    elif method == "shutdown":
+        write_msg({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif method == "exit":
+        break
+"#,
+    )
+    .expect("write stub server");
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let config = ServerConfig {
+            name: "snippet-gated-json",
+            command: python.to_string_lossy().into_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
+            language: Language::JSON,
+            initialization_options: None,
+            provision: None,
+        };
+        let (diag_tx, _diag_rx) = std_mpsc::channel();
+        let (prog_tx, _prog_rx) = std_mpsc::channel();
+        let client = LspClient::spawn(
+            &config,
+            &root,
+            build_client_capabilities(),
+            &[],
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            diag_tx,
+            prog_tx,
+        )
+        .await
+        .expect("stub server handshakes");
+        assert!(
+            client.capabilities().completion_provider.is_some(),
+            "server gated on snippetSupport must advertise completionProvider"
+        );
+        assert_eq!(completion_triggers_of(client.capabilities()), "\":");
+    });
+}

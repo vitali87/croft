@@ -1,0 +1,1 @@
+fix: The Python test runner now detects pytest workspaces containing `conftest.py`, `test_*.py`, or `*_test.py` (at the root or under `tests/`/`test/`) without requiring `pyproject.toml` or `pytest.ini`, and an empty Testing view explains when no test runner was detected (#955).
