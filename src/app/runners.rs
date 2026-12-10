@@ -838,6 +838,9 @@ impl App {
                 name: run.clone(),
                 exact,
                 suite: false,
+                // As a plain run-at-cursor passes it (#1408): the caret's
+                // file picks the runner and scopes a JS title (#1080).
+                file: self.editor.path.clone(),
             });
         self.set_sidebar_view(SidebarView::Testing);
         self.status = format!("Running test {run} with coverage");
@@ -866,6 +869,7 @@ impl App {
                 name: name.clone(),
                 exact: !suite,
                 suite,
+                file: None,
             });
         self.status = if suite {
             format!("Running suite {name} with coverage")

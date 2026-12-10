@@ -73,7 +73,7 @@ pub(super) enum SignGlyph<'a> {
     /// The reader's bookmark.
     Bookmark,
     /// A test is defined on this line; a click runs the named test.
-    TestPlay(&'a str),
+    TestPlay(std::borrow::Cow<'a, str>),
 }
 
 /// The kind of breakpoint a [`SignGlyph::Breakpoint`] marks.
@@ -227,7 +227,7 @@ impl Editor {
     /// left (`inner.x`, the sign margin the breakpoint dot shares).
     pub fn test_glyph_at(&self, col: u16, row: u16) -> Option<String> {
         match self.sign_glyph(self.sign_line_at(col, row)?) {
-            Some(SignGlyph::TestPlay(name)) => Some(name.to_owned()),
+            Some(SignGlyph::TestPlay(name)) => Some(name.into_owned()),
             _ => None,
         }
     }
@@ -282,7 +282,7 @@ impl Editor {
         if self.is_bookmarked(line) {
             return Some(SignGlyph::Bookmark);
         }
-        crate::testing::locate::test_fn_on_line(self.path.as_deref(), &self.lines, line)
+        crate::testing::locate::test_on_line(self.path.as_deref(), &self.lines, line)
             .map(SignGlyph::TestPlay)
     }
 

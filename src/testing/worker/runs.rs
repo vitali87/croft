@@ -247,7 +247,7 @@ pub(super) fn run_filter_in(
 /// `root` (`src/math.test.ts::equal values`) so Vitest/Jest run only that file
 /// with `-t <title>` instead of matching every test file in the workspace
 /// (#1080).
-fn scope_js_pattern(
+pub(super) fn scope_js_pattern(
     root: &Path,
     pattern: &str,
     file: Option<&Path>,

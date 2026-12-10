@@ -193,8 +193,10 @@ fn js_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> {
 /// The name of the nearest test or function at or above `cursor_row` for
 /// run-at-cursor and debug-at-cursor (#1080). In JS/TS files, scans upward for
 /// Vitest/Jest `it(...)` / `test(...)` calls (including modifiers like `.only`,
-/// `.skip`, `.concurrent`, `.each(...)`, `.for(...)`); in other languages,
-/// delegates to [`enclosing_fn_name`].
+/// `.skip`, `.concurrent`, `.each(...)`, `.for(...)`), each read across the
+/// lines it spans, and stops at one whose title is computed rather than
+/// guess the test above it; in other languages, delegates to
+/// [`enclosing_fn_name`].
 pub fn enclosing_test_name(
     path: Option<&Path>,
     lines: &[String],
@@ -206,9 +208,13 @@ pub fn enclosing_test_name(
         .is_some_and(crate::testing::parse::is_js_test_file)
     {
         let start = cursor_row.min(lines.len().checked_sub(1)?);
-        for line in lines[..=start].iter().rev() {
-            if let Some(title) = js_test_title_in(line) {
-                return Some(title.to_owned());
+        for row in (0..=start).rev() {
+            match js_test_decl_at(lines, row) {
+                JsDecl::Title(title) => return Some(title.into_owned()),
+                // The caret's own test has a title no runner filter can
+                // name (`it(name, ...)`): an earlier test is not it.
+                JsDecl::Dynamic => return None,
+                JsDecl::NotTest | JsDecl::Incomplete => {}
             }
         }
         return None;
@@ -227,6 +233,24 @@ pub fn enclosing_fn_name(lines: &[String], cursor_row: usize) -> Option<String> 
         }
     }
     None
+}
+
+/// The test a gutter play bead on `lines[idx]` runs: [`test_fn_on_line`],
+/// or in a Vitest/Jest test file the title of the `it(...)`/`test(...)`
+/// declaration that starts on that line, read across the lines it spans and
+/// with its string escapes decoded (#1080).
+pub fn test_on_line<'a>(
+    path: Option<&Path>,
+    lines: &'a [String],
+    idx: usize,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if path.is_some_and(is_js_test_path) {
+        return match js_test_decl_at(lines, idx) {
+            JsDecl::Title(title) => Some(title),
+            _ => None,
+        };
+    }
+    test_fn_on_line(path, lines, idx).map(std::borrow::Cow::Borrowed)
 }
 
 /// The name of the TEST function whose definition starts on `lines[idx]`, or
@@ -261,9 +285,6 @@ pub fn test_fn_on_line<'a>(
             .iter()
             .any(|p| name.starts_with(p));
         return runnable.then_some(name);
-    }
-    if path.is_some_and(is_js_test_path) {
-        return js_test_title_in(line);
     }
     if !file.ends_with(".rs") {
         return None;
@@ -314,21 +335,66 @@ fn is_js_test_path(path: &Path) -> bool {
     stem_matches || in_tests_dir
 }
 
-/// Extract the quoted test title from a Vitest/Jest test declaration on `line`
-/// (`it('...', ...)`, `test("...", ...)`, `it.only(...)`, `test.each(...)(...)`,
-/// `it.skipIf(...)(...)`, `fit(...)`, `xit(...)`, `xtest(...)`), or `None`
-/// (#1080).
-fn js_test_title_in(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
+/// What a line holds for the Vitest/Jest test scan (#1080).
+#[derive(Debug, PartialEq, Eq)]
+enum JsDecl<'s> {
+    /// A test declaration and its title, escapes decoded.
+    Title(std::borrow::Cow<'s, str>),
+    /// A test declaration whose title is not a string literal
+    /// (`it(name, ...)`), so no runner filter can name it.
+    Dynamic,
+    /// Not the start of a test declaration.
+    NotTest,
+    /// The text ran out mid-declaration: more lines may finish it.
+    Incomplete,
+}
+
+/// The most lines one declaration is read across: room for a long
+/// `it.each([...])` table above its title, small enough that a stray `it(`
+/// costs little.
+const JS_DECL_MAX_LINES: usize = 256;
+
+/// [`js_test_decl_in`] for the declaration starting on `lines[row]`, read
+/// across following lines while it is unfinished (`it(` with its title on
+/// the next line, an `.each([...])` table). The lines read double each try,
+/// so a long declaration costs a few passes over its text, not one per line.
+fn js_test_decl_at(lines: &[String], row: usize) -> JsDecl<'_> {
+    let Some(first) = lines.get(row) else {
+        return JsDecl::NotTest;
+    };
+    match js_test_decl_in(first) {
+        JsDecl::Incomplete => {}
+        done => return done,
+    }
+    let mut span = 1;
+    while span < JS_DECL_MAX_LINES && row + span < lines.len() {
+        span = (span * 2).min(JS_DECL_MAX_LINES);
+        let end = (row + span).min(lines.len());
+        let text = lines[row..end].join("\n");
+        match js_test_decl_in(&text) {
+            JsDecl::Incomplete => {}
+            JsDecl::Title(title) => return JsDecl::Title(title.into_owned().into()),
+            JsDecl::Dynamic => return JsDecl::Dynamic,
+            JsDecl::NotTest => return JsDecl::NotTest,
+        }
+    }
+    JsDecl::Incomplete
+}
+
+/// Read a Vitest/Jest test declaration at the start of `text` (`it('...',
+/// ...)`, `test("...", ...)`, `it.only(...)`, `test.each(...)(...)`,
+/// `it.skipIf(...)(...)`, `fit(...)`, `xit(...)`, `xtest(...)`) (#1080).
+fn js_test_decl_in(text: &str) -> JsDecl<'_> {
+    let trimmed = text.trim_start();
     if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
-        return None;
+        return JsDecl::NotTest;
     }
     let ident_end = trimmed
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(trimmed.len());
     let callee = &trimmed[..ident_end];
     if !matches!(callee, "it" | "test" | "fit" | "xit" | "xtest") {
-        return None;
+        return JsDecl::NotTest;
     }
     let mut rest = &trimmed[ident_end..];
     loop {
@@ -355,29 +421,170 @@ fn js_test_title_in(line: &str) -> Option<&str> {
                 | "each"
                 | "for"
         ) {
-            return None;
+            return if modifier.is_empty() && mod_end == after_dot.len() {
+                JsDecl::Incomplete
+            } else {
+                JsDecl::NotTest
+            };
         }
         rest = &after_dot[mod_end..];
         if matches!(modifier, "skipIf" | "runIf" | "each" | "for") {
             let arg = rest.trim_start();
             if arg.starts_with('(') {
-                rest = skip_balanced_parens(arg)?;
+                let Some(after) = skip_balanced_parens(arg) else {
+                    return JsDecl::Incomplete;
+                };
+                rest = after;
             } else if modifier == "each" && arg.starts_with('`') {
-                rest = skip_quoted(arg, '`')?.1;
+                let Some((_, after)) = skip_quoted(arg, '`') else {
+                    return JsDecl::Incomplete;
+                };
+                rest = after;
+            } else if arg.is_empty() {
+                return JsDecl::Incomplete;
             }
         }
     }
-    let after_open = rest.strip_prefix('(')?.trim_start();
-    let quote = after_open.chars().next()?;
-    if !matches!(quote, '\'' | '"' | '`') {
-        return None;
+    if rest.is_empty() {
+        return JsDecl::Incomplete;
     }
-    let (title, _) = skip_quoted(after_open, quote)?;
-    (!title.is_empty()).then_some(title)
+    let Some(after_open) = rest.strip_prefix('(').map(str::trim_start) else {
+        return JsDecl::NotTest;
+    };
+    let Some(quote) = after_open.chars().next() else {
+        return JsDecl::Incomplete;
+    };
+    if !matches!(quote, '\'' | '"' | '`') {
+        return JsDecl::Dynamic;
+    }
+    let Some((raw, _)) = skip_quoted(after_open, quote) else {
+        // A quote or apostrophe string ends at its line; one left open there
+        // is a typo in progress, not a title later lines could finish.
+        return if quote != '`' && after_open.contains('\n') {
+            JsDecl::NotTest
+        } else {
+            JsDecl::Incomplete
+        };
+    };
+    // A template literal with `${...}` in it is built at run time.
+    if quote == '`' && has_template_substitution(raw) {
+        return JsDecl::Dynamic;
+    }
+    let title = decode_js_string(raw);
+    if title.is_empty() {
+        JsDecl::Dynamic
+    } else {
+        JsDecl::Title(title)
+    }
+}
+
+/// Whether a template literal's source holds an unescaped `${`.
+fn has_template_substitution(raw: &str) -> bool {
+    let mut escaped = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '$' && chars.peek() == Some(&'{') {
+            return true;
+        }
+    }
+    false
+}
+
+/// The value of a JS string literal's source text (between its quotes): the
+/// title the runner sees, so `"handles \"quotes\""` is `handles "quotes"`.
+/// Unknown escapes stand for the character itself, as in JS; borrowed when
+/// there is nothing to decode.
+fn decode_js_string(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('\\') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    // A `\u` escape that is half a surrogate pair waits for its other half.
+    let mut high: Option<u32> = None;
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if high.take().is_some() {
+                out.push(char::REPLACEMENT_CHARACTER);
+            }
+            out.push(c);
+            continue;
+        }
+        let Some(e) = chars.next() else {
+            break;
+        };
+        let unit = match e {
+            'u' => {
+                let hex: String = if chars.peek() == Some(&'{') {
+                    chars.next();
+                    chars.by_ref().take_while(|&c| c != '}').collect()
+                } else {
+                    chars.by_ref().take(4).collect()
+                };
+                u32::from_str_radix(&hex, 16).ok()
+            }
+            'x' => {
+                let hex: String = chars.by_ref().take(2).collect();
+                u32::from_str_radix(&hex, 16).ok()
+            }
+            _ => None,
+        };
+        if let Some(unit) = unit {
+            match (high.take(), unit) {
+                (Some(hi), 0xDC00..=0xDFFF) => {
+                    let code = 0x10000 + ((hi - 0xD800) << 10) + (unit - 0xDC00);
+                    out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+                (prev, 0xD800..=0xDBFF) => {
+                    if prev.is_some() {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                    }
+                    high = Some(unit);
+                }
+                (prev, _) => {
+                    if prev.is_some() {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                    }
+                    out.push(char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+            }
+            continue;
+        }
+        if high.take().is_some() {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+        match e {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'v' => out.push('\u{b}'),
+            '0' => out.push('\0'),
+            // A backslash before a line break continues the string.
+            '\n' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            // `\u`/`\x` with bad digits: keep the letter, as a lenient read.
+            other => out.push(other),
+        }
+    }
+    if high.is_some() {
+        out.push(char::REPLACEMENT_CHARACTER);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Consume a quoted JS string literal starting with `quote`, returning
-/// `(inner_slice, remainder_after_closing_quote)`.
+/// `(inner_slice, remainder_after_closing_quote)`. Only a template literal
+/// runs past an unescaped line break.
 fn skip_quoted(s: &str, quote: char) -> Option<(&str, &str)> {
     let body = s.strip_prefix(quote)?;
     let mut escaped = false;
@@ -390,6 +597,9 @@ fn skip_quoted(s: &str, quote: char) -> Option<(&str, &str)> {
             escaped = true;
             continue;
         }
+        if ch == '\n' && quote != '`' {
+            return None;
+        }
         if ch == quote {
             return Some((&body[..idx], &body[idx + ch.len_utf8()..]));
         }
@@ -397,12 +607,14 @@ fn skip_quoted(s: &str, quote: char) -> Option<(&str, &str)> {
     None
 }
 
-/// Skip a balanced `(...)` group starting at `s[0] == '('`, respecting quotes.
+/// Skip a balanced `(...)` group starting at `s[0] == '('`, respecting
+/// quotes and `//` / `/* */` comments (an `.each` table may carry either).
 fn skip_balanced_parens(s: &str) -> Option<&str> {
     let mut depth = 0usize;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
+    let mut it = s.char_indices().peekable();
+    while let Some((idx, ch)) = it.next() {
         if let Some(q) = in_quote {
             if escaped {
                 escaped = false;
@@ -415,6 +627,23 @@ fn skip_balanced_parens(s: &str) -> Option<&str> {
         }
         match ch {
             '\'' | '"' | '`' => in_quote = Some(ch),
+            '/' if it.peek().is_some_and(|&(_, c)| c == '/') => {
+                for (_, c) in it.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if it.peek().is_some_and(|&(_, c)| c == '*') => {
+                it.next();
+                let mut star = false;
+                for (_, c) in it.by_ref() {
+                    if star && c == '/' {
+                        break;
+                    }
+                    star = c == '*';
+                }
+            }
             '(' => depth += 1,
             ')' => {
                 depth = depth.checked_sub(1)?;
@@ -931,31 +1160,48 @@ mod tests {
         let prod_ts = Some(Path::new("src/math.ts"));
 
         assert_eq!(
-            test_fn_on_line(ts_test, &lines, 1),
+            test_on_line(ts_test, &lines, 1).as_deref(),
             None,
             "describe is not a leaf test"
         );
-        assert_eq!(test_fn_on_line(ts_test, &lines, 2), Some("equal values"));
         assert_eq!(
-            test_fn_on_line(tsx_spec, &lines, 5),
-            Some(r#"handles \"quotes\""#)
+            test_on_line(ts_test, &lines, 2).as_deref(),
+            Some("equal values")
         );
-        assert_eq!(test_fn_on_line(jest_dir, &lines, 8), Some("doubles %i"));
-        assert_eq!(test_fn_on_line(ts_test, &lines, 11), Some("adds $a + $b"));
-        assert_eq!(test_fn_on_line(ts_test, &lines, 14), Some("backtick title"));
-        assert_eq!(test_fn_on_line(ts_test, &lines, 17), None, "commented test");
         assert_eq!(
-            test_fn_on_line(ts_test, &lines, 18),
+            test_on_line(tsx_spec, &lines, 5).as_deref(),
+            Some(r#"handles "quotes""#),
+            "the title as the runner names it, escapes decoded"
+        );
+        assert_eq!(
+            test_on_line(jest_dir, &lines, 8).as_deref(),
+            Some("doubles %i")
+        );
+        assert_eq!(
+            test_on_line(ts_test, &lines, 11).as_deref(),
+            Some("adds $a + $b")
+        );
+        assert_eq!(
+            test_on_line(ts_test, &lines, 14).as_deref(),
+            Some("backtick title")
+        );
+        assert_eq!(
+            test_on_line(ts_test, &lines, 17).as_deref(),
+            None,
+            "commented test"
+        );
+        assert_eq!(
+            test_on_line(ts_test, &lines, 18).as_deref(),
             None,
             "emit() is not it()"
         );
         assert_eq!(
-            test_fn_on_line(ts_test, &lines, 19),
+            test_on_line(ts_test, &lines, 19).as_deref(),
             None,
             "obj.test() is not test()"
         );
         assert_eq!(
-            test_fn_on_line(prod_ts, &lines, 2),
+            test_on_line(prod_ts, &lines, 2).as_deref(),
             None,
             "production .ts file gets no automatic test play bead"
         );
@@ -967,7 +1213,7 @@ mod tests {
         );
         assert_eq!(
             enclosing_test_name(ts_test, &lines, 6).as_deref(),
-            Some(r#"handles \"quotes\""#)
+            Some(r#"handles "quotes""#)
         );
         assert_eq!(
             enclosing_test_name(ts_test, &lines, 9).as_deref(),
@@ -986,5 +1232,108 @@ mod tests {
             None,
             "above every it()/test() returns None"
         );
+    }
+
+    /// #1080 review: a declaration whose title sits on a later line (`it(`
+    /// then the title, or a multi-line `.each` table) gets its bead on the
+    /// line it starts on and is the test the caret inside it runs. A test
+    /// whose title no filter can name stops the upward scan rather than
+    /// handing the caret to the test above it.
+    #[test]
+    fn js_ts_declarations_spanning_lines_and_unreadable_titles() {
+        let lines: Vec<String> = [
+            "describe('math', () => {",
+            "  it('first', () => {",
+            "    expect(1).toBe(1)",
+            "  })",
+            "  it(",
+            "    'title on the next line',",
+            "    () => {",
+            "      expect(2).toBe(2)",
+            "    },",
+            "  )",
+            "  it.each([",
+            "    [1, 2], // don't stop at this apostrophe",
+            "    [2, 4],",
+            "  ])('doubles %i to %i', (a, b) => {",
+            "    expect(a * 2).toBe(b)",
+            "  })",
+            "  it(caseName, () => {",
+            "    expect(3).toBe(3)",
+            "  })",
+            "  it(`built ${at} runtime`, () => {",
+            "    expect(4).toBe(4)",
+            "  })",
+            "})",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let f = Some(Path::new("src/math.test.ts"));
+
+        assert_eq!(
+            test_on_line(f, &lines, 4).as_deref(),
+            Some("title on the next line")
+        );
+        assert_eq!(test_on_line(f, &lines, 5).as_deref(), None);
+        assert_eq!(
+            enclosing_test_name(f, &lines, 7).as_deref(),
+            Some("title on the next line"),
+            "not `first`, the test above"
+        );
+        assert_eq!(
+            test_on_line(f, &lines, 10).as_deref(),
+            Some("doubles %i to %i")
+        );
+        assert_eq!(
+            enclosing_test_name(f, &lines, 12).as_deref(),
+            Some("doubles %i to %i"),
+            "the caret in the table runs its test"
+        );
+        assert_eq!(test_on_line(f, &lines, 16).as_deref(), None);
+        assert_eq!(
+            enclosing_test_name(f, &lines, 17),
+            None,
+            "a computed title stops the scan before `doubles`"
+        );
+        assert_eq!(test_on_line(f, &lines, 19).as_deref(), None);
+        assert_eq!(enclosing_test_name(f, &lines, 20), None);
+    }
+
+    /// #1080 review: an unfinished quote or apostrophe string ends at its
+    /// line, so a test being typed never borrows a title from the lines
+    /// below it.
+    #[test]
+    fn js_ts_an_unclosed_title_on_its_line_is_not_a_test() {
+        let lines: Vec<String> = ["  it('half typed", "  it('next', () => {})"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let f = Some(Path::new("a.test.js"));
+        assert_eq!(test_on_line(f, &lines, 0).as_deref(), None);
+        assert_eq!(test_on_line(f, &lines, 1).as_deref(), Some("next"));
+    }
+
+    /// #1080 review: string escapes decode to the title the runner reports,
+    /// which is what the Testing tree and `-t` match against.
+    #[test]
+    fn js_string_escapes_decode_to_the_runtime_title() {
+        assert!(matches!(
+            decode_js_string("plain"),
+            std::borrow::Cow::Borrowed("plain")
+        ));
+        assert_eq!(
+            decode_js_string(r#"handles \"quotes\""#),
+            r#"handles "quotes""#
+        );
+        assert_eq!(decode_js_string(r"it\'s"), "it's");
+        assert_eq!(decode_js_string(r"back\\slash"), r"back\slash");
+        assert_eq!(decode_js_string(r"a\tb\nc"), "a\tb\nc");
+        assert_eq!(decode_js_string(r"\x41B\u{43}"), "ABC");
+        assert_eq!(decode_js_string(r"😀 smile"), "\u{1F600} smile");
+        assert_eq!(decode_js_string(r"\u{1F600}"), "\u{1F600}");
+        assert_eq!(decode_js_string("one \\\ntwo"), "one two");
+        assert_eq!(decode_js_string(r"\q"), "q");
+        assert_eq!(decode_js_string(r"\uD83D alone"), "\u{FFFD} alone");
     }
 }

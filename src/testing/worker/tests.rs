@@ -1238,6 +1238,7 @@ fn every_jest_run_names_its_file_as_an_exact_path() {
             name: String::from("src/math.test.js::add::works"),
             exact: true,
             suite: false,
+            file: None,
         },
     );
     assert_eq!(
@@ -1334,16 +1335,19 @@ fn a_scoped_coverage_run_narrows_to_the_test_as_a_plain_run_would() {
         name: n.into(),
         exact: true,
         suite: false,
+        file: None,
     };
     let loose = |n: &str| CoverageScope {
         name: n.into(),
         exact: false,
         suite: false,
+        file: None,
     };
     let suite = |n: &str| CoverageScope {
         name: n.into(),
         exact: false,
         suite: true,
+        file: None,
     };
     // A suite selects what its plain run selects (#263): cargo anchored
     // at `suite::`, pytest by node-ID prefix, JS by file.
@@ -2660,4 +2664,87 @@ fn a_run_of_one_file_uses_the_venv_nearest_it() {
     );
     assert_ne!(pytest_launch_for(&root, None, Some(&empty)).0, python);
     assert_eq!(pytest_node_file(&root, "test_ok"), None);
+}
+
+/// #1080 review: a run-at-cursor title from `.each`/`.for` is a template;
+/// its placeholders match what the runner filled in, so the cases it
+/// generated run, while plain text stays escaped.
+#[test]
+fn an_each_title_filters_on_the_names_its_cases_get() {
+    assert_eq!(title_filter_regex("doubles %i"), "doubles .*");
+    assert_eq!(title_filter_regex("adds $a + $b"), r"adds .* \+ .*");
+    assert_eq!(title_filter_regex("$row.user.name is ok."), r".* is ok\.");
+    assert_eq!(title_filter_regex("case %# of %$"), "case .* of .*");
+    assert_eq!(title_filter_regex("index $#"), "index .*");
+    assert_eq!(title_filter_regex("100%% sure"), "100%%? sure");
+    assert_eq!(title_filter_regex("costs $5 (net)"), r"costs \$5 \(net\)");
+    assert_eq!(title_filter_regex("50% off"), "50% off");
+    assert_eq!(title_filter_regex("equal values"), "equal values");
+
+    // The expansions vitest and jest report all match; a sibling does not.
+    let re = regex::Regex::new(&title_filter_regex("adds $a + $b = %i")).unwrap();
+    assert!(re.is_match("math adds 1 + 2 = 3"));
+    assert!(!re.is_match("math adds 1 - 2 = 3"));
+
+    assert_eq!(
+        vitest_filter_args("src/m.test.ts::doubles %i", false),
+        vec![
+            "run",
+            "src/m.test.ts",
+            "-t",
+            "doubles .*",
+            "--reporter=tap-flat"
+        ]
+    );
+    assert_eq!(
+        jest_filter_args("src/m.test.ts::doubles %i", false),
+        vec![
+            "--runTestsByPath",
+            "src/m.test.ts",
+            "-t",
+            "doubles .*",
+            "--json"
+        ]
+    );
+}
+
+/// #1080 review: run-at-cursor with coverage narrows a JS title to the
+/// caret's file, as its plain run does, so a title other files share adds
+/// neither their tests nor their coverage. Exact names, suites and other
+/// runners are as they were.
+#[test]
+fn a_coverage_run_at_cursor_keeps_to_the_carets_file() {
+    let root = Path::new("/w");
+    let at_cursor = CoverageScope {
+        name: String::from("equal values"),
+        exact: false,
+        suite: false,
+        file: Some(PathBuf::from("/w/src/math.test.ts")),
+    };
+    let scoped = scope_to_file(root, Runner::Vitest, &at_cursor);
+    assert_eq!(scoped.name, "src/math.test.ts::equal values");
+    assert_eq!(
+        coverage_scope_args(Runner::Vitest, &scoped),
+        vec!["src/math.test.ts", "-t", "equal values"]
+    );
+    assert_eq!(
+        scope_to_file(root, Runner::Jest, &at_cursor).name,
+        "src/math.test.ts::equal values"
+    );
+    assert_eq!(
+        scope_to_file(root, Runner::Pytest, &at_cursor),
+        at_cursor,
+        "only vitest and jest take a file::title name"
+    );
+    let exact = CoverageScope {
+        name: String::from("src/math.test.ts::equal values"),
+        exact: true,
+        ..at_cursor.clone()
+    };
+    assert_eq!(scope_to_file(root, Runner::Vitest, &exact), exact);
+    let no_file = CoverageScope {
+        file: None,
+        ..at_cursor.clone()
+    };
+    assert_eq!(scope_to_file(root, Runner::Vitest, &no_file), no_file);
 }
