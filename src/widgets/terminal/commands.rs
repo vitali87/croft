@@ -47,6 +47,9 @@ pub struct FinishedCommand {
     /// error summary; a build long enough to overflow the cap loses its
     /// earliest lines. Feeds the build problem matchers (#119).
     pub output: String,
+    /// Whether the OSC 133 marks framing this command authenticated against
+    /// this pane's per-spawn nonce.
+    pub authenticated: bool,
 }
 
 /// Tail cap on [`FinishedCommand::output`].
@@ -105,6 +108,9 @@ pub struct CommandDecoration {
     pub input: Option<(i32, usize)>,
     pub output_start: i32,
     pub output_end: i32,
+    /// Whether the OSC 133 marks forming this decoration authenticated against
+    /// this pane's per-spawn nonce.
+    pub authenticated: bool,
 }
 
 /// One mark as a caller sees it: its identity, its CURRENT grid line, and
@@ -125,6 +131,8 @@ pub struct MarkView {
     pub col: usize,
     /// For `CommandEnd`: how long the command ran.
     pub dur: Option<std::time::Duration>,
+    /// Whether this mark authenticated against this pane's per-spawn nonce.
+    pub authenticated: bool,
 }
 
 /// Pair the mark stream (oldest first, each with its current grid line and,
@@ -138,29 +146,31 @@ pub fn pair_decorations(marks: &[MarkView]) -> Vec<CommandDecoration> {
     use crate::shell_integration::OscEvent as E;
     let mut out = Vec::new();
     let mut prompt: Option<i32> = None;
-    let mut input: Option<(i32, usize)> = None;
+    let mut input: Option<(i32, usize, bool)> = None;
     // The id of the `CommandStart` currently open, carried alongside its
     // line so the decoration is keyed on the mark that actually defines the
     // command rather than on whichever prompt mark happened to precede it.
-    let mut started: Option<(u64, i32)> = None;
+    let mut started: Option<(u64, i32, bool)> = None;
     for m in marks {
         match &m.kind {
             E::PromptStart => {
                 prompt = Some(m.line);
                 input = None;
             }
-            E::PromptEnd => input = Some((m.line, m.col)),
-            E::CommandStart => started = Some((m.id, m.line)),
+            E::PromptEnd => input = Some((m.line, m.col, m.authenticated)),
+            E::CommandStart => started = Some((m.id, m.line, m.authenticated)),
             E::CommandEnd(exit) => {
-                if let Some((id, output_start)) = started.take() {
+                if let Some((id, output_start, start_auth)) = started.take() {
+                    let input_auth = input.is_none_or(|(_, _, auth)| auth);
                     out.push(CommandDecoration {
                         id,
                         line: prompt.unwrap_or(output_start),
                         exit: *exit,
                         duration: m.dur,
-                        input,
+                        input: input.map(|(line, col, _)| (line, col)),
                         output_start,
                         output_end: m.line,
+                        authenticated: start_auth && m.authenticated && input_auth,
                     });
                 }
             }
@@ -245,6 +255,7 @@ impl PtyTerminal {
                 line: m.line_rec - (now - m.clock_rec) as i32,
                 col: m.col_rec,
                 dur: m.dur,
+                authenticated: m.authenticated,
             })
             .collect()
     }
@@ -316,7 +327,7 @@ impl PtyTerminal {
             return String::new();
         }
         let term = self.term.lock();
-        without_continuation_prompts(&extract_selection_text(
+        without_continuation_prompts(&extract_visible_selection_text(
             &term,
             line,
             col,
@@ -514,6 +525,7 @@ impl PtyTerminal {
             clock_rec,
             col_rec,
             dur: None,
+            authenticated: false,
         });
     }
 
@@ -529,47 +541,54 @@ impl PtyTerminal {
             cwd: None,
             host: None,
             output: String::new(),
+            authenticated: true,
         });
+    }
+
+    /// Test-only: push an authenticated or unauthenticated finished command
+    /// with custom command text/cwd/host for security regression tests.
+    #[cfg(test)]
+    pub fn push_finished_command_for_test(&self, cmd: FinishedCommand) {
+        let _ = self.finished_tx_for_test.send(cmd);
     }
 }
 
-/// The typed text of the command now ending: from the newest PromptEnd
-/// (`133;B`) cell to the line before the newest CommandStart (`133;C`) —
-/// the same span `pair_decorations` derives after the fact. Runs in the
-/// reader thread at the `133;D` mark with the term lock held; empty when
-/// the B/C marks are missing (no shell integration on this pane).
+/// The typed text of the command now ending, plus whether the `PromptEnd`
+/// (`133;B`) mark bounding it was authenticated (true if no `PromptEnd` mark
+/// preceded `CommandStart`).
 pub(super) fn last_command_input_text(
     term: &Term<VoidListener>,
     marks: &[StoredMark],
     clock_now: i64,
-) -> String {
+) -> (String, bool) {
     use crate::shell_integration::OscEvent as E;
     let cur = |m: &StoredMark| m.line_rec - (clock_now - m.clock_rec) as i32;
     let Some(ci) = marks
         .iter()
         .rposition(|m| matches!(m.kind, E::CommandStart))
     else {
-        return String::new();
+        return (String::new(), false);
     };
     let Some(b) = marks[..ci]
         .iter()
         .rev()
         .find(|m| matches!(m.kind, E::PromptEnd))
     else {
-        return String::new();
+        return (String::new(), marks[ci].authenticated);
     };
     let bl = cur(b);
     let cl = cur(&marks[ci]);
     if cl <= bl {
-        return String::new();
+        return (String::new(), b.authenticated && marks[ci].authenticated);
     }
-    without_continuation_prompts(&extract_selection_text(
+    let text = without_continuation_prompts(&extract_visible_selection_text(
         term,
         bl,
         b.col_rec,
         cl - 1,
         term.columns().saturating_sub(1),
-    ))
+    ));
+    (text, b.authenticated && marks[ci].authenticated)
 }
 
 /// Typed input read off the screen, minus the shell's continuation prompt

@@ -32,6 +32,11 @@ use serde::{Deserialize, Serialize};
 /// Env var naming the host croft's socket, exported into every pane.
 pub const SOCK_ENV: &str = "CROFT_VIEW_SOCK";
 
+/// Env var naming the originating terminal pane's uid, exported alongside
+/// [`SOCK_ENV`] so `croft edit --wait` can return focus to that pane when the
+/// user closes the tab (#1039).
+pub const PANE_UID_ENV: &str = "CROFT_PANE_UID";
+
 /// The bound socket's path, published to every pane spawned after the bind.
 ///
 /// A `OnceLock` rather than the process environment (#362). portable-pty
@@ -64,6 +69,13 @@ pub struct ViewRequest {
     /// wire when absent, so an older croft still reads the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<(usize, usize)>,
+    /// True when the caller is `croft edit --wait` blocking on this tab (#1039).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait: bool,
+    /// Terminal pane uid (`CROFT_PANE_UID`) that launched `croft edit --wait`,
+    /// so closing the tab returns focus to that pane (#1039).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_uid: Option<u64>,
 }
 
 /// The server's answer. `Err` carries a message the client prints verbatim,
@@ -75,6 +87,10 @@ pub enum ViewReply {
     Err { message: String },
 }
 
+fn caller_pane_uid() -> Option<u64> {
+    std::env::var(PANE_UID_ENV).ok()?.parse::<u64>().ok()
+}
+
 impl ViewRequest {
     pub fn new(path: &Path) -> Self {
         use std::os::unix::ffi::OsStrExt;
@@ -82,6 +98,8 @@ impl ViewRequest {
             path: path.as_os_str().as_bytes().to_vec(),
             probe: false,
             at: None,
+            wait: false,
+            pane_uid: None,
         }
     }
 
@@ -93,10 +111,21 @@ impl ViewRequest {
         }
     }
 
+    /// Open `path` for `croft edit --wait` from `pane_uid` (#1039).
+    pub fn for_wait(path: &Path, at: Option<(usize, usize)>, pane_uid: Option<u64>) -> Self {
+        Self {
+            at,
+            wait: true,
+            pane_uid,
+            ..Self::new(path)
+        }
+    }
+
     /// "Is `path` still open?" (#620).
     pub fn probe(path: &Path) -> Self {
         Self {
             probe: true,
+            pane_uid: caller_pane_uid(),
             ..Self::new(path)
         }
     }
@@ -763,7 +792,7 @@ const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 /// as it was last saved, rather than hanging forever. A path that does not
 /// exist yet is created empty first, as any `$EDITOR` would start it (#848).
 pub fn edit(target: &std::ffi::OsStr, wait: bool, cache_dir: &Path) -> anyhow::Result<()> {
-    run(Verb::Edit, target, None, cache_dir)?;
+    run_with_wait(Verb::Edit, target, None, cache_dir, wait)?;
     if !wait {
         return Ok(());
     }
@@ -924,6 +953,16 @@ pub fn run(
     as_hint: Option<&str>,
     cache_dir: &Path,
 ) -> anyhow::Result<()> {
+    run_with_wait(verb, target, as_hint, cache_dir, false)
+}
+
+fn run_with_wait(
+    verb: Verb,
+    target: &std::ffi::OsStr,
+    as_hint: Option<&str>,
+    cache_dir: &Path,
+    wait: bool,
+) -> anyhow::Result<()> {
     let v = verb.name();
     let socket = match std::env::var_os(SOCK_ENV).filter(|s| !s.is_empty()) {
         Some(s) => PathBuf::from(s),
@@ -959,7 +998,7 @@ pub fn run(
         resolve_located(verb, &std::env::current_dir()?, Path::new(target))?
     };
 
-    let opened = open_in_croft(v, &socket, &path, at);
+    let opened = open_in_croft(v, &socket, &path, at, wait);
     // Nor does one whose croft cannot open it: a stale socket (the croft
     // that set it has exited) or a refusal takes back the empty file created
     // just above, and never a file that was already there (#848).
@@ -1004,8 +1043,14 @@ fn open_in_croft(
     socket: &Path,
     path: &Path,
     at: Option<(usize, usize)>,
+    wait: bool,
 ) -> anyhow::Result<()> {
-    match send(socket, &ViewRequest::at(path, at)) {
+    let req = if wait {
+        ViewRequest::for_wait(path, at, caller_pane_uid())
+    } else {
+        ViewRequest::at(path, at)
+    };
+    match send(socket, &req) {
         Ok(ViewReply::Ok) => Ok(()),
         Ok(ViewReply::Err { message }) => anyhow::bail!("croft {v}: {message}"),
         Err(e)

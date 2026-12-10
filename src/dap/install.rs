@@ -416,11 +416,13 @@ pub fn ensure_js_debug() -> Result<PathBuf> {
 /// one that is not the pinned release. Follows redirects (the GitHub release
 /// URL 302s to a CDN).
 fn download_to_file(url: &str, dest: &Path) -> Result<()> {
-    let resp = crate::net::get(url)
+    let resp = crate::net::builder(url)
         .timeout(SETUP_STEP_LIMIT)
+        .build()
+        .get(url)
         .call()
         .context("downloading js-debug release")?;
-    let bytes = crate::net::read_capped(resp.into_reader(), MAX_JS_DEBUG_BYTES)
+    let bytes = crate::net::read_capped(resp.into_body().into_reader(), MAX_JS_DEBUG_BYTES)
         .context("reading js-debug release body")?;
     verify_js_debug(&bytes)?;
     std::fs::write(dest, &bytes).context("writing js-debug release tarball")?;
@@ -565,7 +567,8 @@ mod tests {
             "https://github.com/microsoft/vscode-js-debug/releases/download/{JS_DEBUG_VERSION}/js-debug-dap-{JS_DEBUG_VERSION}.tar.gz"
         );
         let resp = crate::net::get(&url).call().expect("download js-debug");
-        let bytes = crate::net::read_capped(resp.into_reader(), MAX_JS_DEBUG_BYTES).unwrap();
+        let bytes =
+            crate::net::read_capped(resp.into_body().into_reader(), MAX_JS_DEBUG_BYTES).unwrap();
         verify_js_debug(&bytes).expect("the pinned digest matches the release");
     }
 

@@ -121,6 +121,7 @@ impl Editor {
         };
         // A snippet body is text the user chose, not text they wrote (#349).
         self.insert_str_as_in(&inserted, crate::provenance::Seat::Generated, group);
+        let end = (self.cursor_row, self.cursor_col);
 
         let mut abs: std::collections::VecDeque<(usize, usize, usize)> = parsed
             .stops
@@ -137,6 +138,16 @@ impl Editor {
                 (row, c, s.len)
             })
             .collect();
+        // Per the LSP/VS Code snippet grammar, a snippet with stops but no
+        // explicit `$0` has an implicit final stop at the end of the inserted
+        // text, so Tab after the last placeholder jumps to the end instead of
+        // indenting mid-line (#1023).
+        if !abs.is_empty()
+            && !parsed.stops.iter().any(|s| s.num == 0)
+            && abs.back() != Some(&(end.0, end.1, 0))
+        {
+            abs.push_back((end.0, end.1, 0));
+        }
         let Some(first) = abs.pop_front() else {
             return; // no stops: leave the caret at the end of the insertion
         };
