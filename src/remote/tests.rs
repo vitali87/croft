@@ -2914,3 +2914,193 @@ fn a_noisy_tar_failure_reaches_the_remote() {
         fed.len()
     );
 }
+
+/// The tests that signal this process share its handlers and the one
+/// caught-signal flag, so they take turns.
+#[cfg(unix)]
+static SIGNAL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// #1006: when `croft remote` receives `SIGHUP` (terminal/tmux closed),
+/// `wait_child_or_signal` stops waiting promptly, terminates the foreground
+/// child, and lets `SshControl::drop` send `ssh -O exit` and remove the
+/// `/tmp/croft-ssh-*` socket directory.
+#[cfg(unix)]
+#[test]
+fn sighup_tears_down_remote_child_and_drops_ssh_control_master() {
+    let _turn = SIGNAL_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::Builder::new()
+        .prefix("croft-sighup-master")
+        .tempdir()
+        .unwrap();
+    let socket_dir = dir.path().join("ctl-dir");
+    std::fs::create_dir(&socket_dir).unwrap();
+    let socket_path = socket_dir.join("ctl");
+    let bin = tempfile::Builder::new()
+        .prefix("croft-sighup-bin")
+        .tempdir()
+        .unwrap();
+    let log_file = bin.path().join("ssh-exit.log");
+    let bin_path = bin.path().to_path_buf();
+    let log_for_thread = log_file.clone();
+    let socket_dir_for_thread = socket_dir.clone();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        crate::proc::stand_in_script(
+            &bin_path,
+            "ssh",
+            &format!("echo \"$*\" >> '{}'\n", log_for_thread.display()),
+        );
+        let _guard = session::RemoteSignalGuard::install();
+        let ssh = SshControl {
+            host: String::from("devbox"),
+            socket_dir: socket_dir_for_thread.clone(),
+            socket_path,
+        };
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn sleep child");
+        let sender = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGHUP);
+            }
+        });
+        let outcome = session::wait_child_or_signal(&mut child).expect("wait succeeds");
+        sender.join().unwrap();
+        let got_sighup = matches!(outcome, session::ChildWait::Signaled(libc::SIGHUP));
+        drop(ssh);
+        let _ = tx.send(got_sighup);
+    });
+
+    let got_sighup = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("wait_child_or_signal must wake promptly on SIGHUP");
+    assert!(got_sighup, "expected ChildWait::Signaled(SIGHUP)");
+    assert!(
+        !socket_dir.exists(),
+        "SshControl::drop must remove the socket directory after SIGHUP"
+    );
+    let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        logged.contains("-O exit devbox"),
+        "SshControl::drop must send ssh -O exit on SIGHUP: {logged:?}"
+    );
+}
+
+/// Send this process `SIGINT` after `delay`, as Ctrl+C at its terminal does.
+#[cfg(unix)]
+fn interrupt_after(delay: std::time::Duration) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        // SAFETY: signals this process; the test's guard catches it.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGINT);
+        }
+    })
+}
+
+/// #1006: Ctrl+C while the connection is being re-established stops it at
+/// once, in the wait between attempts and while an attempt's ssh is still
+/// connecting, instead of running out all 30 attempts: croft now catches
+/// the signal, so nothing else ends the loop.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_reconnecting_at_once() {
+    use std::time::{Duration, Instant};
+    let _turn = SIGNAL_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // An offline host: each attempt fails at once, then waits 2 s.
+    let offline = tempfile::tempdir().unwrap();
+    let log = offline.path().join("ssh.log");
+    crate::proc::stand_in_script(
+        offline.path(),
+        "ssh",
+        &format!("echo \"$*\" >> '{}'\nexit 255\n", log.display()),
+    );
+    let guard = session::RemoteSignalGuard::install();
+    let sender = interrupt_after(Duration::from_millis(300));
+    let started = Instant::now();
+    assert!(session::reconnect_master("devbox").is_none());
+    sender.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stopped in the wait, not after it: {:?}",
+        started.elapsed()
+    );
+    let attempts = std::fs::read_to_string(&log).unwrap().lines().count();
+    assert!(attempts <= 1, "no attempt after Ctrl+C: {attempts}");
+    drop(guard);
+
+    // A host that never answers: the attempt's ssh is still connecting.
+    let silent = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(silent.path(), "ssh", "exec sleep 30\n");
+    let _guard = session::RemoteSignalGuard::install();
+    let sender = interrupt_after(Duration::from_millis(300));
+    let started = Instant::now();
+    assert!(session::reconnect_master("devbox").is_none());
+    sender.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the connecting ssh was stopped: {:?}",
+        started.elapsed()
+    );
+}
+
+/// #1006: the session master closes itself a minute after its last client
+/// leaves, so while croft still needs it with nothing running through it
+/// (a first install's download, local build or question) a hold keeps one
+/// client attached; the client ends when the hold drops. A master that has
+/// gone gives a hold that keeps nothing open, at once.
+#[cfg(unix)]
+#[test]
+fn a_hold_keeps_a_client_on_the_master_until_it_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = dir.path().join("ssh.log");
+    // The stand-in runs the remote command here, as the host would.
+    crate::proc::stand_in_script(
+        &bin,
+        "ssh",
+        &format!(
+            "echo \"$*\" >> '{}'\nfor last; do :; done\nexec sh -c \"$last\"\n",
+            log.display()
+        ),
+    );
+    let socket_dir = dir.path().join("ctl-dir");
+    std::fs::create_dir(&socket_dir).unwrap();
+    let ssh = SshControl {
+        host: String::from("devbox"),
+        socket_path: socket_dir.join("ctl"),
+        socket_dir,
+    };
+
+    let mut hold = ssh.hold();
+    let pid = hold.attached_pid().expect("a client is attached");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains(&format!(
+            "-S {} -o ControlMaster=no",
+            ssh.socket_path.display()
+        )) && calls.contains("devbox echo; cat >/dev/null"),
+        "through the master: {calls}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(hold.still_attached(), "it stays while held");
+    drop(hold);
+    // SAFETY: probes whether the client's process is gone (reaped).
+    let gone = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0;
+    assert!(gone, "the client ended with the hold");
+
+    // The master has gone: the client says nothing and ends.
+    let gone_bin = dir.path().join("gone");
+    std::fs::create_dir(&gone_bin).unwrap();
+    crate::proc::stand_in_script(&gone_bin, "ssh", "exit 255\n");
+    assert!(ssh.hold().attached_pid().is_none());
+}

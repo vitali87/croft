@@ -51,12 +51,33 @@ impl SshControl {
         // Each connect attempt is bounded, so a reconnect against a host that
         // is still asleep/offline fails fast instead of hanging, and the
         // master tears itself down promptly once the link goes away.
-        let status = Ssh::session_master(&socket_path)
+        // The wait ends early on a signal `RemoteSignalGuard` caught (#1006):
+        // a `kill` or a closed terminal reaches croft, not always this ssh,
+        // which may sit at a password prompt for good.
+        let waited = Ssh::session_master(&socket_path)
             .arg(host)
             .into_command()
-            .status()
-            .context("starting SSH control connection")?;
+            .spawn()
+            .context("starting SSH control connection")
+            .and_then(|mut child| super::session::wait_child_or_signal(&mut child));
+        let status = match waited {
+            Ok(super::session::ChildWait::Exited(status)) => status,
+            Ok(super::session::ChildWait::Signaled(_)) => {
+                // The master may have gone to the background just as the
+                // signal landed: close it rather than leave it running.
+                if socket_path.exists() {
+                    let _ = exit_request(&socket_path, host).status();
+                }
+                let _ = std::fs::remove_dir_all(&socket_dir);
+                anyhow::bail!("connecting to {host} was interrupted");
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&socket_dir);
+                return Err(e);
+            }
+        };
         if !status.success() {
+            let _ = std::fs::remove_dir_all(&socket_dir);
             anyhow::bail!("ssh control connection exited with {status}");
         }
         Ok(Self {
@@ -68,6 +89,52 @@ impl SshControl {
 
     pub(super) fn command(&self) -> Command {
         ssh_socket_command(&self.socket_path, false)
+    }
+
+    /// Keep the master open while the returned hold lives (#1006).
+    ///
+    /// The session master closes itself once it has had no client for
+    /// `ControlPersist` (60 s), so a master croft no longer runs for does not
+    /// stay logged in. Croft itself can leave it idle that long, though: a
+    /// first install downloads or cross-builds locally, or waits on the
+    /// user's answer, before its next command, and that command could then
+    /// only log in afresh, without a prompt, which a password host refuses.
+    /// The hold is one client through the master that reads its input until
+    /// croft closes it: when the hold drops, or when croft dies however it
+    /// dies, the client ends and the master's countdown starts.
+    ///
+    /// It returns once the client is attached. A master that has gone gives
+    /// a hold that keeps nothing open.
+    pub(super) fn hold(&self) -> MasterHold {
+        use std::io::BufRead as _;
+        let mut command = ssh_socket_command(&self.socket_path, false);
+        command
+            .arg(&self.host)
+            .arg(HOLD_SCRIPT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Its own process group: the Ctrl+C typed at a build or a prompt is
+        // for those, not for the client keeping the master open.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let Ok(mut child) = command.spawn() else {
+            return MasterHold(None);
+        };
+        // The remote's first line says the client is attached. Nothing comes
+        // when it could not be: then it has already ended.
+        let mut line = String::new();
+        let attached = child.stdout.take().is_some_and(|out| {
+            std::io::BufReader::new(out)
+                .read_line(&mut line)
+                .is_ok_and(|n| n > 0)
+        });
+        if !attached {
+            let _ = child.kill();
+            let _ = child.wait();
+            return MasterHold(None);
+        }
+        MasterHold(Some(child))
     }
 
     /// A command for the background install path, which runs while the user is
@@ -117,6 +184,37 @@ pub(super) fn ssh_socket_command(socket_path: &Path, background: bool) -> Comman
         client.background().into_command()
     } else {
         client.into_command()
+    }
+}
+
+/// What a [`MasterHold`]'s client runs on the remote: a line to say it is
+/// attached, then nothing until its input closes.
+const HOLD_SCRIPT: &str = "echo; cat >/dev/null";
+
+/// A client keeping an [`SshControl`]'s master open ([`SshControl::hold`]).
+pub(super) struct MasterHold(Option<std::process::Child>);
+
+#[cfg(test)]
+impl MasterHold {
+    /// The attached client's process id, when one is attached.
+    pub(super) fn attached_pid(&self) -> Option<u32> {
+        self.0.as_ref().map(std::process::Child::id)
+    }
+
+    /// Whether the attached client is still running.
+    pub(super) fn still_attached(&mut self) -> bool {
+        self.0
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+}
+
+impl Drop for MasterHold {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
