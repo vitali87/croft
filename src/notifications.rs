@@ -1135,10 +1135,16 @@ mod tests {
         let out = dir.path().join("hit.txt");
         let mut c = sink("command");
         c.min_duration_secs = Some(0);
+        // Written aside and renamed into place: the shell creates a `>`
+        // target before printf writes to it, so polling for the file alone
+        // could read it empty when the shell was descheduled in between.
         c.argv = vec![
             "/bin/sh".into(),
             "-c".into(),
-            format!("printf '%s' \"$CROFT_EVENT\" > '{}'", out.display()),
+            format!(
+                "printf '%s' \"$CROFT_EVENT\" > '{0}.part' && mv '{0}.part' '{0}'",
+                out.display()
+            ),
         ];
         let notifier = Notifier::new(&[c]);
         notifier.emit(finished(1), dir.path(), "h");
