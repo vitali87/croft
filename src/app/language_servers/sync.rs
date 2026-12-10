@@ -323,8 +323,9 @@ impl App {
             fs_watch::offload_drop(old);
         }
         // A format-on-save in flight dies with its server; save unformatted,
-        // as when a reply fails.
-        if self.format_request_id.take().is_some() {
+        // as when a reply fails. Its hold on the file's server text goes
+        // with it, so the new servers are sent the file (#1089).
+        if self.abandon_format_request() {
             self.complete_pending_save();
         }
         self.lsp.manager = match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {

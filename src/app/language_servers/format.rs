@@ -4,6 +4,11 @@
 
 use super::*;
 
+/// Why a Format Document or Format Selection is not sent (#1089).
+const FORMAT_WAITS_FOR_SAVE: &str =
+    "Formatting waits: another tab's format on save is still running";
+const FORMAT_WAITS_FOR_CHECK: &str = "Formatting waits: an approval check is reading this file";
+
 /// Compare two paths for identity, falling back to canonical paths when one
 /// side went through a symlink (such as macOS `/var` vs `/private/var`).
 fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -120,13 +125,74 @@ impl App {
             return;
         };
         let buffer_id = self.editor.buffer_id;
+        if self.format_on_save_in_flight_elsewhere(&path, Some(buffer_id)) {
+            self.status = String::from(FORMAT_WAITS_FOR_SAVE);
+            return;
+        }
         self.start_format_document_for(path, Some(buffer_id));
+    }
+
+    /// Forget the LSP format request in flight, if any, with everything
+    /// that rides on it: its reply will not be applied, so the hold it put
+    /// on its file's server text ends with it (#1089). Returns whether one
+    /// was in flight.
+    pub(in crate::app) fn abandon_format_request(&mut self) -> bool {
+        self.format_request_seq = None;
+        self.format_request_buffer = None;
+        self.format_request_held_path = None;
+        self.format_request_selection = false;
+        self.format_request_id.take().is_some()
+    }
+
+    /// Whether a format-on-save is waiting on the LSP reply for another tab
+    /// than `(path, buffer_id)` (#1089). A Format Document or Format
+    /// Selection sent now would replace that request, and the save would
+    /// lose its formatting, so it waits instead.
+    fn format_on_save_in_flight_elsewhere(&self, path: &Path, buffer_id: Option<u64>) -> bool {
+        self.format_request_id.is_some()
+            && self.save_after_format.is_some()
+            && !self.pending_format_save_matches(path, buffer_id)
+    }
+
+    /// Put the target tab's own text on the server right before a format
+    /// request for it (#1089). `sync_lsp` sends only a file's primary tab
+    /// and tells tabs apart by edit count alone, so the text it last sent
+    /// can be another split's: an answer computed from that would land in
+    /// this tab. A target that is not the primary tab holds its file back
+    /// from `sync_lsp` until the reply lands, and the primary's text goes
+    /// back then. A request still in flight is replaced by the new one, so
+    /// its hold ends here.
+    fn send_format_target_text(
+        &mut self,
+        path: &Path,
+        buffer_id: Option<u64>,
+        text: String,
+        seq: u64,
+    ) {
+        self.abandon_format_request();
+        self.sync_lsp();
+        let primary = self
+            .lsp_doc_tabs()
+            .find(|t| t.path.as_deref() == Some(path))
+            .map(|t| t.buffer_id);
+        let held = buffer_id.is_some() && primary != buffer_id;
+        let Some(lsp) = self.lsp.manager.as_mut() else {
+            return;
+        };
+        if self.lsp.last_seen.contains_key(path) {
+            lsp.change_doc(path.to_path_buf(), text);
+        } else {
+            lsp.open_doc(path.to_path_buf(), text);
+        }
+        let seen = if held { u64::MAX } else { seq };
+        self.lsp.last_seen.insert(path.to_path_buf(), seen);
+        self.format_request_held_path = held.then(|| path.to_path_buf());
     }
 
     /// Request formatting (Prettier or LSP) for an open buffer tab at `path`
     /// (and optional `buffer_id`), whether it is active, a background tab, or
     /// in an inactive split (#1089). Returns true if a format job/request was
-    /// started.
+    /// started, or the save waiting on it was settled without one.
     pub(in crate::app) fn start_format_document_for(
         &mut self,
         path: PathBuf,
@@ -160,40 +226,30 @@ impl App {
             self.status = String::from("No language server for this file");
             return false;
         }
-        // Flush any unsent didOpen/didChange before requesting formatting so
-        // focus-change auto-save (which runs earlier in the tick than
-        // `sync_lsp`) never asks the server to format stale text (#1089).
-        self.sync_lsp();
-        // `sync_lsp` only syncs the first open tab for each path; if formatting
-        // targets a different split copy of the same file (e.g. a dirty
-        // inactive split behind a clean focused split), push its text now and
-        // mark `last_seen` stale so the next `sync_lsp` resyncs afterwards.
-        let primary_buf_id = self
-            .lsp_doc_tabs()
-            .find(|t| t.path.as_deref() == Some(path.as_path()))
-            .map(|t| t.buffer_id);
-        let needs_target_sync = buffer_id.is_some() && primary_buf_id != buffer_id;
+        // The server holds a proposal's text for this file while an approval
+        // check reads it (#347): a request now would format the proposal, and
+        // sending this tab's text would pull it out from under the check. A
+        // save waiting on the format goes to disk as typed instead.
+        if self.approval_check.as_ref().is_some_and(|c| c.path == path) {
+            if self.pending_format_save_matches(&path, buffer_id) {
+                self.save_without_formatting("an approval check is reading its text");
+                return true;
+            }
+            self.status = String::from(FORMAT_WAITS_FOR_CHECK);
+            return false;
+        }
         // Mirror the editor's indentation preference; servers that carry their
         // own config (rustfmt, ruff) ignore these but the fields are
         // required by the LSP request.
         let (tab_size, insert_spaces) = indent;
+        self.send_format_target_text(&path, buffer_id, sent, seq);
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return false;
         };
-        if needs_target_sync {
-            if self.lsp.last_seen.contains_key(&path) {
-                lsp.change_doc(path.clone(), sent);
-            } else {
-                lsp.open_doc(path.clone(), sent);
-            }
-            self.lsp.last_seen.insert(path.clone(), u64::MAX);
-        }
-        let held_path = needs_target_sync.then(|| path.clone());
         let id = lsp.request_formatting(path, tab_size, insert_spaces);
         self.format_request_id = Some(id);
         self.format_request_seq = Some(seq);
         self.format_request_buffer = buffer_id;
-        self.format_request_held_path = held_path;
         self.format_request_selection = false;
         self.status = String::from("Formatting document");
         true
@@ -237,16 +293,31 @@ impl App {
         let end = self.editor.pos_to_utf16(er, ec);
         let (tab_size, insert_spaces) = self.editor.indent_preference();
         let buffer_id = self.editor.buffer_id;
-        let seq = self.format_target_seq_for(&path, Some(buffer_id));
-        let Some(lsp) = self.lsp.manager.as_mut() else {
+        let seq = self.editor.edit_seq;
+        if self.lsp.manager.is_none() {
             self.status = String::from("No language server for this file");
+            return;
+        }
+        // The same waits as Format Document's (#1089): neither another tab's
+        // format-on-save nor an approval check loses the server's text to
+        // this request.
+        if self.format_on_save_in_flight_elsewhere(&path, Some(buffer_id)) {
+            self.status = String::from(FORMAT_WAITS_FOR_SAVE);
+            return;
+        }
+        if self.approval_check.as_ref().is_some_and(|c| c.path == path) {
+            self.status = String::from(FORMAT_WAITS_FOR_CHECK);
+            return;
+        }
+        let text = self.editor.document_text();
+        self.send_format_target_text(&path, Some(buffer_id), text, seq);
+        let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
         };
         let id = lsp.request_range_formatting(path, start, end, tab_size, insert_spaces);
         self.format_request_id = Some(id);
-        self.format_request_seq = seq;
+        self.format_request_seq = Some(seq);
         self.format_request_buffer = Some(buffer_id);
-        self.format_request_held_path = None;
         self.format_request_selection = true;
         self.status = String::from("Formatting selection");
     }
@@ -355,11 +426,7 @@ impl App {
             return;
         };
         let buffer_id = self.save_after_format_buffer;
-        self.format_request_id = None;
-        self.format_request_seq = None;
-        self.format_request_buffer = None;
-        self.format_request_held_path = None;
-        self.format_request_selection = false;
+        self.abandon_format_request();
         self.prettier_job = None;
         self.prettier_job_buffer = None;
         self.complete_pending_save();

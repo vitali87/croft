@@ -835,11 +835,7 @@ impl App {
             && (pending != path
                 || (prev_buf.is_some() && buffer_id.is_some() && prev_buf != buffer_id))
         {
-            self.format_request_id = None;
-            self.format_request_seq = None;
-            self.format_request_buffer = None;
-            self.format_request_held_path = None;
-            self.format_request_selection = false;
+            self.abandon_format_request();
             self.prettier_job = None;
             self.prettier_job_buffer = None;
             self.write_tab_to_disk_for(&pending, prev_buf, prev_auto);
