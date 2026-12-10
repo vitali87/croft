@@ -1,0 +1,1 @@
+fix: Exclude the trailing row when a multi-line selection ends at column 1 (such as after `Shift+Down`) across line commands (Toggle Comment, Indent/Dedent, Move/Duplicate Lines, Sort Lines, Join Lines, and Delete Line) and keep selection endpoints attached to moved or duplicated blocks (#1017).
