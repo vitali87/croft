@@ -272,6 +272,103 @@ fn a_prefix_click_defers_to_the_builtin_for_a_file_reference_too() {
     );
 }
 
+/// #991: Ctrl+click in a terminal opens bare file paths (`Makefile`,
+/// `shop/cart.py`), pytest node IDs (`tests/test_pricing.py::test_total` at
+/// the test's line), and non-ASCII `path:line` references (`shop/données.py:2`).
+#[test]
+fn terminal_ctrl_click_opens_bare_paths_pytest_nodes_and_unicode_refs() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("shop")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("Makefile"), "all:\n\techo hi\n").unwrap();
+    std::fs::write(root.join("shop/données.py"), "x = 1\ny = 2\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_pricing.py"),
+        "def helper():\n    pass\n\ndef test_total():\n    assert True\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_cart.py"),
+        "class TestFirst:\n    def test_total(self):\n        pass\n\n\
+         class TestSecond:\n    def test_total(self):\n        pass\n",
+    )
+    .unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.show_terminal = true;
+    app.focus_pane(Pane::Terminal);
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    app.terminals[0].feed_bytes_for_test(
+        " M Makefile\r\nFAILED tests/test_pricing.py::test_total\r\nsee shop/données.py:2\r\n\
+         FAILED tests/test_cart.py::TestSecond::test_total[price::usd]\r\n"
+            .as_bytes(),
+    );
+    term.draw(|f| app.render(f)).unwrap();
+
+    let click = |app: &mut App, needle: &str| {
+        let (col, row) = cell_carrying(&app.terminals[0], needle)
+            .unwrap_or_else(|| panic!("pane must carry {needle:?}"));
+        let mut ev = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
+        ev.modifiers = KeyModifiers::CONTROL;
+        app.handle_mouse(ev);
+    };
+
+    click(&mut app, "Makefile");
+    assert!(
+        app.editor
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("Makefile")),
+        "bare Makefile opens: {:?}",
+        app.editor.path
+    );
+
+    click(&mut app, "tests/test_pricing.py::test_total");
+    assert!(
+        app.editor
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("test_pricing.py")),
+        "pytest node opens file: {:?}",
+        app.editor.path
+    );
+    assert_eq!(
+        app.editor.cursor_row, 3,
+        "jumps to `def test_total():` (line 4)"
+    );
+
+    click(&mut app, "shop/données.py:2");
+    assert!(
+        app.editor
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("données.py")),
+        "unicode path:line opens file: {:?}",
+        app.editor.path
+    );
+    assert_eq!(app.editor.cursor_row, 1, "jumps to line 2 (0-based 1)");
+
+    // The class picks which `test_total`, and the `::` inside the
+    // parameter ID is not taken for the test's name.
+    click(&mut app, "test_cart.py::TestSecond");
+    assert!(
+        app.editor
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("test_cart.py")),
+        "pytest node opens file: {:?}",
+        app.editor.path
+    );
+    assert_eq!(
+        app.editor.cursor_row, 5,
+        "TestSecond's `def test_total` (line 6), not TestFirst's"
+    );
+}
+
 #[test]
 fn outline_scrollbar_drag_is_not_hijacked_by_the_sidebar_splitter() {
     use crate::lsp::manager::{OutlineKind, OutlineSymbol};

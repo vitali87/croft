@@ -1276,6 +1276,12 @@ impl App {
         t.line_text_at(col, row).is_some_and(|(text, c)| {
             crate::port_detect::url_at(&text, c).is_some()
                 || crate::file_ref::file_ref_at(&text, c).is_some()
+                || crate::file_ref::bare_path_candidates_at(&text, c)
+                    .into_iter()
+                    .any(|cand| {
+                        self.resolve_pane_path(idx, &cand)
+                            .is_some_and(|p| p.is_file())
+                    })
         })
     }
 
@@ -1310,13 +1316,31 @@ impl App {
         let Some((text, c)) = self.terminal().line_text_at(col, row) else {
             return false;
         };
-        let Some(fr) = crate::file_ref::file_ref_at(&text, c) else {
-            return false;
-        };
-        let Some(abs) = self.resolve_pane_path(self.active_terminal, &fr.path) else {
-            return false;
-        };
-        self.open_resolved_file_ref(&abs, fr.line, fr.column, fr.end_line)
+        if let Some(node) = crate::file_ref::pytest_node_at(&text, c)
+            && let Some(abs) = self.resolve_pane_path(self.active_terminal, &node.path)
+            && abs.is_file()
+        {
+            let line = find_python_def_line(&abs, &node.classes, &node.test).unwrap_or(1);
+            if self.open_resolved_file_ref(&abs, line, None, None) {
+                return true;
+            }
+        }
+        if let Some(fr) = crate::file_ref::file_ref_at(&text, c)
+            && let Some(abs) = self.resolve_pane_path(self.active_terminal, &fr.path)
+            && self.open_resolved_file_ref(&abs, fr.line, fr.column, fr.end_line)
+        {
+            return true;
+        }
+        // Bare file path fallback (`git status`, `ls`, `find`, quoted paths):
+        // validate against the pane's cwd / workspace before opening (#991).
+        for cand in crate::file_ref::bare_path_candidates_at(&text, c) {
+            if let Some(abs) = self.resolve_pane_path(self.active_terminal, &cand)
+                && self.open_resolved_file_ref(&abs, 1, None, None)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// A path printed in pane `idx`, made absolute: `~` against $HOME, a
@@ -1338,11 +1362,20 @@ impl App {
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.workspace_root().to_path_buf());
         let joined = cwd.join(&path);
-        Some(if joined.is_file() {
-            joined
-        } else {
-            self.workspace_root().join(&path)
-        })
+        if joined.is_file() {
+            return Some(joined);
+        }
+        let primary = self.workspace_root().join(&path);
+        if primary.is_file() {
+            return Some(primary);
+        }
+        for root in self.roots.iter() {
+            let cand = root.join(&path);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        Some(primary)
     }
 
     /// Jump the editor to an absolute `path:line[:col]`, recording where the
@@ -2384,4 +2417,21 @@ pub(super) fn key_to_bytes(key: KeyEvent, app_cursor: bool) -> Vec<u8> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The 1-based line of the test a pytest node names in a Python file
+/// (bounded to 1 MiB): `def <fn_name>(` or `async def <fn_name>(` inside
+/// its `classes` ([`crate::file_ref::python_def_line`]), so Ctrl+click on a
+/// pytest node ID lands straight on the test function (#991).
+fn find_python_def_line(path: &std::path::Path, classes: &[String], fn_name: &str) -> Option<u32> {
+    if fn_name.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = crate::file_ref::python_def_line(&text, classes, fn_name)?;
+    u32::try_from(line + 1).ok()
 }
