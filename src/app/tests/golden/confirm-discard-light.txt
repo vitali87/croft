@@ -64,7 +64,7 @@ r00 c005-014 fg=#1f1f1f bg=#e8e8e8 mod=BOLD
 r00 c015-031 fg=darkgray bg=#ffffff
 r00 c032-034 fg=#1f1f1f bg=#e8e8e8 mod=BOLD
 r00 c035-035 fg=darkgray bg=#ffffff
-r00 c036-046 fg=white bg=#ffffff mod=BOLD
+r00 c036-046 fg=#1f1f1f bg=#ffffff mod=BOLD
 r00 c047-071 fg=reset bg=#f8f8f8
 r00 c072-072 fg=#3b3b3b bg=#f8f8f8
 r00 c073-074 fg=reset bg=#f8f8f8
@@ -78,7 +78,7 @@ r01 c002-002 fg=#1f1f1f bg=#ffffff mod=BOLD
 r01 c003-003 fg=reset bg=#ffffff
 r01 c004-004 fg=darkgray bg=#ffffff
 r01 c005-006 fg=#616161 bg=#ffffff
-r01 c007-008 fg=#5e4e34 bg=#ffffff
+r01 c007-008 fg=#776242 bg=#ffffff
 r01 c009-014 fg=#1f1f1f bg=#ffffff mod=BOLD
 r01 c015-034 fg=reset bg=#ffffff
 r01 c035-035 fg=darkgray bg=#ffffff
@@ -89,7 +89,7 @@ r02 c000-003 fg=reset bg=#ffffff
 r02 c004-004 fg=darkgray bg=#ffffff
 r02 c005-006 fg=reset bg=#ffffff
 r02 c007-008 fg=#616161 bg=#ffffff
-r02 c009-010 fg=#5e4e34 bg=#ffffff
+r02 c009-010 fg=#776242 bg=#ffffff
 r02 c011-013 fg=#1f1f1f bg=#ffffff mod=BOLD
 r02 c014-034 fg=reset bg=#ffffff
 r02 c035-035 fg=darkgray bg=#ffffff
@@ -99,7 +99,7 @@ r03 c002-002 fg=#616161 bg=#ffffff mod=BOLD
 r03 c003-003 fg=reset bg=#ffffff
 r03 c004-004 fg=darkgray bg=#ffffff
 r03 c005-010 fg=reset bg=#ffffff
-r03 c011-012 fg=#644a3b bg=#ffffff
+r03 c011-012 fg=#82604d bg=#ffffff
 r03 c013-023 fg=#1f1f1f bg=#ffffff
 r03 c024-034 fg=reset bg=#ffffff
 r03 c035-035 fg=darkgray bg=#ffffff
@@ -114,7 +114,7 @@ r03 c079-079 fg=#005fb8 bg=#ffffff
 r04 c000-003 fg=reset bg=#ffffff
 r04 c004-004 fg=darkgray bg=#ffffff
 r04 c005-010 fg=reset bg=#add6ff
-r04 c011-012 fg=#644a3b bg=#add6ff
+r04 c011-012 fg=#82604d bg=#add6ff
 r04 c013-019 fg=#1f1f1f bg=#add6ff
 r04 c020-034 fg=reset bg=#add6ff
 r04 c035-035 fg=darkgray bg=#ffffff
@@ -128,7 +128,7 @@ r05 c002-002 fg=#616161 bg=#ffffff mod=BOLD
 r05 c003-003 fg=reset bg=#ffffff
 r05 c004-004 fg=darkgray bg=#ffffff
 r05 c005-008 fg=reset bg=#ffffff
-r05 c009-010 fg=#3b3b3b bg=#ffffff
+r05 c009-010 fg=#656565 bg=#ffffff
 r05 c011-019 fg=#1f1f1f bg=#ffffff
 r05 c020-034 fg=reset bg=#ffffff
 r05 c035-035 fg=darkgray bg=#ffffff
@@ -145,7 +145,7 @@ r05 c079-079 fg=#005fb8 bg=#ffffff
 r06 c000-003 fg=reset bg=#ffffff
 r06 c004-004 fg=darkgray bg=#ffffff
 r06 c005-008 fg=reset bg=#ffffff
-r06 c009-010 fg=#305b6e bg=#ffffff
+r06 c009-010 fg=#3b6f86 bg=#ffffff
 r06 c011-019 fg=#1f1f1f bg=#ffffff
 r06 c020-034 fg=reset bg=#ffffff
 r06 c035-035 fg=darkgray bg=#ffffff
@@ -194,7 +194,7 @@ r11 c002-002 fg=#616161 bg=#ffffff mod=BOLD
 r11 c003-003 fg=reset bg=#ffffff
 r11 c004-004 fg=#c42b1f bg=#f8f8f8
 r11 c005-005 fg=reset bg=#f8f8f8
-r11 c006-016 fg=#bf8803 bg=#f8f8f8
+r11 c006-016 fg=#8a5b00 bg=#f8f8f8
 r11 c017-074 fg=reset bg=#f8f8f8
 r11 c075-075 fg=#c42b1f bg=#f8f8f8
 r11 c076-078 fg=reset bg=#ffffff
@@ -204,7 +204,7 @@ r12 c004-004 fg=#c42b1f bg=#f8f8f8
 r12 c005-074 fg=reset bg=#f8f8f8
 r12 c075-075 fg=#c42b1f bg=#f8f8f8
 r12 c076-077 fg=reset bg=#ffffff
-r12 c078-078 fg=#bf8803 bg=#ffffff
+r12 c078-078 fg=#8a5b00 bg=#ffffff
 r12 c079-079 fg=#005fb8 bg=#ffffff
 r13 c000-001 fg=reset bg=#ffffff
 r13 c002-002 fg=#616161 bg=#ffffff mod=BOLD
@@ -243,7 +243,7 @@ r17 c004-004 fg=darkgray bg=#ffffff
 r17 c005-034 fg=reset bg=#ffffff
 r17 c035-035 fg=darkgray bg=#ffffff
 r17 c036-037 fg=#c8c8c8 bg=#ffffff
-r17 c038-039 fg=#644a3b bg=#ffffff
+r17 c038-039 fg=#82604d bg=#ffffff
 r17 c040-046 fg=#3b3b3b bg=#ffffff mod=BOLD
 r17 c047-053 fg=#c8c8c8 bg=#ffffff
 r17 c054-079 fg=reset bg=#ffffff
@@ -251,7 +251,7 @@ r18 c000-001 fg=reset bg=#ffffff
 r18 c002-002 fg=#bf3989 bg=#ffffff mod=BOLD
 r18 c003-003 fg=reset bg=#ffffff
 r18 c004-035 fg=darkgray bg=#ffffff
-r18 c036-040 fg=#bf8803 bg=#ffffff
+r18 c036-040 fg=#8a5b00 bg=#ffffff
 r18 c041-064 fg=#3b3b3b bg=#ffffff
 r18 c065-079 fg=#c8c8c8 bg=#ffffff
 r19 c000-004 fg=reset bg=#ffffff
@@ -294,6 +294,6 @@ r23 c066-066 fg=reset bg=#e8e8e8
 r23 c067-070 fg=#4b505a bg=#e8e8e8
 r23 c071-071 fg=reset bg=#e8e8e8
 r23 c072-072 fg=#dddddf bg=#e8e8e8
-r23 c073-073 fg=#dea584 bg=#dddddf
+r23 c073-073 fg=#82604d bg=#dddddf
 r23 c074-078 fg=#3b3b3b bg=#dddddf
 r23 c079-079 fg=#dddddf bg=#e8e8e8

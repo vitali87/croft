@@ -952,7 +952,7 @@ impl ProblemsPanel {
             ),
             Span::styled(
                 format!("{} ", icon.glyph),
-                Style::default().fg(cx.theme.ui(icon.color)),
+                Style::default().fg(cx.theme.icon_fg(icon.color)),
             ),
             Span::styled(
                 group.name.clone(),

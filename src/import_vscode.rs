@@ -358,6 +358,11 @@ const SETTINGS: &[SettingMap] = &[
         convert: none_means_disabled,
     },
     SettingMap {
+        vscode: "workbench.editor.enablePreviewFromQuickOpen",
+        croft: "quick_open_preview",
+        convert: as_bool,
+    },
+    SettingMap {
         vscode: "editor.renderWhitespace",
         croft: "render_whitespace",
         convert: as_whitespace_mode,
@@ -2560,6 +2565,21 @@ mod tests {
         let junk = json!({ "debug.saveBeforeStart": 3 });
         let (mapped, _, _) = map_settings(junk.as_object().unwrap());
         assert!(!mapped.contains_key("disable_save_before_debug"));
+    }
+
+    /// #1010: `workbench.editor.enablePreviewFromQuickOpen` maps straight to
+    /// `quick_open_preview`.
+    #[test]
+    fn quick_open_preview_setting_maps_from_vscode() {
+        let on = json!({ "workbench.editor.enablePreviewFromQuickOpen": true });
+        let (mapped, _, _) = map_settings(on.as_object().unwrap());
+        assert_eq!(mapped["quick_open_preview"], json!(true));
+        let off = json!({ "workbench.editor.enablePreviewFromQuickOpen": false });
+        let (mapped, _, _) = map_settings(off.as_object().unwrap());
+        assert_eq!(mapped["quick_open_preview"], json!(false));
+        assert!(crate::settings_table::workspace_may_set(
+            "quick_open_preview"
+        ));
     }
 
     /// The workspace layer and this importer must read a VS Code settings

@@ -184,6 +184,7 @@ impl App {
     /// the pane it is in and picking the item where a right-click picks it
     /// (an Explorer row, a capture, a terminal pane).
     pub(super) fn open_context_menu(&mut self, target: MenuTarget, at: (u16, u16)) {
+        self.context_menu_editor_owner = None;
         match target {
             MenuTarget::Minimap => self.open_minimap_menu(at.0, at.1),
             MenuTarget::Commit(commit) => {
@@ -685,10 +686,11 @@ impl App {
             ));
         }
         self.context_menu = Some(ContextMenu::flat(at, items, self.tree.root.clone()));
+        self.bind_context_menu_to_active_editor();
     }
 
     /// The text's menu at buffer position `(row, col)`.
-    fn open_text_menu(&mut self, row: usize, col: usize, at: (u16, u16)) {
+    pub(super) fn open_text_menu(&mut self, row: usize, col: usize, at: (u16, u16)) {
         self.focus_pane(Pane::Editor);
         let mut items = vec![(
             String::from("Go to Definition"),
@@ -815,6 +817,7 @@ impl App {
             MenuAction::ShowCommandPalette,
         ));
         self.context_menu = Some(menu);
+        self.bind_context_menu_to_active_editor();
     }
 }
 

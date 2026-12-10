@@ -1,7 +1,7 @@
 croft screen golden v1
-scene: workbench-theme-presentability
+scene: workbench-theme-present
 size: 120x40
-theme: presentability
+theme: present
 colour depth: truecolor
 settled after: 1 frame
 caret: row 3 col 43

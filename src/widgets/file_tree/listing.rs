@@ -119,10 +119,28 @@ impl FileTree {
     /// unloaded so reopening reloads fresh, skipping the directory walk
     /// entirely.
     pub fn refresh_children(&mut self, idx: usize) {
+        self.refresh_children_inner(idx);
+    }
+
+    /// Core of [`Self::refresh_children`], returning `true` when `self.nodes`
+    /// was touched and `false` when `idx` was already a collapsed, unloaded,
+    /// non-compacted folder with no child rows to drop (#1015).
+    fn refresh_children_inner(&mut self, idx: usize) -> bool {
         if idx >= self.nodes.len() || !self.nodes[idx].is_dir {
-            return;
+            return false;
         }
         let depth = self.nodes[idx].depth;
+        let has_children = self
+            .nodes
+            .get(idx + 1)
+            .is_some_and(|next| next.depth > depth);
+        if !self.nodes[idx].expanded
+            && !self.nodes[idx].loaded
+            && self.nodes[idx].folded == 0
+            && !has_children
+        {
+            return false;
+        }
         let mut end = idx + 1;
         while end < self.nodes.len() && self.nodes[end].depth > depth {
             end += 1;
@@ -159,7 +177,7 @@ impl FileTree {
             if self.anchor >= self.nodes.len() {
                 self.anchor = self.selected;
             }
-            return;
+            return true;
         }
         if self.selected >= self.nodes.len() {
             self.selected = self.nodes.len().saturating_sub(1);
@@ -168,34 +186,153 @@ impl FileTree {
             self.anchor = self.nodes.len().saturating_sub(1);
         }
         self.prune_marks();
+        true
+    }
+
+    /// Return the lazily cached canonical path for a workspace `root` (#1015).
+    /// Populated on demand (never during `FileTree::new` / `add_root`) so
+    /// startup incurs zero extra filesystem syscalls before the first frame.
+    fn cached_canon_root(&self, root: &Path) -> PathBuf {
+        if let Some(cached) = self.canon_roots.borrow().get(root) {
+            return cached.clone();
+        }
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        self.canon_roots
+            .borrow_mut()
+            .insert(root.to_path_buf(), canon.clone());
+        canon
+    }
+
+    /// Map a directory path to its row using a caller-supplied lookup function
+    /// (either a linear scan over `self.nodes` or an O(1) bulk-refresh map),
+    /// rewriting workspace-root prefixes between raw and cached canonical forms
+    /// so symlinked roots (`/tmp` vs `/private/tmp`) resolve without calling
+    /// `realpath()` on every folder node (#1015).
+    fn resolve_dir_with(
+        &self,
+        path: &Path,
+        mut find_exact: impl FnMut(&Path) -> Option<usize>,
+    ) -> Option<usize> {
+        if let Some(idx) = find_exact(path) {
+            return Some(idx);
+        }
+        for root in self.root_paths() {
+            let canon = self.cached_canon_root(root);
+            if canon != root {
+                if let Ok(rel) = path.strip_prefix(&canon) {
+                    let rewritten = if rel.as_os_str().is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        root.join(rel)
+                    };
+                    if let Some(idx) = find_exact(&rewritten) {
+                        return Some(idx);
+                    }
+                }
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let rewritten = if rel.as_os_str().is_empty() {
+                        canon.clone()
+                    } else {
+                        canon.join(rel)
+                    };
+                    if let Some(idx) = find_exact(&rewritten) {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        // Fallback: a single `canonicalize()` of the lookup target handles
+        // symlinked aliases or `..` segments inside or outside a known root
+        // without restoring per-node `realpath()` calls across `self.nodes`.
+        let canon_target = path.canonicalize().ok()?;
+        if let Some(idx) = find_exact(&canon_target) {
+            return Some(idx);
+        }
+        for root in self.root_paths() {
+            let canon = self.cached_canon_root(root);
+            if let Ok(rel) = canon_target.strip_prefix(&canon) {
+                let rewritten = if rel.as_os_str().is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(rel)
+                };
+                if let Some(idx) = find_exact(&rewritten) {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    /// Build a path -> row-index map of every directory row (and every folded
+    /// ancestor it shows) for O(1) lookup across a bulk refresh batch (#1015).
+    fn build_dir_index(&self) -> HashMap<PathBuf, usize> {
+        let mut map = HashMap::with_capacity(self.nodes.len());
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if !node.is_dir {
+                continue;
+            }
+            for shown in node.shown_paths() {
+                map.entry(shown.to_path_buf()).or_insert(idx);
+            }
+        }
+        map
+    }
+
+    /// Refresh a batch of changed directories (from FS watch events or
+    /// polling) in O(N + M log M) time without per-node `realpath()` syscalls
+    /// or per-folder map rebuilds (#1015). Collapses redundant refreshes
+    /// within one compact-folder chain (#1486), prunes descendants covered by
+    /// an expanded ancestor in the same batch, and refreshes remaining rows in
+    /// descending index order so earlier indices never shift.
+    pub fn refresh_dirs(&mut self, dirs: &[PathBuf]) {
+        if dirs.is_empty() {
+            return;
+        }
+        let dir_map = self.build_dir_index();
+        let mut targets: BTreeSet<usize> = BTreeSet::new();
+        for dir in dirs {
+            if let Some(idx) = self.resolve_dir_with(dir, |p| dir_map.get(p).copied()) {
+                targets.insert(idx);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        // Prune targets nested under an expanded ancestor already in `targets`,
+        // since refreshing that ancestor reloads all its expanded descendants.
+        let mut pruned: Vec<usize> = Vec::with_capacity(targets.len());
+        let mut skip_until = 0usize;
+        for idx in targets {
+            if idx < skip_until {
+                continue;
+            }
+            pruned.push(idx);
+            if self.nodes[idx].expanded {
+                let depth = self.nodes[idx].depth;
+                let mut end = idx + 1;
+                while end < self.nodes.len() && self.nodes[end].depth > depth {
+                    end += 1;
+                }
+                skip_until = end;
+            }
+        }
+        for idx in pruned.into_iter().rev() {
+            self.refresh_children_inner(idx);
+        }
     }
 
     /// Index of the directory node whose path equals `path`, comparing both
-    /// the raw stored path and its canonicalized form so this is robust to
-    /// `/tmp` vs `/private/tmp` and similar symlink resolution differences.
+    /// the raw stored path and root-rewritten canonical forms so this is
+    /// robust to `/tmp` vs `/private/tmp` and similar symlink resolution
+    /// differences without issuing `realpath()` on every folder node (#1015).
     ///
     /// A compact row (#1486) answers for every folder it folds in, so an
     /// entry added to `main` under `src/main/java` refreshes, and splits,
     /// that row.
     pub fn index_of_dir(&self, path: &Path) -> Option<usize> {
-        let canon_target = path.canonicalize().ok();
-        self.nodes.iter().position(|n| {
-            if !n.is_dir {
-                return false;
-            }
-            if n.shows(path) {
-                return true;
-            }
-            if let Some(target) = canon_target.as_ref()
-                && let Ok(canon_node) = n.path.canonicalize()
-                && canon_node
-                    .ancestors()
-                    .take(n.folded + 1)
-                    .any(|p| p == target)
-            {
-                return true;
-            }
-            false
+        self.resolve_dir_with(path, |target| {
+            self.nodes.iter().position(|n| n.is_dir && n.shows(target))
         })
     }
 
