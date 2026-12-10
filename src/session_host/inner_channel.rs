@@ -42,6 +42,7 @@ impl InnerChannel {
             stream,
             reader: FrameReader::new(),
             dead: false,
+            socket: socket.to_path_buf(),
             presence: presence_path(socket),
             stale_marker: stale_marker_path(socket),
             host_version: host_version_path(socket),

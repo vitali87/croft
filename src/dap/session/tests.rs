@@ -2744,3 +2744,188 @@ fn attach_delve_server_talks_to_the_headless_delve_directly() {
     assert_eq!(got[1]["arguments"]["mode"], "remote");
     assert!(session.attached);
 }
+
+/// #1397: a pytest Debug Test launch requests `["uncaught", "userUnhandled"]`
+/// so debugpy stops at failing user assertions, auto-continues pytest's
+/// trailing `SystemExit` inside `pytest/__main__.py` without surfacing a pause,
+/// and still surfaces real exception stops in user test code.
+#[test]
+fn pytest_debug_test_uses_user_unhandled_and_skips_pytest_system_exit() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let script_path = tmp.path().join("fake_pytest_dap.py");
+    let log = tmp.path().join("requests.jsonl");
+    let script = r#"
+import json, sys
+
+log_path = sys.argv[1]
+mode = sys.argv[2]
+seq = 0
+
+def send(obj):
+    global seq
+    seq += 1
+    obj["seq"] = seq
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    sys.stdout.buffer.flush()
+
+def reply(req, body=None):
+    msg = {"type": "response", "request_seq": req["seq"], "command": req["command"], "success": True}
+    if body is not None:
+        msg["body"] = body
+    send(msg)
+
+while True:
+    hdr = b""
+    while b"\r\n\r\n" not in hdr:
+        ch = sys.stdin.buffer.read(1)
+        if not ch:
+            sys.exit(0)
+        hdr += ch
+    length = 0
+    for line in hdr.decode().splitlines():
+        if line.lower().startswith("content-length:"):
+            length = int(line.split(":", 1)[1].strip())
+    req = json.loads(sys.stdin.buffer.read(length))
+    with open(log_path, "a") as f:
+        f.write(json.dumps(req) + "\n")
+    cmd = req["command"]
+    if cmd == "initialize":
+        reply(req, {
+            "supportsExceptionInfoRequest": True,
+            "exceptionBreakpointFilters": [
+                {"filter": "raised", "label": "Raised Exceptions", "default": False},
+                {"filter": "uncaught", "label": "Uncaught Exceptions", "default": False},
+                {"filter": "userUnhandled", "label": "User Uncaught Exceptions", "default": False},
+            ],
+        })
+        send({"type": "event", "event": "initialized"})
+    elif cmd == "configurationDone":
+        reply(req)
+        if mode == "pytest_exit":
+            send({"type": "event", "event": "stopped", "body": {"reason": "exception", "threadId": 1, "description": "SystemExit", "text": "SystemExit: 1"}})
+        else:
+            send({"type": "event", "event": "stopped", "body": {"reason": "exception", "threadId": 1, "description": "AssertionError", "text": "assert None == 'test'"}})
+    elif cmd == "stackTrace":
+        if mode == "pytest_exit":
+            reply(req, {"stackFrames": [
+                {"id": 1, "name": "<module>", "line": 9, "column": 1, "source": {"path": "/venv/lib/python3.11/site-packages/pytest/__main__.py"}},
+                {"id": 2, "name": "_run_code", "line": 88, "column": 1, "source": {"path": "/usr/lib/python3.11/runpy.py"}},
+            ]})
+        else:
+            reply(req, {"stackFrames": [
+                {"id": 1, "name": "test_mode", "line": 6, "column": 1, "source": {"path": "/proj/test_mode.py"}},
+            ]})
+    elif cmd == "exceptionInfo":
+        if mode == "pytest_exit":
+            reply(req, {"exceptionId": "SystemExit", "description": "1"})
+        else:
+            reply(req, {"exceptionId": "AssertionError", "description": "assert None == 'test'"})
+    elif cmd == "threads":
+        reply(req, {"threads": [{"id": 1, "name": "MainThread"}]})
+    elif cmd == "continue":
+        reply(req, {"allThreadsContinued": True})
+        send({"type": "event", "event": "terminated"})
+    else:
+        reply(req)
+"#;
+    std::fs::write(&script_path, script).unwrap();
+
+    // 1) Trailing SystemExit in pytest/__main__.py: userUnhandled requested,
+    //    no Stopped event surfaced, continue sent automatically.
+    let mut session = DapSession::launch_with(
+        "python3",
+        &[
+            script_path.display().to_string(),
+            log.display().to_string(),
+            String::from("pytest_exit"),
+        ],
+        tmp.path(),
+        pytest_debug_launch_request(Path::new("/venv/bin/python"), tmp.path(), "test_mode"),
+        BTreeMap::new(),
+    )
+    .expect("fake pytest dap spawns");
+    let mut seen_events = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        seen_events.extend(session.poll());
+        if requests(&log).iter().any(|q| q["command"] == "continue")
+            && seen_events
+                .iter()
+                .any(|e| matches!(e, DapEvent::Terminated))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        sent_exception_filters(&log),
+        vec![json!(["uncaught", "userUnhandled"])],
+        "pytest debug test must enable userUnhandled"
+    );
+    assert!(
+        requests(&log).iter().any(|q| q["command"] == "continue"),
+        "pytest SystemExit in __main__.py must be auto-continued"
+    );
+    assert!(
+        !seen_events
+            .iter()
+            .any(|e| matches!(e, DapEvent::Stopped { .. })),
+        "pytest SystemExit must not surface a Stopped pause: {seen_events:?}"
+    );
+
+    // 2) Failing user assertion in test_mode.py: surfaces Stopped + ExceptionInfo
+    //    at test_mode.py:6 and does NOT auto-continue.
+    let log2 = tmp.path().join("requests2.jsonl");
+    let mut session2 = DapSession::launch_with(
+        "python3",
+        &[
+            script_path.display().to_string(),
+            log2.display().to_string(),
+            String::from("user_assert"),
+        ],
+        tmp.path(),
+        pytest_debug_launch_request(Path::new("/venv/bin/python"), tmp.path(), "test_mode"),
+        BTreeMap::new(),
+    )
+    .expect("fake pytest dap spawns");
+    let mut seen2 = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        seen2.extend(session2.poll());
+        if seen2
+            .iter()
+            .any(|e| matches!(e, DapEvent::ExceptionInfo { .. }))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        seen2
+            .iter()
+            .any(|e| matches!(e, DapEvent::Stopped { reason, .. } if reason == "exception")),
+        "user assertion must surface Stopped: {seen2:?}"
+    );
+    assert!(
+        seen2
+            .iter()
+            .any(|e| matches!(e, DapEvent::ExceptionInfo { summary } if summary.contains("AssertionError"))),
+        "user assertion must surface ExceptionInfo: {seen2:?}"
+    );
+    assert_eq!(
+        session2.current_location,
+        Some((PathBuf::from("/proj/test_mode.py"), 6))
+    );
+    assert!(
+        !requests(&log2).iter().any(|q| q["command"] == "continue"),
+        "user assertion must remain paused"
+    );
+}

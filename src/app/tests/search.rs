@@ -1004,8 +1004,8 @@ fn resting_on_a_search_result_arms_a_hint_with_its_full_path() {
                 let line: String = (0..buf.area.width)
                     .map(|x| buf[(x, y)].symbol().to_string())
                     .collect();
-                line.find(" mod.rs:1:")
-                    .map(|at| (line[..at].chars().count() as u16 + 2, y))
+                line.find("mod.rs:1:")
+                    .map(|at| (line[..at].chars().count() as u16 + 1, y))
             })
             .collect()
     };
