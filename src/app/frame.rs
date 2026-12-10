@@ -2445,6 +2445,10 @@ impl App {
                 frame.render_widget(&*popup, area);
                 tooltip_area = Some(area);
             }
+            // Where the box actually landed, after the shift: the mouse keeps a
+            // long hint open while the pointer is on it and wheel-scrolls its
+            // hidden lines against this rect (#1104).
+            popup.last_area = tooltip_area.unwrap_or_default();
         }
         // Record the box so the post-draw flush can RE-PAINT it on top of any
         // sidebar OSC-1337 illustration (the no-repo hero / SSH empty-state).

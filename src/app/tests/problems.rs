@@ -2052,3 +2052,221 @@ fn a_workspace_switch_empties_problems_of_the_old_workspace() {
     );
     assert_eq!(app.problems_badge_count, 0, "and its badge counts nothing");
 }
+
+/// #1104: hovering a PROBLEMS row returns its full message/source/location as a
+/// tooltip, and right-clicking offers Copy and Copy Message alongside Fix with
+/// Navigator.
+#[test]
+fn problems_row_hover_tooltip_and_copy_context_menu_expose_full_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("src/main.ts");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "const admin = { mail: 'a@b' };\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let msg = "Object literal may only specify known properties, but 'mail' does not exist in type 'User'. Did you mean to write 'email'?";
+    let mut by_server = std::collections::HashMap::new();
+    by_server.insert(
+        String::from("tsc"),
+        vec![crate::lsp::manager::Diagnostic {
+            start_line: 0,
+            start_char: 16,
+            end_line: 0,
+            end_char: 20,
+            severity: crate::lsp::manager::DiagnosticSeverity::Error,
+            message: msg.to_string(),
+            tags: Default::default(),
+            code: Some(crate::lsp::manager::DiagnosticCode {
+                value: String::from("TS2561"),
+                source: Some(String::from("tsc")),
+                href: None,
+            }),
+            origin: None,
+        }],
+    );
+    app.lsp.diagnostics.insert(file.clone(), by_server);
+    app.rebuild_problems();
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    let area = app.problems.last_area;
+    let diag_row = (area.y..area.y + area.height)
+        .find(|&r| app.problems.diagnostic_at(r).is_some())
+        .expect("a diagnostic row painted in PROBLEMS");
+
+    // Hovering the diagnostic row exposes the full message, source/code, and location.
+    let tip = app
+        .ui_tooltip_text_at(area.x + 2, diag_row)
+        .expect("hovering a PROBLEMS row yields a tooltip");
+    assert!(tip.contains(msg), "full message in tooltip: {tip}");
+    assert!(tip.contains("TS2561"), "code in tooltip: {tip}");
+    assert!(
+        tip.contains("src/main.ts:1:17"),
+        "location in tooltip: {tip}"
+    );
+
+    // Right-click menu offers Copy, Copy Message, and Fix with Navigator.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: area.x + 2,
+        row: diag_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    let labels: Vec<String> = app
+        .context_menu
+        .as_ref()
+        .expect("menu open")
+        .items
+        .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item { label, .. } => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, vec!["Copy", "Copy Message", "Fix with Navigator"]);
+
+    // Executing Copy copies `file:line:col: severity: message [source]`.
+    let copy_action = app.context_menu.as_ref().unwrap().items[0]
+        .action()
+        .expect("Copy action")
+        .clone();
+    let copy_msg_action = app.context_menu.as_ref().unwrap().items[1]
+        .action()
+        .expect("Copy Message action")
+        .clone();
+    app.dispatch_menu_action(copy_action, tmp.path().to_path_buf());
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(
+            "src/main.ts:1:17: error: Object literal may only specify known properties, but 'mail' does not exist in type 'User'. Did you mean to write 'email'? [tsc(TS2561)]"
+        )
+    );
+    app.dispatch_menu_action(copy_msg_action, tmp.path().to_path_buf());
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some(msg));
+}
+
+/// #1104 review: a long Problems tooltip stays open when the pointer enters it
+/// so the wheel can scroll past its height cap, and scrolling or replacing
+/// diagnostics under a resting pointer dismisses the stale tooltip.
+#[test]
+fn problems_tooltip_scrolls_and_revalidates_on_scroll_and_updates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("src/long.ts");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "const x = 1;\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let long_msg = (1..=30)
+        .map(|i| format!("detail line {i} explaining the exact type mismatch"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let make_diag = |line: u32, message: String| crate::lsp::manager::Diagnostic {
+        start_line: line,
+        start_char: 0,
+        end_line: line,
+        end_char: 5,
+        severity: crate::lsp::manager::DiagnosticSeverity::Error,
+        message,
+        tags: Default::default(),
+        code: None,
+        origin: None,
+    };
+    let mut by_server = std::collections::HashMap::new();
+    let mut diags = vec![make_diag(0, long_msg.clone())];
+    for i in 1..15u32 {
+        diags.push(make_diag(i, format!("other error #{i}")));
+    }
+    by_server.insert(String::from("tsc"), diags);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
+    app.rebuild_problems();
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    let area = app.problems.last_area;
+    let diag_row = (area.y..area.y + area.height)
+        .find(|&r| app.problems.diagnostic_at(r).is_some())
+        .expect("a diagnostic row painted in PROBLEMS");
+
+    // Hover the first diagnostic row and open its tooltip.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: area.x + 2,
+        row: diag_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
+        app.ui_tooltip_label.as_deref().unwrap().to_string(),
+        (area.x + 2, diag_row),
+    ));
+    app.poll_ui_tooltip(); // sync initial problems_hint_view
+    term.draw(|f| app.render(f)).unwrap();
+
+    // Moving onto the tooltip keeps it open and wheel scrolling advances it.
+    let tip_area = app.ui_tooltip.as_ref().unwrap().last_area;
+    assert!(tip_area.width > 0 && tip_area.height > 0);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: tip_area.x + 1,
+        row: tip_area.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        app.ui_tooltip.is_some(),
+        "moving onto a long diagnostic tooltip must keep it open"
+    );
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: tip_area.x + 1,
+        row: tip_area.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        app.ui_tooltip.as_ref().unwrap().scroll > 0,
+        "wheel ScrollDown over the tooltip must scroll its hidden lines"
+    );
+
+    // Move back to the diagnostic row and scroll the Problems list underneath it:
+    // the stale tooltip must be dismissed and label updated to the new row.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: area.x + 2,
+        row: diag_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
+        app.ui_tooltip_label.as_deref().unwrap().to_string(),
+        (area.x + 2, diag_row),
+    ));
+    app.poll_ui_tooltip();
+    app.problems.scroll_down(2);
+    assert!(
+        app.poll_ui_tooltip(),
+        "scrolling Problems under a resting pointer must dismiss the stale tooltip"
+    );
+    assert!(app.ui_tooltip.is_none());
+    assert!(
+        app.ui_tooltip_label
+            .as_deref()
+            .is_some_and(|s| s.contains("other error #")),
+        "resting pointer re-arms on the row now under it: {:?}",
+        app.ui_tooltip_label
+    );
+
+    // Replacing/clearing diagnostics via LSP update also dismisses an open tooltip.
+    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
+        app.ui_tooltip_label.as_deref().unwrap().to_string(),
+        (area.x + 2, diag_row),
+    ));
+    app.lsp.diagnostics.clear();
+    app.rebuild_problems();
+    assert!(
+        app.poll_ui_tooltip(),
+        "clearing diagnostics must dismiss the stale tooltip"
+    );
+    assert!(app.ui_tooltip.is_none());
+    assert!(app.ui_tooltip_label.is_none());
+}

@@ -923,6 +923,13 @@ enum MenuAction {
     RemoveDebugWatch(usize),
     /// CALL STACK row: copy the whole stack, a frame a line.
     CopyCallStack,
+    /// PROBLEMS row: copy `file:line:col: severity: message [source]` (#1104).
+    CopyProblem {
+        path: PathBuf,
+        item: crate::widgets::problems::ProblemItem,
+    },
+    /// PROBLEMS row: copy the diagnostic's full message text (#1104).
+    CopyProblemMessage(String),
     /// PROBLEMS row: have the navigator fix this diagnostic as a streamed,
     /// cancellable edit (#374).
     FixProblemWithNavigator {
@@ -2661,6 +2668,9 @@ pub struct App {
     /// The Search list's `(scroll, hits, shown)` when the hint was last read
     /// against it: [`Self::reread_ui_tooltip`] reads it again on a change.
     search_hint_view: (usize, usize, bool),
+    /// Last Problems row-hint state (`hint_state`, Problems tab visible) read
+    /// by [`Self::reread_ui_tooltip`] (#1104).
+    problems_hint_view: ((u64, usize, usize, u16, u16), bool),
     /// The chrome tooltip's final on-screen rect from the most recent render
     /// (after the activity-bar shift / viewport clamp), or `None` when no
     /// tooltip is showing. Read by the post-draw flush so the box can be
@@ -4466,6 +4476,7 @@ impl App {
             ui_tooltip: None,
             ui_tooltip_label: None,
             search_hint_view: (0, 0, false),
+            problems_hint_view: ((0, 0, 0, 0, 0), false),
             ui_tooltip_area: None,
             update_card_rect: None,
             definition_request_id: None,
