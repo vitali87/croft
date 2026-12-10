@@ -3480,9 +3480,11 @@ fn vim_j_and_k_carry_the_column_across_short_lines_and_l_clears_it() {
     app.vim.enabled = true;
     app.editor.cursor_col = 20;
 
+    // Normal mode rests on the short line's last char, `c`, never past it
+    // (#1041), and still carries column 20 on to the next long line.
     app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
         .unwrap();
-    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 2));
     app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(
@@ -3492,7 +3494,7 @@ fn vim_j_and_k_carry_the_column_across_short_lines_and_l_clears_it() {
     );
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
         .unwrap();
-    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 2));
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(
@@ -3502,17 +3504,18 @@ fn vim_j_and_k_carry_the_column_across_short_lines_and_l_clears_it() {
     );
 
     // Negative check: a horizontal Vim motion clears the carried column even at
-    // the end of a short line where cursor_col does not change.
+    // the end of a short line where cursor_col does not change (`l` on the
+    // last char stays put).
     app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
         .unwrap();
-    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 2));
     app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
         .unwrap();
     app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(
         (app.editor.cursor_row, app.editor.cursor_col),
-        (2, 3),
+        (2, 2),
         "horizontal Vim motion must drop the carried column"
     );
 }
