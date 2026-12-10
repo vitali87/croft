@@ -2708,8 +2708,14 @@ impl App {
         self.render_file_finder(frame);
         self.render_command_palette(frame);
         // Above the pickers a tour step opens (#863), so they never hide
-        // the caption explaining them.
-        self.render_tour_caption(frame);
+        // the caption explaining them. The theme picker its palette step
+        // opens is a list picker (#1036), drawn further up: the caption goes
+        // over that one, or its backdrop dims the caption.
+        let caption_over_list_picker = self.list_picker.is_some()
+            && self.tour.as_ref().is_some_and(|run| run.step_opened_modal);
+        if !caption_over_list_picker {
+            self.render_tour_caption(frame);
+        }
         self.render_go_to_symbol(frame);
         self.render_workspace_symbols(frame);
         self.render_process_picker(frame);
@@ -2721,6 +2727,9 @@ impl App {
         self.render_settings_editor(frame);
         self.render_input_prompt(frame);
         self.render_list_picker(frame);
+        if caption_over_list_picker {
+            self.render_tour_caption(frame);
+        }
         self.render_shortcuts_modal(frame);
         self.render_connect_dialog(frame);
         // The startup unsupported-terminal nudge renders last so it sits above
