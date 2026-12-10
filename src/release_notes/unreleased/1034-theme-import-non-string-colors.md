@@ -1,1 +1,0 @@
-- `croft theme-import` now skips non-string `colors` entries (such as `null` in Night Owl or arrays in GitHub Dark) with a conversion note instead of aborting, and reports the JSON field name on structural type errors.

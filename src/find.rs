@@ -272,7 +272,7 @@ pub fn expand_replacement(
             return None;
         }
         return re
-            .expand_at(line, start, end, &unescape_escapes(replacement))
+            .expand_at(line, start, end, replacement)
             .map(|dst| shaped(line, col_chars, len_chars, dst, opts));
     }
     None
@@ -292,33 +292,6 @@ fn shaped(
     }
     let matched: String = line.chars().skip(col_chars).take(len_chars).collect();
     crate::search::preserve_case(&matched, &replacement)
-}
-
-/// Translate VS Code's regex-replacement escapes (`\n`, `\t`, `\r`, `\\`)
-/// into their characters, unknown escapes passing through; the `$`
-/// references are read against the pattern when `Pattern::expand_at`
-/// expands them. Literal (non-regex) replacements are never unescaped.
-fn unescape_escapes(replacement: &str) -> String {
-    let mut out = String::with_capacity(replacement.len());
-    let mut it = replacement.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('\\') => out.push('\\'),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
 }
 
 /// `replacement` shaped after `matched` under Preserve Case (#1612).
@@ -364,13 +337,6 @@ pub fn replace_all_in_lines_in(
         Some(build_find_regex(needle, opts)?)
     } else {
         None
-    };
-    let unescaped;
-    let replacement = if opts.use_regex {
-        unescaped = unescape_escapes(replacement);
-        unescaped.as_str()
-    } else {
-        replacement
     };
     let mut total = 0usize;
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
@@ -923,5 +889,47 @@ mod tests {
         assert_eq!(find_window(range, 3), Some((0, usize::MAX)));
         assert_eq!(find_window(range, 4), Some((0, 3)));
         assert_eq!(find_window(range, 5), Some((0, 0)), "below");
+    }
+
+    /// #1019: regex replace in the editor supports VS Code's case modifiers
+    /// (`\u`, `\l`, `\U`, `\L`), `$&`, escaped backslashes (`\\u`), and keeps
+    /// literal mode verbatim.
+    #[test]
+    fn regex_replace_supports_case_modifiers_and_whole_match() {
+        let re = SearchOpts {
+            use_regex: true,
+            ..SearchOpts::default()
+        };
+        let src = lines(&["user_name = get_user_name(user_id)"]);
+        assert_eq!(
+            replace_all_in_lines(&src, r"_(\w)", r"\u$1", re),
+            Some((lines(&["userName = getUserName(userId)"]), 4))
+        );
+        assert_eq!(
+            replace_all_in_lines(&src, r"(\w+)", r"\U$1", re),
+            Some((lines(&["USER_NAME = GET_USER_NAME(USER_ID)"]), 3))
+        );
+        assert_eq!(
+            replace_all_in_lines(&src, r"user_\w+", r"<$&>", re),
+            Some((lines(&["<user_name> = get_<user_name>(<user_id>)"]), 3))
+        );
+        assert_eq!(
+            replace_all_in_lines(&src, r"user_\w+", r"<$0>", re),
+            Some((lines(&["<user_name> = get_<user_name>(<user_id>)"]), 3))
+        );
+        // Combined modifiers, lowercase modifiers, and escaped backslash before `u`.
+        assert_eq!(
+            replace_all_in_lines(&lines(&["fOO_BAR"]), r"(\w+)_(\w+)", r"\u\L$1_\l$2", re),
+            Some((lines(&["Foo_bAR"]), 1))
+        );
+        assert_eq!(
+            replace_all_in_lines(&lines(&["foo"]), r"(foo)", r"\\u$1", re),
+            Some((lines(&[r"\ufoo"]), 1))
+        );
+        // Negative: literal mode leaves `\u$1` and `$&` untouched.
+        assert_eq!(
+            replace_all_in_lines(&lines(&["a"]), "a", r"\u$1$&", SearchOpts::default()),
+            Some((lines(&[r"\u$1$&"]), 1))
+        );
     }
 }

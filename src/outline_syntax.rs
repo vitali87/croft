@@ -23,6 +23,7 @@ use tree_sitter::{Language, Parser, Point, Query, QueryCursor};
 
 use crate::highlight::LangKind;
 use crate::lsp::manager::{OutlineKind, OutlineSymbol};
+use crate::ts_pack::*;
 
 /// The outline of `lines` as the file at `path`, from its own syntax tree;
 /// empty for a language croft has no grammar for. Callable off the UI
