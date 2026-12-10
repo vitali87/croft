@@ -798,13 +798,13 @@ fn switching_tabs_clears_the_indentation_enter_left_behind() {
     let tmp = tempfile::tempdir().unwrap();
     let a = tmp.path().join("a.py");
     let b = tmp.path().join("b.py");
-    std::fs::write(&a, "def f():\n    return 1\n").unwrap();
+    std::fs::write(&a, "def f():\n    x = 10\n").unwrap();
     std::fs::write(&b, "x = 1\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open_pinned(&a).unwrap();
     app.focus_pane(Pane::Editor);
     app.editor.cursor_row = 1;
-    app.editor.cursor_col = 12;
+    app.editor.cursor_col = 10;
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.lines[2], "    ", "the caret's line keeps it");
@@ -821,15 +821,15 @@ fn switching_tabs_clears_the_indentation_enter_left_behind() {
 /// clears what Enter left on it.
 #[test]
 fn arrowing_off_a_line_enter_only_indented_clears_it() {
-    let mut app = editor_app_with_lines(&["def f():", "    return 1", "x = 2"]);
+    let mut app = editor_app_with_lines(&["def f():", "    x = 10", "x = 2"]);
     app.editor.cursor_row = 1;
-    app.editor.cursor_col = 12;
+    app.editor.cursor_col = 10;
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.lines[2], "    ");
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(app.editor.lines, ["def f():", "    return 1", "", "x = 2"]);
+    assert_eq!(app.editor.lines, ["def f():", "    x = 10", "", "x = 2"]);
 }
 
 #[test]
