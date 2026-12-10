@@ -379,7 +379,7 @@ pub fn extract_member(
 ) -> std::io::Result<PathBuf> {
     let dest = contained_join(dest_dir, member)
         .ok_or_else(|| std::io::Error::other(format!("refusing unsafe member path: {member}")))?;
-    std::fs::create_dir_all(dest_dir)?;
+    ensure_no_symlink_root(dest_dir)?;
     prepare_no_follow(dest_dir, &dest)?;
     match kind {
         ArchiveKind::Zip => {
@@ -447,6 +447,71 @@ fn write_out(dest: &Path, read: &mut dyn std::io::Read) -> std::io::Result<()> {
     write_out_capped(dest, read, MEMBER_CAP)
 }
 
+/// Verify that neither `dest_dir` nor any component leading to it is a symlink
+/// (other than well-known OS system aliases `/tmp`, `/var`, and `temp_dir`),
+/// creating missing tail components one by one without following symlinks.
+/// Relative destinations are walked starting from the current working directory.
+fn ensure_no_symlink_root(dest_dir: &Path) -> std::io::Result<()> {
+    let temp_root = std::env::temp_dir();
+    let mut cur = if dest_dir.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir()?
+    };
+    for comp in dest_dir.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            std::path::Component::RootDir => {
+                cur.push(comp.as_os_str());
+                continue;
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                cur.pop();
+                continue;
+            }
+            std::path::Component::Normal(seg) => cur.push(seg),
+        }
+        let is_system_alias =
+            cur == Path::new("/tmp") || cur == Path::new("/var") || cur == temp_root.as_path();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if !is_system_alias {
+                    return Err(std::io::Error::other(format!(
+                        "refusing to extract through a symlink at or above root: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "extraction root component is not a directory: {}",
+                    cur.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let m = std::fs::symlink_metadata(&cur)?;
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        return Err(std::io::Error::other(format!(
+                            "refusing to traverse a symlink at extraction root: {}",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(ce) => return Err(ce),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Create the intermediate directories of `dest` below `root`,
 /// REFUSING any component that exists as a symlink (#198 review:
 /// create_dir_all + File::create follow existing links, so a planted
@@ -497,16 +562,20 @@ fn prepare_no_follow(root: &Path, dest: &Path) -> std::io::Result<()> {
 /// method, the cap) used to cost the user the file already at `dest`, which
 /// was unlinked up front, and leave a partial file in its place.
 fn write_out_capped(dest: &Path, read: &mut dyn std::io::Read, cap: u64) -> std::io::Result<()> {
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dest.with_file_name(format!(".{name}.croft-extract-{}", std::process::id()));
+    let tmp = dest.with_file_name(format!(
+        ".croft-extract-{}-{}",
+        std::process::id(),
+        crate::paths::random_hex_nonce()
+    ));
     let result = (|| {
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut out = opts.open(&tmp)?;
         let mut limited = std::io::Read::take(read, cap + 1);
         let copied = std::io::copy(&mut limited, &mut out)?;
         if copied > cap {
@@ -1351,5 +1420,57 @@ mod tests {
         assert_eq!(kind_from_ext(Path::new("lib.jar")), Some(ArchiveKind::Zip));
         assert_eq!(kind_from_ext(Path::new("pkg.whl")), Some(ArchiveKind::Zip));
         assert_eq!(kind_from_ext(Path::new("a.txt")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_member_refuses_symlinked_root_and_symlinked_ancestor() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let existing = victim.join(".bashrc");
+        std::fs::write(&existing, "# original\n").unwrap();
+
+        let zp = tmp.path().join("evil.zip");
+        {
+            let f = std::fs::File::create(&zp).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let o = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file(".bashrc", o).unwrap();
+            z.write_all(b"# overwritten\n").unwrap();
+            z.start_file("sub/new.txt", o).unwrap();
+            z.write_all(b"created\n").unwrap();
+            z.finish().unwrap();
+        }
+
+        // Case 1: symlinked root itself must be refused (both overwrite and create).
+        let sym_root = tmp.path().join("croft-archive-sym");
+        std::os::unix::fs::symlink(&victim, &sym_root).unwrap();
+        let err1 = extract_member(&zp, ArchiveKind::Zip, ".bashrc", &sym_root).unwrap_err();
+        assert!(err1.to_string().contains("symlink"), "{err1}");
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "# original\n");
+        assert!(extract_member(&zp, ArchiveKind::Zip, "sub/new.txt", &sym_root).is_err());
+        assert!(!victim.join("sub/new.txt").exists());
+
+        // Case 2: nested dest_dir beneath a symlinked ancestor (both missing
+        // and already-existing tail directory) must also be refused.
+        let nested_under_sym = sym_root.join("deadbeef").join("evil.zip");
+        let err2 = extract_member(&zp, ArchiveKind::Zip, ".bashrc", &nested_under_sym).unwrap_err();
+        assert!(err2.to_string().contains("symlink"), "{err2}");
+        assert!(!victim.join("deadbeef").exists());
+
+        let existing_sub = victim.join("already-there");
+        std::fs::create_dir(&existing_sub).unwrap();
+        let err3 = extract_member(
+            &zp,
+            ArchiveKind::Zip,
+            ".bashrc",
+            &sym_root.join("already-there"),
+        )
+        .unwrap_err();
+        assert!(err3.to_string().contains("symlink"), "{err3}");
+        assert!(!existing_sub.join(".bashrc").exists());
     }
 }

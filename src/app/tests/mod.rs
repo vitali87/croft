@@ -551,6 +551,7 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         input: None,
         output_start: 0,
         output_end: 0,
+        authenticated: true,
     };
     all.extend([
         MenuAction::CopyCommandOutput(0, finished),

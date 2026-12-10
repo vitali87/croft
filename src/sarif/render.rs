@@ -65,6 +65,8 @@ pub fn render(
     view.rows_top = 0;
     view.rows_visible = 0;
     view.list_width = 0;
+    view.details_visible = false;
+    view.details_rows_visible = 0;
     if inner.height < 5 || inner.width < 30 {
         return;
     }
@@ -160,19 +162,63 @@ pub fn render(
         buf.set_stringn(x + 1, bar_y, &filter, w - used - 1, style);
     }
 
-    // Body: list, and details beside it when there is room.
+    // Body: list, with details beside it when wide enough, or stacked below on
+    // narrower viewports when height allows (#1093).
+    enum DetailPane {
+        Side { divider_x: u16, x: u16, w: usize },
+        Below { divider_y: u16, y: u16, h: u16 },
+        Hidden,
+    }
     let body_top = inner.y + 2;
     let body_h = inner.height - 3;
-    let (list_w, detail_x) = if inner.width >= 90 {
+    let (list_w, list_h, detail_pane) = if view.tab == Tab::Run {
+        // Run lists tool/invocation facts with no selectable results; keep the
+        // full body height and width so notifications are never clipped.
+        (inner.width, body_h, DetailPane::Hidden)
+    } else if inner.width >= 90 {
         let lw = inner.width * 58 / 100;
-        (lw, Some(inner.x + lw + 1))
+        let divider_x = inner.x + lw;
+        let x = divider_x + 2;
+        let dw = (inner.x + inner.width).saturating_sub(x) as usize;
+        if dw >= 10 && body_h >= 2 {
+            (
+                lw,
+                body_h,
+                DetailPane::Side {
+                    divider_x,
+                    x,
+                    w: dw,
+                },
+            )
+        } else {
+            (inner.width, body_h, DetailPane::Hidden)
+        }
+    } else if body_h >= 9 {
+        let lh = (body_h - 1) / 2;
+        let divider_y = body_top + lh;
+        let dh = body_h - lh - 1;
+        (
+            inner.width,
+            lh,
+            DetailPane::Below {
+                divider_y,
+                y: divider_y + 1,
+                h: dh,
+            },
+        )
     } else {
-        (inner.width, None)
+        (inner.width, body_h, DetailPane::Hidden)
     };
     view.rows_top = body_top;
-    view.rows_visible = body_h;
+    view.rows_visible = list_h;
     view.list_x = inner.x;
     view.list_width = list_w;
+    view.details_visible = !matches!(detail_pane, DetailPane::Hidden);
+    view.details_rows_visible = match detail_pane {
+        DetailPane::Side { .. } => body_h,
+        DetailPane::Below { h, .. } => h,
+        DetailPane::Hidden => 0,
+    };
 
     // The Run tab lists facts, not results: nothing to select or click.
     let rows = if view.tab == Tab::Run {
@@ -184,7 +230,7 @@ pub fn render(
     if !rows.is_empty() {
         view.selected = view.selected.min(rows.len() - 1);
     }
-    let visible = body_h as usize;
+    let visible = list_h as usize;
     if view.selected < view.scroll {
         view.scroll = view.selected;
     } else if view.selected >= view.scroll + visible {
@@ -302,29 +348,37 @@ pub fn render(
         }
     }
 
-    if let Some(dx) = detail_x {
-        for y in body_top..body_top + body_h {
-            buf.set_stringn(dx - 1, y, "│", 1, dim);
+    match detail_pane {
+        DetailPane::Side { divider_x, x, w } => {
+            for y in body_top..body_top + body_h {
+                buf.set_stringn(divider_x, y, "│", 1, dim);
+            }
+            render_details(view, x, body_top, w, body_h, buf, text, dim, bg, theme);
         }
-        let dw = (inner.x + inner.width).saturating_sub(dx + 1) as usize;
-        render_details(
-            view,
-            dx + 1,
-            body_top,
-            dw,
-            body_h,
-            buf,
-            text,
-            dim,
-            bg,
-            theme,
-        );
+        DetailPane::Below { divider_y, y, h } => {
+            buf.set_stringn(inner.x, divider_y, "─".repeat(w), w, dim);
+            render_details(
+                view,
+                inner.x + 1,
+                y,
+                w.saturating_sub(2),
+                h,
+                buf,
+                text,
+                dim,
+                bg,
+                theme,
+            );
+        }
+        DetailPane::Hidden => {}
     }
 
     let hint = if view.editing_query {
         " type to filter · terms AND · a|b OR · -x exclude · rule: file: level: tag: tool: msg: cwe: · Enter done · Esc clear "
-    } else {
+    } else if view.details_visible {
         " ↑↓ move · Enter open · Space preview · / filter · Tab view · f fix · o add log · b baseline · E export · X dismiss alert · s sort · C columns · 1-4 levels · u suppressed · a absent · K non-problems · W close added logs · x clear · ←→ fold · d/D details tab · [ ] scroll details · n/N next/prev step · L follow link "
+    } else {
+        " ↑↓ move · Enter open · / filter · Tab view · f fix · o add log · b baseline · E export · X dismiss alert · s sort · C columns · 1-4 levels · u suppressed · a absent · K non-problems · W close added logs · x clear · ←→ fold · n/N next/prev step · L follow link "
     };
     buf.set_stringn(
         inner.x,
@@ -658,8 +712,19 @@ fn render_preview(
     let mark = Style::default()
         .fg(theme.accent_contrast_fg())
         .bg(theme.accent());
-    for (i, line) in p.lines.iter().take((h - 1) as usize).enumerate() {
-        let n = p.first + i;
+    let rows = (h - 1) as usize;
+    // Center the visible slice on `p.target` when the pane is shorter than the
+    // cached preview window (e.g. stacked below the list on a narrow viewport).
+    let start = if p.lines.len() <= rows || p.target < p.first {
+        0
+    } else {
+        let target_idx = (p.target - p.first).min(p.lines.len() - 1);
+        target_idx
+            .saturating_sub(rows / 2)
+            .min(p.lines.len().saturating_sub(rows))
+    };
+    for (i, line) in p.lines.iter().skip(start).take(rows).enumerate() {
+        let n = p.first + start + i;
         let row = top + 1 + i as u16;
         let style = if n == p.target { mark } else { text };
         let gutter = format!("{n:>digits$} ");

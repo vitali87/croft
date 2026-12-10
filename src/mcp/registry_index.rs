@@ -153,9 +153,13 @@ fn write_cache(bytes: &[u8]) -> std::io::Result<()> {
 
 /// GET `url` into memory, capped at [`MAX_FETCH_BYTES`].
 fn http_get(url: &str) -> Result<Vec<u8>> {
-    let resp = crate::net::get(url).timeout(FETCH_TIMEOUT).call()?;
+    let resp = crate::net::builder(url)
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .get(url)
+        .call()?;
     Ok(crate::net::read_capped(
-        resp.into_reader(),
+        resp.into_body().into_reader(),
         MAX_FETCH_BYTES,
     )?)
 }
