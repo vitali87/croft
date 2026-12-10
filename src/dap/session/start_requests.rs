@@ -123,20 +123,29 @@ fn quote_lldb_path(path: &Path) -> String {
     format!("\"{escaped}\"")
 }
 
-/// Build the LLDB `initCommands` that load rustc's bundled `lldb_lookup.py`
-/// and `lldb_commands` pretty-printers from `sysroot` (`String`, `Vec`,
-/// `HashMap`, slices, etc., #998). Returns empty when either file is absent.
+/// Build the LLDB `initCommands` that load rustc's bundled pretty-printers
+/// from `sysroot` (`String`, `Vec`, `HashMap`, slices, etc., #998), as
+/// rustc's own `rust-lldb` does: import `lldb_lookup.py`, then source
+/// `lldb_commands` when the toolchain ships that file separately. Empty when
+/// there is no `lldb_lookup.py`, since the commands only name its functions.
 pub fn rust_lldb_init_commands_for_sysroot(sysroot: &Path) -> Vec<String> {
     let etc = sysroot.join("lib").join("rustlib").join("etc");
     let lookup = etc.join("lldb_lookup.py");
-    let commands = etc.join("lldb_commands");
-    if !lookup.is_file() || !commands.is_file() {
+    if !lookup.is_file() {
         return Vec::new();
     }
-    vec![
-        format!("command script import {}", quote_lldb_path(&lookup)),
-        format!("command source -s 0 {}", quote_lldb_path(&commands)),
-    ]
+    let mut cmds = vec![format!(
+        "command script import {}",
+        quote_lldb_path(&lookup)
+    )];
+    let commands = etc.join("lldb_commands");
+    if commands.is_file() {
+        cmds.push(format!(
+            "command source -s 0 {}",
+            quote_lldb_path(&commands)
+        ));
+    }
+    cmds
 }
 
 /// How long asking `rustc` for its sysroot may take: rustup can first have
@@ -339,10 +348,20 @@ mod tests {
         let sysroot = tmp.path().join("rust sysroot");
         let etc = sysroot.join("lib/rustlib/etc");
         std::fs::create_dir_all(&etc).unwrap();
-        // Missing files -> empty.
+        // Missing files -> empty; `lldb_commands` alone only names the
+        // lookup's functions, so it is not loaded without them.
         assert!(rust_lldb_init_commands_for_sysroot(&sysroot).is_empty());
+        std::fs::write(etc.join("lldb_commands"), "# cmds\n").unwrap();
+        assert!(rust_lldb_init_commands_for_sysroot(&sysroot).is_empty());
+        std::fs::remove_file(etc.join("lldb_commands")).unwrap();
 
+        // A toolchain that ships only `lldb_lookup.py` still has it imported.
         std::fs::write(etc.join("lldb_lookup.py"), "# lookup\n").unwrap();
+        let lookup_only = rust_lldb_init_commands_for_sysroot(&sysroot);
+        assert_eq!(lookup_only.len(), 1, "{lookup_only:?}");
+        assert!(lookup_only[0].starts_with("command script import \""));
+        assert!(lookup_only[0].contains("lldb_lookup.py\""));
+
         std::fs::write(etc.join("lldb_commands"), "# cmds\n").unwrap();
         let cmds = rust_lldb_init_commands_for_sysroot(&sysroot);
         assert_eq!(cmds.len(), 2);
