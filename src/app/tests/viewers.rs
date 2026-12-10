@@ -142,6 +142,11 @@ fn sqlite_paging_ctrl_end_home_and_row_numbering() {
     let data = &app.editor.sheet.as_ref().unwrap().sheets[0];
     assert_eq!(data.name, "t: 7 rows");
     assert_eq!(data.cell(data.cur_row, data.cur_col), "7");
+    app.handle_sheet_key(key(KeyCode::PageDown, KeyModifiers::NONE));
+    assert_eq!(app.status, "Last page");
+    app.handle_sheet_key(key(KeyCode::Home, KeyModifiers::CONTROL));
+    app.handle_sheet_key(key(KeyCode::PageUp, KeyModifiers::NONE));
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sqlite_pages[0].1, 0);
     let csv = small_tmp.path().join("s.csv");
     std::fs::write(&csv, "a,b\n1,2\n3,4\n").unwrap();
     app.editor.open(&csv).unwrap();
