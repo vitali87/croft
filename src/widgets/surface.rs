@@ -1084,15 +1084,14 @@ mod tests {
         Theme::from_id("loch")
     }
 
+    /// Pane blocks preserve the bordered inset and pad with their fill, `pane_fill`
+    /// uses chrome only for `surfaces` side bars, and Croft Loch tones step down cleanly.
     #[test]
-    fn a_pane_block_keeps_the_bordered_inset() {
+    fn pane_block_and_fill_keep_inset_and_surface_tones() {
         let area = Rect::new(2, 1, 20, 8);
         let boxed = Block::default().borders(Borders::ALL).inner(area);
         assert_eq!(pane_block(Color::Black).inner(area), boxed);
-    }
 
-    #[test]
-    fn a_pane_block_paints_padding_in_its_fill() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 10, 4));
         let fill = Color::Rgb(0x0e, 0x10, 0x11);
         pane_block(fill).render(buf.area, &mut buf);
@@ -1102,58 +1101,12 @@ mod tests {
                 assert_eq!(buf[(x, y)].bg, fill);
             }
         }
-    }
 
-    #[test]
-    fn the_focus_rule_eases_from_the_accent_into_the_hairline_and_spares_the_title() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 24, 3));
-        buf.set_string(1, 0, "EX", Style::default());
-        let area = buf.area;
-        paint_focus_rule(&mut buf, area, loch());
-        let t = tones(loch()).unwrap();
-        assert_eq!(buf[(0, 0)].symbol(), "\u{2594}");
-        assert_eq!(buf[(0, 0)].fg, t.accent(), "the lip starts at the accent");
-        assert_eq!(buf[(23, 0)].fg, t.hairline(), "and settles on the hairline");
-        assert_eq!(buf[(1, 0)].symbol(), "E", "the title keeps its cells");
-        assert_eq!(buf[(5, 1)].symbol(), " ", "only the top row is touched");
-    }
+        let s = loch().surfaces().unwrap();
+        assert_eq!(pane_fill(loch(), true), s.chrome());
+        assert_eq!(pane_fill(loch(), false), loch().editor_bg());
+        assert_eq!(pane_fill(Theme::BLACK, true), Theme::BLACK.editor_bg());
 
-    #[test]
-    fn an_unfocused_pane_top_is_the_hairline() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 3));
-        let area = buf.area;
-        paint_pane_top(&mut buf, area, loch(), false);
-        let t = tones(loch()).unwrap();
-        for x in 0..10 {
-            assert_eq!(buf[(x, 0)].symbol(), "\u{2594}");
-            assert_eq!(buf[(x, 0)].fg, t.hairline());
-        }
-        let mut boxed = Buffer::empty(Rect::new(0, 0, 10, 3));
-        paint_pane_top(&mut boxed, area, Theme::BLACK, true);
-        assert_eq!(boxed, Buffer::empty(area), "a boxed theme draws nothing");
-    }
-
-    /// An ink that reads at 4.5:1 is kept; one that does not eases toward
-    /// the strong ink only as far as it must, keeping its hue; and on a
-    /// fill where nothing short of the strong ink would do, it is the
-    /// strong ink.
-    #[test]
-    fn a_legible_ink_lifts_only_as_far_as_it_must() {
-        use crate::theme::contrast_ratio;
-        let t = tones(loch()).unwrap();
-        let tint = (0x54, 0x1c, 0x19);
-        let keyword = (0xc3, 0xa6, 0xf2);
-        assert_eq!(legible_ink(keyword, tint, t), keyword, "already reads");
-        let comment = (0x6a, 0x7a, 0x78);
-        assert!(contrast_ratio(comment, tint) < 4.5);
-        let lifted = legible_ink(comment, tint, t);
-        assert!(contrast_ratio(lifted, tint) >= 4.5);
-        assert_ne!(lifted, t.strong, "keeps some of its hue");
-        assert_eq!(legible_ink(comment, (0xc0, 0xc0, 0xc0), t), t.strong);
-    }
-
-    #[test]
-    fn loch_tones_rank_text_above_muted_above_faint() {
         let t = tones(loch()).unwrap();
         let l = |c: (u8, u8, u8)| u32::from(c.0) + u32::from(c.1) + u32::from(c.2);
         assert!(l(t.strong) > l(t.text));
@@ -1167,8 +1120,162 @@ mod tests {
         assert!(tones(Theme::BLACK).is_none());
     }
 
+    /// Focus rules, pane tops, and seams ease per theme (lip on Loch, brand gradient
+    /// on Presentability, hairline when unfocused, no-op on boxed) while sparing titles,
+    /// word gaps, and non-frame cells.
     #[test]
-    fn a_selected_row_is_a_band_with_the_accent_bar_only_while_focused() {
+    fn focus_rule_pane_top_and_seams_respect_titles_and_theme() {
+        let t = tones(loch()).unwrap();
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 24, 3));
+        buf.set_string(1, 0, "EX", Style::default());
+        let area = buf.area;
+        paint_focus_rule(&mut buf, area, loch());
+        assert_eq!(buf[(0, 0)].symbol(), "\u{2594}");
+        assert_eq!(buf[(0, 0)].fg, t.accent(), "the lip starts at the accent");
+        assert_eq!(buf[(23, 0)].fg, t.hairline(), "and settles on the hairline");
+        assert_eq!(buf[(1, 0)].symbol(), "E", "the title keeps its cells");
+        assert_eq!(buf[(5, 1)].symbol(), " ", "only the top row is touched");
+
+        let mut titled = Buffer::empty(Rect::new(0, 0, 20, 3));
+        titled.set_string(1, 0, " REMOTE EXPLORER ", Style::default());
+        let tarea = titled.area;
+        paint_focus_rule(&mut titled, tarea, loch());
+        assert_eq!(titled[(8, 0)].symbol(), " ", "the word gap stays a space");
+        assert_eq!(
+            titled[(1, 0)].symbol(),
+            "\u{2594}",
+            "the title's padding takes the rule"
+        );
+        assert_eq!(titled[(19, 0)].symbol(), "\u{2594}");
+
+        let pres = Theme::from_id("presentability");
+        let mut grad = Buffer::empty(Rect::new(0, 0, 24, 3));
+        let garea = grad.area;
+        paint_focus_rule(&mut grad, garea, pres);
+        assert_eq!(grad[(0, 0)].symbol(), "\u{2594}");
+        assert_eq!(
+            grad[(0, 0)].fg,
+            rgb_color(GRAD_TL),
+            "left end starts at brand teal"
+        );
+        assert_eq!(
+            grad[(23, 0)].fg,
+            rgb_color(GRAD_TR),
+            "right end settles on brand orange"
+        );
+
+        let mut top = Buffer::empty(Rect::new(0, 0, 10, 3));
+        let top_area = top.area;
+        paint_pane_top(&mut top, top_area, loch(), false);
+        for x in 0..10 {
+            assert_eq!(top[(x, 0)].symbol(), "\u{2594}");
+            assert_eq!(top[(x, 0)].fg, t.hairline());
+        }
+        let mut boxed = Buffer::empty(top_area);
+        paint_pane_top(&mut boxed, top_area, Theme::BLACK, true);
+        assert_eq!(
+            boxed,
+            Buffer::empty(top_area),
+            "a boxed theme draws nothing"
+        );
+
+        let hair = Color::Rgb(0x23, 0x28, 0x2a);
+        let mut seam_col = Buffer::empty(Rect::new(0, 0, 4, 3));
+        seam_col.set_string(3, 1, "x", Style::default());
+        seam_col.set_string(3, 2, "\u{2500}", Style::default());
+        paint_seam(&mut seam_col, Rect::new(3, 0, 1, 3), Edge::Right, hair);
+        assert_eq!(seam_col[(3, 0)].symbol(), "\u{2595}");
+        assert_eq!(seam_col[(3, 0)].fg, hair);
+        assert_eq!(seam_col[(3, 1)].symbol(), "x");
+        assert_eq!(seam_col[(3, 2)].symbol(), "\u{2595}");
+
+        let mut seam_row = Buffer::empty(Rect::new(0, 0, 20, 1));
+        seam_row.set_string(1, 0, " 2/5 \u{b7} old.py ", Style::default());
+        let sarea = seam_row.area;
+        paint_seam(&mut seam_row, sarea, Edge::Bottom, hair);
+        let row: String = (0..20).map(|x| seam_row[(x, 0)].symbol()).collect();
+        let seam = Edge::Bottom.glyph();
+        assert_eq!(
+            row,
+            format!("{seam}{seam}2/5 \u{b7} old.py{}", seam.repeat(6))
+        );
+    }
+
+    /// Overlay and anchored frames render shadow-lifted unseen-edge cards under
+    /// `surfaces`, spare an anchor row when requested, and fall back to the gradient
+    /// box on boxed brand themes.
+    #[test]
+    fn overlay_and_anchored_frames_draw_cards_shadows_and_boxed_fallback() {
+        let theme = loch();
+        let s = theme.surfaces().unwrap();
+        let fresh = || {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 12, 6));
+            buf.set_style(buf.area, Style::default().bg(s.chrome()));
+            buf
+        };
+        let card = Rect::new(1, 1, 8, 3);
+        let shaded = shade(s.chrome(), theme);
+
+        let mut buf = fresh();
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Hi")
+            .render(card, &mut buf);
+        paint_overlay_frame(&mut buf, card, theme);
+        assert_eq!(buf[(1, 1)].symbol(), "\u{2594}", "top edge");
+        assert_eq!(buf[(2, 1)].symbol(), "H", "the title survives");
+        assert_eq!(buf[(1, 3)].symbol(), "\u{2581}", "bottom edge");
+        assert_eq!(buf[(1, 2)].symbol(), "\u{258f}", "left edge");
+        assert_eq!(buf[(8, 2)].symbol(), "\u{2595}", "right edge");
+        for (x, y) in [(1, 3), (1, 2), (8, 2), (8, 3)] {
+            assert_eq!(buf[(x, y)].fg, buf[(x, y)].bg, "({x}, {y}) is unseen");
+        }
+        assert_eq!(buf[(9, 2)].bg, shaded);
+        assert_eq!(buf[(9, 4)].bg, shaded);
+        assert_eq!(buf[(2, 4)].bg, shaded);
+        assert_eq!(buf[(9, 1)].bg, s.chrome());
+        assert_eq!(buf[(1, 4)].bg, s.chrome());
+
+        // Anchored card: row 4 is the anchor row below the card and stays unshaded.
+        let mut anchored = fresh();
+        paint_anchored_frame(&mut anchored, card, theme, 4, true);
+        for x in 0..12 {
+            assert_eq!(
+                anchored[(x, 4)].bg,
+                s.chrome(),
+                "({x}, 4) is the anchor row"
+            );
+        }
+        assert_eq!(anchored[(9, 2)].bg, shaded, "the right shadow still falls");
+        assert_eq!(anchored[(9, 3)].bg, shaded);
+        assert_eq!(
+            anchored[(1, 1)].fg,
+            anchored[(1, 1)].bg,
+            "quiet: no accent lip, no edge"
+        );
+
+        let mut free = fresh();
+        paint_anchored_frame(&mut free, card, theme, 0, false);
+        let mut plain = fresh();
+        paint_overlay_frame(&mut plain, card, theme);
+        assert_eq!(free, plain, "unreached anchor row matches overlay frame");
+
+        // Boxed brand themes keep the gradient box for both overlay and anchored frames.
+        let mut gradient = Buffer::empty(Rect::new(0, 0, 12, 6));
+        crate::gradient::paint_gradient_box(&mut gradient, card);
+        let mut boxed_overlay = Buffer::empty(gradient.area);
+        paint_overlay_frame(&mut boxed_overlay, card, Theme::BLACK);
+        assert_eq!(boxed_overlay, gradient, "overlay keeps gradient box");
+        let mut boxed_anchored = Buffer::empty(gradient.area);
+        paint_anchored_frame(&mut boxed_anchored, card, Theme::BLACK, 4, true);
+        assert_eq!(boxed_anchored, gradient, "anchored keeps gradient box");
+    }
+
+    /// Selected rows paint the accent bar only while focused, preserve text colour,
+    /// and match `selected_row_fill` on both raised and chrome surfaces.
+    #[test]
+    fn selected_row_paints_focus_band_bar_and_matches_fill() {
         let t = tones(loch()).unwrap();
         let mut buf = Buffer::empty(Rect::new(0, 0, 8, 2));
         buf.set_string(1, 0, "ab", Style::default().fg(Color::Red));
@@ -1178,52 +1285,41 @@ mod tests {
         assert_eq!(buf[(1, 0)].bg, t.band());
         assert_eq!(buf[(1, 0)].fg, Color::Red, "text keeps its colour");
         assert_eq!(buf[(0, 1)].symbol(), " ", "only the row is touched");
+
         paint_selected_row(&mut buf, Rect::new(0, 1, 8, 1), t, t.raised, false);
         assert_eq!(buf[(0, 1)].symbol(), " ", "no bar without focus");
         assert_ne!(buf[(3, 1)].bg, t.band());
-    }
 
-    #[test]
-    fn keycaps_put_each_key_of_a_chord_in_a_chip() {
-        let t = tones(loch()).unwrap();
-        let spans = keycap_spans("Ctrl+K Z", t, t.raised(), false);
-        let text: Vec<&str> = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, [" Ctrl ", "+", " K ", " ", " Z "]);
-        assert_eq!(spans[0].style.bg, Some(t.keycap_on(t.raised())));
-        assert_eq!(spans[1].style.fg, Some(t.muted()));
-        assert_eq!(chord_keys("Ctrl++"), ["Ctrl", "+"]);
-    }
-
-    #[test]
-    fn paint_keycaps_matches_keycap_spans_without_allocating() {
-        let t = tones(loch()).unwrap();
-        let area = Rect::new(0, 0, 32, 1);
-        for hint in ["Ctrl+K Z", "Ctrl++", "Cmd+Shift+P", ""] {
-            let line = ratatui::text::Line::from(keycap_spans(hint, t, t.raised(), false));
-            assert_eq!(keycap_width(hint) as usize, line.width(), "{hint}");
-            let mut expected = Buffer::empty(area);
-            expected.set_line(0, 0, &line, area.width);
-            let mut actual = Buffer::empty(area);
-            let ((), made) = crate::alloc_count::allocations_in(|| {
-                let _ = keycap_width(hint);
-                paint_keycaps(&mut actual, 0, 0, hint, t, t.raised(), false);
-            });
-            assert_eq!(made, 0, "{hint} should paint without allocating");
-            assert_eq!(actual, expected, "{hint} cell-for-cell match");
+        for focused in [true, false] {
+            let mut row = Buffer::empty(Rect::new(0, 0, 4, 1));
+            paint_selected_row(&mut row, Rect::new(0, 0, 4, 1), t, t.chrome, focused);
+            assert_eq!(
+                row[(2, 0)].bg,
+                rgb_color(selected_row_fill(t, t.chrome, focused))
+            );
         }
+        assert_eq!(rgb_color(selected_row_fill(t, t.raised, true)), t.band());
     }
 
-    /// Croft Loch: on the selected row's band a chord still reads as one
-    /// chord: the labels clear 4.5:1 on their chips and the `+` between
-    /// the keys clears 3:1 on the band, as it does on an idle row.
+    /// Keycaps chip every chord key (preserving `+` as a key), meet WCAG contrast on
+    /// idle and selected bands, and match `paint_keycaps`/`keycap_width` with zero
+    /// allocations (#2062).
     #[test]
-    fn a_selected_rows_keycaps_read_as_chords_on_the_band() {
+    fn keycaps_render_chords_legibly_and_paint_without_allocating() {
         use crate::theme::contrast_ratio;
         let t = tones(loch()).unwrap();
         let rgb = |c: Option<Color>| match c {
             Some(Color::Rgb(r, g, b)) => (r, g, b),
             other => panic!("not an RGB colour: {other:?}"),
         };
+
+        assert_eq!(chord_keys("Ctrl++"), ["Ctrl", "+"]);
+        let spans = keycap_spans("Ctrl+K Z", t, t.raised(), false);
+        let text: Vec<&str> = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, [" Ctrl ", "+", " K ", " ", " Z "]);
+        assert_eq!(spans[0].style.bg, Some(t.keycap_on(t.raised())));
+        assert_eq!(spans[1].style.fg, Some(t.muted()));
+
         for (row, selected) in [(t.band(), true), (t.raised(), false)] {
             let spans = keycap_spans("Ctrl+K Ctrl+L", t, row, selected);
             let text: Vec<&str> = spans.iter().map(|s| s.content.as_ref()).collect();
@@ -1240,30 +1336,28 @@ mod tests {
                 assert!(ratio >= 4.5, "label at {ratio:.2}:1");
             }
         }
+
+        let area = Rect::new(0, 0, 32, 1);
+        for hint in ["Ctrl+K Z", "Ctrl++", "Cmd+Shift+P", ""] {
+            let line = ratatui::text::Line::from(keycap_spans(hint, t, t.raised(), false));
+            assert_eq!(keycap_width(hint) as usize, line.width(), "{hint}");
+            let mut expected = Buffer::empty(area);
+            expected.set_line(0, 0, &line, area.width);
+            let mut actual = Buffer::empty(area);
+            let ((), made) = crate::alloc_count::allocations_in(|| {
+                let _ = keycap_width(hint);
+                paint_keycaps(&mut actual, 0, 0, hint, t, t.raised(), false);
+            });
+            assert_eq!(made, 0, "{hint} should paint without allocating");
+            assert_eq!(actual, expected, "{hint} cell-for-cell match");
+        }
     }
 
+    /// Modal scrim sinks foreground, background, RGB/ANSI underlines outside the
+    /// card, leaves the card and terminal-default underlines intact, and is a no-op
+    /// on boxed themes.
     #[test]
-    fn the_backdrop_sinks_everything_but_the_card() {
-        let t = tones(loch()).unwrap();
-        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 3));
-        buf.set_style(buf.area, Style::default().fg(t.text()).bg(t.chrome()));
-        dim_backdrop(&mut buf, Rect::new(2, 1, 2, 1), loch());
-        assert_eq!(buf[(2, 1)].fg, t.text(), "the card keeps its contrast");
-        assert_ne!(buf[(0, 0)].fg, t.text());
-        assert_ne!(buf[(0, 0)].bg, t.chrome());
-        let mut boxed = Buffer::empty(Rect::new(0, 0, 6, 3));
-        let before = boxed.clone();
-        dim_backdrop(&mut boxed, Rect::new(2, 1, 2, 1), Theme::BLACK);
-        assert_eq!(boxed, before);
-    }
-
-    /// Croft Loch: a coloured underline (the active tab's accent mark)
-    /// sinks behind the scrim exactly as the text does, so no full-strength
-    /// teal is left outside the card; the card's own underline is kept, a
-    /// terminal-default underline (which follows the sunk ink) is left
-    /// alone, and a boxed theme's buffer is untouched.
-    #[test]
-    fn the_backdrop_sinks_a_coloured_underline_with_the_text() {
+    fn dim_backdrop_sinks_text_and_underlines_outside_card() {
         let t = tones(loch()).unwrap();
         let mut buf = Buffer::empty(Rect::new(0, 0, 6, 3));
         buf.set_style(
@@ -1277,12 +1371,16 @@ mod tests {
         buf[(5, 2)].underline_color = Color::Reset;
         buf[(4, 2)].underline_color = Color::Cyan;
         dim_backdrop(&mut buf, Rect::new(2, 1, 2, 1), loch());
+
         let outside = &buf[(0, 0)];
+        assert_ne!(outside.fg, t.accent());
+        assert_ne!(outside.bg, t.chrome());
         assert_ne!(outside.underline_color, t.accent(), "the teal recedes");
         assert_eq!(
             outside.underline_color, outside.fg,
             "the underline sinks as far as the ink it shares"
         );
+        assert_eq!(buf[(2, 1)].fg, t.accent(), "the card keeps its contrast");
         assert_eq!(buf[(2, 1)].underline_color, t.accent(), "the card keeps it");
         assert_eq!(buf[(5, 2)].underline_color, Color::Reset);
         let cyan = rgb_color(lerp_rgb(
@@ -1291,6 +1389,7 @@ mod tests {
             0.58,
         ));
         assert_eq!(buf[(4, 2)].underline_color, cyan, "a palette colour sinks");
+
         let mut boxed = Buffer::empty(Rect::new(0, 0, 6, 3));
         boxed.set_style(
             boxed.area,
@@ -1301,170 +1400,35 @@ mod tests {
         assert_eq!(boxed, before);
     }
 
+    /// Section headers match the legacy boxed triangle+bold layout on boxed themes
+    /// and use calm codicon chevrons with pointer lift (sparing right padding) on Loch.
     #[test]
-    fn the_focus_rule_keeps_the_space_between_a_titles_words() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
-        buf.set_string(1, 0, " REMOTE EXPLORER ", Style::default());
-        let area = buf.area;
-        paint_focus_rule(&mut buf, area, loch());
-        assert_eq!(buf[(8, 0)].symbol(), " ", "the word gap stays a space");
-        assert_eq!(
-            buf[(1, 0)].symbol(),
-            "\u{2594}",
-            "the title's padding takes the rule"
-        );
-        assert_eq!(buf[(19, 0)].symbol(), "\u{2594}");
-    }
-
-    #[test]
-    fn a_seam_draws_over_padding_and_frame_lines_only() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 3));
-        buf.set_string(3, 1, "x", Style::default());
-        buf.set_string(3, 2, "\u{2500}", Style::default());
-        let hair = Color::Rgb(0x23, 0x28, 0x2a);
-        paint_seam(&mut buf, Rect::new(3, 0, 1, 3), Edge::Right, hair);
-        assert_eq!(buf[(3, 0)].symbol(), "\u{2595}");
-        assert_eq!(buf[(3, 0)].fg, hair);
-        assert_eq!(buf[(3, 1)].symbol(), "x");
-        assert_eq!(buf[(3, 2)].symbol(), "\u{2595}");
-    }
-
-    #[test]
-    fn a_seam_along_a_row_keeps_the_space_between_words() {
-        // The scrubber's label sits on the editor's bottom row, where the
-        // seam against the panel runs.
-        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
-        buf.set_string(1, 0, " 2/5 \u{b7} old.py ", Style::default());
-        let hair = Color::Rgb(0x23, 0x28, 0x2a);
-        let area = buf.area;
-        paint_seam(&mut buf, area, Edge::Bottom, hair);
-        let row: String = (0..20).map(|x| buf[(x, 0)].symbol()).collect();
-        let seam = Edge::Bottom.glyph();
-        assert_eq!(
-            row,
-            format!("{seam}{seam}2/5 \u{b7} old.py{}", seam.repeat(6))
-        );
-    }
-
-    #[test]
-    fn an_overlay_on_a_surfaces_theme_is_a_card_with_a_shadow() {
-        let theme = loch();
-        let s = theme.surfaces().unwrap();
-        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 6));
-        buf.set_style(buf.area, Style::default().bg(s.chrome()));
-        let card = Rect::new(1, 1, 8, 3);
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Hi")
-            .render(card, &mut buf);
-        paint_overlay_frame(&mut buf, card, theme);
-        assert_eq!(buf[(1, 1)].symbol(), "\u{2594}", "top edge");
-        assert_eq!(buf[(2, 1)].symbol(), "H", "the title survives");
-        assert_eq!(buf[(1, 3)].symbol(), "\u{2581}", "bottom edge");
-        assert_eq!(buf[(1, 2)].symbol(), "\u{258f}", "left edge");
-        assert_eq!(buf[(8, 2)].symbol(), "\u{2595}", "right edge");
-        // No outline: every edge glyph wears its own cell's fill, so it
-        // cannot be seen and the shadow alone lifts the card.
-        for (x, y) in [(1, 3), (1, 2), (8, 2), (8, 3)] {
-            assert_eq!(buf[(x, y)].fg, buf[(x, y)].bg, "({x}, {y}) is unseen");
-        }
-        // Shadow: right column from the second row, bottom row from the
-        // second column; the cell diagonally past the top-left is untouched.
-        let shaded = shade(s.chrome(), theme);
-        assert_eq!(buf[(9, 2)].bg, shaded);
-        assert_eq!(buf[(9, 4)].bg, shaded);
-        assert_eq!(buf[(2, 4)].bg, shaded);
-        assert_eq!(buf[(9, 1)].bg, s.chrome());
-        assert_eq!(buf[(1, 4)].bg, s.chrome());
-    }
-
-    /// A card anchored to a line (a hover above the symbol it describes)
-    /// keeps its shadow off that line: the row under the card stays as it
-    /// was, while the shadow down the right side still falls.
-    #[test]
-    fn an_anchored_card_never_shadows_its_anchor_row() {
-        let theme = loch();
-        let s = theme.surfaces().unwrap();
-        let fresh = || {
-            let mut buf = Buffer::empty(Rect::new(0, 0, 12, 6));
-            buf.set_style(buf.area, Style::default().bg(s.chrome()));
-            buf
-        };
-        // The card's last row is 3; the line it is about is row 4.
-        let card = Rect::new(1, 1, 8, 3);
-        let mut buf = fresh();
-        paint_anchored_frame(&mut buf, card, theme, 4, true);
-        let shaded = shade(s.chrome(), theme);
-        for x in 0..12 {
-            assert_eq!(buf[(x, 4)].bg, s.chrome(), "({x}, 4) is the anchor row");
-        }
-        assert_eq!(buf[(9, 2)].bg, shaded, "the right shadow still falls");
-        assert_eq!(buf[(9, 3)].bg, shaded);
-        assert_eq!(
-            buf[(1, 1)].fg,
-            buf[(1, 1)].bg,
-            "quiet: no accent lip, no edge"
-        );
-        // Anchored to a row the shadow does not reach, it is the usual card.
-        let mut free = fresh();
-        paint_anchored_frame(&mut free, card, theme, 0, false);
-        let mut plain = fresh();
-        paint_overlay_frame(&mut plain, card, theme);
-        assert_eq!(free, plain);
-        let mut boxed = Buffer::empty(Rect::new(0, 0, 12, 6));
-        let mut gradient = boxed.clone();
-        paint_anchored_frame(&mut boxed, card, Theme::BLACK, 4, true);
-        crate::gradient::paint_gradient_box(&mut gradient, card);
-        assert_eq!(boxed, gradient, "a boxed theme keeps the gradient box");
-    }
-
-    #[test]
-    fn an_overlay_on_a_boxed_brand_theme_keeps_the_gradient_box() {
-        let mut ours = Buffer::empty(Rect::new(0, 0, 10, 5));
-        let mut theirs = ours.clone();
-        let card = Rect::new(1, 1, 6, 3);
-        paint_overlay_frame(&mut ours, card, Theme::BLACK);
-        crate::gradient::paint_gradient_box(&mut theirs, card);
-        assert_eq!(ours, theirs);
-    }
-
-    /// A boxed theme's section header is exactly what the six stacked
-    /// sections drew before they shared it: the dim triangle and the bold
-    /// near-white label.
-    #[test]
-    fn a_boxed_section_header_is_the_dim_triangle_and_bold_label() {
+    fn section_header_matches_boxed_and_surfaces_states() {
         use ratatui::text::Line;
-        use ratatui::widgets::{Paragraph, Widget};
-        let theme = Theme::BLACK;
+        use ratatui::widgets::Paragraph;
         let row = Rect::new(1, 0, 20, 1);
+
+        let boxed = Theme::BLACK;
         let mut ours = Buffer::empty(Rect::new(0, 0, 22, 1));
-        paint_section_header(&mut ours, row, theme, false, "OUTLINE", Vec::new(), true);
-        let mut theirs = Buffer::empty(Rect::new(0, 0, 22, 1));
+        paint_section_header(&mut ours, row, boxed, false, "OUTLINE", Vec::new(), true);
+        let mut theirs = Buffer::empty(ours.area);
         Paragraph::new(Line::from(vec![
             Span::styled(
                 format!("{} ", crate::icons::CHEVRON_CLOSED),
-                Style::default().fg(theme.ui(SECTION_DIM)),
+                Style::default().fg(boxed.ui(SECTION_DIM)),
             ),
             Span::styled(
                 "OUTLINE",
                 Style::default()
-                    .fg(theme.ui(SECTION_LABEL))
+                    .fg(boxed.ui(SECTION_LABEL))
                     .add_modifier(Modifier::BOLD),
             ),
         ]))
         .render(row, &mut theirs);
         assert_eq!(ours, theirs);
-    }
 
-    /// Croft Loch's section header: a muted codicon chevron, the label
-    /// muted while folded and body text while open, and a neutral lift
-    /// with the strong ink under the pointer that stops short of the pane's
-    /// right padding.
-    #[test]
-    fn a_croft_loch_section_header_is_calm_and_lifts_under_the_pointer() {
         let theme = loch();
         let t = tones(theme).unwrap();
-        let row = Rect::new(1, 0, 20, 1);
         let paint = |open: bool, hovered: bool| {
             let mut buf = Buffer::empty(Rect::new(0, 0, 22, 1));
             buf.set_style(buf.area, Style::default().bg(t.chrome()));
@@ -1485,67 +1449,74 @@ mod tests {
         assert_eq!(hovered[(20, 0)].bg, t.chrome(), "the padding stays chrome");
     }
 
-    /// A field's edge hugs its raised inner cells from the frame cells
-    /// around them; the corners stay blank and the inner rect is untouched.
+    /// Surface controls draw a recessed eighth-block text field and a one-row
+    /// half-block-capped pill button leaving surrounding rows untouched.
     #[test]
-    fn a_field_is_a_raised_well_inside_an_eighth_block_edge() {
+    fn field_and_soft_button_paint_surfaces_chrome() {
         let t = tones(loch()).unwrap();
-        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 3));
-        let area = buf.area;
-        paint_field(&mut buf, area, t, t.rim());
+        let mut field = Buffer::empty(Rect::new(0, 0, 6, 3));
+        let farea = field.area;
+        paint_field(&mut field, farea, t, t.rim());
         let rows: Vec<String> = (0..3)
-            .map(|y| (0..6).map(|x| buf[(x, y)].symbol()).collect())
+            .map(|y| (0..6).map(|x| field[(x, y)].symbol()).collect())
             .collect();
         assert_eq!(rows[0], " \u{2581}\u{2581}\u{2581}\u{2581} ");
         assert_eq!(rows[1], "\u{2595}    \u{258f}");
         assert_eq!(rows[2], " \u{2594}\u{2594}\u{2594}\u{2594} ");
-        assert_eq!(buf[(2, 1)].bg, t.raised());
-        assert_eq!(buf[(0, 1)].fg, t.rim());
-    }
+        assert_eq!(field[(2, 1)].bg, t.raised());
+        assert_eq!(field[(0, 1)].fg, t.rim());
 
-    /// A soft button is a one-row pill on its middle row: half-block caps on
-    /// its rounded ends, the face between them, and the rows above and below
-    /// left as the surface under it (no bands, no quadrant corners).
-    #[test]
-    fn a_soft_button_is_a_one_row_pill_with_half_block_caps() {
         let fill = Color::Rgb(0x0e, 0x7e, 0x76);
-        let mut buf = Buffer::empty(Rect::new(0, 0, 5, 3));
-        let area = buf.area;
-        let face = paint_soft_button(&mut buf, area, fill, true, false);
+        let barea = Rect::new(0, 0, 5, 3);
+        let mut btn = Buffer::empty(barea);
+        let face = paint_soft_button(&mut btn, barea, fill, true, false);
         assert_eq!(face, Rect::new(1, 1, 4, 1), "the cells between the caps");
         let rows: Vec<String> = (0..3)
-            .map(|y| (0..5).map(|x| buf[(x, y)].symbol()).collect())
+            .map(|y| (0..5).map(|x| btn[(x, y)].symbol()).collect())
             .collect();
         assert_eq!(rows, ["     ", "\u{2590}    ", "     "]);
         for x in 0..5 {
             for y in [0, 2] {
-                assert_eq!(buf[(x, y)].bg, Color::Reset, "plain surface at ({x}, {y})");
+                assert_eq!(btn[(x, y)].bg, Color::Reset, "plain surface at ({x}, {y})");
             }
         }
-        assert_eq!(buf[(0, 1)].fg, fill);
+        assert_eq!(btn[(0, 1)].fg, fill);
         assert_eq!(
-            buf[(0, 1)].bg,
+            btn[(0, 1)].bg,
             Color::Reset,
             "the cap keeps what is under it"
         );
-        assert_eq!(buf[(4, 1)].bg, fill, "an unrounded end runs to the edge");
-        let mut buf = Buffer::empty(Rect::new(0, 0, 5, 3));
-        let face = paint_soft_button(&mut buf, area, fill, true, true);
+        assert_eq!(btn[(4, 1)].bg, fill, "an unrounded end runs to the edge");
+
+        let mut rounded = Buffer::empty(barea);
+        let face = paint_soft_button(&mut rounded, barea, fill, true, true);
         assert_eq!(face, Rect::new(1, 1, 3, 1));
-        assert_eq!(buf[(4, 1)].symbol(), "\u{258c}");
-        assert_eq!(buf[(4, 1)].bg, Color::Reset);
+        assert_eq!(rounded[(4, 1)].symbol(), "\u{258c}");
+        assert_eq!(rounded[(4, 1)].bg, Color::Reset);
     }
 
-    /// A find match on Croft Loch is a calm amber tint of its own surface,
-    /// never the old solid yellow: a syntax ink that reads on it is kept,
-    /// one that would not (a comment) lifts to the strong ink, nothing is
-    /// made bold, and the current match is a clearly stronger tint.
+    /// `legible_ink` eases dim inks only as far as needed to reach 4.5:1, and
+    /// `match_style` tints surfaces toward amber while guaranteeing >= 4.5:1 across
+    /// every syntax ink, surface fill, and active/inactive state.
     #[test]
-    fn a_find_match_is_an_amber_tint_that_keeps_a_legible_ink() {
+    fn match_style_and_legible_ink_keep_hue_and_wcag_contrast() {
         use crate::theme::contrast_ratio;
         let theme = loch();
         let t = tones(theme).unwrap();
         let syn = crate::theme::SyntaxPalette::LOCH;
+
+        let tint = (0x54, 0x1c, 0x19);
+        assert_eq!(
+            legible_ink(syn.keyword, tint, t),
+            syn.keyword,
+            "already reads"
+        );
+        assert!(contrast_ratio(syn.comment, tint) < 4.5);
+        let lifted = legible_ink(syn.comment, tint, t);
+        assert!(contrast_ratio(lifted, tint) >= 4.5);
+        assert_ne!(lifted, t.strong, "keeps some of its hue");
+        assert_eq!(legible_ink(syn.comment, (0xc0, 0xc0, 0xc0), t), t.strong);
+
         let on_canvas = |fg: (u8, u8, u8), active: bool| {
             match_style(
                 Style::default().fg(rgb_color(fg)).bg(t.canvas()),
@@ -1575,20 +1546,7 @@ mod tests {
             lum(on_canvas(syn.keyword, true).bg) > lum(soft.bg) + 0.5,
             "the current match is a clearly stronger tint"
         );
-    }
 
-    /// Every ink a match can carry reads at 4.5:1 or better on its tint,
-    /// over every surface a match sits on: the canvas, the chrome, the
-    /// raised card, the hover lift, the selection and a selected row's
-    /// band (focused or not), as the current match or not. Where even the
-    /// strong ink would fall short (the current match on a teal band) the
-    /// tint eases back rather than giving up legibility.
-    #[test]
-    fn every_find_match_reads_at_four_and_a_half_to_one() {
-        use crate::theme::contrast_ratio;
-        let theme = loch();
-        let t = tones(theme).unwrap();
-        let syn = crate::theme::SyntaxPalette::LOCH;
         let inks = [
             t.text,
             t.strong,
@@ -1636,55 +1594,16 @@ mod tests {
         }
     }
 
+    /// Ambient backdrop washes resting pane surfaces with dual-corner glow at zero
+    /// allocations, spares semantic fills and non-glow themes, and respects iTerm2/Sixel
+    /// `skip_reset` and Kitty `preserve_reset`/`reset_resting` image masks.
     #[test]
-    fn selected_row_fill_is_the_band_paint_selected_row_lays() {
-        let t = tones(loch()).unwrap();
-        for focused in [true, false] {
-            let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
-            paint_selected_row(&mut buf, Rect::new(0, 0, 4, 1), t, t.chrome, focused);
-            assert_eq!(
-                buf[(2, 0)].bg,
-                rgb_color(selected_row_fill(t, t.chrome, focused))
-            );
-        }
-        assert_eq!(rgb_color(selected_row_fill(t, t.raised, true)), t.band());
-    }
-
-    #[test]
-    fn pane_fill_is_chrome_only_for_surfaces_side_bars() {
-        let s = loch().surfaces().unwrap();
-        assert_eq!(pane_fill(loch(), true), s.chrome());
-        assert_eq!(pane_fill(loch(), false), loch().editor_bg());
-        assert_eq!(pane_fill(Theme::BLACK, true), Theme::BLACK.editor_bg());
-    }
-
-    #[test]
-    fn presentability_focus_rule_sweeps_the_teal_to_orange_brand_gradient() {
-        let pres = Theme::from_id("presentability");
-        let mut buf = Buffer::empty(Rect::new(0, 0, 24, 3));
-        let area = buf.area;
-        paint_focus_rule(&mut buf, area, pres);
-        assert_eq!(buf[(0, 0)].symbol(), "\u{2594}");
-        assert_eq!(
-            buf[(0, 0)].fg,
-            rgb_color(GRAD_TL),
-            "left end starts at brand teal"
-        );
-        assert_eq!(
-            buf[(23, 0)].fg,
-            rgb_color(GRAD_TR),
-            "right end settles on brand orange"
-        );
-    }
-
-    #[test]
-    fn ambient_backdrop_tints_pane_surfaces_spares_semantic_fills_and_allocates_nothing() {
+    fn ambient_backdrop_tints_resting_surfaces_and_honours_image_masks() {
         let pres = Theme::from_id("presentability");
         let t = tones(pres).unwrap();
         let area = Rect::new(0, 0, 40, 20);
+
         let mut buf = Buffer::empty(area);
-        // Simulate sidebar chrome on the left, obsidian canvas on the right,
-        // and explicit semantic fills (selection, diff, raised card) inside.
         buf.set_style(Rect::new(0, 0, 10, 20), Style::default().bg(t.chrome()));
         buf.set_style(Rect::new(10, 0, 30, 20), Style::default().bg(t.canvas()));
         let selection_cell = (6, 2);
@@ -1707,56 +1626,38 @@ mod tests {
             );
         });
         assert_eq!(made, 0, "ambient backdrop must paint without allocating");
-
-        // Skipped Reset rect (opaque iTerm2/Sixel icon cell) stays untouched.
         assert_eq!(buf[(0, 0)].bg, Color::Reset);
-        // Semantic fills stay untouched.
         assert_eq!(buf[selection_cell].bg, pres.selection());
         assert_eq!(buf[diff_cell].bg, Color::Rgb(0x1f, 0x42, 0x2a));
         assert_eq!(buf[raised_cell].bg, t.raised());
-
-        // Top-left chrome glows cool teal (G, B clearly elevated above R).
         let Color::Rgb(tr, tg, tb) = buf[(6, 1)].bg else {
             panic!("expected Rgb chrome glow");
         };
         assert!(tg > t.chrome.1 && tb > t.chrome.2 && tg > tr);
-
-        // Bottom-right canvas glows warm amber (R > G > B > 0).
         let Color::Rgb(br, bg, bb) = buf[(36, 19)].bg else {
             panic!("expected Rgb canvas glow");
         };
         assert!(br > bg && bg > bb && br > 10);
-
-        // Top-right corner stays calm obsidian black.
         assert_eq!(buf[(39, 0)].bg, t.canvas());
 
-        // Non-glow themes are a strict no-op.
         let mut loch_buf = Buffer::empty(Rect::new(0, 0, 10, 6));
         let before = loch_buf.clone();
         paint_ambient_backdrop(&mut loch_buf, loch(), AmbientBackdropMasks::default());
-        assert_eq!(loch_buf, before);
-    }
+        assert_eq!(loch_buf, before, "non-glow themes are a strict no-op");
 
-    #[test]
-    fn ambient_backdrop_preserves_kitty_reset_and_clears_deep_z_image_rects() {
-        let pres = Theme::from_id("presentability");
-        let t = tones(pres).unwrap();
-        let area = Rect::new(0, 0, 40, 20);
-        let mut buf = Buffer::empty(area);
-        buf.set_style(area, Style::default().bg(t.canvas()));
-        // Editor image canvas already cleared to Color::Reset via image_canvas_bg.
+        // Kitty deep-z image masks preserve Reset cells and reset resting pane fills.
+        let mut kitty = Buffer::empty(area);
+        kitty.set_style(area, Style::default().bg(t.canvas()));
         let editor_img = Rect::new(2, 2, 10, 6);
-        buf.set_style(editor_img, Style::default().bg(Color::Reset));
-        // Terminal/markdown/sidebar deep-z image area painted with resting canvas/chrome,
-        // plus one explicit ANSI highlight cell inside it.
+        kitty.set_style(editor_img, Style::default().bg(Color::Reset));
         let deep_z_rect = Rect::new(24, 10, 12, 6);
-        buf.set_style(deep_z_rect, Style::default().bg(t.chrome()));
+        kitty.set_style(deep_z_rect, Style::default().bg(t.chrome()));
         let ansi_cell = (26, 12);
-        buf[ansi_cell].set_bg(Color::Rgb(0x1f, 0x42, 0x2a));
+        kitty[ansi_cell].set_bg(Color::Rgb(0x1f, 0x42, 0x2a));
 
         let ((), made) = crate::alloc_count::allocations_in(|| {
             paint_ambient_backdrop(
-                &mut buf,
+                &mut kitty,
                 pres,
                 AmbientBackdropMasks {
                     preserve_reset: true,
@@ -1766,15 +1667,10 @@ mod tests {
             );
         });
         assert_eq!(made, 0, "masked Kitty backdrop pass must not allocate");
-
-        // Pre-existing Color::Reset stays Reset so Kitty deep-z images show through.
-        assert_eq!(buf[(4, 4)].bg, Color::Reset);
-        // Resting chrome inside deep_z_rect resets to Color::Reset for Kitty visibility.
-        assert_eq!(buf[(25, 11)].bg, Color::Reset);
-        // Explicit ANSI/semantic highlight inside the rect keeps its color.
-        assert_eq!(buf[ansi_cell].bg, Color::Rgb(0x1f, 0x42, 0x2a));
-        // Cells outside both masks still receive the corner glow.
-        let Color::Rgb(tr, tg, tb) = buf[(1, 1)].bg else {
+        assert_eq!(kitty[(4, 4)].bg, Color::Reset);
+        assert_eq!(kitty[(25, 11)].bg, Color::Reset);
+        assert_eq!(kitty[ansi_cell].bg, Color::Rgb(0x1f, 0x42, 0x2a));
+        let Color::Rgb(tr, tg, tb) = kitty[(1, 1)].bg else {
             panic!("expected glowing RGB outside image rects");
         };
         assert!(tg > tr && tb > tr && tg > 10);
