@@ -2112,6 +2112,24 @@ fn terminal_paste_requests_relay_clipboard_before_remote_host_clipboard() {
     });
 }
 
+/// What a pane was sent, without bracketed-paste markers. Whether the pane's
+/// shell has switched bracketed paste on when the reply lands depends on how
+/// far its startup got, so the markers come and go between runs; which pane
+/// got the text, and the text itself, are what the test below checks.
+fn without_paste_brackets(bytes: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes.as_slice();
+    while let Some((&first, tail)) = rest.split_first() {
+        if rest.starts_with(b"\x1b[200~") || rest.starts_with(b"\x1b[201~") {
+            rest = &rest[6..];
+        } else {
+            out.push(first);
+            rest = tail;
+        }
+    }
+    out
+}
+
 /// #2967: an asynchronous relay clipboard reply must land only in the terminal
 /// pane that requested it, even if the user switched panes (or opened the
 /// multiline confirm popup) before the reply arrived, and must cancel cleanly
@@ -2125,6 +2143,11 @@ fn relay_terminal_paste_targets_requesting_pane_and_cancels_when_closed() {
     app.split_terminal().unwrap();
     app.focus_pane(Pane::Terminal);
     app.session.relay_key = Some(String::from("testrelay"));
+    // Under the default `Auto`, a multi-line paste asks first only while the
+    // pane's shell has not turned bracketed paste on yet, which depends on
+    // how far its startup got. Step 2 is about where a confirmed paste lands,
+    // so the popup is pinned on.
+    app.multiline_paste_warning = crate::prefs::MultilinePasteWarning::Always;
 
     let stage_reply = |inbox: &std::path::Path, req_id: &str, payload: &[u8]| {
         let dir = inbox.join(req_id);
@@ -2145,7 +2168,10 @@ fn relay_terminal_paste_targets_requesting_pane_and_cancels_when_closed() {
         app.active_terminal = 1;
         stage_reply(&inbox, &req_id, b"hello-pane-0");
         assert!(app.drain_remote_pulls());
-        assert_eq!(app.terminals[0].written_bytes_for_test(), b"hello-pane-0");
+        assert_eq!(
+            without_paste_brackets(app.terminals[0].written_bytes_for_test()),
+            b"hello-pane-0"
+        );
         assert!(
             app.terminals[1].written_bytes_for_test().is_empty(),
             "pane 1 must not receive pane 0's relay paste"
@@ -2166,7 +2192,7 @@ fn relay_terminal_paste_targets_requesting_pane_and_cancels_when_closed() {
         );
         app.confirm_pending_terminal_paste(false);
         assert_eq!(
-            app.terminals[0].written_bytes_for_test(),
+            without_paste_brackets(app.terminals[0].written_bytes_for_test()),
             b"hello-pane-0line-one\nline-two"
         );
         assert!(
