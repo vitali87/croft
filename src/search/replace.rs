@@ -118,77 +118,227 @@ pub(crate) fn trim_leading_context(lead: &str, avail: usize, need: usize) -> Opt
     Some(lead[start..].to_string())
 }
 
-/// `replacement` made safe for `Captures::expand`, read the way
-/// VS Code reads it. A numbered reference is braced (`$1_old` to
-/// `${1}_old`): the regex crate reads `$1_old` as a group NAMED `1_old`,
-/// which expands to nothing and deletes the match, where VS Code reads group
-/// 1 then `_old`. `$&` is the whole match and `$$` a literal dollar. A
-/// `$NAME` or `${NAME}` expands only when `is_group` knows that name;
-/// any other `$` is text (#1399), so a shell, PHP or Perl variable such as
-/// `$PREFIX` survives instead of expanding to nothing. A `$N` or `${N}`
-/// with no group N is text too (#1636); `groups` counts them, group 0
-/// included.
-pub(super) fn brace_refs(
+/// Apply a sequence of VS Code case-modification operators (`u`, `l`, `U`, `L`)
+/// to a single expanded capture group (#1019): `u`/`l` change the next
+/// character and advance, while `U`/`L` change every remaining character of the
+/// group.
+fn push_with_case_ops(out: &mut String, text: &str, ops: &[char]) {
+    if ops.is_empty() {
+        out.push_str(text);
+        return;
+    }
+    let mut op_idx = 0usize;
+    let mut sticky: Option<char> = None;
+    for ch in text.chars() {
+        let mode = if let Some(s) = sticky {
+            Some(s)
+        } else if let Some(&op) = ops.get(op_idx) {
+            match op {
+                'U' | 'L' => {
+                    sticky = Some(op);
+                    Some(op)
+                }
+                'u' | 'l' => {
+                    op_idx += 1;
+                    Some(op)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match mode {
+            Some('u' | 'U') => {
+                for c in ch.to_uppercase() {
+                    out.push(c);
+                }
+            }
+            Some('l' | 'L') => {
+                for c in ch.to_lowercase() {
+                    out.push(c);
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Expand a regex `replacement` string using VS Code's `ReplacePattern` rules
+/// (#1019, #1399, #1636), shared by both the editor find/replace bar and
+/// workspace Search Replace All:
+/// - `\n`, `\t`, `\r`, `\\` unescape to their characters;
+/// - `\u`, `\l`, `\U`, `\L` immediately preceding a valid capture reference
+///   modify the case of that captured group (`\u`/`\l` next char, `\U`/`\L`
+///   rest of the group); if no valid capture follows, they pass through verbatim;
+/// - `$&` and `$0`/`${0}` expand to the whole match; `$$` is a literal `$`;
+/// - `$N` expands the longest digit prefix `< groups`, `${N}` requires `< groups`,
+///   and `$NAME` / `${NAME}` / `$<NAME>` expand only when `has_group(NAME)` holds;
+/// - any other `$` stays literal text so shell/PHP variables (`$PREFIX`) and
+///   prices (`$5`) survive untouched.
+pub(super) fn expand_regex_replacement<'a>(
     replacement: &str,
     groups: usize,
-    is_group: impl Fn(&str) -> bool,
+    has_group: impl Fn(&str) -> bool,
+    get_index: impl Fn(usize) -> Option<&'a str>,
+    get_name: impl Fn(&str) -> Option<&'a str>,
 ) -> String {
     let is_name = |c: &char| c.is_ascii_alphanumeric() || *c == '_';
     let mut out = String::with_capacity(replacement.len());
     let mut rest = replacement;
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let name_len = after
-            .chars()
-            .take_while(is_name)
-            .map(char::len_utf8)
-            .sum::<usize>();
-        let braced = after
-            .strip_prefix('{')
-            .and_then(|b| b.find('}').map(|end| &b[..end]));
-        let (expansion, used) = if after.starts_with('$') {
-            (String::from("$$"), 1)
-        } else if after.starts_with('&') {
-            (String::from("${0}"), 1)
-        } else if digits > 0 {
-            numbered_ref(&after[..digits], groups)
-        } else if let Some(name) = braced {
-            let group = if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
-                name.parse::<usize>().is_ok_and(|g| g < groups)
-            } else {
-                is_group(name)
-            };
-            if group {
-                (format!("${{{name}}}"), name.len() + 2)
-            } else {
-                (String::from("$$"), 0)
+    let mut case_ops: Vec<char> = Vec::new();
+    let flush_case_ops = |out: &mut String, ops: &mut Vec<char>| {
+        for op in ops.drain(..) {
+            out.push('\\');
+            out.push(op);
+        }
+    };
+    while !rest.is_empty() {
+        let b = rest.as_bytes()[0];
+        if b == b'\\' {
+            let after = &rest[1..];
+            let mut it = after.chars();
+            match it.next() {
+                Some(op @ ('u' | 'l' | 'U' | 'L')) => {
+                    case_ops.push(op);
+                    rest = it.as_str();
+                }
+                // `\E` terminates a `\U`/`\L` case-modification run (consumed
+                // rather than emitted literally; `\\E` produces literal `\E`).
+                Some('E') => {
+                    case_ops.clear();
+                    rest = it.as_str();
+                }
+                Some('n') => {
+                    flush_case_ops(&mut out, &mut case_ops);
+                    out.push('\n');
+                    rest = it.as_str();
+                }
+                Some('t') => {
+                    flush_case_ops(&mut out, &mut case_ops);
+                    out.push('\t');
+                    rest = it.as_str();
+                }
+                Some('r') => {
+                    flush_case_ops(&mut out, &mut case_ops);
+                    out.push('\r');
+                    rest = it.as_str();
+                }
+                Some('\\') => {
+                    flush_case_ops(&mut out, &mut case_ops);
+                    out.push('\\');
+                    rest = it.as_str();
+                }
+                // Keep a backslash before `$` literal without swallowing `$`,
+                // so replacements like `C:\$1` still expand the capture group.
+                Some('$') => {
+                    flush_case_ops(&mut out, &mut case_ops);
+                    out.push('\\');
+                    rest = after;
+                }
+                Some(other) => {
+                    flush_case_ops(&mut out, &mut case_ops);
+                    out.push('\\');
+                    out.push(other);
+                    rest = it.as_str();
+                }
+                None => {
+                    flush_case_ops(&mut out, &mut case_ops);
+                    out.push('\\');
+                    rest = "";
+                }
             }
-        } else if name_len > 0 && is_group(&after[..name_len]) {
-            (format!("${{{}}}", &after[..name_len]), name_len)
-        } else {
-            (String::from("$$"), 0)
-        };
-        out.push_str(&expansion);
-        rest = &after[used..];
+            continue;
+        }
+        if b == b'$' {
+            let after = &rest[1..];
+            if let Some(tail) = after.strip_prefix('$') {
+                flush_case_ops(&mut out, &mut case_ops);
+                out.push('$');
+                rest = tail;
+                continue;
+            }
+            if let Some(tail) = after.strip_prefix('&') {
+                push_with_case_ops(&mut out, get_index(0).unwrap_or(""), &case_ops);
+                case_ops.clear();
+                rest = tail;
+                continue;
+            }
+            let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if digits > 0 {
+                let matched_len = (1..=digits)
+                    .rev()
+                    .find(|&n| after[..n].parse::<usize>().is_ok_and(|g| g < groups));
+                if let Some(n) = matched_len {
+                    let g = after[..n].parse::<usize>().unwrap_or(0);
+                    push_with_case_ops(&mut out, get_index(g).unwrap_or(""), &case_ops);
+                    case_ops.clear();
+                    rest = &after[n..];
+                } else {
+                    flush_case_ops(&mut out, &mut case_ops);
+                    out.push('$');
+                    rest = after;
+                }
+                continue;
+            }
+            if let Some(braced_rest) = after.strip_prefix('{')
+                && let Some(end) = braced_rest.find('}')
+            {
+                let name = &braced_rest[..end];
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(g) = name.parse::<usize>()
+                        && g < groups
+                    {
+                        push_with_case_ops(&mut out, get_index(g).unwrap_or(""), &case_ops);
+                        case_ops.clear();
+                        rest = &braced_rest[end + 1..];
+                        continue;
+                    }
+                } else if !name.is_empty() && has_group(name) {
+                    push_with_case_ops(&mut out, get_name(name).unwrap_or(""), &case_ops);
+                    case_ops.clear();
+                    rest = &braced_rest[end + 1..];
+                    continue;
+                }
+                flush_case_ops(&mut out, &mut case_ops);
+                out.push('$');
+                rest = after;
+                continue;
+            }
+            if let Some(angled_rest) = after.strip_prefix('<')
+                && let Some(end) = angled_rest.find('>')
+            {
+                let name = &angled_rest[..end];
+                if !name.is_empty() && has_group(name) {
+                    push_with_case_ops(&mut out, get_name(name).unwrap_or(""), &case_ops);
+                    case_ops.clear();
+                    rest = &angled_rest[end + 1..];
+                    continue;
+                }
+            }
+            let name_len = after
+                .chars()
+                .take_while(is_name)
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if name_len > 0 && has_group(&after[..name_len]) {
+                let name = &after[..name_len];
+                push_with_case_ops(&mut out, get_name(name).unwrap_or(""), &case_ops);
+                case_ops.clear();
+                rest = &after[name_len..];
+            } else {
+                flush_case_ops(&mut out, &mut case_ops);
+                out.push('$');
+                rest = after;
+            }
+            continue;
+        }
+        flush_case_ops(&mut out, &mut case_ops);
+        let next_special = rest.find(['\\', '$']).unwrap_or(rest.len());
+        out.push_str(&rest[..next_special]);
+        rest = &rest[next_special..];
     }
-    out.push_str(rest);
+    flush_case_ops(&mut out, &mut case_ops);
     out
-}
-
-/// `$` then `digits`, read the way VS Code reads it: the longest prefix of
-/// the digits that numbers a group of the pattern, the rest left as text, so
-/// `$10` with one group is group 1 then `0`. With no such prefix the `$` is
-/// text (#1636): a price like `$5` or a shell `$2` survives instead of
-/// expanding to nothing. Returns the expansion and the digits it used.
-pub(super) fn numbered_ref(digits: &str, groups: usize) -> (String, usize) {
-    (1..=digits.len())
-        .rev()
-        .find(|&n| digits[..n].parse::<usize>().is_ok_and(|g| g < groups))
-        .map_or((String::from("$$"), 0), |n| {
-            (format!("${{{}}}", &digits[..n]), n)
-        })
 }
 
 /// Replace every match of `query` (honouring `opts`) in `content` with

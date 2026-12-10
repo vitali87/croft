@@ -745,58 +745,1288 @@ pub struct XlsxSaveReport {
     pub formula_skipped: Vec<String>,
 }
 
-/// Write grid cell edits back into the workbook through umya (#178):
-/// the file is re-read (styles, widths, and untouched cells preserved),
-/// each edited cell's grid value is applied (numbers as numbers, all
-/// else as strings), and the workbook is written in place. A cell that
-/// holds a FORMULA is skipped unless `overwrite_formulas`, since the
-/// grid shows calamine's cached value and writing it back would destroy
-/// the formula silently.
+/// Write grid cell edits back into the workbook by patching only the edited
+/// worksheet XML entries inside the `.xlsx` zip (#178): every untouched part
+/// (styles, column widths, charts, drawings, shared strings, untouched cells)
+/// is copied byte-for-byte, each edited cell's grid value is applied (booleans
+/// as booleans, numbers as numbers, all else as inline strings), and the
+/// workbook is written in place. A cell that holds a FORMULA (`<f>`) is
+/// skipped unless `overwrite_formulas`, since the grid shows calamine's cached
+/// value and writing it back would destroy the formula silently.
 pub fn save_xlsx_edits(
     path: &Path,
     sheets: &[SheetData],
     edits: &[(usize, usize, usize)],
     overwrite_formulas: bool,
 ) -> Result<XlsxSaveReport, String> {
-    let mut book = umya_spreadsheet::reader::xlsx::read(path).map_err(|e| e.to_string())?;
-    let mut written = 0usize;
-    let mut formula_skipped: Vec<String> = Vec::new();
+    use std::collections::{BTreeMap, HashMap};
+    use std::io::{Read, Write};
+
+    let raw_zip = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(&raw_zip)).map_err(|e| e.to_string())?;
+
+    let sheet_paths = resolve_xlsx_sheet_paths(&mut archive)?;
+
+    // Group edits by target worksheet zip entry path -> row (1-based) -> col (1-based) -> value.
+    type RowCellEdits = BTreeMap<u32, BTreeMap<u32, String>>;
+    let mut edits_by_entry: HashMap<String, (String, RowCellEdits)> = HashMap::new();
     for &(si, r, c) in edits {
         let Some(data) = sheets.get(si) else {
             continue;
         };
-        let value = data.cell(r, c).to_string();
-        let Ok(ws) = book.sheet_by_name_mut(&data.name) else {
+        let Some(entry_path) = sheet_paths.get(&data.name) else {
             continue;
         };
-        // Grid body row r sits below the header (one range row) inside
-        // the used range at `origin`; umya coordinates are 1-based.
         let col = data.origin.1 + c as u32 + 1;
         let row = data.origin.0 + r as u32 + 2;
-        let cell = ws.cell_mut((col, row));
-        if cell.is_formula() && !overwrite_formulas {
-            // Sheet-QUALIFIED (#194 review): a bare A1 key would pin an
-            // ordinary edit at the same coordinates on another sheet.
-            formula_skipped.push(format!("{}!{}{row}", data.name, column_letters(col)));
-            continue;
-        }
-        // Typed writes (#194 review): calamine formats booleans as
-        // lowercase true/false, which set_value would store as STRINGS.
-        if value.eq_ignore_ascii_case("true") {
-            cell.set_value_bool(true);
-        } else if value.eq_ignore_ascii_case("false") {
-            cell.set_value_bool(false);
-        } else if let Some(n) = xlsx_number(&value) {
-            cell.set_value_number(n);
-        } else {
-            cell.set_value_string(value);
-        }
-        written += 1;
+        let value = data.cell(r, c).to_string();
+        edits_by_entry
+            .entry(entry_path.clone())
+            .or_insert_with(|| (data.name.clone(), BTreeMap::new()))
+            .1
+            .entry(row)
+            .or_default()
+            .insert(col, value);
     }
-    umya_spreadsheet::writer::xlsx::write(&book, path).map_err(|e| e.to_string())?;
+
+    let mut written = 0usize;
+    let mut formula_skipped: Vec<String> = Vec::new();
+    let mut any_formula_overwritten = false;
+    let mut patched_xml: HashMap<String, Vec<u8>> = HashMap::new();
+
+    for (entry_path, (sheet_name, row_edits)) in edits_by_entry {
+        let mut xml_bytes = Vec::new();
+        {
+            let mut file = archive.by_name(&entry_path).map_err(|e| e.to_string())?;
+            file.read_to_end(&mut xml_bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        let patch = patch_worksheet_xml(&xml_bytes, &sheet_name, row_edits, overwrite_formulas)?;
+        written += patch.written;
+        formula_skipped.extend(patch.formula_skipped);
+        any_formula_overwritten |= patch.formula_overwritten;
+        patched_xml.insert(entry_path, patch.xml);
+    }
+
+    // Overwriting a formula cell leaves any existing `xl/calcChain.xml`
+    // pointing at a non-formula cell, which triggers Excel's corrupt-content
+    // repair prompt. Drop the calculation chain (and its manifest/rel links)
+    // when a formula was replaced so Excel rebuilds it cleanly on open.
+    let mut dropped_entries: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if any_formula_overwritten {
+        for i in 0..archive.len() {
+            let file = archive.by_index(i).map_err(|e| e.to_string())?;
+            let name = file.name().map_err(|e| e.to_string())?.into_owned();
+            if name.eq_ignore_ascii_case("xl/calcChain.xml") {
+                dropped_entries.insert(name);
+            }
+        }
+        if !dropped_entries.is_empty() {
+            if let Some(rels_name) = resolve_zip_entry_name(&archive, "xl/_rels/workbook.xml.rels")
+                && let Ok(mut rels_file) = archive.by_name(&rels_name)
+            {
+                let mut rels_bytes = Vec::new();
+                rels_file
+                    .read_to_end(&mut rels_bytes)
+                    .map_err(|e| e.to_string())?;
+                patched_xml.insert(rels_name, strip_calc_chain_rels(&rels_bytes)?);
+            }
+            if let Some(ct_name) = resolve_zip_entry_name(&archive, "[Content_Types].xml")
+                && let Ok(mut ct_file) = archive.by_name(&ct_name)
+            {
+                let mut ct_bytes = Vec::new();
+                ct_file
+                    .read_to_end(&mut ct_bytes)
+                    .map_err(|e| e.to_string())?;
+                patched_xml.insert(ct_name, strip_calc_chain_content_type(&ct_bytes)?);
+            }
+        }
+    }
+
+    let mut out_buf = std::io::Cursor::new(Vec::with_capacity(raw_zip.len()));
+    {
+        let mut writer = zip::ZipWriter::new(&mut out_buf);
+        for i in 0..archive.len() {
+            let file = archive.by_index(i).map_err(|e| e.to_string())?;
+            let name = file.name().map_err(|e| e.to_string())?.into_owned();
+            if dropped_entries.contains(&name) {
+                continue;
+            }
+            if let Some(new_bytes) = patched_xml.get(&name) {
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                writer.start_file(&name, opts).map_err(|e| e.to_string())?;
+                writer.write_all(new_bytes).map_err(|e| e.to_string())?;
+            } else {
+                writer.raw_copy_file(file).map_err(|e| e.to_string())?;
+            }
+        }
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+
+    write_file_atomically(path, &out_buf.into_inner())?;
     Ok(XlsxSaveReport {
         written,
         formula_skipped,
+    })
+}
+
+/// Write `bytes` to a sibling temporary file in the same directory as `path`,
+/// flush/sync and close it, then atomically rename it over `path` so a disk-full
+/// or I/O error never truncates the existing workbook.
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workbook.xlsx");
+    let orig_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut created = None;
+    for attempt in 0u32..64 {
+        let candidate = parent.join(format!(".{base_name}.croft-tmp-{pid}-{nanos}-{attempt}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let (tmp_path, mut file) =
+        created.ok_or_else(|| "could not allocate temporary file for xlsx save".to_string())?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        if let Some(perms) = orig_perms {
+            let _ = file.set_permissions(perms);
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Resolve an OOXML ZIP member path against `archive`, falling back to
+/// ASCII case-insensitive matching so workbooks with uppercase entry names
+/// (e.g. `xl/_rels/WORKBOOK.XML.RELS`) resolve to their actual member names.
+fn resolve_zip_entry_name<R: std::io::Read + std::io::Seek>(
+    archive: &zip::ZipArchive<R>,
+    target: &str,
+) -> Option<String> {
+    let norm = target.replace('\\', "/");
+    let norm = norm.trim_start_matches('/');
+    if archive.index_for_name(norm).is_some() {
+        return Some(norm.to_string());
+    }
+    archive
+        .file_names()
+        .flatten()
+        .find(|name| name.eq_ignore_ascii_case(norm))
+        .map(|name| name.into_owned())
+}
+
+/// Normalize a workbook relationship `Target` from `xl/_rels/workbook.xml.rels`
+/// into an archive entry path (forward slashes, `.` and `..` segments resolved).
+fn normalize_xlsx_rel_target(target: &str) -> String {
+    let clean = target.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    let is_abs = clean.starts_with('/');
+    let is_xl_rooted = !is_abs && clean.to_ascii_lowercase().starts_with("xl/");
+    if !is_abs && !is_xl_rooted {
+        parts.push("xl");
+    }
+    for seg in clean.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Remove `<Relationship>` entries referencing `calcChain.xml` from
+/// `xl/_rels/workbook.xml.rels`.
+fn strip_calc_chain_rels(xml: &[u8]) -> Result<Vec<u8>, String> {
+    strip_xml_elements(xml, b"Relationship", |e| {
+        e.attributes().flatten().any(|a| match a.key.as_ref() {
+            b"Type" => a
+                .unescape_value()
+                .ok()
+                .is_some_and(|v| v.ends_with("/calcChain")),
+            b"Target" => a.unescape_value().ok().is_some_and(|v| {
+                normalize_xlsx_rel_target(&v).eq_ignore_ascii_case("xl/calcChain.xml")
+            }),
+            _ => false,
+        })
+    })
+}
+
+/// Remove `<Override>` entries referencing `/xl/calcChain.xml` from
+/// `[Content_Types].xml`.
+fn strip_calc_chain_content_type(xml: &[u8]) -> Result<Vec<u8>, String> {
+    strip_xml_elements(xml, b"Override", |e| {
+        e.attributes().flatten().any(|a| {
+            a.key.as_ref() == b"PartName"
+                && a.unescape_value().ok().is_some_and(|v| {
+                    v.trim_start_matches('/')
+                        .eq_ignore_ascii_case("xl/calcChain.xml")
+                })
+        })
+    })
+}
+
+/// Stream `xml` through `quick_xml`, omitting every element whose local name is
+/// `local_name` and for which `should_drop` returns `true`.
+fn strip_xml_elements(
+    xml: &[u8],
+    local_name: &[u8],
+    should_drop: impl Fn(&quick_xml::events::BytesStart<'_>) -> bool,
+) -> Result<Vec<u8>, String> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut writer = quick_xml::Writer::new(Vec::with_capacity(xml.len()));
+    let mut buf = Vec::new();
+    let mut skip_depth = 0usize;
+    loop {
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if skip_depth > 0 {
+            match ev {
+                Event::Start(_) => skip_depth += 1,
+                Event::End(_) => skip_depth -= 1,
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+            continue;
+        }
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) if e.local_name().as_ref() == local_name && should_drop(e) => {}
+            Event::Start(ref e) if e.local_name().as_ref() == local_name && should_drop(e) => {
+                skip_depth = 1;
+            }
+            _ => writer.write_event(ev).map_err(|e| e.to_string())?,
+        }
+        buf.clear();
+    }
+    Ok(writer.into_inner())
+}
+
+/// Map worksheet display names from `xl/workbook.xml` to their zip member paths
+/// via `xl/_rels/workbook.xml.rels`.
+fn resolve_xlsx_sheet_paths<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    use quick_xml::events::Event;
+    use std::collections::HashMap;
+    use std::io::Read;
+
+    let wb_entry = resolve_zip_entry_name(archive, "xl/workbook.xml")
+        .ok_or_else(|| "missing xl/workbook.xml in xlsx archive".to_string())?;
+    let rels_entry = resolve_zip_entry_name(archive, "xl/_rels/workbook.xml.rels")
+        .ok_or_else(|| "missing xl/_rels/workbook.xml.rels in xlsx archive".to_string())?;
+
+    let mut wb_xml = Vec::new();
+    archive
+        .by_name(&wb_entry)
+        .map_err(|e| e.to_string())?
+        .read_to_end(&mut wb_xml)
+        .map_err(|e| e.to_string())?;
+    let mut rels_xml = Vec::new();
+    archive
+        .by_name(&rels_entry)
+        .map_err(|e| e.to_string())?
+        .read_to_end(&mut rels_xml)
+        .map_err(|e| e.to_string())?;
+
+    let mut rel_targets: HashMap<String, String> = HashMap::new();
+    let mut reader = quick_xml::Reader::from_reader(rels_xml.as_slice());
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e))
+                if e.local_name().as_ref() == b"Relationship" =>
+            {
+                let mut id = None;
+                let mut target = None;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        b"Id" => id = attr.unescape_value().ok().map(|s| s.into_owned()),
+                        b"Target" => target = attr.unescape_value().ok().map(|s| s.into_owned()),
+                        _ => {}
+                    }
+                }
+                if let (Some(id), Some(target)) = (id, target) {
+                    let norm = normalize_xlsx_rel_target(&target);
+                    let resolved = resolve_zip_entry_name(archive, &norm).unwrap_or(norm);
+                    rel_targets.insert(id, resolved);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(e.to_string()),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let mut sheets = HashMap::new();
+    let mut reader = quick_xml::Reader::from_reader(wb_xml.as_slice());
+    buf.clear();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == b"sheet" => {
+                let mut name = None;
+                let mut rid = None;
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"name" {
+                        name = attr.unescape_value().ok().map(|s| s.into_owned());
+                    } else if attr.key.as_ref() == b"r:id"
+                        || attr.key.local_name().as_ref() == b"id"
+                    {
+                        rid = attr.unescape_value().ok().map(|s| s.into_owned());
+                    }
+                }
+                if let (Some(name), Some(rid)) = (name, rid)
+                    && let Some(path) = rel_targets.get(&rid)
+                {
+                    sheets.insert(name, path.clone());
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(e.to_string()),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(sheets)
+}
+
+/// Parse an A1-style cell reference (e.g. `"B3"`, `"AA12"`) into 1-based `(col, row)`.
+fn parse_cell_ref(s: &str) -> Option<(u32, u32)> {
+    let split = s.bytes().position(|b| b.is_ascii_digit())?;
+    if split == 0 {
+        return None;
+    }
+    let mut col: u32 = 0;
+    for b in s[..split].bytes() {
+        let up = b.to_ascii_uppercase();
+        if !up.is_ascii_uppercase() {
+            return None;
+        }
+        col = col.checked_mul(26)?.checked_add((up - b'A') as u32 + 1)?;
+    }
+    let row: u32 = s[split..].parse().ok()?;
+    Some((col, row))
+}
+
+/// Extract the XML namespace prefix including its trailing colon (e.g. `"x:"`)
+/// from a qualified element name, or `""` when the element is unprefixed.
+fn xml_tag_prefix(name: &[u8]) -> String {
+    match name.iter().position(|&b| b == b':') {
+        Some(colon) => String::from_utf8_lossy(&name[..=colon]).into_owned(),
+        None => String::new(),
+    }
+}
+
+/// Qualify `local` with the worksheet's XML namespace `prefix` (e.g. `"x:"` + `"c"` -> `"x:c"`).
+fn prefixed_tag(prefix: &str, local: &str) -> String {
+    if prefix.is_empty() {
+        local.to_string()
+    } else {
+        format!("{prefix}{local}")
+    }
+}
+
+/// Emit a single `<c>` cell element, preserving the worksheet's XML namespace
+/// prefix (`ns_prefix`) so patched cells remain in the spreadsheetml namespace.
+fn write_xlsx_cell(
+    writer: &mut quick_xml::Writer<Vec<u8>>,
+    ns_prefix: &str,
+    col: u32,
+    row: u32,
+    style: Option<&str>,
+    value: &str,
+) -> Result<(), String> {
+    use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+
+    let c_tag = prefixed_tag(ns_prefix, "c");
+    let v_tag = prefixed_tag(ns_prefix, "v");
+    let is_tag = prefixed_tag(ns_prefix, "is");
+    let t_tag = prefixed_tag(ns_prefix, "t");
+
+    let cell_ref = format!("{}{row}", column_letters(col));
+    let mut c_start = BytesStart::new(c_tag.as_str());
+    c_start.push_attribute(("r", cell_ref.as_str()));
+    if let Some(s) = style {
+        c_start.push_attribute(("s", s));
+    }
+
+    if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
+        c_start.push_attribute(("t", "b"));
+        writer
+            .write_event(Event::Start(c_start))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Start(BytesStart::new(v_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+        let bit = if value.eq_ignore_ascii_case("true") {
+            "1"
+        } else {
+            "0"
+        };
+        writer
+            .write_event(Event::Text(BytesText::new(bit)))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new(v_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new(c_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+    } else if let Some(n) = xlsx_number(value) {
+        writer
+            .write_event(Event::Start(c_start))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Start(BytesStart::new(v_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+        let num_str = n.to_string();
+        writer
+            .write_event(Event::Text(BytesText::new(&num_str)))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new(v_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new(c_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+    } else {
+        c_start.push_attribute(("t", "inlineStr"));
+        writer
+            .write_event(Event::Start(c_start))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Start(BytesStart::new(is_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+        let mut t_start = BytesStart::new(t_tag.as_str());
+        if value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace) {
+            t_start.push_attribute(("xml:space", "preserve"));
+        }
+        writer
+            .write_event(Event::Start(t_start))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Text(BytesText::new(value)))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new(t_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new(is_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new(c_tag.as_str())))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Emit a newly inserted `<row>` element with all pending cells for `row`.
+fn write_new_xlsx_row(
+    writer: &mut quick_xml::Writer<Vec<u8>>,
+    ns_prefix: &str,
+    row: u32,
+    cols: &std::collections::BTreeMap<u32, String>,
+) -> Result<usize, String> {
+    use quick_xml::events::{BytesEnd, BytesStart, Event};
+
+    let row_tag = prefixed_tag(ns_prefix, "row");
+    let mut r_start = BytesStart::new(row_tag.as_str());
+    let r_str = row.to_string();
+    r_start.push_attribute(("r", r_str.as_str()));
+    writer
+        .write_event(Event::Start(r_start))
+        .map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+    for (&col, val) in cols {
+        write_xlsx_cell(writer, ns_prefix, col, row, None, val)?;
+        written += 1;
+    }
+    writer
+        .write_event(Event::End(BytesEnd::new(row_tag.as_str())))
+        .map_err(|e| e.to_string())?;
+    Ok(written)
+}
+
+struct SharedFormulaMaster {
+    col: u32,
+    row: u32,
+    formula: String,
+}
+
+fn append_xml_ref(out: &mut String, r: &quick_xml::events::BytesRef<'_>) {
+    if let Ok(Some(ch)) = r.resolve_char_ref() {
+        out.push(ch);
+        return;
+    }
+    if let Ok(name) = r.xml_content() {
+        match name.as_ref() {
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "amp" => out.push('&'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            other => {
+                out.push('&');
+                out.push_str(other);
+                out.push(';');
+            }
+        }
+    }
+}
+
+/// Shift relative A1 cell references inside an Excel formula by `(d_col, d_row)`
+/// while leaving string literals, quoted sheet names, function names, sheet
+/// prefixes (`S1!`), and `$`-pinned components untouched.
+fn shift_excel_formula(formula: &str, d_col: i64, d_row: i64) -> String {
+    if d_col == 0 && d_row == 0 {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 8);
+    let mut i = 0;
+
+    let is_ident_left = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+    let is_ident_right =
+        |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'(' || b == b'!';
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == quote {
+                    i += 1;
+                    if i < len && bytes[i] == quote {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += formula[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+
+        if (b == b'$' || b.is_ascii_alphabetic()) && (i == 0 || !is_ident_left(bytes[i - 1])) {
+            let mut j = i;
+            let col_abs = bytes[j] == b'$';
+            if col_abs {
+                j += 1;
+            }
+            let col_start = j;
+            while j < len && bytes[j].is_ascii_alphabetic() && j - col_start < 3 {
+                j += 1;
+            }
+            let col_end = j;
+            if col_end > col_start && j < len {
+                let row_abs = bytes[j] == b'$';
+                if row_abs {
+                    j += 1;
+                }
+                let row_start = j;
+                if j < len && (b'1'..=b'9').contains(&bytes[j]) {
+                    while j < len && bytes[j].is_ascii_digit() && j - row_start < 7 {
+                        j += 1;
+                    }
+                    let row_end = j;
+                    let right_ok = j == len || !is_ident_right(bytes[j]);
+                    if right_ok
+                        && let Some((col, row)) = parse_cell_ref(&format!(
+                            "{}{}",
+                            &formula[col_start..col_end],
+                            &formula[row_start..row_end]
+                        ))
+                        && col <= 16_384
+                        && row <= 1_048_576
+                    {
+                        let new_col = if col_abs {
+                            col as i64
+                        } else {
+                            col as i64 + d_col
+                        };
+                        let new_row = if row_abs {
+                            row as i64
+                        } else {
+                            row as i64 + d_row
+                        };
+                        if (1..=16_384).contains(&new_col) && (1..=1_048_576).contains(&new_row) {
+                            if col_abs {
+                                out.push('$');
+                            }
+                            out.push_str(&column_letters(new_col as u32));
+                            if row_abs {
+                                out.push('$');
+                            }
+                            out.push_str(&new_row.to_string());
+                        } else {
+                            out.push_str("#REF!");
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = formula[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Pre-scan `xml` for shared-formula masters (`<f t="shared" ref="..." si="N">`)
+/// sitting in cells that `pending_rows` is about to overwrite.
+fn collect_replaced_shared_masters(
+    xml: &[u8],
+    pending_rows: &std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, String>>,
+) -> Result<std::collections::HashMap<String, SharedFormulaMaster>, String> {
+    use quick_xml::events::Event;
+    use std::collections::HashMap;
+
+    let mut masters = HashMap::new();
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut buf = Vec::new();
+    let mut in_sheet_data = false;
+    let mut current_row_num = 0u32;
+    let mut next_col = 1u32;
+    let mut current_cell: Option<(u32, u32)> = None;
+    let mut active_master: Option<(String, u32, u32, String)> = None;
+
+    loop {
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| e.to_string())?
+        {
+            Event::Eof => break,
+            Event::Start(ref e) if !in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                in_sheet_data = true;
+            }
+            Event::End(ref e) if in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                in_sheet_data = false;
+            }
+            Event::Start(ref e) | Event::Empty(ref e)
+                if in_sheet_data && e.local_name().as_ref() == b"row" =>
+            {
+                current_row_num = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(current_row_num + 1);
+                next_col = 1;
+            }
+            Event::Start(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
+                let coords = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| parse_cell_ref(&s))
+                    .unwrap_or((next_col, current_row_num));
+                next_col = coords.0 + 1;
+                current_cell = Some(coords);
+            }
+            Event::Empty(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
+                let coords = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| parse_cell_ref(&s))
+                    .unwrap_or((next_col, current_row_num));
+                next_col = coords.0 + 1;
+            }
+            Event::End(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
+                current_cell = None;
+            }
+            Event::Start(ref e)
+                if in_sheet_data && current_cell.is_some() && e.local_name().as_ref() == b"f" =>
+            {
+                let (col, row) = current_cell.unwrap();
+                let will_overwrite = pending_rows
+                    .get(&row)
+                    .is_some_and(|cols| cols.contains_key(&col));
+                if will_overwrite {
+                    let mut is_shared = false;
+                    let mut has_ref = false;
+                    let mut si = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            b"t" => {
+                                is_shared =
+                                    attr.unescape_value().is_ok_and(|v| v.as_ref() == "shared");
+                            }
+                            b"ref" => has_ref = true,
+                            b"si" => si = attr.unescape_value().ok().map(|v| v.into_owned()),
+                            _ => {}
+                        }
+                    }
+                    if is_shared
+                        && has_ref
+                        && let Some(si) = si
+                    {
+                        active_master = Some((si, col, row, String::new()));
+                    }
+                }
+            }
+            Event::Text(ref t) if active_master.is_some() => {
+                if let Ok(s) = t.xml_content() {
+                    active_master.as_mut().unwrap().3.push_str(&s);
+                }
+            }
+            Event::CData(ref c) if active_master.is_some() => {
+                if let Ok(s) = c.xml_content() {
+                    active_master.as_mut().unwrap().3.push_str(&s);
+                }
+            }
+            Event::GeneralRef(ref r) if active_master.is_some() => {
+                append_xml_ref(&mut active_master.as_mut().unwrap().3, r);
+            }
+            Event::End(ref e) if active_master.is_some() && e.local_name().as_ref() == b"f" => {
+                let (si, col, row, formula) = active_master.take().unwrap();
+                if !formula.is_empty() {
+                    masters.insert(si, SharedFormulaMaster { col, row, formula });
+                }
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(masters)
+}
+
+/// Replace any surviving shared-formula dependent (`<f t="shared" si="N"/>` or
+/// `<f t="shared" si="N"></f>`) whose master was overwritten with a standalone
+/// formula shifted to that dependent's coordinate.
+fn materialize_orphaned_shared_formulas(
+    xml: &[u8],
+    replaced_masters: &std::collections::HashMap<String, SharedFormulaMaster>,
+) -> Result<Vec<u8>, String> {
+    use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut writer = quick_xml::Writer::new(Vec::with_capacity(xml.len() + 256));
+    let mut buf = Vec::new();
+    let mut in_sheet_data = false;
+    let mut current_row_num = 0u32;
+    let mut next_col = 1u32;
+    let mut current_cell: Option<(u32, u32)> = None;
+
+    let write_standalone_f = |writer: &mut quick_xml::Writer<Vec<u8>>,
+                              tag: &BytesStart<'_>,
+                              formula: &str|
+     -> Result<(), String> {
+        let qname = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
+        let mut f_start = BytesStart::new(qname.as_str());
+        for attr in tag.attributes().flatten() {
+            if !matches!(attr.key.as_ref(), b"t" | b"si" | b"ref") {
+                f_start.push_attribute(attr);
+            }
+        }
+        writer
+            .write_event(Event::Start(f_start))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Text(BytesText::new(formula)))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new(qname.as_str())))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    };
+
+    let shared_dependent_si = |tag: &BytesStart<'_>| -> Option<String> {
+        let mut is_shared = false;
+        let mut has_ref = false;
+        let mut si = None;
+        for attr in tag.attributes().flatten() {
+            match attr.key.as_ref() {
+                b"t" => {
+                    is_shared = attr.unescape_value().is_ok_and(|v| v.as_ref() == "shared");
+                }
+                b"ref" => has_ref = true,
+                b"si" => si = attr.unescape_value().ok().map(|v| v.into_owned()),
+                _ => {}
+            }
+        }
+        if is_shared && !has_ref { si } else { None }
+    };
+
+    loop {
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| e.to_string())?;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if !in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                in_sheet_data = true;
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::End(ref e) if in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                in_sheet_data = false;
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Start(ref e) | Event::Empty(ref e)
+                if in_sheet_data && e.local_name().as_ref() == b"row" =>
+            {
+                current_row_num = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(current_row_num + 1);
+                next_col = 1;
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Start(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
+                let coords = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| parse_cell_ref(&s))
+                    .unwrap_or((next_col, current_row_num));
+                next_col = coords.0 + 1;
+                current_cell = Some(coords);
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Empty(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
+                let coords = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| parse_cell_ref(&s))
+                    .unwrap_or((next_col, current_row_num));
+                next_col = coords.0 + 1;
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::End(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
+                current_cell = None;
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Empty(ref e)
+                if in_sheet_data && current_cell.is_some() && e.local_name().as_ref() == b"f" =>
+            {
+                if let Some(si) = shared_dependent_si(e)
+                    && let Some(master) = replaced_masters.get(&si)
+                {
+                    let (col, row) = current_cell.unwrap();
+                    let shifted = shift_excel_formula(
+                        &master.formula,
+                        col as i64 - master.col as i64,
+                        row as i64 - master.row as i64,
+                    );
+                    write_standalone_f(&mut writer, e, &shifted)?;
+                } else {
+                    writer.write_event(ev).map_err(|e| e.to_string())?;
+                }
+            }
+            Event::Start(ref e)
+                if in_sheet_data && current_cell.is_some() && e.local_name().as_ref() == b"f" =>
+            {
+                if let Some(si) = shared_dependent_si(e)
+                    && let Some(master) = replaced_masters.get(&si)
+                {
+                    let tag_owned = e.to_owned();
+                    let mut inner_text = String::new();
+                    let mut inner_buf = Vec::new();
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match reader
+                            .read_event_into(&mut inner_buf)
+                            .map_err(|err| err.to_string())?
+                        {
+                            Event::Start(_) => depth += 1,
+                            Event::End(_) => depth -= 1,
+                            Event::Text(ref t) if depth == 1 => {
+                                if let Ok(s) = t.xml_content() {
+                                    inner_text.push_str(&s);
+                                }
+                            }
+                            Event::CData(ref c) if depth == 1 => {
+                                if let Ok(s) = c.xml_content() {
+                                    inner_text.push_str(&s);
+                                }
+                            }
+                            Event::GeneralRef(ref r) if depth == 1 => {
+                                append_xml_ref(&mut inner_text, r);
+                            }
+                            Event::Eof => break,
+                            _ => {}
+                        }
+                        inner_buf.clear();
+                    }
+                    let (col, row) = current_cell.unwrap();
+                    let formula = if inner_text.is_empty() {
+                        shift_excel_formula(
+                            &master.formula,
+                            col as i64 - master.col as i64,
+                            row as i64 - master.row as i64,
+                        )
+                    } else {
+                        inner_text
+                    };
+                    write_standalone_f(&mut writer, &tag_owned, &formula)?;
+                } else {
+                    writer.write_event(ev).map_err(|e| e.to_string())?;
+                }
+            }
+            _ => {
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+        }
+        buf.clear();
+    }
+    Ok(writer.into_inner())
+}
+
+/// Result of patching one `.xlsx` worksheet XML part.
+struct WorksheetPatch {
+    xml: Vec<u8>,
+    written: usize,
+    formula_skipped: Vec<String>,
+    formula_overwritten: bool,
+}
+
+fn patch_worksheet_xml(
+    xml: &[u8],
+    sheet_name: &str,
+    mut pending_rows: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, String>>,
+    overwrite_formulas: bool,
+) -> Result<WorksheetPatch, String> {
+    use quick_xml::events::{BytesEnd, Event};
+
+    let replaced_masters = if overwrite_formulas {
+        collect_replaced_shared_masters(xml, &pending_rows)?
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut writer = quick_xml::Writer::new(Vec::with_capacity(xml.len() + 256));
+    let mut buf = Vec::new();
+    let mut written = 0usize;
+    let mut formula_skipped = Vec::new();
+    let mut formula_overwritten = false;
+    let mut in_sheet_data = false;
+    let mut ns_prefix = String::new();
+    let mut current_row_num = 0u32;
+    let mut current_col = 0u32;
+    let mut current_row_edits: Option<std::collections::BTreeMap<u32, String>> = None;
+
+    loop {
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| e.to_string())?;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if !in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                in_sheet_data = true;
+                ns_prefix = xml_tag_prefix(e.name().as_ref());
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Empty(ref e) if !in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                ns_prefix = xml_tag_prefix(e.name().as_ref());
+                let sd_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let start = e.to_owned();
+                writer
+                    .write_event(Event::Start(start))
+                    .map_err(|e| e.to_string())?;
+                for (r, cols) in std::mem::take(&mut pending_rows) {
+                    written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                }
+                writer
+                    .write_event(Event::End(BytesEnd::new(sd_tag.as_str())))
+                    .map_err(|e| e.to_string())?;
+            }
+            Event::End(ref e) if in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
+                for (r, cols) in std::mem::take(&mut pending_rows) {
+                    written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                }
+                in_sheet_data = false;
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Start(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_none()
+                    && e.local_name().as_ref() == b"row" =>
+            {
+                let row_num = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(current_row_num + 1);
+                current_row_num = row_num;
+                current_col = 0;
+                // Emit any new rows that sort before this row.
+                let earlier: Vec<u32> = pending_rows.range(..row_num).map(|(&k, _)| k).collect();
+                for r in earlier {
+                    if let Some(cols) = pending_rows.remove(&r) {
+                        written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                    }
+                }
+                current_row_edits = pending_rows.remove(&row_num);
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Empty(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_none()
+                    && e.local_name().as_ref() == b"row" =>
+            {
+                let row_num = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(current_row_num + 1);
+                current_row_num = row_num;
+                let earlier: Vec<u32> = pending_rows.range(..row_num).map(|(&k, _)| k).collect();
+                for r in earlier {
+                    if let Some(cols) = pending_rows.remove(&r) {
+                        written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                    }
+                }
+                if let Some(cols) = pending_rows.remove(&row_num) {
+                    let row_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    writer
+                        .write_event(Event::Start(e.to_owned()))
+                        .map_err(|e| e.to_string())?;
+                    for (col, val) in cols {
+                        write_xlsx_cell(&mut writer, &ns_prefix, col, row_num, None, &val)?;
+                        written += 1;
+                    }
+                    writer
+                        .write_event(Event::End(BytesEnd::new(row_tag.as_str())))
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    writer.write_event(ev).map_err(|e| e.to_string())?;
+                }
+            }
+            Event::End(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_some()
+                    && e.local_name().as_ref() == b"row" =>
+            {
+                if let Some(rem_cols) = current_row_edits.take() {
+                    for (col, val) in rem_cols {
+                        write_xlsx_cell(&mut writer, &ns_prefix, col, current_row_num, None, &val)?;
+                        written += 1;
+                    }
+                }
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Start(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_some()
+                    && e.local_name().as_ref() == b"c" =>
+            {
+                let (c_col, c_row) = match e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| parse_cell_ref(&s))
+                {
+                    Some((col, row)) => {
+                        current_col = col;
+                        (col, row)
+                    }
+                    None => {
+                        current_col += 1;
+                        (current_col, current_row_num)
+                    }
+                };
+                let style = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"s")
+                    .and_then(|a| a.unescape_value().ok())
+                    .map(|s| s.into_owned());
+                let row_map = current_row_edits.as_mut().unwrap();
+                let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
+                for col in earlier_cols {
+                    if let Some(val) = row_map.remove(&col) {
+                        write_xlsx_cell(&mut writer, &ns_prefix, col, current_row_num, None, &val)?;
+                        written += 1;
+                    }
+                }
+                if let Some(new_val) = row_map.remove(&c_col) {
+                    // Buffer inner events of `<c>...</c>` to check for `<f>` (formula).
+                    let mut captured: Vec<Event<'static>> = vec![ev.into_owned()];
+                    let mut depth = 1usize;
+                    let mut is_formula = false;
+                    let mut inner_buf = Vec::new();
+                    while depth > 0 {
+                        let inner = reader
+                            .read_event_into(&mut inner_buf)
+                            .map_err(|e| e.to_string())?;
+                        match &inner {
+                            Event::Start(tag) => {
+                                if depth == 1 && tag.local_name().as_ref() == b"f" {
+                                    is_formula = true;
+                                }
+                                depth += 1;
+                            }
+                            Event::Empty(tag) => {
+                                if depth == 1 && tag.local_name().as_ref() == b"f" {
+                                    is_formula = true;
+                                }
+                            }
+                            Event::End(_) => depth -= 1,
+                            Event::Eof => break,
+                            _ => {}
+                        }
+                        captured.push(inner.into_owned());
+                        inner_buf.clear();
+                    }
+                    if is_formula && !overwrite_formulas {
+                        formula_skipped
+                            .push(format!("{sheet_name}!{}{c_row}", column_letters(c_col)));
+                        for cev in captured {
+                            writer.write_event(cev).map_err(|e| e.to_string())?;
+                        }
+                    } else {
+                        if is_formula {
+                            formula_overwritten = true;
+                        }
+                        write_xlsx_cell(
+                            &mut writer,
+                            &ns_prefix,
+                            c_col,
+                            c_row,
+                            style.as_deref(),
+                            &new_val,
+                        )?;
+                        written += 1;
+                    }
+                    buf.clear();
+                    continue;
+                }
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            Event::Empty(ref e)
+                if in_sheet_data
+                    && current_row_edits.is_some()
+                    && e.local_name().as_ref() == b"c" =>
+            {
+                let (c_col, c_row) = match e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|s| parse_cell_ref(&s))
+                {
+                    Some((col, row)) => {
+                        current_col = col;
+                        (col, row)
+                    }
+                    None => {
+                        current_col += 1;
+                        (current_col, current_row_num)
+                    }
+                };
+                let style = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"s")
+                    .and_then(|a| a.unescape_value().ok())
+                    .map(|s| s.into_owned());
+                let row_map = current_row_edits.as_mut().unwrap();
+                let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
+                for col in earlier_cols {
+                    if let Some(val) = row_map.remove(&col) {
+                        write_xlsx_cell(&mut writer, &ns_prefix, col, current_row_num, None, &val)?;
+                        written += 1;
+                    }
+                }
+                if let Some(new_val) = row_map.remove(&c_col) {
+                    write_xlsx_cell(
+                        &mut writer,
+                        &ns_prefix,
+                        c_col,
+                        c_row,
+                        style.as_deref(),
+                        &new_val,
+                    )?;
+                    written += 1;
+                    buf.clear();
+                    continue;
+                }
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+            _ => {
+                writer.write_event(ev).map_err(|e| e.to_string())?;
+            }
+        }
+        buf.clear();
+    }
+
+    let mut xml = writer.into_inner();
+    if !replaced_masters.is_empty() {
+        xml = materialize_orphaned_shared_formulas(&xml, &replaced_masters)?;
+    }
+    Ok(WorksheetPatch {
+        xml,
+        written,
+        formula_skipped,
+        formula_overwritten,
     })
 }
 
@@ -2302,6 +3532,277 @@ pub(crate) mod tests {
         assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
     }
 
+    /// Strict XML well-formedness check (matching start/end tags, including prefixes).
+    fn assert_strict_xml_valid(xml: &[u8]) {
+        let mut reader = quick_xml::Reader::from_reader(xml);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => panic!("invalid XML: {e}\n{}", String::from_utf8_lossy(xml)),
+            }
+            buf.clear();
+        }
+    }
+
+    /// Prefixed OOXML worksheets (`<x:worksheet xmlns:x="...">`), including
+    /// self-closing `<x:row/>` and `<x:sheetData/>`, must keep their `x:`
+    /// prefix on every generated tag and closing tag so strict XML parsers
+    /// and Excel keep the edited cells in the spreadsheetml namespace.
+    #[test]
+    fn xlsx_patch_preserves_xml_namespace_prefix() {
+        use std::collections::BTreeMap;
+
+        // 1. Editing both an existing prefixed cell and a self-closing `<x:row r="2"/>`
+        //    plus inserting a brand-new row (`r="4"`).
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <x:sheetData>
+    <x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>ColA</x:t></x:is></x:c></x:row>
+    <x:row r="2"/>
+    <x:row r="3"><x:c r="A3" t="inlineStr"><x:is><x:t>Old</x:t></x:is></x:c></x:row>
+  </x:sheetData>
+</x:worksheet>"#;
+        let mut edits = BTreeMap::new();
+        edits.insert(2, BTreeMap::from([(1, String::from("Filled"))]));
+        edits.insert(3, BTreeMap::from([(1, String::from("42"))]));
+        edits.insert(4, BTreeMap::from([(1, String::from("true"))]));
+
+        let patch = super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        assert_eq!(patch.written, 3);
+        assert!(patch.formula_skipped.is_empty());
+        assert_strict_xml_valid(&patch.xml);
+        let out_str = String::from_utf8(patch.xml).unwrap();
+        assert!(out_str.contains("<x:row r=\"2\"><x:c r=\"A2\" t=\"inlineStr\"><x:is><x:t>Filled</x:t></x:is></x:c></x:row>"), "{out_str}");
+        assert!(
+            out_str.contains("<x:c r=\"A3\"><x:v>42</x:v></x:c>"),
+            "{out_str}"
+        );
+        assert!(
+            out_str.contains("<x:row r=\"4\"><x:c r=\"A4\" t=\"b\"><x:v>1</x:v></x:c></x:row>"),
+            "{out_str}"
+        );
+        assert!(!out_str.contains("<c "), "no unprefixed <c>: {out_str}");
+        assert!(
+            !out_str.contains("</row>"),
+            "no unprefixed </row>: {out_str}"
+        );
+
+        // 2. Self-closing `<x:sheetData/>` must close with `</x:sheetData>`.
+        let empty_sd = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#;
+        let mut sd_edits = BTreeMap::new();
+        sd_edits.insert(1, BTreeMap::from([(1, String::from("Hi"))]));
+        let patch2 = super::patch_worksheet_xml(empty_sd, "Sheet1", sd_edits, false).unwrap();
+        assert_eq!(patch2.written, 1);
+        assert_strict_xml_valid(&patch2.xml);
+        let out2_str = String::from_utf8(patch2.xml).unwrap();
+        assert!(out2_str.contains("</x:sheetData>"), "{out2_str}");
+        assert!(
+            out2_str.contains("<x:row r=\"1\"><x:c r=\"A1\""),
+            "{out2_str}"
+        );
+    }
+
+    /// OOXML allows `<c>` elements to omit the `r` attribute, assigning columns
+    /// sequentially from the previous cell (ECMA-376 §18.3.1.4). Patching must
+    /// replace such cells in place rather than appending duplicate `<c>` nodes
+    /// out of order, while preserving styles and formula protection.
+    #[test]
+    fn xlsx_patch_handles_cells_without_r_attribute() {
+        use std::collections::BTreeMap;
+
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c t="inlineStr"><is><t>Name</t></is></c><c t="inlineStr"><is><t>Val</t></is></c><c t="inlineStr"><is><t>Formula</t></is></c></row>
+    <row r="2"><c s="3" t="inlineStr"><is><t>Alice</t></is></c><c><v>10</v></c><c><f>B2*2</f><v>20</v></c><c s="4"/></row>
+  </sheetData>
+</worksheet>"#;
+        let mut edits = BTreeMap::new();
+        edits.insert(
+            2,
+            BTreeMap::from([
+                (1, String::from("Bob")),
+                (3, String::from("99")),
+                (4, String::from("filled")),
+            ]),
+        );
+
+        let patch = super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        assert_eq!(patch.written, 2, "A2 and D2 written; formula C2 skipped");
+        assert_eq!(patch.formula_skipped, vec![String::from("Sheet1!C2")]);
+        assert!(!patch.formula_overwritten);
+        assert_strict_xml_valid(&patch.xml);
+        let out_str = String::from_utf8(patch.xml).unwrap();
+        assert!(
+            !out_str.contains("Alice"),
+            "old implicit-ref A2 must be replaced in place: {out_str}"
+        );
+        assert!(
+            out_str.contains(
+                "<c r=\"A2\" s=\"3\" t=\"inlineStr\"><is><t>Bob</t></is></c><c><v>10</v></c><c><f>B2*2</f><v>20</v></c><c r=\"D2\" s=\"4\" t=\"inlineStr\"><is><t>filled</t></is></c>"
+            ),
+            "exact in-place replacement in column order preserving styles: {out_str}"
+        );
+    }
+
+    /// Overwriting a formula cell must drop stale `xl/calcChain.xml` and its
+    /// manifest/relationship links so Excel does not flag a repair error;
+    /// non-formula edits leave `xl/calcChain.xml` untouched.
+    #[test]
+    fn xlsx_formula_overwrite_drops_stale_calc_chain() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("with_calc_chain.xlsx");
+        {
+            let file = std::fs::File::create(&p).unwrap();
+            let mut z = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in [
+                (
+                    "[Content_Types].xml",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>
+</Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+                ),
+                (
+                    "xl/workbook.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>
+</Relationships>"#,
+                ),
+                (
+                    "xl/calcChain.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="B2" i="1"/></calcChain>"#,
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c><c r="B1" t="inlineStr"><is><t>Double</t></is></c></row>
+    <row r="2"><c r="A2"><v>5</v></c><c r="B2"><f>A2*2</f><v>10</v></c></row>
+  </sheetData>
+</worksheet>"#,
+                ),
+            ] {
+                z.start_file(name, opts).unwrap();
+                z.write_all(body.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+
+        // 1. Editing only plain cell A2 keeps xl/calcChain.xml intact.
+        let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        view.sheets[0].set_cell(0, 0, String::from("7"));
+        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false).unwrap();
+        {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
+            assert!(
+                z.by_name("xl/calcChain.xml").is_ok(),
+                "non-formula edit preserves calcChain.xml"
+            );
+        }
+
+        // 2. Overwriting formula cell B2 drops xl/calcChain.xml and cleans its
+        //    [Content_Types].xml override and workbook.xml.rels relationship.
+        view.sheets[0].set_cell(0, 1, String::from("14"));
+        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], true).unwrap();
+        {
+            use std::io::Read;
+            let mut z = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
+            assert!(
+                z.by_name("xl/calcChain.xml").is_err(),
+                "stale calcChain.xml must be omitted after formula overwrite"
+            );
+            let mut rels = String::new();
+            z.by_name("xl/_rels/workbook.xml.rels")
+                .unwrap()
+                .read_to_string(&mut rels)
+                .unwrap();
+            assert_strict_xml_valid(rels.as_bytes());
+            assert!(!rels.contains("calcChain"), "rels cleaned: {rels}");
+            assert!(rels.contains("worksheets/sheet1.xml"), "{rels}");
+
+            let mut ct = String::new();
+            z.by_name("[Content_Types].xml")
+                .unwrap()
+                .read_to_string(&mut ct)
+                .unwrap();
+            assert_strict_xml_valid(ct.as_bytes());
+            assert!(!ct.contains("calcChain"), "content types cleaned: {ct}");
+            assert!(ct.contains("/xl/worksheets/sheet1.xml"), "{ct}");
+        }
+        // Workbook still opens cleanly in both calamine and umya.
+        let reopened = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        assert_eq!(reopened.sheets[0].cell(0, 0), "7");
+        assert_eq!(reopened.sheets[0].cell(0, 1), "14");
+        let book = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+        assert_eq!(
+            book.sheet_by_name("Sheet1")
+                .unwrap()
+                .cell((2u32, 2u32))
+                .unwrap()
+                .value(),
+            "14"
+        );
+    }
+
+    /// Relationship targets in `xl/_rels/workbook.xml.rels` can use `./`, `../`,
+    /// leading `/`, or Windows backslashes; all resolve to canonical zip paths.
+    #[test]
+    fn normalize_xlsx_rel_target_resolves_relative_and_backslash_paths() {
+        assert_eq!(
+            super::normalize_xlsx_rel_target("worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target("./worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target("../xl/worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target("/xl/worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target("xl/worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            super::normalize_xlsx_rel_target(r"worksheets\sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+    }
+
     #[test]
     fn column_letters_cover_the_aa_rollover() {
         assert_eq!(super::column_letters(1), "A");
@@ -2863,5 +4364,215 @@ pub(crate) mod tests {
         let view1904 = open_sheet(&p1904).unwrap();
         assert_eq!(view1904.sheets[0].rows[0][1], "2026-09-01");
         assert_eq!(view1904.sheets[0].rows[0][2], "09:30");
+    }
+
+    fn make_minimal_xlsx(
+        wb_entry: &str,
+        rels_entry: &str,
+        sheet_entry: &str,
+        rel_target: &str,
+        sheet_xml: &str,
+    ) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+            z.start_file("_rels/.rels", opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            z.start_file(wb_entry, opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+            )
+            .unwrap();
+            z.start_file(rels_entry, opts).unwrap();
+            z.write_all(
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{rel_target}"/>
+</Relationships>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            z.start_file(sheet_entry, opts).unwrap();
+            z.write_all(sheet_xml.as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn xlsx_save_handles_case_insensitive_zip_members_and_atomic_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upper.xlsx");
+        let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Col</t></is></c></row>
+    <row r="2"><c r="A2"><v>10</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let zip_bytes = make_minimal_xlsx(
+            "XL/WORKBOOK.XML",
+            "xl/_rels/WORKBOOK.XML.RELS",
+            "XL/WORKSHEETS/SHEET1.XML",
+            "worksheets/sheet1.xml",
+            sheet_xml,
+        );
+        std::fs::write(&path, zip_bytes).unwrap();
+
+        let mut data = sheet_data_from_parts(
+            "Sheet1".to_string(),
+            vec!["Col".to_string()],
+            vec![vec!["42".to_string()]],
+        );
+        data.origin = (0, 0);
+        let report = save_xlsx_edits(&path, &[data], &[(0, 0, 0)], false).unwrap();
+        assert_eq!(report.written, 1);
+
+        let saved = std::fs::read(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(saved)).unwrap();
+        let mut out_xml = String::new();
+        use std::io::Read;
+        archive
+            .by_name("XL/WORKSHEETS/SHEET1.XML")
+            .unwrap()
+            .read_to_string(&mut out_xml)
+            .unwrap();
+        assert!(out_xml.contains("<v>42</v>"), "xml:\n{out_xml}");
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1, "stray temp file left behind");
+    }
+
+    #[test]
+    fn forced_edit_on_shared_formula_master_materializes_surviving_dependents() {
+        let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>X</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Y</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>Z</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2"><v>10</v></c>
+      <c r="B2"><f t="shared" ref="B2:B4" si="0">IF(A2&lt;100, $A$1 + A2*2, "A2")</f><v>20</v></c>
+      <c r="C2"><f t="shared" ref="C2:C3" si="1">A2+1</f><v>11</v></c>
+    </row>
+    <row r="3">
+      <c r="A3"><v>20</v></c>
+      <c r="B3"><f t="shared" si="0"/><v>40</v></c>
+      <c r="C3"><f t="shared" si="1"/><v>21</v></c>
+    </row>
+    <row r="4">
+      <c r="A4"><v>30</v></c>
+      <c r="B4"><f t="shared" si="0"></f><v>60</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+        let mut edits = std::collections::BTreeMap::new();
+        let mut row2 = std::collections::BTreeMap::new();
+        row2.insert(2u32, "999".to_string());
+        edits.insert(2u32, row2);
+
+        let patch = patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
+        assert_eq!(patch.written, 1);
+        assert!(patch.formula_skipped.is_empty());
+        assert!(patch.formula_overwritten);
+        let out = String::from_utf8(patch.xml).unwrap();
+        assert!(out.contains(r#"<c r="B2"><v>999</v></c>"#), "{out}");
+        assert!(
+            !out.contains(r#"si="0""#),
+            "no orphaned si=0 shared reference may remain:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r#"<c r="B3"><f>IF(A3&lt;100, $A$1 + A3*2, &quot;A2&quot;)</f><v>40</v></c>"#
+            ),
+            "B3 formula was not materialized accurately:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r#"<c r="B4"><f>IF(A4&lt;100, $A$1 + A4*2, &quot;A2&quot;)</f><v>60</v></c>"#
+            ),
+            "B4 formula was not materialized accurately:\n{out}"
+        );
+        assert!(
+            out.contains(r#"<f t="shared" ref="C2:C3" si="1">A2+1</f>"#),
+            "{out}"
+        );
+        assert!(out.contains(r#"<f t="shared" si="1"/>"#), "{out}");
+    }
+
+    #[test]
+    fn shift_excel_formula_preserves_functions_sheet_names_and_absolute_refs() {
+        assert_eq!(
+            shift_excel_formula(
+                r#"LOG10(S1!A2) + SUM(A$1:A2) + $B$3 + "B2" + 'Sheet 1'!C2"#,
+                1,
+                2
+            ),
+            r#"LOG10(S1!B4) + SUM(B$1:B4) + $B$3 + "B2" + 'Sheet 1'!D4"#
+        );
+    }
+
+    #[test]
+    fn forced_edit_on_implicit_shared_formula_master_after_self_closing_row() {
+        let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c></row>
+    <row r="2"/>
+    <row>
+      <c><f t="shared" ref="A3:A4" si="0">B3*2</f><v>10</v></c>
+    </row>
+    <row>
+      <c><f t="shared" si="0"/><v>20</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+        let mut edits = std::collections::BTreeMap::new();
+        let mut row3 = std::collections::BTreeMap::new();
+        row3.insert(1u32, "777".to_string()); // A3 = implicit master after self-closing <row r="2"/>
+        edits.insert(3u32, row3);
+
+        let patch = patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
+        assert_eq!(patch.written, 1);
+        assert!(patch.formula_skipped.is_empty());
+        assert!(patch.formula_overwritten);
+        let out = String::from_utf8(patch.xml).unwrap();
+        assert!(out.contains(r#"<c r="A3"><v>777</v></c>"#), "{out}");
+        assert!(
+            !out.contains(r#"si="0""#),
+            "no orphaned si=0 shared reference may remain:\n{out}"
+        );
+        assert!(
+            out.contains(r#"<c><f>B4*2</f><v>20</v></c>"#),
+            "A4 dependent formula was not materialized accurately:\n{out}"
+        );
     }
 }

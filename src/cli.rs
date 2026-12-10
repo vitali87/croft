@@ -77,6 +77,11 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub restore_session: Option<PathBuf>,
 
+    /// Internal: set when launched inside `session_host` by cloud auto-host,
+    /// so the inner croft does not wrap itself a second time.
+    #[arg(long, hide = true, default_value_t = false)]
+    pub inner_hosted: bool,
+
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 }

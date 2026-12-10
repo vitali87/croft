@@ -399,16 +399,17 @@ pub fn download_vsix(id: &ExtensionId, dir: &Path) -> Result<PathBuf> {
     };
     let resp = get_checked(&url).with_context(|| format!("downloading {url}"))?;
     let dest = dir.join(format!("{}.{}.vsix", id.publisher, id.name));
-    let bytes = crate::net::read_capped(resp.into_reader(), MAX_VSIX_BYTES).map_err(|e| {
-        if crate::net::too_large(&e) {
-            anyhow::anyhow!(
-                "refusing a .vsix larger than {} bytes — that is not a theme",
-                MAX_VSIX_BYTES
-            )
-        } else {
-            anyhow::Error::new(e).context("reading the .vsix body")
-        }
-    })?;
+    let bytes =
+        crate::net::read_capped(resp.into_body().into_reader(), MAX_VSIX_BYTES).map_err(|e| {
+            if crate::net::too_large(&e) {
+                anyhow::anyhow!(
+                    "refusing a .vsix larger than {} bytes — that is not a theme",
+                    MAX_VSIX_BYTES
+                )
+            } else {
+                anyhow::Error::new(e).context("reading the .vsix body")
+            }
+        })?;
     let bytes = gunzip_if_needed(bytes)?;
     std::fs::write(&dest, &bytes).with_context(|| format!("writing {}", dest.display()))?;
     Ok(dest)
@@ -432,25 +433,49 @@ const FETCH_HOSTS: [&str; 4] = [
     "openvsx.eclipsecontent.org",
 ];
 
-/// The host of an `https://` URL, lowercased.
-fn host_of(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://")?;
-    let host = rest.split('/').next()?;
-    let host = host.split_once('@').map(|(_, h)| h).unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
+/// The host of an `https://` URL, lowercased, parsed with the `url` crate so
+/// `?`, `#`, `\` and userinfo cannot create a parser differential with the
+/// HTTP client.
+#[cfg(test)]
+fn host_of(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// Refuse a URL that is not on an allowed host, naming the host so the
-/// failure is legible rather than a bare connection error.
-fn check_host(url: &str) -> Result<()> {
-    let Some(host) = host_of(url) else {
-        bail!("not an https URL: {url}");
+/// Parse and validate a marketplace URL against the host allowlist, requiring
+/// `https`, rejecting any userinfo or non-default port, and returning the
+/// canonical parsed `Url` so `ureq` dials the exact authority we verified.
+fn parse_checked_url(raw: &str) -> Result<url::Url> {
+    let parsed = url::Url::parse(raw).map_err(|_| anyhow::anyhow!("not an https URL: {raw}"))?;
+    if parsed.scheme() != "https" {
+        bail!("not an https URL: {raw}");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("refusing marketplace URL with userinfo: {raw}");
+    }
+    if let Some(port) = parsed.port()
+        && port != 443
+    {
+        bail!("refusing marketplace URL on non-standard port {port}: {raw}");
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        bail!("not an https URL: {raw}");
     };
     if !FETCH_HOSTS.contains(&host.as_str()) {
         bail!("refusing to fetch from {host} — not a marketplace host");
     }
-    Ok(())
+    Ok(parsed)
+}
+
+/// Refuse a URL that is not on an allowed host, naming the host so the
+/// failure is legible rather than a bare connection error.
+#[cfg(test)]
+fn check_host(url: &str) -> Result<()> {
+    parse_checked_url(url).map(|_| ())
 }
 
 /// How many `include` hops a theme may take inside the archive.
@@ -587,31 +612,27 @@ const MAX_HOPS: usize = 4;
 /// allowlist on user input decides where a fetch may START; without this it
 /// would say nothing about where the bytes finally come from, and a single
 /// open redirect at either gallery would make the check decorative.
-fn get_checked(url: &str) -> Result<ureq::Response> {
-    let mut url = url.to_string();
+fn get_checked(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    let mut current = parse_checked_url(url)?;
     for _ in 0..MAX_HOPS {
-        check_host(&url)?;
-        let resp = agent(&url)
-            .get(&url)
+        let canonical = current.as_str().to_string();
+        let resp = agent(&canonical)
+            .get(&canonical)
             .call()
-            .with_context(|| format!("fetching {url}"))?;
-        if !(300..400).contains(&resp.status()) {
+            .with_context(|| format!("fetching {canonical}"))?;
+        let status = resp.status().as_u16();
+        if !(300..400).contains(&status) {
             return Ok(resp);
         }
-        let Some(next) = resp.header("location") else {
-            bail!("{url} answered {} with no location", resp.status());
+        let Some(next) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+            bail!("{canonical} answered {status} with no location");
         };
-        // A relative location keeps the current host; an absolute one is
-        // re-checked at the top of the next turn.
-        url = match next.starts_with("https://") {
-            true => next.to_string(),
-            false => match host_of(&url) {
-                Some(h) => format!("https://{h}{next}"),
-                None => bail!("cannot resolve {next} against {url}"),
-            },
-        };
+        let resolved = current
+            .join(next)
+            .with_context(|| format!("cannot resolve {next} against {canonical}"))?;
+        current = parse_checked_url(resolved.as_str())?;
     }
-    bail!("too many redirects fetching {url}")
+    bail!("too many redirects fetching {current}")
 }
 
 /// Ask Open VSX where the latest `.vsix` lives.
@@ -626,7 +647,7 @@ fn get_checked(url: &str) -> Result<ureq::Response> {
 fn resolve_open_vsx_download(id: &ExtensionId) -> Result<String> {
     let meta_url = id.metadata_url();
     let resp = get_checked(&meta_url).with_context(|| format!("looking up {meta_url}"))?;
-    let body = crate::net::read_capped(resp.into_reader(), MAX_MEMBER_BYTES)
+    let body = crate::net::read_capped(resp.into_body().into_reader(), MAX_MEMBER_BYTES)
         .map_err(anyhow::Error::new)
         .and_then(|bytes| String::from_utf8(bytes).map_err(anyhow::Error::new))
         .context("reading the Open VSX metadata")?;
@@ -644,8 +665,9 @@ fn resolve_open_vsx_download(id: &ExtensionId) -> Result<String> {
         );
     };
     // The URL came off the network, so it gets the same check as user input.
-    check_host(url).with_context(|| format!("Open VSX named a download at {url}"))?;
-    Ok(url.to_string())
+    let canonical =
+        parse_checked_url(url).with_context(|| format!("Open VSX named a download at {url}"))?;
+    Ok(canonical.into())
 }
 
 /// The gallery serves the `.vsix` gzipped, and answers with the compressed
@@ -829,6 +851,15 @@ mod tests {
             "https://evil.test/open-vsx.org/x.vsix",
             "https://open-vsx.org@evil.test/x.vsix",
             "https://openvsx.eclipsecontent.org.evil.test/x",
+            // Parser-differential bypasses: `?`, `#`, `\` terminate authority.
+            "https://evil.example?@open-vsx.org/x.vsix",
+            "https://evil.example#@open-vsx.org/x.vsix",
+            "https://evil.example\\@open-vsx.org/x.vsix",
+            "https://evil.example:443?@open-vsx.org/x.vsix",
+            // Userinfo and non-default ports are rejected outright.
+            "https://evil.test@open-vsx.org/x.vsix",
+            "https://user:pass@open-vsx.org/x.vsix",
+            "https://open-vsx.org:8443/x.vsix",
             // Not https at all.
             "http://open-vsx.org/x.vsix",
             "file:///etc/passwd",
@@ -836,11 +867,36 @@ mod tests {
         ] {
             assert!(check_host(url).is_err(), "must refuse {url}");
         }
-        // Userinfo takes the host AFTER the `@`, which is the real host.
+        // RFC 3986 / WHATWG authority extraction agrees with the HTTP client.
         assert_eq!(
             host_of("https://evil.test@open-vsx.org/x").as_deref(),
             Some("open-vsx.org")
         );
+        assert_eq!(
+            host_of("https://evil.example?@open-vsx.org/x.vsix").as_deref(),
+            Some("evil.example")
+        );
+        assert_eq!(
+            host_of("https://evil.example#@open-vsx.org/x.vsix").as_deref(),
+            Some("evil.example")
+        );
+        assert_eq!(
+            host_of("https://evil.example\\@open-vsx.org/x.vsix").as_deref(),
+            Some("evil.example")
+        );
+        // Protocol-relative or userinfo-shaped redirect Locations cannot escape.
+        let base = parse_checked_url("https://open-vsx.org/api/a/b/latest").unwrap();
+        for bad_loc in [
+            "//evil.example/x.vsix",
+            "https://evil.example?@open-vsx.org/x.vsix",
+            "http://open-vsx.org/x.vsix",
+        ] {
+            let joined = base.join(bad_loc).unwrap();
+            assert!(
+                parse_checked_url(joined.as_str()).is_err(),
+                "redirect {bad_loc} must be refused"
+            );
+        }
     }
 
     /// Build a `.vsix` holding the given `(member, contents)` pairs.
