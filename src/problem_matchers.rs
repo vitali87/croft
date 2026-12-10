@@ -113,20 +113,58 @@ enum FileLocation {
     },
 }
 
-/// Normalize `.` and `..` segments lexically so resolved paths match editor
-/// keys in `build_diagnostics` (e.g. `src/./pkg/mod.py` -> `src/pkg/mod.py`).
+/// Drop `.` segments so resolved paths match editor keys in
+/// `build_diagnostics` (e.g. `src/./pkg/mod.py` -> `src/pkg/mod.py`),
+/// without reading the disk. `..` stays: whether `link/..` is the folder
+/// holding `link` depends on whether `link` is a symlink, which only the
+/// disk can say ([`resolve_on_disk`], on the worker). Only `/..`, which is
+/// `/` whatever the links, goes.
 fn clean_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !path.is_absolute() {
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::RootDir)) => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// `path` with each `..` worked out on the disk (#1065), as the OS reads
+/// it: after a real folder it drops that folder, after a symlink it steps
+/// out of the link's target, so `/ws/link/../main.c` with `link ->
+/// /other/sub` is `/other/main.c`, not `/ws/main.c`. A `..` the disk cannot
+/// answer for (after a missing entry, or in a relative path) stays as
+/// written. Reads the disk: only the problem-paths worker calls it.
+fn resolve_on_disk(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut comps = path.components();
+    while let Some(comp) = comps.next() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir
+                if out.is_absolute()
+                    && matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                let left = match std::fs::symlink_metadata(&out) {
+                    Ok(meta) if meta.is_dir() => Some(out.clone()),
+                    Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(&out)
+                        .ok()
+                        .filter(|target| target.is_dir()),
+                    _ => None,
+                };
+                let Some(mut left) = left else {
                     out.push(comp);
-                }
+                    out.extend(comps.by_ref());
+                    break;
+                };
+                left.pop();
+                out = left;
             }
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::RootDir)) => {}
             other => out.push(other),
         }
     }
@@ -136,14 +174,24 @@ fn clean_path(path: &Path) -> PathBuf {
 /// A `fileLocation` directory with its variables expanded. `cwd` is the
 /// task's working directory, `None` when only its shell can work it out
 /// (`"cwd": "${HOME}/proj"`): a directory naming `${cwd}` is then unknown
-/// too, and gives `None`.
+/// too, and gives `None`, said once in OUTPUT · Matchers.
 fn expand_location_dir(raw: &str, workspace: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
     let ws = workspace.to_string_lossy();
     let mut expanded = raw
         .replace("${workspaceFolder}", &ws)
         .replace("${workspaceRoot}", &ws);
     if expanded.contains("${cwd}") {
-        expanded = expanded.replace("${cwd}", &cwd?.to_string_lossy());
+        let Some(cwd) = cwd else {
+            crate::output::push(
+                "Matchers",
+                crate::output::OutputLevel::Warn,
+                &format!(
+                    "tasks.json: fileLocation folder \"{raw}\" uses ${{cwd}}, which croft cannot work out for this task (its options.cwd is left to the shell); problem paths stay as the task printed them"
+                ),
+            );
+            return None;
+        };
+        expanded = expanded.replace("${cwd}", &cwd.to_string_lossy());
     }
     let p = PathBuf::from(&expanded);
     Some(if p.is_absolute() || workspace.as_os_str().is_empty() {
@@ -153,21 +201,24 @@ fn expand_location_dir(raw: &str, workspace: &Path, cwd: Option<&Path>) -> Optio
     })
 }
 
+/// A search's `include` or `exclude` folders: empty when none is given,
+/// `None` when the list names a folder croft cannot work out. Leaving
+/// that one out would search where the task did not ask (an `include`
+/// list left empty falls back to the whole workspace) or where it ruled
+/// out.
 fn parse_dir_list(
     v: Option<&serde_json::Value>,
     workspace: &Path,
     cwd: Option<&Path>,
-) -> Vec<PathBuf> {
+) -> Option<Vec<PathBuf>> {
     match v {
-        Some(serde_json::Value::String(s)) => {
-            expand_location_dir(s, workspace, cwd).into_iter().collect()
-        }
+        Some(serde_json::Value::String(s)) => Some(vec![expand_location_dir(s, workspace, cwd)?]),
         Some(serde_json::Value::Array(items)) => items
             .iter()
             .filter_map(|i| i.as_str())
-            .filter_map(|s| expand_location_dir(s, workspace, cwd))
+            .map(|s| expand_location_dir(s, workspace, cwd))
             .collect(),
-        _ => Vec::new(),
+        _ => Some(Vec::new()),
     }
 }
 
@@ -221,14 +272,17 @@ fn parse_file_location(
                     })
                 }
                 "search" => {
+                    // A folder croft cannot work out leaves the whole
+                    // location out, so paths stay as the task printed them
+                    // rather than matching a file outside the asked scope.
                     let obj = items.get(1).and_then(|v| v.as_object());
                     let mut include =
-                        parse_dir_list(obj.and_then(|o| o.get("include")), workspace, cwd);
+                        parse_dir_list(obj.and_then(|o| o.get("include")), workspace, cwd)?;
                     if include.is_empty() && !workspace.as_os_str().is_empty() {
                         include.push(workspace.to_path_buf());
                     }
                     let exclude =
-                        parse_dir_list(obj.and_then(|o| o.get("exclude")), workspace, cwd);
+                        parse_dir_list(obj.and_then(|o| o.get("exclude")), workspace, cwd)?;
                     Some(FileLocation::Search { include, exclude })
                 }
                 _ => None,
@@ -348,12 +402,18 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
         up_count: usize,
         tail: PathBuf,
         tail_len: usize,
+        /// Whether the walk can find it: a `..` past the leading ones
+        /// (`link/../main.c`) can step out of a symlink's target, which no
+        /// walked path spells, so only a probe through the OS finds it.
+        walk: bool,
     }
 
     let started = std::time::Instant::now();
+    let exclude: Vec<PathBuf> = exclude.iter().map(|d| resolve_on_disk(d)).collect();
+    let exclude = exclude.as_slice();
     let roots: Vec<PathBuf> = include
         .iter()
-        .map(|d| clean_path(d))
+        .map(|d| resolve_on_disk(d))
         .filter(|d| !is_excluded_path(d, exclude))
         .collect();
     if roots.is_empty() {
@@ -377,15 +437,16 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
         }
         let norm = clean_path(p);
         let (up_count, tail, tail_len) = split_parent_prefix(&norm);
+        let walk = !tail.components().any(|c| c == Component::ParentDir);
         let idx = targets.len();
         raw_to_idx.insert(d.file.clone(), idx);
-        if up_count > 0 {
+        if up_count > 0 || !walk {
             parent_rel_indices.push(idx);
-            if !needed_up_depths.contains(&up_count) {
-                needed_up_depths.push(up_count);
-            }
         }
-        if let Some(name) = tail.file_name() {
+        if up_count > 0 && walk && !needed_up_depths.contains(&up_count) {
+            needed_up_depths.push(up_count);
+        }
+        if walk && let Some(name) = tail.file_name() {
             by_basename
                 .entry(name.to_os_string())
                 .or_default()
@@ -396,13 +457,16 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
             up_count,
             tail,
             tail_len,
+            walk,
         });
     }
 
     let mut resolved: Vec<Option<String>> = vec![None; targets.len()];
 
     // Check direct `root.join(norm)` for parent-relative targets that step
-    // outside an include root (e.g. `../sibling/file.c`).
+    // outside an include root (e.g. `../sibling/file.c`), and for those only
+    // the OS can follow (`link/../main.c`). The OS finds the file; its `..`
+    // are then worked out on the disk, never dropped by spelling alone.
     let mut probes = 0usize;
     'parent_loop: for &idx in &parent_rel_indices {
         for root in &roots {
@@ -410,8 +474,12 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
                 break 'parent_loop;
             }
             probes += 1;
-            let cand = clean_path(&root.join(&targets[idx].norm));
-            if !is_excluded_path(&cand, exclude) && cand.is_file() {
+            let cand = root.join(&targets[idx].norm);
+            if !cand.is_file() {
+                continue;
+            }
+            let cand = resolve_on_disk(&cand);
+            if !is_excluded_path(&cand, exclude) {
                 resolved[idx] = Some(cand.to_string_lossy().into_owned());
                 break;
             }
@@ -423,7 +491,7 @@ fn resolve_search_batch(include: &[PathBuf], exclude: &[PathBuf], diags: &mut [B
     let mut remaining: usize = targets
         .iter()
         .enumerate()
-        .filter(|(idx, t)| resolved[*idx].is_none() && t.tail.file_name().is_some())
+        .filter(|(idx, t)| resolved[*idx].is_none() && t.walk && t.tail.file_name().is_some())
         .count();
     if remaining > 0 {
         type Walk = (usize, PathBuf, Option<std::rc::Rc<Ancestry>>);
@@ -637,6 +705,8 @@ impl FileLocation {
                 if p.is_absolute() || base.as_os_str().is_empty() {
                     raw.to_string()
                 } else {
+                    // A join, no disk read: a `..` stays for the OS to
+                    // follow when the file opens (`link/../main.c`).
                     clean_path(&base.join(p)).to_string_lossy().into_owned()
                 }
             }
@@ -657,12 +727,14 @@ impl FileLocation {
                 // Every file is checked, however many the batch names: this
                 // runs off the UI loop and the pane's reader, so the base
                 // stays preferred for the last diagnostic as for the first.
+                // The OS follows any `..` to the file it checks, and the
+                // path kept is that file's.
                 if cand.is_file() {
-                    return cand.to_string_lossy().into_owned();
+                    return resolve_on_disk(&cand).to_string_lossy().into_owned();
                 }
                 let ws_cand = clean_path(&workspace.join(p));
                 if ws_cand.is_file() {
-                    return ws_cand.to_string_lossy().into_owned();
+                    return resolve_on_disk(&ws_cand).to_string_lossy().into_owned();
                 }
                 cand.to_string_lossy().into_owned()
             }
@@ -2379,6 +2451,104 @@ mod tests {
             PathBuf::from(&m.scan_batch("src/a.c:1:1: x")[0].file),
             PathBuf::from("/ws/subproj/src/a.c"),
             "an explicit base croft knows is kept"
+        );
+    }
+
+    /// #1065: `link/../main.c` with `link -> other/sub` names
+    /// `other/main.c`, the file beside the link's target, not the one beside
+    /// the link. A plain join keeps the `..` for the OS to follow, with no
+    /// disk read; the worker's `autoDetect` and `search` work it out on the
+    /// disk. `.` still goes, and a `..` after a real folder still folds.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_step_out_of_a_symlinked_folder_keeps_to_the_links_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("src/real")).unwrap();
+        std::fs::create_dir_all(root.join("other/sub")).unwrap();
+        std::fs::write(ws.join("src/main.c"), "beside the link\n").unwrap();
+        std::fs::write(root.join("other/main.c"), "beside the target\n").unwrap();
+        std::os::unix::fs::symlink(root.join("other/sub"), ws.join("src/link")).unwrap();
+        let out = "link/../main.c:1:1: x\n./real/./../main.c:1:1: y\n";
+        let opened = |file: &str| std::fs::read_to_string(file).unwrap();
+
+        let relative = from_tasks_json_in(
+            &plain_matcher(serde_json::json!(["relative", "${workspaceFolder}/src"])),
+            &ws,
+        )
+        .unwrap();
+        let batch = relative.scan(out);
+        assert!(!batch.reads_disk(), "a join reads no disk");
+        let diags = batch.resolve();
+        assert_eq!(PathBuf::from(&diags[0].file), ws.join("src/link/../main.c"));
+        assert_eq!(opened(&diags[0].file), "beside the target\n");
+        assert_eq!(
+            PathBuf::from(&diags[1].file),
+            ws.join("src/real/../main.c"),
+            "`.` goes, `..` stays"
+        );
+
+        for location in [
+            serde_json::json!(["autoDetect", "${workspaceFolder}/src"]),
+            serde_json::json!(["search", { "include": ["${workspaceFolder}/src"] }]),
+        ] {
+            let m = from_tasks_json_in(&plain_matcher(location.clone()), &ws).unwrap();
+            let batch = m.scan(out);
+            assert!(batch.reads_disk(), "{location}");
+            let diags = batch.resolve();
+            assert_eq!(
+                PathBuf::from(&diags[0].file),
+                root.join("other/main.c"),
+                "{location}"
+            );
+            assert_eq!(
+                PathBuf::from(&diags[1].file),
+                ws.join("src/main.c"),
+                "{location}: a real folder's `..` folds"
+            );
+        }
+    }
+
+    /// #1065: a search folder croft cannot work out (`${cwd}` of a task
+    /// whose cwd only its shell knows) leaves the search out, and says so,
+    /// rather than searching the whole workspace as if `include` were
+    /// omitted and opening an unrelated `vendor/main.c`. An omitted
+    /// `include` still searches the workspace.
+    #[test]
+    fn a_search_folder_croft_cannot_work_out_searches_nowhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("vendor")).unwrap();
+        std::fs::write(ws.join("vendor/main.c"), "int v;\n").unwrap();
+        let out = "main.c:1:1: x\n";
+        for location in [
+            serde_json::json!(["search", { "include": ["${cwd}/src-1065-include"] }]),
+            serde_json::json!(["search", { "include": "${cwd}/src-1065-include" }]),
+            serde_json::json!(["search", {
+                "include": ["${workspaceFolder}"],
+                "exclude": ["${cwd}/vendor-1065-exclude"]
+            }]),
+        ] {
+            let m = from_tasks_json_with_cwd(&plain_matcher(location.clone()), ws, None)
+                .expect("the matcher is kept");
+            let batch = m.scan(out);
+            assert!(!batch.reads_disk(), "{location}: nothing to search");
+            assert_eq!(batch.resolve()[0].file, "main.c", "{location}");
+        }
+        let lines = crate::output::snapshot("Matchers").unwrap_or_default();
+        for dir in ["${cwd}/src-1065-include", "${cwd}/vendor-1065-exclude"] {
+            assert!(
+                lines.iter().any(|l| l.text.contains(&format!("\"{dir}\""))),
+                "{dir} is reported: {lines:?}"
+            );
+        }
+        let omitted =
+            from_tasks_json_with_cwd(&plain_matcher(serde_json::json!(["search", {}])), ws, None)
+                .unwrap();
+        assert_eq!(
+            PathBuf::from(&omitted.scan_batch(out)[0].file),
+            ws.join("vendor/main.c")
         );
     }
 
