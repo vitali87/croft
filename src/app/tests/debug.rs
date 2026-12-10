@@ -1642,14 +1642,17 @@ fn a_workspace_switch_with_run_and_debug_shown_counts_the_new_entries() {
 /// over an entirely empty set.
 ///
 /// The assertion is the INVARIANT, not a number: a session exists for each
-/// one the report claims. A literal count would only restate whichever host
-/// ran it - this Mac starts the good member, CI starts nothing.
+/// one the report claims. The debugger tooling is pinned rather than read
+/// from this machine: `~/.croft/debug-venv` is built in the background by
+/// whichever test first asks for it (#2803), so with the machine's tooling
+/// `Server` either failed, started, or waited for that build depending on
+/// the order the suite ran in, and the waiting case read as a failure here.
 #[test]
 fn a_member_that_fails_to_start_is_not_counted_as_started() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
     // `Broken` names an adapter croft cannot resolve, so it can never start
-    // on any host; `Server` starts wherever debugpy exists.
+    // on any host; `Server` starts only where its debugger runs.
     std::fs::write(
         tmp.path().join(".vscode/launch.json"),
         r#"{ "configurations": [
@@ -1661,45 +1664,77 @@ fn a_member_that_fails_to_start_is_not_counted_as_started() {
         ]}"#,
     )
     .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Start `Mixed` with `tooling`; the sessions that exist and the line
+    // that reports them.
+    let start_mixed = |tooling: std::sync::Arc<dyn crate::dap::install::DebugTooling>| {
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.debug.tooling = tooling;
+        app.open_debug_config_picker();
+        let row = app
+            .list_picker
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|r| r.label.starts_with("Mixed"))
+            .expect("the compound is listed");
+        app.list_picker.as_mut().unwrap().selected = row;
+        app.confirm_list_picker();
+        let live = app.debug.sessions.names();
+        let reported = app
+            .run_debug
+            .feedback
+            .clone()
+            .unwrap_or_else(|| app.status.clone());
+        (live, reported)
+    };
 
-    app.open_debug_config_picker();
-    let row = app
-        .list_picker
-        .as_ref()
-        .unwrap()
-        .rows
-        .iter()
-        .position(|r| r.label.starts_with("Mixed"))
-        .expect("the compound is listed");
-    app.list_picker.as_mut().unwrap().selected = row;
-    app.confirm_list_picker();
+    // The runner CI caught it on: the debugger tooling is there but the
+    // Python adapter cannot run, so neither member starts.
+    let missing_adapter = crate::dap::install::Ready::Python(tmp.path().join("no-such-python"));
+    let (live, reported) = start_mixed(std::sync::Arc::new(HeldTooling {
+        release: std::sync::Mutex::new(std::sync::mpsc::channel().1),
+        ready: std::sync::Mutex::new(Some(missing_adapter.clone())),
+        will_be: missing_adapter.clone(),
+        fail: None,
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+        looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+    }));
+    assert!(live.is_empty(), "neither member can start: {live:?}");
+    assert!(
+        reported.contains("started no sessions"),
+        "an empty set is reported as empty, never as live sessions: {reported}"
+    );
+    assert!(
+        !reported.contains("showing ?"),
+        "no session is described that cannot be named: {reported}"
+    );
 
-    let live = app.debug.sessions.names();
+    // A fresh machine: `Server` waits for its debugger to be set up. The
+    // set is still empty, and the line says what it waits for without
+    // counting a session that does not exist.
+    let (release, held) = std::sync::mpsc::channel();
+    let (live, reported) = start_mixed(std::sync::Arc::new(HeldTooling {
+        release: std::sync::Mutex::new(held),
+        ready: std::sync::Mutex::new(None),
+        will_be: missing_adapter,
+        fail: None,
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+        looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+    }));
+    drop(release);
     assert!(
         !live.contains(&"Broken".to_string()),
         "the unresolvable member never joins the set: {live:?}"
     );
-    let reported = app
-        .run_debug
-        .feedback
-        .clone()
-        .unwrap_or_else(|| app.status.clone());
-    if live.is_empty() {
-        assert!(
-            reported.contains("started no sessions"),
-            "an empty set is reported as empty, never as live sessions: {reported}"
-        );
-    } else {
-        assert!(
-            reported.contains(&format!("{} of 2", live.len())),
-            "the count names the sessions that exist ({}), not the members attempted: {reported}",
-            live.len()
-        );
-    }
+    assert!(live.is_empty(), "nothing has started yet: {live:?}");
     assert!(
-        !reported.contains("showing ?"),
-        "no session is described that cannot be named: {reported}"
+        reported.contains("setting up the debugger for Server"),
+        "the waiting member is named: {reported}"
+    );
+    assert!(
+        !reported.contains("of 2") && !reported.contains("showing ?"),
+        "no session is counted or described before one exists: {reported}"
     );
 }
 

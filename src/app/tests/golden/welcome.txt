@@ -425,6 +425,6 @@ r39 c100-100 fg=reset bg=#0e1011
 r39 c101-104 fg=#7d8786 bg=#0e1011
 r39 c105-105 fg=reset bg=#0e1011
 r39 c106-106 fg=#23282a bg=#0e1011
-r39 c107-107 fg=#cccccc bg=#23282a
+r39 c107-107 fg=#c9cdce bg=#23282a
 r39 c108-118 fg=#d3d9d8 bg=#23282a
 r39 c119-119 fg=#23282a bg=#0e1011

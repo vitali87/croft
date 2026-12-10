@@ -3388,7 +3388,7 @@ pub struct MinimapLayout {
     /// Theme editor bg; a change here (theme switch) forces a rebake.
     bg: (u8, u8, u8),
     /// Theme ambient glow + frame size when active; switching between flat
-    /// black (Croft Loch) and glowing black (Croft Presentability) or resizing
+    /// black (Croft Loch) and glowing black (Croft Present) or resizing
     /// the window forces a rebake so the raster matches the editor's glow.
     glow: Option<(crate::theme::AmbientGlow, u16, u16)>,
     /// Active selection `(start_row, end_row)`; a change recomposites the band.
