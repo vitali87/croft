@@ -2576,6 +2576,127 @@ fn panel_alignment_extends_under_sidebar_and_never_shrinks_below_editor() {
     }
 }
 
+/// #1429: before any drag the panel has no pinned height (it takes its
+/// default share of the column), and the first drag must still move its
+/// top edge with the pointer. Measured from the splitter, the column height
+/// put the panel's bottom far below the window, so a one-row drag jumped
+/// the panel to its largest size, under every alignment.
+#[test]
+fn the_first_panel_drag_follows_the_pointer_under_every_alignment() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    for align in [
+        PanelAlignment::Center,
+        PanelAlignment::Left,
+        PanelAlignment::Right,
+        PanelAlignment::Justify,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.show_tree = true;
+        app.show_terminal = true;
+        app.panel_alignment = align;
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        assert_eq!(app.terminal_height, None, "{align:?}: no height pinned yet");
+        let panel = app.last_panel_area.expect("the panel is drawn");
+        let seam = app.terminal_splitter_y.expect("the splitter is drawn");
+        assert_eq!(seam, panel.y);
+        let x = app.editor.last_full_area.x + 2;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, seam - 1));
+        assert_eq!(
+            app.gesture,
+            Some(Gesture::Splitter(SplitterDrag::Terminal)),
+            "{align:?}"
+        );
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x, seam - 1));
+        assert_eq!(
+            app.terminal_height,
+            Some(panel.height + 1),
+            "{align:?}: a one-row drag grows the panel by one row"
+        );
+        term.draw(|f| app.render(f)).unwrap();
+        assert_eq!(app.terminal_splitter_y, Some(seam - 1), "{align:?}");
+    }
+}
+
+/// #1429: a panel extended under the activity bar (Left alignment with the
+/// bar on the left, Right with it on the right) shortens the bar, and the
+/// icons that no longer fit leave with it: none is drawn, pictured or
+/// clickable over the panel, badges included, while those above it stay.
+#[test]
+fn activity_icons_below_a_shortened_bar_are_left_out() {
+    for (pos, align) in [
+        (SideBarPosition::Left, PanelAlignment::Left),
+        (SideBarPosition::Right, PanelAlignment::Right),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.overlays.activity.set_images(dummy_activity_images());
+        app.show_tree = true;
+        app.show_terminal = true;
+        app.activity_bar_visible = true;
+        app.side_bar_position = pos;
+        app.panel_alignment = align;
+        app.terminal_height = Some(28);
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        // A count on an icon that fits and on one that does not; the frame
+        // counts them again, so they are set after it.
+        app.activity_badges[ActivityIcon::Explorer as usize]
+            .refresh(2, true, || Some(String::from("EXPLORER-BADGE")));
+        app.activity_badges[ActivityIcon::Testing as usize]
+            .refresh(3, true, || Some(String::from("TESTING-BADGE")));
+        let panel = app.last_panel_area.expect("the panel is drawn");
+        let icons = app.sidebar_areas.activity_icons;
+        let bar_x = icons[ActivityIcon::Explorer].x;
+        assert!(
+            rect_contains(panel, bar_x, panel.y),
+            "{align:?}: precondition, the panel reaches under the activity bar: {panel:?}"
+        );
+        assert!(
+            icons[ActivityIcon::Explorer].width > 0,
+            "{align:?}: an icon that fits stays"
+        );
+        assert_eq!(
+            icons[ActivityIcon::Testing],
+            Rect::default(),
+            "{align:?}: precondition, Testing's slot is below the shortened bar"
+        );
+        for icon in ActivityIcon::ALL {
+            let block = icons[icon];
+            assert!(
+                block.width == 0 || block.bottom() <= panel.y,
+                "{align:?}: {icon:?} at {block:?} reaches the panel at {panel:?}"
+            );
+        }
+        for row in panel.y..panel.bottom() {
+            assert_eq!(
+                app.activity_icon_at(bar_x + 1, row),
+                None,
+                "{align:?}: a click on the panel at row {row} is the panel's"
+            );
+        }
+        let emitted = app.pending_activity_image_overlays();
+        assert!(
+            emitted.iter().any(|&((x, _), _)| x == bar_x),
+            "{align:?}: the icons that fit still show"
+        );
+        assert!(
+            emitted.iter().any(|&(_, image)| image == "EXPLORER-BADGE"),
+            "{align:?}: with their badges"
+        );
+        for &((x, y), image) in &emitted {
+            assert!(
+                !rect_contains(panel, x, y),
+                "{align:?}: a picture at ({x},{y}) lands on the panel"
+            );
+            assert_ne!(image, "TESTING-BADGE", "{align:?}");
+        }
+    }
+}
+
 // --- Zen Mode snapshot / restore ------------------------------------------
 
 #[test]

@@ -108,16 +108,6 @@ impl ActivityIcon {
         }
     }
 
-    /// Whether the icon can be missing from a laid-out bar: CodeQL's until
-    /// the CodeQL extension is added, and the sponsor heart and the settings
-    /// gear on a bar too short for them. The rest are always there.
-    pub(super) fn optional(self) -> bool {
-        matches!(
-            self,
-            ActivityIcon::CodeQL | ActivityIcon::Sponsor | ActivityIcon::Settings
-        )
-    }
-
     /// The count badge the icon carries where the terminal shows pictures:
     /// the badge picture's Kitty image id and its ink. `None` for icons
     /// without one.
@@ -1566,6 +1556,9 @@ impl App {
 
     pub(super) fn render_activity_bar(&mut self, frame: &mut ratatui::Frame, area: Rect) {
         if area.width == 0 || area.height == 0 {
+            // No icon is drawn, so none keeps last frame's place for clicks
+            // or pictures.
+            self.sidebar_areas.activity_icons = ActivityBlocks::default();
             return;
         }
         // Keep the activity and PROBLEMS badges current before the post-draw
@@ -1603,7 +1596,13 @@ impl App {
         let mut blocks = ActivityBlocks::default();
         for icon in ActivityIcon::ALL {
             if let Some(slot) = icon.slot() {
-                blocks[icon] = activity_view_block(area, slot);
+                // A bar the bottom panel shortens (Left/Right alignment,
+                // #1429) leaves out the icons below its end, so none is drawn,
+                // pictured or clicked over the panel.
+                let block = activity_view_block(area, slot);
+                if block.bottom() <= area.bottom() {
+                    blocks[icon] = block;
+                }
             }
         }
         if !self.is_extension_enabled("codeql") {
@@ -2232,16 +2231,20 @@ impl App {
                 let Some(splitter_y) = self.terminal_splitter_y else {
                     return;
                 };
-                // Right pane spans [splitter_y - editor_h, splitter_y +
-                // current_terminal_h). Compute the right-pane bottom from
-                // the captured height so a drag past it just clamps.
-                let bottom = splitter_y + self.terminal_height.unwrap_or(0);
-                let actual_bottom = if bottom == splitter_y {
-                    // Pre-drag we may have used a percent split; fall back
-                    // to the captured content height.
-                    splitter_y.saturating_add(self.last_content_height)
-                } else {
-                    bottom
+                // The panel grows up from its bottom edge as last drawn.
+                // Before the first drag no height is pinned (the default
+                // split), so `terminal_height` cannot give that edge, and
+                // the content height counted from the splitter overshot
+                // it: the first drag jumped the panel to its largest size.
+                let actual_bottom = match self.last_panel_area {
+                    Some(panel) => panel.y.saturating_add(panel.height),
+                    // Right pane spans [splitter_y - editor_h, splitter_y +
+                    // current_terminal_h). Compute the right-pane bottom from
+                    // the captured height so a drag past it just clamps.
+                    None => match self.terminal_height {
+                        Some(h) if h > 0 => splitter_y + h,
+                        _ => splitter_y.saturating_add(self.last_content_height),
+                    },
                 };
                 let new_h = actual_bottom.saturating_sub(row);
                 let max_h = self
