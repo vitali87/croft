@@ -60,6 +60,10 @@ pub(super) struct MinimapState {
     /// is waiting for the next bake (see [`MINIMAP_EDIT_REBAKE`]).
     pub(super) baked_at: Option<std::time::Instant>,
     pub(super) edit_pending: bool,
+    /// The first frame skipped the full-canvas ambient glow pass while
+    /// [`crate::startup_gate::first_frame_pending`] held; `tick_minimap`
+    /// requests one redraw as soon as the gate opens so the glow lands.
+    pub(super) glow_deferred: bool,
     /// The strip was last drawn as braille text, where the terminal cannot
     /// draw images (#1231); `content_h` then counts dot rows.
     pub(super) as_text: bool,
@@ -83,6 +87,7 @@ impl MinimapState {
             content_h: 0,
             baked_at: None,
             edit_pending: false,
+            glow_deferred: false,
             as_text: false,
             text_cache: None,
             room: true,
@@ -169,6 +174,7 @@ pub(super) type MinimapSig = (
     (u8, u8, u8),
     (usize, usize),
     u64,
+    Option<(crate::theme::AmbientGlow, u16, u16, u16, u16)>,
 );
 
 /// Composite the per-frame overlays onto the cached raster: the translucent
@@ -281,18 +287,40 @@ impl App {
     /// SSH PTYs often report only rows/columns and leave pixel dimensions
     /// as zero, so fall back to a sane 10×20 cell estimate; OSC-1337 still
     /// scales the image to the requested cell rectangle.
-    /// The active theme's background as a fully-opaque image pixel. Used to
-    /// fill the OSC-1337 icon/hero canvases so the baked PNGs sit on the same
-    /// color as the surrounding (session-bg) panes, with no visible seam.
+    /// The active theme's background as an opaque image pixel. Used to letterbox
+    /// deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`) images (editor previews, terminal
+    /// images, Markdown images, sidebar hero) whose cells stay `Color::Reset` on
+    /// Kitty so a non-black host terminal default background never bleeds into
+    /// letterbox bars.
     pub(super) fn theme_bg_pixel(&self) -> image::Rgba<u8> {
         let (r, g, b) = self.theme.editor_bg_rgb();
         image::Rgba([r, g, b, 0xff])
     }
 
+    /// The canvas fill for the welcome wordmark (`z=0`, painted above cell
+    /// backgrounds): transparent on Kitty under an `ambient_glow` theme so the
+    /// logo composites cleanly over the glowing canvas, opaque theme background
+    /// everywhere else.
+    pub(super) fn welcome_bg_pixel(&self) -> image::Rgba<u8> {
+        if self.theme.ambient_glow().is_some()
+            && self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty
+        {
+            return image::Rgba([0, 0, 0, 0]);
+        }
+        self.theme_bg_pixel()
+    }
+
     /// The canvas fill for images that sit on chrome (the activity-bar icons
-    /// and every count badge): Croft Loch's chrome tone, the theme
-    /// background everywhere else.
+    /// and every count badge): transparent on Kitty under an `ambient_glow`
+    /// theme so icons composite over the glowing chrome cells, Croft Loch's
+    /// chrome tone on other `surfaces` themes, the theme background everywhere
+    /// else.
     pub(super) fn chrome_bg_pixel(&self) -> image::Rgba<u8> {
+        if self.theme.ambient_glow().is_some()
+            && self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty
+        {
+            return image::Rgba([0, 0, 0, 0]);
+        }
         let (r, g, b) = self
             .theme
             .surfaces()
@@ -1030,6 +1058,8 @@ impl App {
     /// ghost). Re-mark the icons dirty so they re-emit, and — in images mode,
     /// the only state the stale layer can exist in — arm a one-shot
     /// `terminal.clear()` so iTerm2 drops the cached bitmaps first.
+    #[cold]
+    #[inline(never)]
     pub fn on_resize(&mut self) {
         self.overlays.activity.mark_dirty();
         if self.overlays.activity.has_images() {
@@ -1606,13 +1636,21 @@ impl App {
                     && l.cell_w == desired.cell_w
                     && l.cell_h == desired.cell_h
             });
+        // If this same (seq, pane) image already failed to decode/bake, keep
+        // updating its layout without retrying the decoder on scroll or redraw.
+        let same_failed = !self.overlays.terminal_image.has_image()
+            && self
+                .overlays
+                .terminal_image
+                .layout()
+                .is_some_and(|l| l.seq == desired.seq && l.pane == desired.pane);
         self.overlays.terminal_image.request_clear_if_displayed();
-        if reusable {
+        if reusable || same_failed {
             self.overlays.terminal_image.set_layout(desired);
             return;
         }
         let bg = self.theme_bg_pixel();
-        let baked = crate::iterm2_inline::fit_image_auto(
+        let baked = crate::iterm2_inline::fit_terminal_inline_image(
             &img.data,
             cell_w as u32 * cw_px,
             cell_h as u32 * ch_px,
@@ -1635,6 +1673,8 @@ impl App {
         {
             let osc = self.wrap_for_terminal(raw);
             self.overlays.terminal_image.set(osc, desired);
+        } else {
+            self.overlays.terminal_image.set_failed(desired);
         }
     }
 
@@ -1805,6 +1845,15 @@ impl App {
     /// raster and just recomposites the viewport box. The per-frame hot path
     /// early-returns at `layout_matches` before any allocation.
     pub(super) fn update_minimap_overlay(&mut self, strip: Rect) {
+        self.update_minimap_overlay_deferring(strip, crate::startup_gate::first_frame_pending());
+    }
+
+    /// Inner implementation of [`Self::update_minimap_overlay`]. When
+    /// `defer_glow` holds (during a launch's first frame), skips the
+    /// full-canvas ambient glow pixel pass and records `glow_deferred` so
+    /// [`Self::tick_minimap`] requests one redraw as soon as the first frame
+    /// finishes.
+    pub(super) fn update_minimap_overlay_deferring(&mut self, strip: Rect, defer_glow: bool) {
         if !self.minimap.visible || !self.inline_images_enabled() {
             self.disable_minimap_image();
             return;
@@ -1851,6 +1900,15 @@ impl App {
             self.editor.path.hash(&mut h);
             (h.finish(), span)
         };
+        let deferred_glow = defer_glow && self.theme.ambient_glow().is_some();
+        self.minimap.glow_deferred = deferred_glow;
+        let glow_layout = if deferred_glow {
+            None
+        } else {
+            self.theme
+                .ambient_glow()
+                .map(|g| (g, self.last_frame_area.width, self.last_frame_area.height))
+        };
         let desired = MinimapLayout {
             cell_x: strip.x,
             cell_y: strip.y,
@@ -1863,6 +1921,7 @@ impl App {
             highlight_generation: self.editor.highlight_generation(),
             side: self.minimap.side,
             bg,
+            glow: glow_layout,
             selection,
             doc,
         };
@@ -1895,6 +1954,7 @@ impl App {
                     prev.rows,
                     prev.side,
                     prev.bg,
+                    prev.glow,
                     prev.selection,
                     prev.doc,
                 ) == (
@@ -1902,6 +1962,7 @@ impl App {
                     desired.rows,
                     desired.side,
                     desired.bg,
+                    desired.glow,
                     desired.selection,
                     desired.doc,
                 )
@@ -1931,6 +1992,19 @@ impl App {
         // Luminance picks the default text color and the viewport tint so the
         // box reads on either theme.
         let light = 0.299 * bg.0 as f32 + 0.587 * bg.1 as f32 + 0.114 * bg.2 as f32 > 140.0;
+        let glow_sig = if deferred_glow {
+            None
+        } else {
+            self.theme.ambient_glow().map(|g| {
+                (
+                    g,
+                    strip.x,
+                    strip.y,
+                    self.last_frame_area.width,
+                    self.last_frame_area.height,
+                )
+            })
+        };
         let sig = (
             self.editor.path.clone(),
             edit_seq,
@@ -1939,6 +2013,7 @@ impl App {
             bg,
             span,
             self.editor.highlight_generation(),
+            glow_sig,
         );
         if self.minimap.base.as_ref().map(|b| &b.sig) != Some(&sig) {
             let fg = if light {
@@ -1946,9 +2021,31 @@ impl App {
             } else {
                 (0xc5, 0xcd, 0xd9)
             };
-            let rgba = self
+            let mut rgba = self
                 .editor
                 .minimap_rgba(canvas_w, canvas_h, content_h, bg, fg);
+            if let Some((glow, sx, sy, fw, fh)) = glow_sig
+                && fw > 0
+                && fh > 0
+            {
+                let max_x = f32::from(fw.saturating_sub(1)).max(1.0);
+                let max_y = f32::from(fh.saturating_sub(1)).max(1.0);
+                for py in 0..canvas_h {
+                    let row = f32::from(sy) + py as f32 / ch_px as f32;
+                    let v = (row / max_y).clamp(0.0, 1.0);
+                    for px in 0..canvas_w {
+                        let idx = ((py * canvas_w + px) * 4) as usize;
+                        if (rgba[idx], rgba[idx + 1], rgba[idx + 2]) == bg {
+                            let col = f32::from(sx) + px as f32 / cw_px as f32;
+                            let u = (col / max_x).clamp(0.0, 1.0);
+                            let (r, g, b) = glow.apply_to_surface(bg, u, v, 1.0);
+                            rgba[idx] = r;
+                            rgba[idx + 1] = g;
+                            rgba[idx + 2] = b;
+                        }
+                    }
+                }
+            }
             self.minimap.base = Some(MinimapBase {
                 rgba,
                 w: canvas_w,
@@ -1995,6 +2092,18 @@ impl App {
     /// bakes (the wait is over), and if the minimap was hidden meanwhile
     /// nothing is left pending to redraw for, forever.
     pub fn tick_minimap(&mut self) -> bool {
+        self.tick_minimap_with_pending(crate::startup_gate::first_frame_pending())
+    }
+
+    /// Inner implementation of [`Self::tick_minimap`], parameterised on
+    /// `first_frame_pending` so tests can exercise deferred ambient-glow
+    /// rebakes without mutating the process-global startup gate.
+    pub(super) fn tick_minimap_with_pending(&mut self, first_frame_pending: bool) -> bool {
+        if self.minimap.glow_deferred && !first_frame_pending {
+            self.minimap.glow_deferred = false;
+            self.minimap.edit_pending = false;
+            return true;
+        }
         let due = self.minimap.edit_pending
             && self
                 .minimap
@@ -2010,6 +2119,7 @@ impl App {
         self.overlays.minimap.disable();
         self.minimap.img_rect = Rect::default();
         self.minimap.as_text = false;
+        self.minimap.glow_deferred = false;
     }
 
     /// Draw the minimap into `strip`: the raster where the terminal draws
@@ -2031,6 +2141,7 @@ impl App {
     pub(super) fn render_text_minimap(&mut self, buf: &mut ratatui::buffer::Buffer, strip: Rect) {
         self.minimap.img_rect = strip;
         self.minimap.as_text = true;
+        self.minimap.glow_deferred = false;
         if strip.width == 0 || strip.height == 0 {
             return;
         }
@@ -2055,6 +2166,7 @@ impl App {
             bg,
             (first, end),
             self.editor.highlight_generation(),
+            None,
         );
         if self.minimap.text_cache.as_ref().map(|(k, _)| k) != Some(&sig) {
             let rgba = self.editor.minimap_rgba(w, h, content_h, bg, fg);
@@ -2196,11 +2308,20 @@ impl App {
         buf.set_style(strip_row, Style::default().bg(self.theme.tab_strip_bg()));
         let body = self.editor.last_body;
         if body.height >= 2 && body.y > column.y && body.y < column.bottom() {
+            let seam_fg = if self.theme.ambient_glow().is_some()
+                && self.theme.gradient()
+                && self.focus == Pane::Editor
+                && !self.popup_open()
+            {
+                crate::gradient::rgb_color(crate::gradient::GRAD_TR)
+            } else {
+                t.hairline()
+            };
             for x in column.left()..column.right() {
                 let cell = &mut buf[(x, body.y)];
                 if cell.symbol() == " " {
                     cell.set_symbol("\u{2594}");
-                    cell.set_fg(t.hairline());
+                    cell.set_fg(seam_fg);
                 }
             }
         }

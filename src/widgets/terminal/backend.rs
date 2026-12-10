@@ -229,6 +229,7 @@ impl PaneLink {
             reader,
             poll_fd,
             shell_pid,
+            osc_token: None,
             backend: PaneBackend::Local {
                 master: pair.master,
                 child,
@@ -252,6 +253,7 @@ impl PaneLink {
         let mut frames = FrameReader::new();
         let mut pending: Vec<u8> = Vec::new();
         let mut pid = None;
+        let mut osc_token = None;
         // A shell that exits while it attaches can have its exit arrive in
         // the same read as the greeting (#912): kept, not dropped with the
         // frames the greeting has no use for.
@@ -277,7 +279,13 @@ impl PaneLink {
             anyhow::ensure!(n > 0, "the pane host at {} closed", socket.display());
             for frame in frames.push(&buf[..n]) {
                 match frame {
-                    Frame::Control(Control::PaneInfo { pid: p }) => pid = Some(p),
+                    Frame::Control(Control::PaneInfo {
+                        pid: p,
+                        osc_token: tok,
+                    }) => {
+                        pid = Some(p);
+                        osc_token = tok;
+                    }
                     Frame::Bytes(b) => pending.extend_from_slice(&b),
                     Frame::Control(Control::Exit { code }) => greeting_exit = Some(code),
                     _ => {}
@@ -331,6 +339,7 @@ impl PaneLink {
             poll_fd: pipe_r.as_raw_fd(),
             reader: Box::new(pipe_r),
             shell_pid: pid.map(|p| p as i32),
+            osc_token,
             backend: PaneBackend::Hosted {
                 conn,
                 socket: socket.to_path_buf(),
