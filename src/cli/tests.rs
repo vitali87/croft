@@ -331,6 +331,63 @@ fn file_path_roots_the_workspace_at_its_parent_and_opens_it() {
     assert_eq!(open, Some(file.canonicalize().unwrap()));
 }
 
+/// #943: opening a file under the current directory (`croft store/store.go`
+/// from the repo root) roots the workspace at the current directory rather
+/// than shrinking it to the file's immediate subfolder, as Vim, Neovim and
+/// Helix do. The root is read from the paths alone, before the first frame,
+/// so no project marker is looked for: a file opened from elsewhere, or
+/// from a broad directory such as `/`, still roots at its own folder.
+#[test]
+fn file_in_subfolder_roots_at_cwd_not_subfolder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+
+    // `croft store/store.go` from the root of a Go project.
+    let goproj = base.join("goproj");
+    std::fs::create_dir_all(goproj.join(".git")).unwrap();
+    std::fs::create_dir_all(goproj.join("store")).unwrap();
+    std::fs::write(goproj.join("go.mod"), "module example.com/goproj\n").unwrap();
+    let store_go = goproj.join("store/store.go");
+    std::fs::write(&store_go, "package store\n").unwrap();
+    let (root, open, _) =
+        resolve_workspace_from(Path::new("store/store.go"), None, &goproj).unwrap();
+    assert_eq!(root, goproj);
+    assert_eq!(open, Some(store_go.clone()));
+
+    // A file not written yet in a subfolder keeps the same root.
+    let (root, open, _) =
+        resolve_workspace_from(Path::new("store/new_file.go"), None, &goproj).unwrap();
+    assert_eq!(root, goproj);
+    assert_eq!(open, Some(goproj.join("store/new_file.go")));
+
+    // A folder with no project marker at all roots the same way.
+    let plain = base.join("plain");
+    std::fs::create_dir_all(plain.join("sub")).unwrap();
+    let note = plain.join("sub/notes.txt");
+    std::fs::write(&note, "hello\n").unwrap();
+    let (root, open, _) = resolve_workspace_from(Path::new("sub/notes.txt"), None, &plain).unwrap();
+    assert_eq!(root, plain);
+    assert_eq!(open, Some(note.clone()));
+
+    // The current directory wins over a repository below it: markers are
+    // never looked for.
+    let (root, open, _) =
+        resolve_workspace_from(Path::new("goproj/store/store.go"), None, &base).unwrap();
+    assert_eq!(root, base);
+    assert_eq!(open, Some(store_go.clone()));
+
+    // From a directory that does not contain the file, or from `/`, the file
+    // roots at its own folder, as a stray document does.
+    let other = base.join("elsewhere");
+    std::fs::create_dir_all(&other).unwrap();
+    let (root, open, _) = resolve_workspace_from(&store_go, None, &other).unwrap();
+    assert_eq!(root, goproj.join("store"));
+    assert_eq!(open, Some(store_go.clone()));
+    let (root, open, _) = resolve_workspace_from(&note, None, Path::new("/")).unwrap();
+    assert_eq!(root, plain.join("sub"));
+    assert_eq!(open, Some(note));
+}
+
 #[test]
 fn directory_path_stays_the_workspace_root() {
     let dir = tempfile::tempdir().unwrap();
