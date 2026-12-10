@@ -607,6 +607,34 @@ impl Theme {
         light_ui(dark)
     }
 
+    /// Adapt a foreground-only icon color (file-type devicons, folder and
+    /// symbol icons) to the active theme (#1024). Unlike [`Theme::ui`], which
+    /// must distinguish dark background fills from light foregrounds on light
+    /// themes, an icon color is always foreground text — so dark saturated
+    /// hues like Python blue (`#3572a5`) or HTML orange (`#e44d26`) keep their
+    /// hue and are darkened only as needed to reach readable contrast on light
+    /// surfaces instead of being washed into pale background fills.
+    pub fn icon_fg(self, dark: Color) -> Color {
+        if !self.is_light() {
+            return self.ui(dark);
+        }
+        let Color::Rgb(r, g, b) = dark else {
+            return self.ui(dark);
+        };
+        let ratio = if self.high_contrast { 7.0 } else { 4.5 };
+        let bg = if self.high_contrast {
+            (0xff, 0xff, 0xff)
+        } else {
+            self.bg
+        };
+        // Check against both the editor canvas and the slightly shaded
+        // sidebar/status chrome (~9% darker than canvas, e.g. #e8e8e8 on
+        // Croft Light) so file icons read cleanly across every light panel.
+        let chrome_bg = blend((0x00, 0x00, 0x00), 0.09, bg);
+        let raised = raise_contrast((r, g, b), bg, (0x00, 0x00, 0x00), ratio);
+        rgb(raise_contrast(raised, chrome_bg, (0x00, 0x00, 0x00), ratio))
+    }
+
     /// [`Theme::ui`] for a dark `surfaces` theme. croft's hardcoded chrome is
     /// a navy-tinted dark vocabulary that predates theme surfaces: its
     /// chrome roles take the theme's own tones (`surfaces_role`), and every
@@ -717,7 +745,7 @@ fn light_ui(dark: Color) -> Color {
         // else (Reset, the legible named colors, indexed) passes through.
         return match dark {
             Color::White => Color::Rgb(0x1f, 0x1f, 0x1f),
-            Color::Yellow | Color::LightYellow => Color::Rgb(0xbf, 0x88, 0x03),
+            Color::Yellow | Color::LightYellow => Color::Rgb(0x8a, 0x5b, 0x00),
             Color::Green | Color::LightGreen => Color::Rgb(0x10, 0x7c, 0x10),
             Color::Cyan | Color::LightCyan => Color::Rgb(0x05, 0x98, 0xbc),
             Color::Gray => Color::Rgb(0x61, 0x61, 0x61),
@@ -780,10 +808,9 @@ fn light_vocab((r, g, b): (u8, u8, u8)) -> Option<(u8, u8, u8)> {
         (0x4e, 0x9a, 0xff) => (0x00, 0x5f, 0xb8),
         (0x88, 0xc0, 0xd0) => (0x00, 0x5f, 0xb8),
         // -- status hues (dark-tuned pastels -> saturated-on-white) ----
-        (0xff, 0xd7, 0x4a) => (0xbf, 0x88, 0x03),
-        (0xe5, 0xc0, 0x7b) => (0xbf, 0x88, 0x03),
-        (0xeb, 0xcb, 0x8b) => (0xbf, 0x88, 0x03),
-        (0xcc, 0xa7, 0x00) => (0xbf, 0x88, 0x03),
+        (0xe5, 0xc0, 0x7b) => (0x8a, 0x5b, 0x00),
+        (0xeb, 0xcb, 0x8b) => (0x8a, 0x5b, 0x00),
+        (0xcc, 0xa7, 0x00) => (0x8a, 0x5b, 0x00),
         (0xff, 0xa5, 0x00) => (0xc0, 0x6c, 0x00),
         (0xff, 0x9d, 0x2f) => (0xc0, 0x6c, 0x00),
         (0xe0, 0x9a, 0x4e) => (0xc0, 0x6c, 0x00),
@@ -796,12 +823,12 @@ fn light_vocab((r, g, b): (u8, u8, u8)) -> Option<(u8, u8, u8)> {
         // The luminance flip would land both on one dull plum, losing hover.
         (0xdb, 0x61, 0xa2) => (0xbf, 0x39, 0x89),
         (0xf7, 0x78, 0xba) => (0x99, 0x28, 0x6e),
-        // Fills that carry BLACK text (the editor block cursor, the
-        // active search-match band): they must stay light so the black
-        // glyph keeps its contrast, not be darkened as if they were
-        // foregrounds (review round 1).
+        // Fills that carry BLACK text (the editor block cursor, search-match
+        // bands, quick-select badges): they must stay light enough for black
+        // glyphs to keep >= 4.5:1 contrast, not be darkened as foregrounds.
         (0xae, 0xc6, 0xff) => (0xad, 0xd6, 0xff),
         (0xff, 0x8c, 0x2a) => (0xff, 0x8c, 0x2a),
+        (0xff, 0xd7, 0x4a) => (0xbf, 0x88, 0x03),
         _ => return None,
     })
 }
@@ -2462,5 +2489,64 @@ osk_armed = "#3366cc"
         for c in [Color::White, Color::Rgb(0x9d, 0xa5, 0xb4), Color::Reset] {
             assert_eq!(t.ui(c), light_ui(c));
         }
+    }
+
+    /// #1024: on Croft Light, file icons (Python blue, HTML orange, JS yellow,
+    /// default grey) keep readable >= 4.5:1 contrast via `icon_fg` instead of
+    /// being washed into pale `#dee5eb` / `#f3e1dc` fills, and status-bar
+    /// yellow/dirty hues reach >= 4.5:1 against `#e8e8e8`.
+    #[test]
+    fn croft_light_icon_fg_and_status_amber_meet_wcag_aa() {
+        let light = Theme::from_id("light");
+        let surfaces = [(0xff, 0xff, 0xff), (0xf3, 0xf3, 0xf3), (0xe8, 0xe8, 0xe8)];
+        for (name, ext) in [
+            ("app.py", ".py"),
+            ("index.html", ".html"),
+            ("app.js", ".js"),
+            ("main.rs", ".rs"),
+            ("notes.txt", ".txt"),
+            ("sheet.xlsx", ".xlsx"),
+        ] {
+            let icon = crate::icons::for_path(name, ext);
+            let Color::Rgb(r, g, b) = light.icon_fg(icon.color) else {
+                panic!("{name}: expected rgb icon color");
+            };
+            for bg in surfaces {
+                let ratio = contrast_ratio((r, g, b), bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: icon color ({r:#x},{g:#x},{b:#x}) on {bg:?} had contrast {ratio:.2} < 4.5"
+                );
+            }
+        }
+        // Status amber (git dirty / warning yellow) on Croft Light status bar #e8e8e8.
+        for dark_amber in [
+            Color::Yellow,
+            Color::Rgb(0xeb, 0xcb, 0x8b),
+            Color::Rgb(0xe5, 0xc0, 0x7b),
+            Color::Rgb(0xcc, 0xa7, 0x00),
+        ] {
+            let Color::Rgb(r, g, b) = light.ui(dark_amber) else {
+                panic!("expected rgb amber");
+            };
+            let ratio = contrast_ratio((r, g, b), (0xe8, 0xe8, 0xe8));
+            assert!(
+                ratio >= 4.5,
+                "amber {dark_amber:?} -> ({r:#x},{g:#x},{b:#x}) contrast {ratio:.2} < 4.5 on #e8e8e8"
+            );
+        }
+        // Search-highlight gold carries BLACK text, so it must keep >= 4.5:1
+        // contrast against black on Croft Light.
+        let Color::Rgb(gr, gg, gb) = light.ui(Color::Rgb(0xff, 0xd7, 0x4a)) else {
+            panic!("expected rgb search highlight gold");
+        };
+        assert!(
+            contrast_ratio((0, 0, 0), (gr, gg, gb)) >= 4.5,
+            "black text on light search-highlight gold ({gr:#x},{gg:#x},{gb:#x}) must meet WCAG AA"
+        );
+        // Negative: dark themes pass icon colors straight through `ui`.
+        let black = Theme::BLACK;
+        let py = crate::icons::for_path("app.py", ".py").color;
+        assert_eq!(black.icon_fg(py), black.ui(py));
     }
 }
