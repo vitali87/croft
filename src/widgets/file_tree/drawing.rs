@@ -421,7 +421,7 @@ impl FileTree {
                 let suffix = borrowed_suffix(&node.path, &name);
                 let icon = icons::for_path(&name, &suffix);
                 painter.put("  ", Style::default());
-                let icon_style = Style::default().fg(cx.theme.ui(icon.color));
+                let icon_style = Style::default().fg(cx.theme.icon_fg(icon.color));
                 painter.put_char(icon.glyph, icon_style);
                 painter.put(" ", icon_style);
                 painter.put(&name, Style::default().fg(name_fg));

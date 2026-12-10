@@ -114,6 +114,10 @@ pub struct TestingPanel {
     /// Latched by [`Self::on_refused`] and consumed by the app's drain, which
     /// surfaces the no-runner status message.
     refused: bool,
+    /// The last discovery or run found no enabled test runner for this
+    /// workspace (#955), so an empty panel explains why instead of showing
+    /// "Run All Tests (Enter)".
+    no_runner: bool,
     /// Latched by [`Self::on_cancelled`] for the app's "Test run cancelled".
     cancelled: bool,
     /// Latched by [`Self::on_stopped`] for the app to say the run stopped.
@@ -167,6 +171,7 @@ impl TestingPanel {
             last_cover_all: Rect::default(),
             progress: None,
             refused: false,
+            no_runner: false,
             cancelled: false,
             stopped: false,
             last_stop: Rect::default(),
@@ -196,6 +201,7 @@ impl TestingPanel {
         self.run_tally = (0, 0, 0);
         self.run_first_failed = None;
         self.progress = None;
+        self.no_runner = false;
         self.scroll = 0;
     }
 
@@ -217,6 +223,7 @@ impl TestingPanel {
         // workspace; carrying either across a re-root would surface a stale
         // no-runner status or restore cases into the new project's tree.
         self.refused = false;
+        self.no_runner = false;
         self.prerun.clear();
         self.scoped = false;
         self.scope_filter = None;
@@ -610,6 +617,18 @@ impl TestingPanel {
             }
         }
         self.refused = true;
+        self.no_runner = true;
+    }
+
+    /// Record that a quiet discovery found no enabled test runner for this
+    /// workspace without triggering a status-bar refusal (#955). Returns
+    /// whether the panel's empty-state presentation changed.
+    pub fn on_no_runner(&mut self) -> bool {
+        if !self.cases.is_empty() || self.no_runner {
+            return false;
+        }
+        self.no_runner = true;
+        true
     }
 
     /// Consume the refusal latch (one status message per refusal).
@@ -622,8 +641,10 @@ impl TestingPanel {
     /// refusal; any other case that never reported is not run. The run
     /// ends without a verdict.
     pub fn on_cancelled(&mut self) {
+        let prev_no_runner = self.no_runner;
         self.on_refused();
         self.refused = false;
+        self.no_runner = prev_no_runner;
         for c in &mut self.cases {
             if c.status == TestStatus::Running {
                 c.status = TestStatus::NotRun;
@@ -972,6 +993,8 @@ impl TestingPanel {
                 ("Discovery failed", cx.theme.git_deleted())
             } else if self.last_run_ok == Some(false) {
                 ("Run failed", cx.theme.git_deleted())
+            } else if self.no_runner {
+                ("No test runner detected", cx.theme.ui(COLOR_DIM))
             } else {
                 ("Run All Tests (Enter)", cx.theme.ui(COLOR_DIM))
             };
@@ -1052,6 +1075,19 @@ impl TestingPanel {
                 inner.x + 1,
                 body_y0,
                 p,
+                avail(inner.x + 1),
+                Style::default().fg(cx.theme.ui(COLOR_DIM)),
+            );
+        } else if self.activity == Activity::Idle
+            && self.cases.is_empty()
+            && self.no_runner
+            && !self.failed_unexplained()
+            && body_h > 0
+        {
+            buf.set_stringn(
+                inner.x + 1,
+                body_y0,
+                "Looked for Cargo.toml, go.mod, package.json, pytest.ini, conftest.py, test_*.py",
                 avail(inner.x + 1),
                 Style::default().fg(cx.theme.ui(COLOR_DIM)),
             );
@@ -1583,6 +1619,58 @@ mod tests {
         assert!(
             summary.contains("run failed"),
             "a nonzero exit with no Failed case must say so, got {summary:?}"
+        );
+    }
+
+    /// #955: once a quiet discovery finds no runner, the empty panel says
+    /// so and names the files it looked for, instead of offering
+    /// "Run All Tests (Enter)"; a panel that already holds tests ignores it.
+    #[test]
+    fn an_empty_panel_with_no_runner_says_none_was_detected() {
+        let area = Rect::new(0, 0, 90, 8);
+        let lines = |p: &mut TestingPanel| {
+            let mut buf = Buffer::empty(area);
+            p.draw(&ViewCx::default(), area, &mut buf);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut p = TestingPanel::new();
+        let before = lines(&mut p);
+        assert!(
+            before.iter().any(|l| l.contains("Run All Tests (Enter)")),
+            "{before:?}"
+        );
+        assert!(p.on_no_runner(), "the first no-runner marker redraws");
+        assert!(!p.on_no_runner(), "a repeat changes nothing");
+        let after = lines(&mut p);
+        assert!(
+            after.iter().any(|l| l.contains("No test runner detected")),
+            "{after:?}"
+        );
+        assert!(after.iter().any(|l| l.contains("conftest.py")), "{after:?}");
+        assert!(
+            !after.iter().any(|l| l.contains("Run All Tests (Enter)")),
+            "{after:?}"
+        );
+
+        // Negative: a panel that already lists tests keeps them.
+        let mut with_cases = TestingPanel::new();
+        with_cases.on_busy_started(Activity::Running);
+        with_cases.apply_case(TestCase {
+            name: "m::a".into(),
+            status: TestStatus::Passed,
+        });
+        with_cases.on_finished(Some(true));
+        assert!(!with_cases.on_no_runner());
+        let kept = lines(&mut with_cases);
+        assert!(
+            !kept.iter().any(|l| l.contains("No test runner detected")),
+            "{kept:?}"
         );
     }
 

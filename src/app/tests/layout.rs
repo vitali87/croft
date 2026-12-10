@@ -764,17 +764,17 @@ fn croft_loch_leaves_the_sponsor_hearts_rows_to_its_baked_image() {
     );
 }
 
-/// Croft Presentability bathes every pane's resting background (activity bar,
+/// Croft Present bathes every pane's resting background (activity bar,
 /// side bar, editor, bottom panel, status bar) in a continuous top-left teal
 /// to bottom-right warm amber radial glow, keeps hairline seams legible over
 /// the glow, and floats modals crisply on their raised surface.
 #[test]
-fn croft_presentability_paints_ambient_glow_across_all_panes_and_keeps_modals_crisp() {
+fn croft_present_paints_ambient_glow_across_all_panes_and_keeps_modals_crisp() {
     let tmp = tempfile::tempdir().unwrap();
     let sample = tmp.path().join("demo.rs");
     std::fs::write(&sample, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    app.apply_theme(crate::theme::Theme::from_id("present"));
     assert!(app.open_file_at_launch(&sample));
     app.show_terminal = true;
     app.bottom_panel_tab = BottomPanelTab::Problems;
@@ -858,16 +858,16 @@ fn croft_presentability_paints_ambient_glow_across_all_panes_and_keeps_modals_cr
     );
 }
 
-/// Under Kitty graphics protocol, Croft Presentability bakes above-background
+/// Under Kitty graphics protocol, Croft Present bakes above-background
 /// chrome icons and the welcome wordmark with transparent backgrounds (so they
 /// composite over the ambient glow), keeps opaque letterbox fills for deep-z
 /// images over `Color::Reset`, and paints every activity-bar row. On iTerm2 it
 /// keeps opaque icon canvases.
 #[test]
-fn croft_presentability_uses_transparent_kitty_icons_and_fills_activity_bar() {
+fn croft_present_uses_transparent_kitty_icons_and_fills_activity_bar() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    app.apply_theme(crate::theme::Theme::from_id("present"));
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     assert_eq!(app.chrome_bg_pixel(), ::image::Rgba([0, 0, 0, 0]));
     assert_eq!(app.welcome_bg_pixel(), ::image::Rgba([0, 0, 0, 0]));
@@ -895,12 +895,12 @@ fn croft_presentability_uses_transparent_kitty_icons_and_fills_activity_bar() {
     assert_eq!(app.theme_bg_pixel().0[3], 0xff);
 }
 
-/// On Kitty with Croft Presentability active, an open PNG preview placed at
+/// On Kitty with Croft Present active, an open PNG preview placed at
 /// `KITTY_Z_BELOW_TEXT_AND_BG` must keep `Color::Reset` across its image band
 /// so Kitty displays the image, while surrounding panes keep the ambient glow
 /// and an overlapping popup still paints explicit RGB cells on top.
 #[test]
-fn croft_presentability_preserves_kitty_image_canvas_and_popup_occlusion() {
+fn croft_present_preserves_kitty_image_canvas_and_popup_occlusion() {
     let tmp = tempfile::tempdir().unwrap();
     let png_path = tmp.path().join("sample.png");
     let mut png = Vec::new();
@@ -913,7 +913,7 @@ fn croft_presentability_preserves_kitty_image_canvas_and_popup_occlusion() {
     std::fs::write(&png_path, &png).unwrap();
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.apply_theme(crate::theme::Theme::from_id("presentability"));
+    app.apply_theme(crate::theme::Theme::from_id("present"));
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     app.cell_pixel = Some((8, 16));
     app.open_file_at_launch(&png_path);

@@ -6033,3 +6033,77 @@ fn take_reply_keeps_what_the_old_drain_loops_kept() {
         }
     }
 }
+
+/// #978: snippet completions returned by `vscode-{json,css,html}-language-server`
+/// (placeholders, choices, escaped `$`) expand cleanly through `accept_completion_edit`
+/// and undo in a single step.
+#[test]
+fn accepting_json_css_and_html_snippet_completions_expands_placeholders_in_one_undo_step() {
+    use crate::widgets::editor::TextSpanEdit;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // JSON property snippet replacing auto-paired `""`.
+    app.editor.lines = vec![String::from("  \"\"")];
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 3);
+    app.completion.origin = Some((0, 3));
+    let json_item = crate::lsp::CompletionItem {
+        label: String::from("\"port\""),
+        is_snippet: true,
+        text_edit: Some(TextSpanEdit {
+            start: (0, 2),
+            end: (0, 4),
+            new_text: String::from("\"port\": ${1:8080}$0"),
+            utf16: true,
+        }),
+        ..Default::default()
+    };
+    assert!(app.accept_completion_edit(&json_item));
+    assert_eq!(app.editor.lines, vec![String::from("  \"port\": 8080")]);
+    assert_eq!(app.editor.selection_text(), "8080");
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines, vec![String::from("  \"\"")]);
+
+    // CSS property with snippet choice placeholder `${1|block,inline|}`.
+    app.editor.lines = vec![String::from("  di")];
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 4);
+    app.completion.origin = Some((0, 4));
+    let css_item = crate::lsp::CompletionItem {
+        label: String::from("display"),
+        is_snippet: true,
+        text_edit: Some(TextSpanEdit {
+            start: (0, 2),
+            end: (0, 4),
+            new_text: String::from("display: ${1|block,inline|};$0"),
+            utf16: true,
+        }),
+        ..Default::default()
+    };
+    assert!(app.accept_completion_edit(&css_item));
+    assert_eq!(app.editor.lines, vec![String::from("  display: block;")]);
+    assert_eq!(app.editor.selection_text(), "block");
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines, vec![String::from("  di")]);
+
+    // HTML attribute snippet `class="$1"`.
+    app.editor.lines = vec![String::from("<div cl>")];
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 7);
+    app.completion.origin = Some((0, 7));
+    let html_item = crate::lsp::CompletionItem {
+        label: String::from("class"),
+        is_snippet: true,
+        text_edit: Some(TextSpanEdit {
+            start: (0, 5),
+            end: (0, 7),
+            new_text: String::from("class=\"$1\""),
+            utf16: true,
+        }),
+        ..Default::default()
+    };
+    assert!(app.accept_completion_edit(&html_item));
+    assert_eq!(app.editor.lines, vec![String::from("<div class=\"\">")]);
+    assert_eq!(app.editor.cursor_col, 12);
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines, vec![String::from("<div cl>")]);
+}
