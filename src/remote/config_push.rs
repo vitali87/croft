@@ -383,7 +383,7 @@ pub(super) fn ship_file_rsync_command(
 }
 
 /// Push one config file via `rsync` over the bulk lane, falling back to an
-/// atomic SSH stdin pipe (`cat > tmp && mv tmp dest`) when `rsync` is missing
+/// atomic SSH stdin pipe (`cat > tmp; mv tmp dest`) when `rsync` is missing
 /// or fails on either side (#960).
 pub(super) fn ship_config_file(
     lane: &crate::remote_bulk::BulkLane,
@@ -432,11 +432,16 @@ fn ship_file_over_ssh(
             format!("invalid config file name: {name}"),
         ));
     }
+    // `cat` and `mv` are separate commands so `set -e` stops at either one:
+    // the left side of an `&&` is exempt from `set -e`, which let a failed
+    // write (a full disk) exit zero and leave its temporary file behind.
+    // The cleanup trap is cleared only once the file is in place.
     let script = format!(
         "set -e; mkdir -p \"$HOME/.config/croft\"; \
          tmp=\"$HOME/.config/croft/.croft-sync-$$-{name}\"; \
          trap 'rm -f \"$tmp\"' EXIT; \
-         cat > \"$tmp\" && mv -f \"$tmp\" \"$HOME/.config/croft/{name}\"; \
+         cat > \"$tmp\"; \
+         mv -f \"$tmp\" \"$HOME/.config/croft/{name}\"; \
          trap - EXIT"
     );
     let mut cmd = ssh_socket_command(socket, false);
@@ -585,5 +590,87 @@ mod scratch_tests {
             err.contains("rsync") && err.contains("permission denied"),
             "failure must name both rsync and ssh error: {err}"
         );
+    }
+
+    /// #960: the fallback's remote script, run for real by a stand-in `ssh`,
+    /// replaces the file when the write succeeds, and when the write fails
+    /// (a full disk: `cat` writes part of the file, then exits non-zero) it
+    /// reports the failure, leaves the old copy in place and removes its
+    /// temporary file. A failed `cat` on the left of `&&` used to exit zero,
+    /// so the file was recorded as pushed although it never arrived.
+    #[test]
+    fn config_sync_ssh_fallback_reports_a_failed_remote_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let croft_dir = home.join(".config/croft");
+        std::fs::create_dir_all(&croft_dir).unwrap();
+        let dest = croft_dir.join("keybindings.json");
+        std::fs::write(&dest, b"old").unwrap();
+        let local = dir.path().join("keybindings.json");
+        let payload = br#"[{"key":"ctrl+s","command":"save"}]"#;
+        std::fs::write(&local, payload).unwrap();
+        let leftovers = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".croft-sync-"))
+                .collect()
+        };
+
+        // `failing_cat`: whether the remote's `cat` fails mid-write.
+        let ship = |failing_cat: bool| {
+            let bin = tempfile::tempdir().unwrap();
+            let remote_bin = tempfile::tempdir().unwrap();
+            let (bin_path, remote_bin_path) =
+                (bin.path().to_path_buf(), remote_bin.path().to_path_buf());
+            let (home, local) = (home.clone(), local.clone());
+            std::thread::spawn(move || {
+                crate::proc::stand_in_script(&bin_path, "rsync", "exit 127\n");
+                if failing_cat {
+                    crate::proc::stand_in_script(&remote_bin_path, "cat", "printf part\nexit 1\n");
+                }
+                // The remote: run the script ssh was given (its last
+                // argument) in a shell whose home is the test's.
+                crate::proc::stand_in_script(
+                    &bin_path,
+                    "ssh",
+                    &format!(
+                        "for a; do last=$a; done\n\
+                         HOME='{}' PATH='{}':\"$PATH\" exec /bin/sh -c \"$last\"\n",
+                        home.display(),
+                        remote_bin_path.display()
+                    ),
+                );
+                let lane = crate::remote_bulk::BulkLane::new(
+                    crate::remote_bulk::LaneMode::SharedMux,
+                    crate::remote_bulk::BWLIMIT_FLOOR_KBPS,
+                );
+                ship_config_file(
+                    &lane,
+                    Path::new("/tmp/fake.ctl"),
+                    "devbox",
+                    "keybindings.json",
+                    &local,
+                    payload,
+                    false,
+                )
+            })
+            .join()
+            .unwrap()
+        };
+
+        let failed = ship(true);
+        assert!(
+            failed.is_err(),
+            "a failed remote write must fail: {failed:?}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old", "old copy kept");
+        assert_eq!(leftovers(&croft_dir), Vec::<String>::new(), "temp removed");
+
+        let shipped = ship(false);
+        assert!(shipped.is_ok(), "a full write must succeed: {shipped:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert_eq!(leftovers(&croft_dir), Vec::<String>::new(), "temp moved");
     }
 }
