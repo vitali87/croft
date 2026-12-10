@@ -295,6 +295,7 @@ pub const TRANSLATABLE: &[&str] = &[
     "Copy as Expression",
     "Copy Call Stack",
     "Copy Expression",
+    "Copy Message",
     "Copy into New Window",
     "Copy Path",
     "Copy Permalink",
