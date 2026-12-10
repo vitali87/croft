@@ -595,6 +595,29 @@ mod tests {
         assert_eq!(chord_keys("\u{2318}+K"), ["\u{2318}", "K"]);
     }
 
+    /// #979: the words of a query match in any order, but the phrase as
+    /// typed still ranks first: `toggle terminal` is View: Toggle Terminal,
+    /// not a title that only holds both words apart.
+    #[test]
+    fn several_words_match_in_any_order_and_the_phrase_as_typed_ranks_first() {
+        let mut palette = CommandPalette::new();
+        let titles = |p: &CommandPalette| -> Vec<String> {
+            p.results.iter().map(|i| i.title().to_string()).collect()
+        };
+        palette.set_query("toggle terminal");
+        assert_eq!(
+            titles(&palette).first().map(String::as_str),
+            Some("View: Toggle Terminal")
+        );
+        assert!(titles(&palette).contains(&String::from("Terminal: Toggle Timestamps")));
+        palette.set_query("terminal toggle");
+        assert!(titles(&palette).contains(&String::from("View: Toggle Terminal")));
+        palette.set_query("wrap toggle");
+        assert!(titles(&palette).contains(&String::from("View: Toggle Word Wrap")));
+        palette.set_query("wrap banana");
+        assert!(palette.results.is_empty());
+    }
+
     /// Croft Loch frames the palette as a card and shows chords
     /// as keycaps; every other theme keeps the plain hint text.
     #[test]
@@ -659,9 +682,14 @@ mod tests {
         let (one, buf) = loch_palette("toggle terminal", area);
         assert_eq!(one.last_rect.y, all.last_rect.y, "the top stays put");
         assert!(one.last_rect.height < all.last_rect.height);
+        // One row per result, never under the minimum: `toggle terminal`
+        // finds View: Toggle Terminal and, its words in any order (#979),
+        // the Terminal: Toggle commands.
         assert_eq!(
             one.last_inner_height,
-            crate::widgets::quick_input::MIN_LIST_ROWS
+            u16::try_from(one.results.len())
+                .unwrap()
+                .max(crate::widgets::quick_input::MIN_LIST_ROWS)
         );
         let input = row_text(&buf, one.last_rect, one.last_rect.y + 1);
         assert!(input.contains("> toggle terminal"), "{input:?}");

@@ -574,6 +574,7 @@ impl App {
         let mut tab_tooltip_area: Option<Rect> = None;
         let size = frame.area();
         self.last_frame_area = size;
+        self.dismiss_stale_context_menu();
         if let Some(menu) = self.context_menu.as_mut() {
             menu.localize();
         }
@@ -2271,7 +2272,9 @@ impl App {
                         right.paint_str(PILL_CAP_L, cap_style);
                         right.paint_str(
                             lang_glyph_str,
-                            Style::default().fg(language_icon.color).bg(fill),
+                            Style::default()
+                                .fg(self.theme.icon_fg(language_icon.color))
+                                .bg(fill),
                         );
                         right.paint_str(" ", text_style);
                         right.paint_str(lang_label, text_style);
@@ -2305,7 +2308,7 @@ impl App {
         // The shell's grey history suggestion is part of its typed line, so
         // it is drawn with the panes, under every pop-up (#2667).
         self.paint_terminal_suggestion(frame);
-        // Ambient radial backdrop pass (Croft Presentability): washes every
+        // Ambient radial backdrop pass (Croft Present): washes every
         // pane's resting background across the workbench before pop-ups draw
         // (so modal scrims dim the glowing panes and picture occlusion notes
         // see the final pane cells). On Kitty, deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`)
