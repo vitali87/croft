@@ -1876,6 +1876,40 @@ impl App {
                         session.send_note(&note);
                     }
                 }
+                CollabEvent::Renamed { from, to } => {
+                    self.rekey_collab_ui_state(&from, &to);
+                    if let (Some(old_path), Some(new_path)) = (
+                        crate::collab::contained_path(&root, &from),
+                        crate::collab::contained_path(&root, &to),
+                    ) {
+                        let had_open_tab = self.editor_layout.all_groups(&self.editor).any(|g| {
+                            g.editors.iter().any(|e| {
+                                e.path
+                                    .as_deref()
+                                    .is_some_and(|p| p.strip_prefix(&old_path).is_ok())
+                            })
+                        });
+                        self.rename_open_path_everywhere(&old_path, &new_path);
+                        self.rename_review_boxes_path(&old_path, &new_path);
+                        self.sync_open_file_poll_mtime();
+                        for dir in [old_path.parent(), new_path.parent()].into_iter().flatten() {
+                            if let Some(idx) = self.tree.index_of_dir(dir) {
+                                self.tree.refresh_children(idx);
+                            }
+                        }
+                        if let Some(lsp) = self.lsp.manager.as_mut() {
+                            let is_dir = new_path.is_dir();
+                            lsp.did_rename_files(vec![crate::lsp::manager::FileRenameOp {
+                                old: old_path,
+                                new: new_path,
+                                is_dir,
+                            }]);
+                        }
+                        if had_open_tab {
+                            self.status = format!("Shared file renamed: {from} \u{2192} {to}");
+                        }
+                    }
+                }
             }
         }
 
@@ -1945,6 +1979,38 @@ impl App {
         }
         self.collab.session = Some(session);
         changed | self.collab_labels_dirty()
+    }
+
+    /// Re-key local collab UI state (peer carets, stream badge, sent caret,
+    /// offline merge bases) when a workspace path moves `from -> to` (#1382).
+    pub(super) fn rekey_collab_ui_state(&mut self, from: &str, to: &str) {
+        use crate::collab::rekey_path;
+        for caret in self.collab.carets.values_mut() {
+            if let Some(next) = rekey_path(&caret.file, from, to) {
+                caret.file = next;
+            }
+        }
+        if let Some(st) = self.collab.stream.as_mut()
+            && let Some(next) = rekey_path(&st.file, from, to)
+        {
+            st.file = next;
+        }
+        if let Some((file, _, _)) = self.collab.caret_sent.as_mut()
+            && let Some(next) = rekey_path(file, from, to)
+        {
+            *file = next;
+        }
+        let moved_bases: Vec<(String, String)> = self
+            .collab
+            .offline_base
+            .keys()
+            .filter_map(|k| rekey_path(k, from, to).map(|next| (k.clone(), next)))
+            .collect();
+        for (old_k, new_k) in moved_bases {
+            if let Some(base) = self.collab.offline_base.remove(&old_k) {
+                self.collab.offline_base.insert(new_k, base);
+            }
+        }
     }
 
     /// The relay hung up (EOF or a failed write): keeping the dead session

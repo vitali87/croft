@@ -333,6 +333,50 @@ pub(super) fn revert_region(st: &mut PairState) {
     st.session.send_stream_state(&r.file, false);
 }
 
+impl PairState {
+    /// The owner renamed or moved `from` to `to` (#1382), and the seat's
+    /// session has moved its documents already: move every file this seat
+    /// remembers with them. A replacement streaming into a renamed file
+    /// then keeps writing into it, and a cancel still reverts it, instead of
+    /// both looking for the old path and finding no document.
+    fn rekey_paths(&mut self, from: &str, to: &str) {
+        let rekey = |file: &mut String| {
+            if let Some(next) = crate::collab::rekey_path(file, from, to) {
+                *file = next;
+            }
+        };
+        if let Some(region) = self.region.as_mut() {
+            rekey(&mut region.file);
+        }
+        for note in &mut self.notes {
+            rekey(&mut note.file);
+        }
+        if let Some((file, ..)) = self.note_in_flight.as_mut() {
+            rekey(file);
+        }
+        if let Some(file) = self.target_file.as_mut() {
+            rekey(file);
+        }
+        if let Some((file, _)) = self.pending_caret.as_mut() {
+            rekey(file);
+        }
+        let moved: Vec<String> = self
+            .last_seen
+            .keys()
+            .filter(|file| crate::collab::rekey_path(file, from, to).is_some())
+            .cloned()
+            .collect();
+        for file in moved {
+            if let (Some(next), Some(seen)) = (
+                crate::collab::rekey_path(&file, from, to),
+                self.last_seen.remove(&file),
+            ) {
+                self.last_seen.insert(next, seen);
+            }
+        }
+    }
+}
+
 /// One pump tick: drain the relay; remote spans shift the streamed region's
 /// offsets (concurrent human edits), StreamCancel interrupts and reverts.
 pub(super) fn pump_session(state: &Mutex<PairState>, sink: &TurnSink, req_id: &AtomicU64) {
@@ -353,6 +397,9 @@ pub(super) fn pump_session(state: &Mutex<PairState>, sink: &TurnSink, req_id: &A
                     }
                     shift_notes(&mut st.notes, &file, &spans);
                 }
+                // Before this tick's other events, which already name the
+                // new path (`CollabSession::poll`).
+                CollabEvent::Renamed { from, to } => st.rekey_paths(&from, &to),
                 CollabEvent::StreamCancel => {
                     if !st.turn_active || st.cancelled {
                         continue;

@@ -2584,10 +2584,26 @@ impl App {
 
     /// Re-point the tabs of a renamed or moved path in every editor group,
     /// not just the focused one: a tab in the other split kept the old path,
-    /// raised a disk conflict, and a save brought the old file back.
+    /// raised a disk conflict, and a save brought the old file back. When
+    /// running as the collab session owner (#1382), also re-keys shared docs
+    /// and broadcasts the rename so guests retarget their tabs instead of
+    /// dropping subsequent edits.
     pub(super) fn rename_open_path_everywhere(&mut self, old: &Path, new: &Path) {
         for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             group.rename_open_path(old, new);
+        }
+        let root = self.tree.root.clone();
+        if let (Some(from), Some(to)) = (collab_file_key(&root, old), collab_file_key(&root, new))
+            && self
+                .collab
+                .session
+                .as_ref()
+                .is_some_and(|s| s.role == crate::collab::CollabRole::Owner)
+        {
+            if let Some(session) = self.collab.session.as_mut() {
+                session.rename_path(&from, &to);
+            }
+            self.rekey_collab_ui_state(&from, &to);
         }
     }
 

@@ -1290,8 +1290,16 @@ impl App {
         // strands the offline work in RAM for the whole outage. And when
         // the owner left (#1147): there is nobody to save for this guest.
         if self.owner_saves_active_file() {
-            self.status =
-                String::from("Shared file: the session owner saves (your edits are already live)");
+            if self.editor.path.as_ref().is_some_and(|p| !p.exists()) {
+                self.open_save_as_prompt();
+                self.status = String::from(
+                    "Shared file no longer exists on disk — use Save As to keep your edits",
+                );
+            } else {
+                self.status = String::from(
+                    "Shared file: the session owner saves (your edits are already live)",
+                );
+            }
             return;
         }
         // A save refused for want of permission arms the sudo route for the
@@ -1535,8 +1543,13 @@ impl App {
         // `save`.
         let overwrite = std::mem::take(&mut self.force_save_armed);
         if self.owner_saves_active_file() {
-            self.status =
-                String::from("Shared file: the session owner saves (your edits are already live)");
+            self.status = if self.editor.path.as_ref().is_some_and(|p| !p.exists()) {
+                String::from(
+                    "Shared file no longer exists on disk — use File: Save As to keep your edits",
+                )
+            } else {
+                String::from("Shared file: the session owner saves (your edits are already live)")
+            };
             return;
         }
         if self.editor.has_non_text_view() {

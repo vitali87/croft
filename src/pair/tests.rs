@@ -3032,3 +3032,53 @@ fn local_and_ollama_both_name_a_local_endpoint() {
     );
     assert!(!crate::pair::is_local(None));
 }
+
+/// #1382: the owner renames the file the navigator is streaming a
+/// replacement into. The rest of the stream lands in it under its new name,
+/// and an abort still puts the original text back, instead of both looking
+/// for the old path, finding no document, and leaving half a replacement.
+#[test]
+fn a_stream_follows_its_file_when_the_owner_renames_it() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let renamed = |h: &OwnerHarness| {
+        h.owner
+            .lock()
+            .unwrap()
+            .doc_text("renamed.txt")
+            .map(str::to_string)
+    };
+
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 6),
+            end: (0, 11),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("stream")));
+    harness.wait_until("the first chunk to land", |h| {
+        h.doc().as_deref() == Some("hello stream")
+    });
+
+    harness
+        .owner
+        .lock()
+        .unwrap()
+        .rename_path("demo.txt", "renamed.txt");
+    harness.wait_until("the navigator to hear of the rename", |_| {
+        state.lock().unwrap().session.is_live("renamed.txt")
+    });
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("ed edit")));
+    harness.wait_until("the rest of the stream to land in the renamed file", |h| {
+        renamed(h).as_deref() == Some("hello streamed edit")
+    });
+
+    apply_fence_event(&state, FenceEvent::EditAbort);
+    harness.wait_until("the abort to restore the original text", |h| {
+        renamed(h).as_deref() == Some("hello world")
+    });
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
