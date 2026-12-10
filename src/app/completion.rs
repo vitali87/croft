@@ -1021,6 +1021,79 @@ impl App {
         }
     }
 
+    /// Resolve the inline-suggestions model backend for this workspace: only an
+    /// active (`enabled`) local `croft pair` seat (`local` or `ollama`) takes
+    /// precedence over `ANTHROPIC_API_KEY` (#1045).
+    pub(super) fn resolve_inline_model(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<crate::inline_complete::Config, String> {
+        let local = crate::session::read_pair_record(&self.pair.record_path)
+            .filter(|r| r.enabled && crate::pair::is_local(r.provider.as_deref()))
+            .map(|r| {
+                (
+                    r.base_url
+                        .unwrap_or_else(|| String::from("http://localhost:11434")),
+                    r.model,
+                )
+            });
+        crate::inline_complete::resolve(local, env)
+    }
+
+    /// Resolve the inline-suggestions model again once the pair record
+    /// changed: the 1s pair-record check (see `maybe_seat_navigator`) flags
+    /// every rewrite, whichever process made it (#1045 review). Whether
+    /// anything changed on screen.
+    pub(super) fn recheck_inline_model(&mut self) -> bool {
+        std::mem::take(&mut self.pair.inline_recheck)
+            && self.refresh_inline_model(|k| std::env::var(k).ok())
+    }
+
+    /// Resolve the inline-suggestions model again after the pair record
+    /// changed (#1045 review). The backend is cached when suggestions are
+    /// turned on, so without this `croft pair --off` (from another process,
+    /// or the palette) left every later typing pause asking the local model;
+    /// a seat turned back on takes precedence again. Nothing to do while
+    /// suggestions are off: turning them on resolves afresh. An answer still
+    /// owed by the old backend is dropped. Whether anything changed.
+    pub(super) fn refresh_inline_model(&mut self, env: impl Fn(&str) -> Option<String>) -> bool {
+        if !self.inline_enabled {
+            return false;
+        }
+        match self.resolve_inline_model(env) {
+            Ok(config) if self.inline_config.as_ref() == Some(&config) => return false,
+            Ok(config) => {
+                // Cleared first: a worker that fails to start leaves no
+                // stale backend behind to ask.
+                self.inline_config = None;
+                self.inline_job = None;
+                self.turn_inline_model_on(config);
+            }
+            // Already answered by the language server alone.
+            Err(_) if self.inline_config.is_none() => return false,
+            Err(why) if self.editor_offers_inline_completion() => {
+                self.inline_config = None;
+                self.inline_job = None;
+                self.inline_asked = None;
+                self.inline_backoff_until = None;
+                self.status = format!(
+                    "Inline suggestions: on from the language server (no model: {why}); Tab accepts, Esc dismisses"
+                );
+            }
+            Err(why) => {
+                self.inline_enabled = false;
+                self.inline_config = None;
+                self.editor.ghost = None;
+                self.inline_job = None;
+                self.inline_lsp = None;
+                self.inline_asked = None;
+                self.inline_backoff_until = None;
+                self.status = format!("Inline suggestions: off (no model: {why})");
+            }
+        }
+        true
+    }
+
     /// Editor: Toggle Inline Suggestions (#607, Cmd+K Shift+G). Turning it on
     /// resolves the backend first and says plainly when there is none; a
     /// file whose language server offers suggestions needs no model.
@@ -1031,23 +1104,15 @@ impl App {
             self.inline_job = None;
             self.inline_lsp = None;
             self.inline_asked = None;
+            self.inline_backoff_until = None;
             self.status = String::from("Inline suggestions: off");
             return;
         }
-        let local =
-            crate::session::read_pair_record(&crate::session::pair_record_path(&self.tree.root))
-                .filter(|r| crate::pair::is_local(r.provider.as_deref()))
-                .map(|r| {
-                    (
-                        r.base_url
-                            .unwrap_or_else(|| String::from("http://localhost:11434")),
-                        r.model,
-                    )
-                });
-        match crate::inline_complete::resolve(local, |k| std::env::var(k).ok()) {
+        match self.resolve_inline_model(|k| std::env::var(k).ok()) {
             Ok(config) => self.turn_inline_model_on(config),
             Err(why) if self.editor_offers_inline_completion() => {
                 self.inline_config = None;
+                self.inline_backoff_until = None;
                 self.inline_enabled = true;
                 self.status = format!(
                     "Inline suggestions: on from the language server (no model: {why}); Tab accepts, Esc dismisses"
@@ -1133,6 +1198,8 @@ impl App {
             config.model
         );
         self.inline_config = Some(config);
+        self.inline_backoff_until = None;
+        self.inline_asked = None;
         self.inline_enabled = true;
     }
 
@@ -1172,13 +1239,27 @@ impl App {
                 && self.editor.cursor_col == col;
             match done.result {
                 Ok(Some(text)) if still => {
+                    self.inline_backoff_until = None;
                     self.editor.ghost =
                         Some(crate::inline_complete::Ghost::insert(row, col, seq, text));
                     changed = true;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    self.inline_backoff_until = None;
+                }
                 Err(e) => {
-                    self.status = format!("Inline suggestion: {e}");
+                    if e.connection_refused {
+                        self.inline_backoff_until = Some(
+                            std::time::Instant::now()
+                                + crate::inline_complete::CONNECTION_REFUSED_BACKOFF,
+                        );
+                        self.status = format!(
+                            "Inline suggestion: {} (pausing requests for 60s; toggle to retry)",
+                            e.message
+                        );
+                    } else {
+                        self.status = format!("Inline suggestion: {}", e.message);
+                    }
                     changed = true;
                 }
             }
@@ -1242,6 +1323,12 @@ impl App {
                 self.inline_asked = Some((path.clone(), seq, row, col));
                 self.inline_lsp = Some((id, path, seq, row, col));
             }
+            return changed;
+        }
+        if self
+            .inline_backoff_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
             return changed;
         }
         let (Some(worker), Some(config)) = (&self.inline_worker, &self.inline_config) else {
