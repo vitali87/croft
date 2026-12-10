@@ -2247,7 +2247,11 @@ impl App {
                         .collapsed_strips
                         .iter()
                         .any(|r| rect_contains(*r, m.column, m.row));
+                    let in_sidebar_y = self
+                        .last_sidebar_area
+                        .is_none_or(|s| m.row >= s.y && m.row < s.y.saturating_add(s.height));
                     if (m.column == x || m.column == x.saturating_sub(1))
+                        && in_sidebar_y
                         && !on_strip
                         && !outline_bar
                         && !graph_bar
@@ -2603,7 +2607,10 @@ impl App {
                     // splitter-drag and never reaches `node_at_y` -
                     // exactly the dead-zone the user hit on the last
                     // two files in the Explorer.
-                    let in_splitter_x_range = self.sidebar_splitter_x.is_none_or(|x| m.column >= x);
+                    let in_splitter_x_range = match self.last_panel_area {
+                        Some(p) => m.column >= p.x && m.column < p.x.saturating_add(p.width),
+                        None => self.sidebar_splitter_x.is_none_or(|x| m.column >= x),
+                    };
                     if in_splitter_x_range && (m.row == y || m.row == y.saturating_sub(1)) {
                         self.gesture = Some(Gesture::Splitter(SplitterDrag::Terminal));
                         return;
