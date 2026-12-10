@@ -699,3 +699,258 @@ fn vim_mode_leaves_ctrl_n_to_the_side_bar() {
     let label = app.editor.tab_display_label(app.editor.active_index());
     assert_eq!(label, "Untitled-1");
 }
+
+/// #1041: in Normal and Visual mode the cursor never lands past the last
+/// character (`len - 1`, or `0` on an empty line), `$` keeps a sticky
+/// end-of-line goal across `j`/`k`, and operators preserve inclusive `$`
+/// (`d$`/`c$`/`y$`) and exclusive `0`/`^` (`$d0`, `$d^`).
+#[test]
+fn vim_normal_mode_eol_clamp_and_sticky_dollar() {
+    let fixture =
+        "def compute_total(items, tax_rate=0.2):\n    total = sum(items)\n    return total\n";
+
+    // `$` and `50l` land on the last char (`:` at col 38), never col 39.
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_char(&mut app, '$');
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 38));
+        type_char(&mut app, '0');
+        type_keys(&mut app, "50l");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 38));
+    }
+
+    // `$x` deletes `:` and clamps onto `)`; a second `x` deletes `)`.
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_keys(&mut app, "$x");
+        assert_eq!(
+            app.editor.lines[0],
+            "def compute_total(items, tax_rate=0.2)"
+        );
+        assert_eq!(app.editor.cursor_col, 37);
+        type_char(&mut app, 'x');
+        assert_eq!(app.editor.lines[0], "def compute_total(items, tax_rate=0.2");
+        assert_eq!(app.editor.cursor_col, 36);
+    }
+
+    // `j$d0` keeps `)`, `j$d^` keeps `    )` (0 and ^ are exclusive).
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_keys(&mut app, "j$d0");
+        assert_eq!(app.editor.lines[1], ")");
+    }
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_keys(&mut app, "j$d^");
+        assert_eq!(app.editor.lines[1], "    )");
+    }
+
+    // `j$bdw` deletes `items` and keeps `)` without joining line 3.
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_keys(&mut app, "j$bdw");
+        assert_eq!(app.editor.lines[1], "    total = sum()");
+        assert_eq!(app.editor.lines[2], "    return total");
+    }
+
+    // `2G$k` and `$` across shorter/empty lines preserve sticky EOL.
+    {
+        let (mut app, _t) = vim_app(
+            "def compute_total(items, tax_rate=0.2):\n    total = sum(items)\n\nshort\na longer bottom line!!",
+        );
+        type_keys(&mut app, "2G$k");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 38));
+        type_keys(&mut app, "jjjj");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (4, 21));
+        type_keys(&mut app, "kj");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (4, 21));
+        // A horizontal motion clears the sticky EOL goal.
+        type_keys(&mut app, "khj");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (4, 3));
+    }
+
+    // `d$`, `c$`, `dl` on the last char, and `v$d` stay inclusive/complete.
+    {
+        let (mut app, _t) = vim_app("hello world");
+        type_keys(&mut app, "wd$");
+        assert_eq!(app.editor.lines, vec!["hello "]);
+        assert_eq!(app.editor.cursor_col, 5);
+    }
+    {
+        let (mut app, _t) = vim_app("hello world");
+        type_keys(&mut app, "wc$rust");
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.lines, vec!["hello rust"]);
+        assert_eq!(app.editor.cursor_col, 9);
+    }
+    {
+        let (mut app, _t) = vim_app("abc");
+        type_keys(&mut app, "$dl");
+        assert_eq!(app.editor.lines, vec!["ab"]);
+        assert_eq!(app.editor.cursor_col, 1);
+    }
+    {
+        let (mut app, _t) = vim_app("hello");
+        type_keys(&mut app, "0v$");
+        assert_eq!(app.editor.cursor_col, 4, "cursor lands on 'o', not past it");
+        assert_eq!(
+            app.editor.selection_text(),
+            "hello",
+            "0v$ highlights the entire line inclusively"
+        );
+        type_char(&mut app, 'd');
+        assert_eq!(app.editor.lines, vec![""]);
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+    {
+        let (mut app, _t) = vim_app("hello");
+        type_keys(&mut app, "$v0");
+        assert_eq!(app.editor.cursor_col, 0);
+        assert_eq!(
+            app.editor.selection_text(),
+            "hello",
+            "$v0 highlights the entire line inclusively"
+        );
+    }
+    {
+        let (mut app, _t) = vim_app("abc");
+        type_keys(&mut app, "v$d");
+        assert_eq!(app.editor.lines, vec![""]);
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+
+    // Multi-code-point trailing grapheme clusters (`cafe\u{0301}`, emoji with
+    // skin tone) are never split by Normal-mode EOL clamping, `$`, `i`/`a`,
+    // `x`, `d$`, `dl`, or `v$d` (#1041).
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        app.toggle_vim_mode();
+        app.editor.cursor_col = app.editor.lines[0].chars().count();
+        app.toggle_vim_mode();
+        assert_eq!(app.editor.cursor_col, 3);
+        type_keys(&mut app, "iX");
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.lines[0], "cafXe\u{0301}");
+    }
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        type_keys(&mut app, "$aX");
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.lines[0], "cafe\u{0301}X");
+    }
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        type_keys(&mut app, "$x");
+        assert_eq!(app.editor.lines[0], "caf");
+        assert_eq!(app.editor.cursor_col, 2);
+    }
+    {
+        let (mut app, _t) = vim_app("a\u{1f44d}\u{1f3fd}");
+        type_keys(&mut app, "$");
+        assert_eq!(app.editor.cursor_col, 1);
+        type_keys(&mut app, "d$");
+        assert_eq!(app.editor.lines[0], "a");
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        type_keys(&mut app, "v$d");
+        assert_eq!(app.editor.lines[0], "");
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+}
+
+/// #1041 review: `p` after `$` puts the text after the whole last cluster,
+/// so a trailing `e` + combining accent stays one letter.
+#[test]
+fn vim_put_after_dollar_keeps_a_trailing_cluster_whole() {
+    let (mut app, _t) = vim_app("cafe\u{0301}");
+    app.clipboard_reader = || Some(String::from("X"));
+    type_keys(&mut app, "$p");
+    assert_eq!(app.editor.lines[0], "cafe\u{0301}X");
+
+    let (mut app, _t) = vim_app("abc");
+    app.clipboard_reader = || Some(String::from("X"));
+    type_keys(&mut app, "$p");
+    assert_eq!(app.editor.lines[0], "abcX");
+    type_keys(&mut app, "0p");
+    assert_eq!(app.editor.lines[0], "aXbcX");
+}
+
+/// #1041 review: a count far past what the line or buffer holds ends with
+/// the line or buffer, instead of spinning through the rest of the count
+/// and freezing the editor.
+#[test]
+fn vim_huge_counts_stop_at_the_end_of_the_line_or_buffer() {
+    let (mut app, _t) = vim_app("abc\nnext");
+    app.clipboard_reader = || None;
+    type_keys(&mut app, "999999999999x");
+    assert_eq!(app.editor.lines, vec!["", "next"]);
+    assert_eq!(app.editor.cursor_col, 0);
+    type_keys(&mut app, "jp");
+    assert_eq!(app.editor.lines[1], "nabcext", "x copied what it deleted");
+
+    // Counted `x` steps by cluster: `2x` takes the accented `e` whole.
+    let (mut app, _t) = vim_app("e\u{0301}bc");
+    type_keys(&mut app, "2x");
+    assert_eq!(app.editor.lines[0], "c");
+
+    let (mut app, _t) = vim_app("one line");
+    type_keys(&mut app, "999999999999$");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 7));
+
+    // A count within reach still moves down that many lines first.
+    let (mut app, _t) = vim_app("ab\ncdef\ngh");
+    type_keys(&mut app, "2$");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    type_keys(&mut app, "gg5$");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (2, 1));
+}
+
+/// #1041 review: counted `x` deletes exactly the text it copies, in one
+/// undo step. On `🇦x🇧🇨`, `l2x` takes `x` and the flag `🇧🇨`. Deleting
+/// one cluster at a time paired `🇦` with `🇧` once `x` was gone, so the
+/// second step took only `🇧`, leaving `🇦🇨` while the copy held `x🇧🇨`.
+#[test]
+fn vim_counted_x_deletes_exactly_what_it_copies() {
+    let line = "\u{1f1e6}x\u{1f1e7}\u{1f1e8}";
+    let (mut app, _t) = vim_app(line);
+    type_keys(&mut app, "l2x");
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some("x\u{1f1e7}\u{1f1e8}")
+    );
+    assert_eq!(app.editor.lines[0], "\u{1f1e6}");
+    assert_eq!(app.editor.cursor_col, 0);
+    type_char(&mut app, 'u');
+    assert_eq!(app.editor.lines[0], line, "one undo step restores it all");
+
+    // Plain text too: `3x` is one undo step, not one per character.
+    let (mut app, _t) = vim_app("abcdef");
+    type_keys(&mut app, "l3xu");
+    assert_eq!(app.editor.lines[0], "abcdef");
+}
+
+/// #1041 review: counted `l` and `h` on a long line of multi-code-point
+/// clusters land on cluster starts and walk the line once, not once per
+/// step.
+#[test]
+fn vim_counted_h_and_l_cross_long_unicode_lines() {
+    let line = "e\u{0301}".repeat(100_000);
+    let (mut app, _t) = vim_app(&line);
+    type_keys(&mut app, "99998l");
+    assert_eq!(app.editor.cursor_col, 2 * 99_998);
+    type_keys(&mut app, "1000000l");
+    assert_eq!(
+        app.editor.cursor_col,
+        2 * 99_999,
+        "stops on the last cluster"
+    );
+    type_keys(&mut app, "3h");
+    assert_eq!(app.editor.cursor_col, 2 * 99_996);
+    type_keys(&mut app, "1000000h");
+    assert_eq!(app.editor.cursor_col, 0);
+}

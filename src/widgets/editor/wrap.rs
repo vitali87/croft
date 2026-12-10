@@ -556,7 +556,7 @@ impl Editor {
         } else {
             e
         };
-        self.cursor_col = floor_grapheme_col(text, (s + goal_col).min(limit));
+        self.cursor_col = floor_grapheme_col(text, s.saturating_add(goal_col).min(limit));
         self.vertical_goal = Some((self.cursor_row, self.cursor_col, goal_col));
     }
 
