@@ -2054,6 +2054,11 @@ fn terminal_paste_requests_relay_clipboard_before_remote_host_clipboard() {
     let home = tempfile::tempdir().unwrap();
     let mut app = App::new(workspace.path().to_path_buf()).unwrap();
     app.focus_pane(Pane::Terminal);
+    // Every paste below is multi-line and is read back from the confirm
+    // popup. Under the default `Auto`, that popup appears only while the
+    // pane's shell has not turned bracketed paste on yet, which depends on
+    // how far its startup got, so it is pinned on.
+    app.multiline_paste_warning = crate::prefs::MultilinePasteWarning::Always;
 
     // Local session (no relay): reads through `clipboard_reader`, and falls
     // back to `last_copy()` when the host clipboard cannot be read.
