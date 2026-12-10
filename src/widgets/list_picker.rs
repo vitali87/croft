@@ -142,6 +142,11 @@ pub enum ListPurpose {
     /// The tab strip's "all open tabs" button: every tab of the group, `id`
     /// its index.
     OpenTab,
+    /// Preferences: Color Theme (#1036): every registered theme grouped into
+    /// Dark / Light / High Contrast, `id` the theme's stable id. Moving the
+    /// highlight previews the theme live without persisting; Enter / click
+    /// commits it; Esc / click outside / focus loss restores the original.
+    ColorTheme,
 }
 
 /// The Review Pull Request row that asks for a number or URL instead.
@@ -168,10 +173,24 @@ pub struct ListPicker {
     /// below the top edge on a boxed theme, three (under the rule) on a
     /// `surfaces` one.
     pub last_list: Rect,
+    /// Optional section header for each row in `rows` (same length as `rows`
+    /// when used, empty otherwise). Consecutive matched rows sharing a group
+    /// sit under one non-selectable header row (#1036).
+    pub groups: Vec<&'static str>,
+    /// Per visible display row from the last render: `Some(match_idx)` for a
+    /// selectable item, `None` for a non-selectable group header (#1036).
+    last_display_map: Vec<Option<usize>>,
     /// Where the terminal's caret goes in the query, set by a `surfaces`
     /// theme's render (which draws no caret of its own); `None` on a boxed
     /// theme, whose caret is a painted block.
     pub last_caret: Option<(u16, u16)>,
+}
+
+/// One visual row in the rendered list: either a non-selectable section header
+/// or a matched item row.
+enum DisplayRow {
+    Header(&'static str),
+    Item { match_idx: usize, row_idx: usize },
 }
 
 impl ListPicker {
@@ -186,20 +205,93 @@ impl ListPicker {
             scroll: 0,
             last_rect: Rect::default(),
             last_list: Rect::default(),
+            groups: Vec::new(),
+            last_display_map: Vec::new(),
             last_caret: None,
         }
     }
 
-    /// Indices of rows whose label matches the query (case-insensitive
-    /// substring); an empty query matches everything.
+    /// Attach a section header label to each row (`groups.len() == rows.len()`)
+    /// so the list groups matched rows under non-selectable headings (#1036).
+    pub fn with_groups(mut self, groups: Vec<&'static str>) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    /// Indices of rows whose label (or group heading / theme id) matches the
+    /// query (case-insensitive substring); an empty query matches everything.
     fn matches(&self) -> Vec<usize> {
         let needle = self.query.trim().to_lowercase();
         self.rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| needle.is_empty() || r.label.to_lowercase().contains(&needle))
+            .filter(|(i, r)| {
+                needle.is_empty()
+                    || r.label.to_lowercase().contains(&needle)
+                    || self
+                        .groups
+                        .get(*i)
+                        .is_some_and(|g| g.to_lowercase().contains(&needle))
+                    || (self.purpose == ListPurpose::ColorTheme
+                        && r.id.to_lowercase().contains(&needle))
+            })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Build the visual display rows for `matches`, inserting a non-selectable
+    /// header row whenever a matched item starts a new group.
+    fn display_rows(&self, matches: &[usize]) -> Vec<DisplayRow> {
+        if self.groups.is_empty() {
+            return matches
+                .iter()
+                .enumerate()
+                .map(|(match_idx, &row_idx)| DisplayRow::Item { match_idx, row_idx })
+                .collect();
+        }
+        let mut out = Vec::with_capacity(matches.len() + 3);
+        let mut last_group: Option<&'static str> = None;
+        for (match_idx, &row_idx) in matches.iter().enumerate() {
+            if let Some(&group) = self.groups.get(row_idx)
+                && last_group != Some(group)
+            {
+                out.push(DisplayRow::Header(group));
+                last_group = Some(group);
+            }
+            out.push(DisplayRow::Item { match_idx, row_idx });
+        }
+        out
+    }
+
+    /// Adjust `self.scroll` so the selected item (and its immediate group
+    /// header when moving up to the top of a group) stays in `visible` rows.
+    fn sync_scroll_for_display(&mut self, display: &[DisplayRow], visible: usize) {
+        if display.is_empty() || visible == 0 {
+            self.scroll = 0;
+            return;
+        }
+        let sel_vis = display
+            .iter()
+            .position(
+                |d| matches!(d, DisplayRow::Item { match_idx, .. } if *match_idx == self.selected),
+            )
+            .unwrap_or(0);
+        if sel_vis >= self.scroll + visible {
+            self.scroll = sel_vis + 1 - visible;
+        }
+        if sel_vis < self.scroll {
+            self.scroll = sel_vis;
+        }
+        if self.scroll > 0
+            && sel_vis == self.scroll
+            && matches!(display.get(self.scroll - 1), Some(DisplayRow::Header(_)))
+        {
+            self.scroll -= 1;
+        }
+        let max_scroll = display.len().saturating_sub(visible);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
     }
 
     pub fn visible_count(&self) -> usize {
@@ -290,7 +382,11 @@ impl ListPicker {
         if y < list.y || y - list.y >= list.height {
             return None;
         }
-        let idx = self.scroll + (y - list.y) as usize;
+        let offset = (y - list.y) as usize;
+        if !self.last_display_map.is_empty() {
+            return self.last_display_map.get(offset).copied().flatten();
+        }
+        let idx = self.scroll + offset;
         (idx < self.visible_count()).then_some(idx)
     }
 }
@@ -404,6 +500,7 @@ pub fn render_list_picker(
         return;
     }
     let matches = picker.matches();
+    picker.last_display_map.clear();
     if matches.is_empty() {
         Widget::render(
             Paragraph::new(Line::from(Span::styled(
@@ -415,28 +512,35 @@ pub fn render_list_picker(
         );
         return;
     }
+    let display = picker.display_rows(&matches);
     let visible = list.height as usize;
-    if picker.selected >= picker.scroll + visible {
-        picker.scroll = picker.selected + 1 - visible;
-    }
-    if picker.selected < picker.scroll {
-        picker.scroll = picker.selected;
-    }
-    let end = (picker.scroll + visible).min(matches.len());
+    picker.sync_scroll_for_display(&display, visible);
+    let end = (picker.scroll + visible).min(display.len());
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(end - picker.scroll);
-    for (offset, m) in matches[picker.scroll..end].iter().enumerate() {
-        let row_idx = picker.scroll + offset;
-        let is_sel = row_idx == picker.selected;
-        let style = if is_sel {
-            Style::default().bg(sel_bg).fg(theme.ui(Color::White))
-        } else {
-            Style::default().fg(theme.ui(picker_colours::TEXT))
-        };
-        let prefix = if is_sel { "> " } else { "  " };
-        lines.push(Line::from(vec![
-            Span::styled(prefix.to_string(), style),
-            Span::styled(picker.rows[*m].label.clone(), style),
-        ]));
+    let header_style = Style::default()
+        .fg(theme.ui(picker_colours::DIM))
+        .add_modifier(Modifier::BOLD);
+    for d in &display[picker.scroll..end] {
+        match *d {
+            DisplayRow::Header(group) => {
+                picker.last_display_map.push(None);
+                lines.push(Line::from(Span::styled(format!("  {group}"), header_style)));
+            }
+            DisplayRow::Item { match_idx, row_idx } => {
+                picker.last_display_map.push(Some(match_idx));
+                let is_sel = match_idx == picker.selected;
+                let style = if is_sel {
+                    Style::default().bg(sel_bg).fg(theme.ui(Color::White))
+                } else {
+                    Style::default().fg(theme.ui(picker_colours::TEXT))
+                };
+                let prefix = if is_sel { "> " } else { "  " };
+                lines.push(Line::from(vec![
+                    Span::styled(prefix.to_string(), style),
+                    Span::styled(picker.rows[row_idx].label.clone(), style),
+                ]));
+            }
+        }
     }
     Widget::render(Paragraph::new(lines), list, buf);
 }
@@ -458,15 +562,18 @@ fn render_picker_card(
     let width = (screen.width.saturating_mul(6) / 10).clamp(36, 96);
     let max_h = (screen.height.saturating_mul(6) / 10).max(8);
     let matches = picker.matches();
-    let total = matches.len();
-    let card = Card::layout(screen, width, max_h, total, false);
+    let display = picker.display_rows(&matches);
+    let total_items = matches.len();
+    let total_display = display.len();
+    let card = Card::layout(screen, width, max_h, total_display, false);
     picker.last_rect = card.rect;
     picker.last_list = card.list;
+    picker.last_display_map.clear();
     if backdrop {
         crate::widgets::surface::dim_backdrop(buf, card.rect, theme);
     }
     let filtering = !picker.query.trim().is_empty();
-    let count = qi::count_label(total, filtering, false, "item", "items");
+    let count = qi::count_label(total_items, filtering, false, "item", "items");
     // The title is the placeholder, which any typed character hides (a
     // space included); from then on it rides beside the count and keeps
     // its cells, before the count itself where both do not fit, so a picker
@@ -497,7 +604,7 @@ fn render_picker_card(
     if visible == 0 {
         return;
     }
-    if total == 0 {
+    if total_items == 0 {
         let empty = if picker.rows.is_empty() {
             "Nothing to choose"
         } else {
@@ -506,32 +613,48 @@ fn render_picker_card(
         qi::paint_empty(buf, &card, t, empty);
         return;
     }
-    if picker.selected >= picker.scroll + visible {
-        picker.scroll = picker.selected + 1 - visible;
-    }
-    if picker.selected < picker.scroll {
-        picker.scroll = picker.selected;
-    }
-    let end = (picker.scroll + visible).min(total);
+    picker.sync_scroll_for_display(&display, visible);
+    let end = (picker.scroll + visible).min(total_display);
     let hit = qi::hit_style(t);
-    for (offset, &m) in matches[picker.scroll..end].iter().enumerate() {
-        let label = &picker.rows[m].label;
-        let offsets = qi::match_offsets(label, &picker.query);
-        let label = qi::highlighted(label, 0, &offsets, Style::default().fg(t.text()), hit);
-        qi::paint_row(
-            buf,
-            &card,
-            offset as u16,
-            t,
-            Row {
-                selected: picker.scroll + offset == picker.selected,
-                glyph: None,
-                label,
-                trail: Vec::new(),
-            },
-        );
+    let header_style = Style::default().fg(t.muted()).add_modifier(Modifier::BOLD);
+    for (offset, d) in display[picker.scroll..end].iter().enumerate() {
+        match *d {
+            DisplayRow::Header(group) => {
+                picker.last_display_map.push(None);
+                qi::paint_row(
+                    buf,
+                    &card,
+                    offset as u16,
+                    t,
+                    Row {
+                        selected: false,
+                        glyph: None,
+                        label: vec![Span::styled(group.to_string(), header_style)],
+                        trail: Vec::new(),
+                    },
+                );
+            }
+            DisplayRow::Item { match_idx, row_idx } => {
+                picker.last_display_map.push(Some(match_idx));
+                let label = &picker.rows[row_idx].label;
+                let offsets = qi::match_offsets(label, &picker.query);
+                let label = qi::highlighted(label, 0, &offsets, Style::default().fg(t.text()), hit);
+                qi::paint_row(
+                    buf,
+                    &card,
+                    offset as u16,
+                    t,
+                    Row {
+                        selected: match_idx == picker.selected,
+                        glyph: None,
+                        label,
+                        trail: Vec::new(),
+                    },
+                );
+            }
+        }
     }
-    qi::paint_scroll_cue(buf, &card, t, total, picker.scroll);
+    qi::paint_scroll_cue(buf, &card, t, total_display, picker.scroll);
 }
 
 #[cfg(test)]

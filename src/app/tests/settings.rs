@@ -387,18 +387,125 @@ fn clicking_the_gear_opens_the_color_theme_menu_then_the_picker() {
         ),
         "the gear menu holds Color Theme then Customize Layout"
     );
-    // Selecting Color Theme replaces the menu with the theme picker.
+    // Selecting Color Theme replaces the gear menu with the searchable theme
+    // picker (#1036).
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
-    let picker = app.context_menu.as_ref().expect("picker opens");
-    assert_eq!(picker.items.len(), crate::theme::Theme::all().len());
+    assert!(app.context_menu.is_none(), "gear menu closes");
+    let picker = app.list_picker.as_ref().expect("theme picker opens");
+    assert_eq!(
+        picker.purpose,
+        crate::widgets::list_picker::ListPurpose::ColorTheme
+    );
+    assert_eq!(picker.rows.len(), crate::theme::Theme::all().len());
     assert!(
         picker
-            .items
+            .rows
             .iter()
-            .all(|e| matches!(e.action(), Some(MenuAction::SetTheme(_)))),
-        "every picker row switches a theme"
+            .all(|r| crate::theme::Theme::all().iter().any(|t| t.id() == r.id)),
+        "every picker row maps to a registered theme"
     );
+}
+
+/// #1036: the Color Theme picker groups themes into Dark / Light / High
+/// Contrast, filters as you type, live-previews the highlighted theme on
+/// navigation, restores the original on Esc / click outside / focus loss, and
+/// keeps the new theme only on Enter or clicking a row (never a header).
+#[test]
+fn theme_picker_previews_filters_groups_and_reverts_on_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let original = app.theme;
+
+    // Open and verify Dark / Light / High Contrast grouping.
+    app.open_theme_picker();
+    let picker = app.list_picker.as_ref().expect("theme picker open");
+    assert_eq!(
+        picker.purpose,
+        crate::widgets::list_picker::ListPurpose::ColorTheme
+    );
+    assert!(picker.groups.contains(&"Dark"));
+    assert!(picker.groups.contains(&"Light"));
+    assert!(picker.groups.contains(&"High Contrast"));
+    assert_eq!(
+        picker.selected_row().map(|r| r.id.as_str()),
+        Some(original.id()),
+        "picker starts on the active theme"
+    );
+
+    // Arrow down live-previews the next theme immediately.
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    let previewed_id = app
+        .list_picker
+        .as_ref()
+        .unwrap()
+        .selected_row()
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(app.theme.id(), previewed_id);
+    assert_ne!(app.theme, original);
+
+    // Esc restores the original theme and closes the picker.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.list_picker.is_none());
+    assert_eq!(app.theme, original, "Esc must restore the original theme");
+
+    // Typing "monokai" filters the list and previews Monokai live; losing
+    // window focus dismisses the picker and restores the original theme.
+    app.open_theme_picker();
+    for c in "monokai".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(app.list_picker.as_ref().unwrap().visible_count(), 1);
+    assert_eq!(app.theme.id(), "monokai");
+    assert!(app.on_window_focus_lost());
+    assert!(app.list_picker.is_none());
+    assert_eq!(
+        app.theme, original,
+        "losing window focus must restore the original theme"
+    );
+
+    // Clicking a group header does nothing; clicking outside restores original.
+    app.open_theme_picker();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let list_top = app.list_picker.as_ref().unwrap().last_list;
+    // Row 0 of the grouped list is the "Dark" group header.
+    assert_eq!(
+        app.list_picker.as_ref().unwrap().row_index_at(list_top.y),
+        None,
+        "group header row must not be selectable"
+    );
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_ne!(app.theme, original);
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.list_picker.is_none());
+    assert_eq!(
+        app.theme, original,
+        "clicking outside must restore the original theme"
+    );
+
+    // Filtering and pressing Enter commits the chosen theme.
+    app.open_theme_picker();
+    for c in "monokai".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.list_picker.is_none());
+    assert_eq!(app.theme.id(), "monokai");
+    assert!(app.theme_preview_origin.is_none());
 }
 
 /// #1940: the sponsor heart sits in the slot directly above the gear, with
