@@ -139,6 +139,7 @@ impl App {
                 ));
                 let root = self.tree.root.clone();
                 self.context_menu = Some(ContextMenu::flat(origin, items, root));
+                self.bind_context_menu_to_active_editor();
             }
         }
     }

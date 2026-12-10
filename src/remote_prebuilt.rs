@@ -294,24 +294,28 @@ pub fn is_unreachable(err: &anyhow::Error) -> bool {
 
 /// Fetch `url` over HTTPS, capped at [`MAX_ARCHIVE_BYTES`].
 pub fn http_get(url: &str) -> Result<Vec<u8>> {
-    let resp = match crate::net::get(url)
+    let resp = match crate::net::builder(url)
         .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .get(url)
         .call()
     {
         Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => return Err(NotPublished(url.to_string()).into()),
-        Err(ureq::Error::Transport(t)) => {
+        Err(ureq::Error::StatusCode(404)) => return Err(NotPublished(url.to_string()).into()),
+        Err(e @ ureq::Error::StatusCode(_)) => {
+            return Err(anyhow::Error::new(e).context(format!("GET {url}")));
+        }
+        Err(e) => {
             return Err(Unreachable {
                 url: url.to_string(),
-                detail: t.to_string(),
+                detail: e.to_string(),
             }
             .into());
         }
-        Err(e) => return Err(anyhow::Error::new(e).context(format!("GET {url}"))),
     };
     // A connection that drops mid-download is the network going away too,
     // not a refusal of what was fetched (#1844).
-    crate::net::read_capped(resp.into_reader(), MAX_ARCHIVE_BYTES).map_err(|e| {
+    crate::net::read_capped(resp.into_body().into_reader(), MAX_ARCHIVE_BYTES).map_err(|e| {
         if crate::net::too_large(&e) {
             anyhow!("{url} is larger than {MAX_ARCHIVE_BYTES} bytes; refusing it")
         } else {

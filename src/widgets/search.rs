@@ -150,6 +150,22 @@ pub struct SearchPanel {
     /// the Source Control commit box). `None` when no field is focused or the
     /// panel has not laid out yet.
     caret_cell: Option<(u16, u16)>,
+    /// Monotonic counter bumped whenever `hits` mutates through `SearchPanel`
+    /// methods, paired with cached disambiguated path labels so steady-state
+    /// redraws never rescan all hits (#1075 review).
+    hits_revision: u64,
+    path_labels_cache: Option<PathLabelCache>,
+}
+
+pub(super) struct PathLabelCache {
+    pub(super) revision: u64,
+    pub(super) run: u64,
+    pub(super) hits_len: usize,
+    pub(super) hits_ptr: usize,
+    pub(super) first_path: Option<PathBuf>,
+    pub(super) last_path: Option<PathBuf>,
+    pub(super) roots: Vec<PathBuf>,
+    pub(super) labels: std::collections::HashMap<PathBuf, String>,
 }
 
 /// Which input field of the Search panel currently has the cursor. Drives
@@ -229,6 +245,8 @@ impl SearchPanel {
             results_start_offset: 5,
             last_scroll: 0,
             caret_cell: None,
+            hits_revision: 0,
+            path_labels_cache: None,
         }
     }
 }

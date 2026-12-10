@@ -8,6 +8,7 @@ impl FileTree {
     /// Drops the existing selection, scroll, marks, and drag state - the
     /// new tree is a fresh tree rooted at the supplied directory.
     pub fn set_root(&mut self, new_root: PathBuf) {
+        self.canon_roots.borrow_mut().clear();
         self.root = new_root.clone();
         self.nodes = vec![Node {
             path: new_root,
@@ -87,6 +88,7 @@ impl FileTree {
             .map(|off| start + 1 + off)
             .unwrap_or(self.nodes.len());
         self.nodes.drain(start..end);
+        self.canon_roots.borrow_mut().remove(path);
         // Prune marks by VISIBILITY, not path prefix: a nested workspace
         // root keeps its own depth-0 section when an ancestor root is
         // removed, and its rows' marks must survive (#148 review).
