@@ -11,12 +11,29 @@ pub(super) fn coverage_report(dir: &Path) -> PathBuf {
 /// Which tests a coverage run covers, when not all of them (#263): `name`
 /// as run-at-cursor resolved it, `exact` when it is a full test name
 /// rather than a substring filter, `suite` when it is a suite from the
-/// Testing tree, selected as a plain run of that suite selects it.
+/// Testing tree, selected as a plain run of that suite selects it. `file`
+/// is the editor file a run-at-cursor came from: as for a plain run, it
+/// picks the runner and narrows a JS title to that file (#1080).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageScope {
     pub name: String,
     pub exact: bool,
     pub suite: bool,
+    pub file: Option<PathBuf>,
+}
+
+/// `scope` as its plain run would select it: a bare vitest/jest title
+/// narrowed to the test file it came from (`src/a.test.ts::title`), so a
+/// title other files share adds neither their tests nor their coverage
+/// (#1080). Other scopes are unchanged.
+pub(super) fn scope_to_file(root: &Path, runner: Runner, scope: &CoverageScope) -> CoverageScope {
+    let mut scoped = scope.clone();
+    if matches!(runner, Runner::Vitest | Runner::Jest)
+        && let Some(name) = scope_js_pattern(root, &scope.name, scope.file.as_deref(), scope.suite)
+    {
+        scoped.name = name;
+    }
+    scoped
 }
 
 /// The filter arguments that narrow a coverage run to `scope`: the same
@@ -196,7 +213,11 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
     // A scoped run goes to the runner that owns its test, as a plain run
     // of it does (#1408): a pytest case in a maturin crate is pytest-cov's.
     let runner = match scope {
-        Some(scope) => tx.choose(&runners_for(tx.extensions, root), &scope.name, None),
+        Some(scope) => tx.choose(
+            &runners_for(tx.extensions, root),
+            &scope.name,
+            scope.file.as_deref(),
+        ),
         None => runner_for(tx.extensions, root),
     };
     let Some(runner) = runner else {
@@ -233,7 +254,10 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
     }
     let mut args = coverage_args(runner, &dir);
     match scope {
-        Some(scope) => args.extend(coverage_scope_args(runner, scope)),
+        Some(scope) => args.extend(coverage_scope_args(
+            runner,
+            &scope_to_file(root, runner, scope),
+        )),
         // The other runners run everything by default; `go test` only the
         // package in the current directory.
         None if runner == Runner::Go => args.push(String::from("./...")),

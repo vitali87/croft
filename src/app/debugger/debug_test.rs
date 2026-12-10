@@ -7,9 +7,11 @@ use super::*;
 impl App {
     /// Debug the test the editor caret sits in (Cmd+K Shift+Enter, palette).
     pub(in crate::app) fn debug_test_at_cursor(&mut self) {
-        let Some(name) =
-            crate::testing::locate::enclosing_fn_name(&self.editor.lines, self.editor.cursor_row)
-        else {
+        let Some(name) = crate::testing::locate::enclosing_test_name(
+            self.editor.path.as_deref(),
+            &self.editor.lines,
+            self.editor.cursor_row,
+        ) else {
             self.status = String::from("Debug Test at Cursor: no function at the caret");
             return;
         };
