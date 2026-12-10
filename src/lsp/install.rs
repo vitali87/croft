@@ -641,7 +641,7 @@ fn download_capped(url: &str, max: u64) -> Result<Vec<u8>, String> {
     let resp = crate::net::get(url)
         .call()
         .map_err(|e| crate::net::describe(&e))?;
-    crate::net::read_capped(resp.into_reader(), max).map_err(|e| {
+    crate::net::read_capped(resp.into_body().into_reader(), max).map_err(|e| {
         if e.kind() == std::io::ErrorKind::FileTooLarge {
             e.to_string()
         } else {

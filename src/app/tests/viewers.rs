@@ -319,6 +319,75 @@ fn archive_tab_lists_members_and_enter_opens_an_extracted_copy() {
         app.status
     );
     assert_eq!(app.editor.lines, vec!["member text".to_string()]);
+    assert!(
+        app.status.contains("bundle.zip"),
+        "status names the source archive: {}",
+        app.status
+    );
+}
+
+#[test]
+fn same_member_from_two_archives_extracts_separately_and_stays_open_side_by_side() {
+    use std::io::Write as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let make_wheel = |name: &str, version: &str| {
+        let p = tmp.path().join(name);
+        let f = std::fs::File::create(&p).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("pkg/__init__.py", opts).unwrap();
+        z.write_all(format!("VERSION = \"{version}\"\n").as_bytes())
+            .unwrap();
+        z.finish().unwrap();
+        p
+    };
+    let w1 = make_wheel("pkg-1.0-py3-none-any.whl", "1.0");
+    let w2 = make_wheel("pkg-1.1-py3-none-any.whl", "1.1");
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&w1).unwrap();
+    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let p1 = app.editor.path.clone().expect("first extracted path");
+    assert_eq!(app.editor.lines, vec!["VERSION = \"1.0\"".to_string()]);
+    #[cfg(unix)]
+    assert!(
+        app.editor.write_protected,
+        "extracted archive member should open read-only"
+    );
+
+    app.editor.open(&w2).unwrap();
+    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let p2 = app.editor.path.clone().expect("second extracted path");
+    assert_eq!(app.editor.lines, vec!["VERSION = \"1.1\"".to_string()]);
+    assert_ne!(p1, p2, "two archives must extract into separate paths");
+    assert_eq!(
+        std::fs::read_to_string(&p1).unwrap(),
+        "VERSION = \"1.0\"\n",
+        "opening the second archive must not overwrite the first copy"
+    );
+    assert_eq!(std::fs::read_to_string(&p2).unwrap(), "VERSION = \"1.1\"\n");
+
+    let labels = app.editor.tab_display_labels();
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("pkg-1.0-py3-none-any.whl")),
+        "first member tab should be disambiguated by archive name: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("pkg-1.1-py3-none-any.whl")),
+        "second member tab should be disambiguated by archive name: {labels:?}"
+    );
+
+    // Re-opening the same member from the first archive succeeds even though
+    // its extracted copy is read-only (0o444).
+    app.editor.open(&w1).unwrap();
+    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.editor.lines, vec!["VERSION = \"1.0\"".to_string()]);
+    assert_eq!(app.editor.path.as_ref(), Some(&p1));
 }
 
 #[test]

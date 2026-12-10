@@ -365,8 +365,12 @@ pub fn to_markdown(path: &Path, info: &MediaInfo, scratch: &Path) -> String {
 /// How long ffmpeg may take to pull a video's poster frame.
 const POSTER_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Maximum encoded PNG bytes accepted from ffmpeg on stdout for a poster frame.
+const MAX_POSTER_BYTES: usize = 32 * 1024 * 1024;
+
 fn poster_frame(path: &Path, scratch: &Path) -> Option<std::path::PathBuf> {
     use std::hash::{Hash as _, Hasher as _};
+    crate::paths::ensure_private_dir(scratch).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
     let meta = std::fs::metadata(path).ok()?;
@@ -379,22 +383,35 @@ fn poster_frame(path: &Path, scratch: &Path) -> Option<std::path::PathBuf> {
         d.as_nanos().hash(&mut h);
     }
     let out = scratch.join(format!("poster-{:016x}.png", h.finish()));
-    if out.is_file() {
-        return Some(out);
+    // Never follow symlinks when checking the cache: a planted poster symlink
+    // would otherwise redirect reads to an arbitrary victim file.
+    match std::fs::symlink_metadata(&out) {
+        Ok(m) if m.file_type().is_symlink() => return None,
+        Ok(m) if m.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                if m.uid() != unsafe { libc::geteuid() } {
+                    return None;
+                }
+            }
+            return Some(out);
+        }
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
     }
-    std::fs::create_dir_all(scratch).ok()?;
-    let tmp = scratch.join(format!(
-        "tmp-{}-{:016x}.png",
-        std::process::id(),
-        h.finish()
-    ));
     // Bounded (#202 review): a wedged ffmpeg is killed at the limit, so it
     // cannot stall the open. First open of a given video only - the poster
-    // is hash-cached thereafter. Its output goes nowhere, never the
-    // inherited tty: this runs mid-session, and anything a child writes
-    // there paints raw bytes over the TUI frame.
-    let ok = crate::proc::Bounded {
-        stdout: crate::proc::Keep::Nothing,
+    // is hash-cached thereafter. ffmpeg writes PNG bytes to stdout rather than
+    // opening a path on disk (`-y <path>` follows symlinks), and croft writes
+    // the file itself with O_CREAT|O_EXCL (mode 0600) inside the verified
+    // 0700 scratch directory.
+    let ran = crate::proc::Bounded {
+        stdout: crate::proc::Keep::All {
+            cap: MAX_POSTER_BYTES,
+        },
         stderr: crate::proc::Keep::Nothing,
         apart: crate::proc::Apart::No,
         limit: POSTER_LIMIT,
@@ -402,19 +419,28 @@ fn poster_frame(path: &Path, scratch: &Path) -> Option<std::path::PathBuf> {
     }
     .run(
         std::process::Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "quiet", "-ss", "1", "-i"])
+            .args(["-loglevel", "quiet", "-ss", "1", "-i"])
             .arg(path)
-            .args(["-frames:v", "1"])
-            .arg(&tmp),
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ]),
     )
-    .is_ok_and(|ran| ran.status.success());
-    // Rename-on-success (#202 review): a killed or failed ffmpeg can
-    // leave a partial file, which must never be served from the cache.
-    if ok && tmp.is_file() && std::fs::rename(&tmp, &out).is_ok() {
-        return Some(out);
+    .ok()?;
+    if !ran.status.success() {
+        return None;
     }
-    let _ = std::fs::remove_file(&tmp);
-    None
+    let png = ran.stdout.into_bytes();
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    crate::paths::write_private_no_follow(scratch, &out, &png).ok()?;
+    Some(out)
 }
 
 #[cfg(test)]
@@ -579,5 +605,48 @@ mod tests {
         let p = tmp.path().join("x.mp3");
         std::fs::write(&p, b"nothing here").unwrap();
         assert!(probe(&p).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poster_frame_refuses_symlinked_scratch_and_planted_poster_symlink() {
+        use std::hash::{Hash as _, Hasher as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let clip = tmp.path().join("clip.mp4");
+        std::fs::write(&clip, b"not-a-video").unwrap();
+        let victim = tmp.path().join("notes.md");
+        std::fs::write(&victim, "# victim notes\n").unwrap();
+
+        let meta = std::fs::metadata(&clip).unwrap();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        clip.hash(&mut h);
+        meta.len().hash(&mut h);
+        if let Ok(m) = meta.modified()
+            && let Ok(d) = m.duration_since(std::time::UNIX_EPOCH)
+        {
+            d.as_nanos().hash(&mut h);
+        }
+        let key = h.finish();
+
+        // Case 1: planted poster symlink must never be accepted as a cache hit.
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let poster_link = scratch.join(format!("poster-{key:016x}.png"));
+        std::os::unix::fs::symlink(&victim, &poster_link).unwrap();
+        assert!(
+            poster_frame(&clip, &scratch).is_none(),
+            "planted poster symlink must not redirect reads"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "# victim notes\n"
+        );
+
+        // Case 2: symlinked scratch dir must be refused.
+        let real_dir = tmp.path().join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let sym_scratch = tmp.path().join("sym-scratch");
+        std::os::unix::fs::symlink(&real_dir, &sym_scratch).unwrap();
+        assert!(poster_frame(&clip, &sym_scratch).is_none());
     }
 }
