@@ -240,19 +240,11 @@ pub(super) fn push_over_bulk_lane(
         let there = remote.get(syncable.name).map(String::as_str);
         match crate::config_sync::plan(&hash, there, state.file(host, syncable.name)) {
             crate::config_sync::Plan::Push => {
-                let dest = crate::config_sync::remote_dest(host, syncable.name);
                 // The terminal belongs to the remote croft: rsync, and the
-                // ssh it starts, get none of it (#2716). A failure is logged
-                // by name below.
-                let ok = matches!(
-                    ship_file_rsync_command(&bulk.lane, socket, local, &dest)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status(),
-                    Ok(st) if st.success()
-                );
-                if ok {
+                // ssh fallback, get none of it (#2716, #960).
+                if ship_config_file(&bulk.lane, socket, host, syncable.name, local, &bytes, true)
+                    .is_ok()
+                {
                     let entry = state.file_mut(host, syncable.name);
                     entry.pushed = Some(hash);
                     entry.kept = None;
