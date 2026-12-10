@@ -9,11 +9,13 @@ use super::*;
 /// exit 2 on a collection error, a build failure) reads as a failed
 /// discovery rather than a project with no tests (#845).
 pub(super) fn discover(root: &Path, tx: &EpochTx, quiet: bool) {
-    if quiet {
-        tx.send(TestResponse::QuietDiscovery);
-    }
     // See run_all: refuse before `Started` so the panel keeps its tree.
     let runners = runners_for(tx.extensions, root);
+    if quiet {
+        tx.send(TestResponse::QuietDiscovery {
+            has_runner: !runners.is_empty(),
+        });
+    }
     if runners.is_empty() {
         if !quiet {
             tx.send(TestResponse::Refused);
