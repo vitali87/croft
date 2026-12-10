@@ -1348,6 +1348,22 @@ fn a_single_member_compound_launches_rather_than_citing_the_multi_session_limit(
     )
     .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The debugger tooling is pinned rather than read from this machine:
+    // `~/.croft/debug-venv` is built in the background by whichever test
+    // first asks for it (#2803), so with the machine's tooling a member could
+    // fail, start, or wait for that build depending on the order the suite
+    // ran in, and the waiting case matched neither branch below. Pinned to a
+    // Python adapter that cannot run, every member fails to start, so the
+    // report must say no session started.
+    let missing_adapter = crate::dap::install::Ready::Python(tmp.path().join("no-such-python"));
+    app.debug.tooling = std::sync::Arc::new(HeldTooling {
+        release: std::sync::Mutex::new(std::sync::mpsc::channel().1),
+        ready: std::sync::Mutex::new(Some(missing_adapter.clone())),
+        will_be: missing_adapter,
+        fail: None,
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+        looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+    });
 
     pick_debug_row(&mut app, "Just Server");
     assert!(
