@@ -1784,26 +1784,31 @@ impl RunDebugPanel {
 
 /// Strip rustc's 16-hex-digit symbol disambiguator hash (`::h0123456789abcdef`)
 /// from a call-stack frame name (at end of name or before `(`) so Rust stack
-/// traces read cleanly like CodeLLDB (#998).
+/// traces read cleanly like CodeLLDB (#998). The suffix is looked up with
+/// `str::get`, so a name whose candidate suffix would start inside a
+/// multi-byte character (any adapter's Unicode function name) is left as it
+/// is instead of panicking.
 fn display_frame_name(name: &str) -> std::borrow::Cow<'_, str> {
-    let is_hash = |s: &str| {
-        s.len() == 19
-            && s.starts_with("::h")
-            && s[3..]
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    /// `::h` and 16 lowercase hex digits.
+    const HASH_LEN: usize = 19;
+    let end = name.find('(').unwrap_or(name.len());
+    let Some(start) = end.checked_sub(HASH_LEN) else {
+        return std::borrow::Cow::Borrowed(name);
     };
-    if let Some(paren) = name.find('(') {
-        if paren >= 19 && is_hash(&name[paren - 19..paren]) {
-            let mut out = String::with_capacity(name.len() - 19);
-            out.push_str(&name[..paren - 19]);
-            out.push_str(&name[paren..]);
-            return std::borrow::Cow::Owned(out);
-        }
-    } else if name.len() >= 19 && is_hash(&name[name.len() - 19..]) {
-        return std::borrow::Cow::Borrowed(&name[..name.len() - 19]);
+    let is_hash = name.get(start..end).is_some_and(|s| {
+        s.strip_prefix("::h")
+            .is_some_and(|hex| hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    });
+    if !is_hash {
+        return std::borrow::Cow::Borrowed(name);
     }
-    std::borrow::Cow::Borrowed(name)
+    if end == name.len() {
+        return std::borrow::Cow::Borrowed(&name[..start]);
+    }
+    let mut out = String::with_capacity(name.len() - HASH_LEN);
+    out.push_str(&name[..start]);
+    out.push_str(&name[end..]);
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -3176,5 +3181,28 @@ mod tests {
         );
         assert_eq!(display_frame_name("main::total"), "main::total");
         assert_eq!(display_frame_name("foo::h1234"), "foo::h1234");
+    }
+
+    /// A Unicode frame name whose last 19 bytes start inside a character
+    /// is shown as it is, from any adapter, instead of crashing the editor;
+    /// a real hash after a Unicode name is still stripped.
+    #[test]
+    fn display_frame_name_leaves_unicode_names_whole() {
+        for name in [
+            "app.日本語の長い関数",
+            "éééééééééé",
+            "éééééééééé(x=1)",
+            "mod::日本語の長い関数(n=2)",
+        ] {
+            assert_eq!(display_frame_name(name), name);
+        }
+        assert_eq!(
+            display_frame_name("crate::日本::h5047910c54b25c1a"),
+            "crate::日本"
+        );
+        assert_eq!(
+            display_frame_name("crate::日本::h5047910c54b25c1a(o=0x1)"),
+            "crate::日本(o=0x1)"
+        );
     }
 }
