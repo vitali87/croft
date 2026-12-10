@@ -429,6 +429,9 @@ impl App {
         let guest = self.is_collab_guest();
         let root = self.tree.root.clone();
         let skip = |p: &Path| guest && collab_file_key(&root, p).is_some();
+        // What each tab held, for an agent's first write it is about to
+        // replace (#1051).
+        self.stash_pre_agent_buffers();
         let mut report = self.editor.reload_externally_changed_tabs(&skip);
         for group in self.editor_layout.inactive_groups_mut() {
             let extra = group.reload_externally_changed_tabs(&skip);
@@ -902,6 +905,13 @@ impl App {
             changed = true;
         }
 
+        // --- AGENT LANE: the first frame drew its rows without their
+        // counts (#1051); one more frame, once that frame is up, adds them.
+        if self.lane_counts_deferred && !crate::startup_gate::first_frame_pending() {
+            self.lane_counts_deferred = false;
+            changed = true;
+        }
+
         changed
     }
 
@@ -1131,8 +1141,13 @@ impl App {
 
     /// The AGENT LANE rows (#345): each agent that changed files, then those
     /// files as the ledger orders them (unreviewed first), labelled relative
-    /// to their workspace root.
-    pub(super) fn agent_lane_panel_rows(&mut self) -> Vec<crate::widgets::agent_lane::LaneRow> {
+    /// to their workspace root. `with_counts` asks for each file's `+n −m`,
+    /// which reads the file and its baseline on a cache miss: only for rows
+    /// someone will see.
+    pub(super) fn agent_lane_panel_rows(
+        &mut self,
+        with_counts: bool,
+    ) -> Vec<crate::widgets::agent_lane::LaneRow> {
         use crate::widgets::agent_lane::LaneRow;
         let mut rows = Vec::new();
         let agents: Vec<String> = self
@@ -1150,18 +1165,16 @@ impl App {
                 .agent_ledger
                 .lane(&agent)
                 .into_iter()
-                .map(|f| {
-                    (
-                        f.path.clone(),
-                        f.reviewed_millis,
-                        f.current_hash,
-                        f.unreviewed(),
-                    )
-                })
+                .cloned()
                 .collect();
-            for (path, reviewed_millis, current_hash, unreviewed) in files {
-                let changes = reviewed_millis
-                    .and_then(|millis| self.lane_changes(&path, millis, current_hash));
+            for row in files {
+                let changes = if with_counts {
+                    self.lane_changes_for_row(&agent, &row)
+                } else {
+                    None
+                };
+                let unreviewed = row.unreviewed();
+                let path = row.path;
                 let label = self
                     .roots
                     .owning_root(&path)
@@ -1181,34 +1194,38 @@ impl App {
         rows
     }
 
-    /// Lines added and removed in `path` since the snapshot it was reviewed
-    /// against (#345), for its lane row. Rows render every frame, so the
-    /// count is kept until the snapshot, the agent's last write or the file
-    /// on disk changes. `None` when the snapshot or the file can't be read.
-    pub(super) fn lane_changes(
+    /// Lines added and removed in `row.path` since its reviewed snapshot (#345)
+    /// or implicit pre-agent baseline (#1051), for its lane row and picker:
+    /// the same two texts the row's diff shows, compared line by line as the
+    /// diff compares them. Rows render every frame, so the count is kept
+    /// until the baseline, the agent's last write, the encoding or the file
+    /// on disk changes. `None` when there is no baseline yet, or either side
+    /// cannot be read or decoded.
+    pub(super) fn lane_changes_for_row(
         &mut self,
-        path: &Path,
-        millis: u64,
-        current_hash: u64,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
     ) -> Option<(usize, usize)> {
+        let path = &row.path;
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        let key = (millis, current_hash, mtime);
-        if let Some((k, counts)) = self.lane_change_counts.get(path)
+        let key = LaneCountKey {
+            reviewed_millis: row.reviewed_millis,
+            reviewed_hash: row.reviewed_hash,
+            pre_agent: row.pre_agent,
+            current_hash: row.current_hash,
+            encoding: self.open_tab_encoding(path),
+            mtime,
+        };
+        let cache_key = (agent.to_string(), path.clone());
+        if let Some((k, counts)) = self.lane_change_counts.get(&cache_key)
             && *k == key
         {
             return *counts;
         }
-        let counts = (|| {
-            let snap = crate::history::snapshot_file_in(&self.history_root, path, millis)?;
-            let decode = |bytes: Vec<u8>| {
-                let enc = encoding_rs::Encoding::for_bom(&bytes)
-                    .map(|(e, _)| e)
-                    .unwrap_or(encoding_rs::UTF_8);
-                enc.decode(&bytes).0.into_owned()
-            };
-            let before = decode(std::fs::read(snap).ok()?);
-            let after = decode(std::fs::read(path).ok()?);
-            let diff = similar::TextDiff::from_lines(&before, &after);
+        let counts = self.agent_lane_texts(agent, row).ok().map(|texts| {
+            let before: Vec<&str> = texts.before.lines().collect();
+            let after: Vec<&str> = texts.after.lines().collect();
+            let diff = similar::TextDiff::from_slices(&before, &after);
             let (mut added, mut removed) = (0, 0);
             for change in diff.iter_all_changes() {
                 match change.tag() {
@@ -1217,10 +1234,9 @@ impl App {
                     similar::ChangeTag::Equal => {}
                 }
             }
-            Some((added, removed))
-        })();
-        self.lane_change_counts
-            .insert(path.to_path_buf(), (key, counts));
+            (added, removed)
+        });
+        self.lane_change_counts.insert(cache_key, (key, counts));
         counts
     }
 
@@ -1253,7 +1269,13 @@ impl App {
         self.timeline.last_area = Rect::default();
         self.dependencies.last_area = Rect::default();
         self.agent_lane_panel.last_area = Rect::default();
-        let lane_rows = self.agent_lane_panel_rows();
+        // Counted only for a section on screen and open, and not while a
+        // launch is still drawing its first frame: each count reads the file
+        // and its baseline, and the restored rows are counted a frame later.
+        let lane_shown = self.explorer_views.is_visible(ExplorerView::AgentLane)
+            && !self.agent_lane_panel.collapsed;
+        self.lane_counts_deferred = lane_shown && crate::startup_gate::first_frame_pending();
+        let lane_rows = self.agent_lane_panel_rows(lane_shown && !self.lane_counts_deferred);
         self.agent_lane_panel.set_rows(lane_rows);
 
         // The sections share the Explorer's focus, as VS Code dims them
@@ -1422,7 +1444,8 @@ impl App {
         // landed (#345). Done after the reload so an agent's write to the
         // ACTIVE tab is hashed from the content the user is about to see.
         if !drain.changed_files.is_empty()
-            && self.attribute_writes_to_working_agents(&drain.changed_files)
+            && self
+                .attribute_writes_to_working_agents_with(&drain.changed_files, &drain.created_files)
         {
             // Only when the ledger actually moved: the Explorer's dots must
             // match it, and a decoration that lags is worse than none.
@@ -1436,6 +1459,9 @@ impl App {
         // dropped writes may have landed a moment ago, while the pane's
         // sampled status has since flipped to idle.
         if drain.rescan_dropped_events {
+            // The events that would have spent the kept tab texts may be
+            // among those dropped.
+            self.pre_agent_buffers.clear();
             self.agent_ledger.note_dropped_events();
             if !self.working_agents().is_empty() {
                 self.status = String::from(
@@ -1444,7 +1470,8 @@ impl App {
             }
         }
         let polled = self.poll_filesystem_changes();
-        drain.got_any || init_changed || polled
+        let baselines_landed = self.poll_pre_agent_reads();
+        drain.got_any || init_changed || polled || baselines_landed
     }
 
     /// Tell the language servers about files that changed on disk (#908):

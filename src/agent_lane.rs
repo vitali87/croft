@@ -49,6 +49,54 @@ pub struct LaneFile {
     /// Another agent was also working when this landed, so the attribution
     /// is ambiguous and is shown as such rather than guessed.
     pub shared: bool,
+    /// What the file held before this agent first wrote it (#1051), the
+    /// baseline a never-reviewed row diffs against. Decided once, when that
+    /// first write is attributed, and never re-read from a live source
+    /// afterwards: an open tab, the git index and `HEAD` all move on (a
+    /// later save, staging, a commit), and a baseline read from them later
+    /// would quietly swallow the agent's own change.
+    #[serde(default)]
+    pub pre_agent: PreAgentBaseline,
+}
+
+/// Where a never-reviewed row's implicit baseline lives (#1051).
+///
+/// Every variant but `History`, `Captured` and `Empty` makes the diff refuse
+/// and the row show no count: a diff against a baseline croft cannot vouch
+/// for is worse than none, because the reader cannot tell which one they got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PreAgentBaseline {
+    /// Nothing was decided: a row from before #1051, or one whose capture
+    /// was lost (the app quit while it was being read).
+    #[default]
+    Unknown,
+    /// Being read off the UI thread; `token` names the read, so a result
+    /// that lands after the row was dropped and recreated is not applied.
+    Pending { token: u64 },
+    /// The user's own Local History snapshot at `millis`, the newest from
+    /// before the agent's first write. Real bytes, so Restore Snapshot may
+    /// write them back.
+    History { millis: u64 },
+    /// Bytes croft captured itself at `millis` in the agent-baseline store:
+    /// an open tab's last-saved text taken just before the reload that
+    /// brought the agent's write in, or the git index / `HEAD` blob read
+    /// when the write was attributed. For comparison only: the tab's text is
+    /// re-encoded rather than the file's original bytes, so it is never
+    /// offered as a restore target.
+    Captured { millis: u64 },
+    /// The agent created the file: there was nothing before it.
+    Empty,
+    /// No source croft can vouch for (a file outside git that croft never
+    /// had open, one the index already holds the agent's text for, one too
+    /// large to diff).
+    Unavailable,
+}
+
+impl PreAgentBaseline {
+    /// Whether the read that decides it is still under way.
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
 }
 
 impl LaneFile {
@@ -186,6 +234,14 @@ impl AgentLedger {
             lane.retain(|path, _| exists(path));
         }
         self.lanes.retain(|_, lane| !lane.is_empty());
+        // A read still under way when the app quit never landed, and the
+        // file may have moved since: re-reading it now would name today's
+        // content as what the agent started from.
+        for file in self.lanes.values_mut().flat_map(|lane| lane.values_mut()) {
+            if file.pre_agent.is_pending() {
+                file.pre_agent = PreAgentBaseline::Unknown;
+            }
+        }
         self.write_seq = self
             .lanes
             .values()
@@ -213,13 +269,35 @@ impl AgentLedger {
         self.may_be_incomplete
     }
 
+    /// Whether `agent`'s lane already tracks `path` (reviewed or unreviewed).
+    pub fn has_entry(&self, agent: &str, path: &Path) -> bool {
+        self.lanes
+            .get(agent)
+            .is_some_and(|lane| lane.contains_key(path))
+    }
+
     /// Attribute one write of `path` (already hashed) to every agent in
     /// `working`. With no working agent the write belongs to the user and
     /// is dropped: attributing it would put your own edits in an agent's
     /// review queue.
     ///
     /// Returns whether any lane changed, so the caller can skip a repaint.
+    #[cfg(test)]
     pub fn record_write(&mut self, path: &Path, hash: u64, working: &[String]) -> bool {
+        self.record_write_with_baseline(path, hash, working, PreAgentBaseline::Unknown)
+    }
+
+    /// [`Self::record_write`], giving a row this write CREATES `pre_agent` as
+    /// its implicit baseline (#1051). A row that already exists keeps the
+    /// one it was given at its first write, so its diff keeps showing
+    /// everything the agent changed since before it started.
+    pub fn record_write_with_baseline(
+        &mut self,
+        path: &Path,
+        hash: u64,
+        working: &[String],
+        pre_agent: PreAgentBaseline,
+    ) -> bool {
         if working.is_empty() {
             return false;
         }
@@ -255,10 +333,46 @@ impl AgentLedger {
                             writes_since_review: 1,
                             last_write_seq: seq,
                             shared,
+                            pre_agent,
                         },
                     );
                     changed = true;
                 }
+            }
+        }
+        if changed {
+            self.touch();
+        }
+        changed
+    }
+
+    /// The content hash of `path`'s most recent attributed write in any
+    /// lane, if one tracks it: what the file held just before a new agent's
+    /// first write to it, unless something unattributed wrote it in between
+    /// (#1051).
+    pub fn last_attributed_hash(&self, path: &Path) -> Option<u64> {
+        self.lanes
+            .values()
+            .filter_map(|lane| lane.get(path))
+            .max_by_key(|f| f.last_write_seq)
+            .map(|f| f.current_hash)
+    }
+
+    /// Settle the implicit baseline whose read `token` named, on every row
+    /// still waiting for it (#1051). Returns whether any row changed.
+    pub fn settle_pre_agent(
+        &mut self,
+        path: &Path,
+        token: u64,
+        baseline: PreAgentBaseline,
+    ) -> bool {
+        let mut changed = false;
+        for lane in self.lanes.values_mut() {
+            if let Some(file) = lane.get_mut(path)
+                && file.pre_agent == (PreAgentBaseline::Pending { token })
+            {
+                file.pre_agent = baseline;
+                changed = true;
             }
         }
         if changed {
@@ -569,6 +683,34 @@ mod tests {
         let mut gone = gone;
         gone.record_write(&p("/w/c.rs"), 3, &working);
         assert_eq!(gone.lane("claude")[0].path, p("/w/c.rs"));
+    }
+
+    #[test]
+    fn an_implicit_baseline_is_set_once_and_a_read_lost_on_quit_is_unknown() {
+        // #1051: a row keeps the baseline its first write gave it; a read
+        // result lands only on the row it was started for; and a read still
+        // under way when the ledger was saved comes back as unknown, since
+        // the file may have moved on before the next launch.
+        let mut l = AgentLedger::new();
+        let working = [String::from("claude")];
+        let pending = PreAgentBaseline::Pending { token: 7 };
+        assert!(l.record_write_with_baseline(&p("/w/a.rs"), 1, &working, pending));
+        assert!(l.record_write_with_baseline(&p("/w/a.rs"), 2, &working, PreAgentBaseline::Empty));
+        assert_eq!(l.lane("claude")[0].pre_agent, pending, "set once");
+        assert!(!l.settle_pre_agent(&p("/w/a.rs"), 8, PreAgentBaseline::Empty));
+        let json = serde_json::to_string(&l).unwrap();
+        let back: AgentLedger = serde_json::from_str(&json).unwrap();
+        let back = back.restored(|_| true);
+        assert_eq!(back.lane("claude")[0].pre_agent, PreAgentBaseline::Unknown);
+        assert!(l.settle_pre_agent(&p("/w/a.rs"), 7, PreAgentBaseline::Captured { millis: 3 }));
+        assert_eq!(
+            l.lane("claude")[0].pre_agent,
+            PreAgentBaseline::Captured { millis: 3 }
+        );
+        // Another lane's last write is what the file held before a new
+        // agent's first one.
+        assert_eq!(l.last_attributed_hash(&p("/w/a.rs")), Some(2));
+        assert_eq!(l.last_attributed_hash(&p("/w/b.rs")), None);
     }
 
     fn p(s: &str) -> PathBuf {

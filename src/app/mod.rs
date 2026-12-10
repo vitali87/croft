@@ -1538,9 +1538,24 @@ pub struct App {
     pub timeline: TimelinePanel,
     /// The Explorer's AGENT LANE section (#345).
     pub agent_lane_panel: crate::widgets::agent_lane::AgentLanePanel,
-    /// Per lane file, the `+n −m` its row shows and what it was counted
-    /// from: (reviewed snapshot, last agent write, disk mtime).
-    lane_change_counts: std::collections::HashMap<PathBuf, (LaneCountKey, Option<(usize, usize)>)>,
+    /// Per `(agent, path)` lane file, the `+n −m` its row shows and the
+    /// baseline/disk state it was counted from.
+    lane_change_counts: std::collections::HashMap<(String, PathBuf), LaneChangeEntry>,
+    /// The AGENT LANE was drawn without its counts while a launch was still
+    /// drawing its first frame; `sync_explorer_panels` asks for the frame
+    /// that adds them.
+    lane_counts_deferred: bool,
+    /// An open tab's last-saved text, kept by the sweep just before it
+    /// reloaded an external write, until the write's event is attributed
+    /// (#1051): for an agent's first write it is the exact record of what
+    /// the file held before. Keyed by [`pre_agent_key`].
+    pre_agent_buffers: std::collections::HashMap<PathBuf, Vec<u8>>,
+    /// Implicit-baseline reads on jobs (#1051), settled by
+    /// `poll_pre_agent_reads`.
+    pre_agent_jobs: Vec<PreAgentJob>,
+    /// Names each implicit-baseline read, so its result lands only on the
+    /// row it was started for.
+    pre_agent_token: u64,
     /// The Explorer's DEPENDENCIES section: the workspace's packages, resolved
     /// off-thread per detected ecosystem. See [`DependenciesPanel`].
     pub dependencies: DependenciesPanel,
@@ -3872,6 +3887,10 @@ impl App {
             timeline,
             agent_lane_panel: crate::widgets::agent_lane::AgentLanePanel::new(),
             lane_change_counts: std::collections::HashMap::new(),
+            lane_counts_deferred: false,
+            pre_agent_buffers: std::collections::HashMap::new(),
+            pre_agent_jobs: Vec::new(),
+            pre_agent_token: 0,
             dependencies,
             dep_ecosystems,
             explorer_views,

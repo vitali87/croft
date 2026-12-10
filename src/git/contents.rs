@@ -75,6 +75,30 @@ pub fn read_bytes_at_head(root: &Path, rel_path: &str) -> Result<Vec<u8>, String
     Ok(output.stdout)
 }
 
+/// The raw bytes of `rel_path` in the git index (`git show :0:<rel_path>`),
+/// falling through git's clean/smudge filters like [`read_bytes_at_head`].
+pub fn read_bytes_at_index(root: &Path, rel_path: &str) -> Result<Vec<u8>, String> {
+    let path_str = root
+        .to_str()
+        .ok_or_else(|| "non-utf8 workspace path".to_string())?;
+    let spec = format!(":0:{rel_path}");
+    let output = show_blob(Path::new(path_str), &spec, rel_path)
+        .output()
+        .map_err(|e| format!("failed to spawn git: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!(
+                "git show {spec} failed with code {:?}",
+                output.status.code()
+            )
+        } else {
+            stderr
+        });
+    }
+    Ok(output.stdout)
+}
+
 /// The `git` command that prints the blob `spec` names, for `rel_path`.
 ///
 /// A filtered file (Git LFS) is stored in its clean form, a pointer, while

@@ -282,9 +282,169 @@ pub(super) fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// What an Agent Lane row's `+n −m` was counted from (#345): the reviewed
-/// snapshot, the agent's last write, and the file's mtime on disk.
-pub(super) type LaneCountKey = (u64, u64, Option<std::time::SystemTime>);
+/// What an Agent Lane row's `+n −m` was counted from (#345, #1051): its
+/// baseline (the reviewed snapshot or the implicit pre-agent one), the
+/// agent's last write, the encoding both sides decode with, and the file's
+/// mtime on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LaneCountKey {
+    pub reviewed_millis: Option<u64>,
+    pub reviewed_hash: Option<u64>,
+    pub pre_agent: crate::agent_lane::PreAgentBaseline,
+    pub current_hash: u64,
+    pub encoding: &'static encoding_rs::Encoding,
+    pub mtime: Option<std::time::SystemTime>,
+}
+
+/// Cached `(count_key, line_counts)` stored per `(agent, path)` in
+/// `App::lane_change_counts` (#345, #1051).
+pub(super) type LaneChangeEntry = (LaneCountKey, Option<(usize, usize)>);
+
+/// Both sides of an agent-lane row's diff and `+n −m` (#345, #1051), decoded
+/// the way the file's tab decodes it.
+pub(super) struct AgentLaneTexts {
+    /// The baseline: what the user reviewed, or what the file held before
+    /// the agent first wrote it.
+    pub before: String,
+    /// The file on DISK, which is where the agent's writes are. An open
+    /// tab's unsaved text is the user's, not the agent's, and the count and
+    /// the diff must show the same thing.
+    pub after: String,
+    /// Anchored to a review (`(reviewed)`), not the implicit baseline
+    /// (`(before <agent>)`).
+    pub reviewed: bool,
+    /// The Local History snapshot `before` came from, `(millis, raw bytes)`,
+    /// when Restore Snapshot may write it back.
+    pub restore: Option<(u64, Vec<u8>)>,
+    pub encoding: &'static encoding_rs::Encoding,
+}
+
+/// One agent's first write to a file, whose implicit baseline is decided off
+/// the UI thread (#1051): reading Local History and the git index means file
+/// reads and a git process, which the frame loop never waits on.
+pub(super) struct PreAgentRead {
+    pub path: PathBuf,
+    /// Names the row's `Pending` baseline, so a late result never lands on a
+    /// row that was dropped and recreated since.
+    pub token: u64,
+    /// The hash the write was recorded at: a source that already holds it
+    /// is from after the write, not before.
+    pub written_hash: u64,
+    /// Another lane's last recorded write to the file, if one tracks it:
+    /// then the file held exactly that before this write, and a source that
+    /// holds anything else is out of date.
+    pub before_hash: Option<u64>,
+    /// An open tab's last-saved text, kept by the sweep just before the
+    /// reload that brought this write in.
+    pub buffer: Option<Vec<u8>>,
+    /// The watcher reported the file created.
+    pub created: bool,
+    /// When the write was attributed: Local History newer than this is not
+    /// from before it.
+    pub cutoff_millis: u64,
+}
+
+/// A batch of [`PreAgentRead`]s on a job, with the `(path, token)` of each so
+/// a job that dies can still settle its rows.
+pub(super) type PreAgentJob = (
+    Vec<(PathBuf, u64)>,
+    crate::jobs::Job<Vec<(PathBuf, u64, crate::agent_lane::PreAgentBaseline)>>,
+);
+
+/// The key an open tab's pre-agent text is kept under until its write is
+/// attributed (#1051): the resolved path, since the sweep reads a tab's path
+/// and the drain the watcher's, which can spell one file two ways.
+pub(super) fn pre_agent_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Where the implicit baselines croft captures itself are kept (#1051): an
+/// open tab's text from before an agent's reload, a git blob. Apart from
+/// Local History, so the TIMELINE never lists them as the user's saves and
+/// never offers a re-encoded tab's text as a version to restore.
+pub(super) fn agent_baseline_store(history_root: &Path) -> PathBuf {
+    history_root.join("agent-baselines")
+}
+
+/// Decide one first write's implicit baseline (#1051), in the issue's order:
+/// the open tab's text from just before the reload, else the newest Local
+/// History snapshot from before the write, else the git index (a version the
+/// user staged before the agent ran) then `HEAD`, else empty for a file the
+/// agent created. Every candidate but the tab's text must not already hold
+/// the agent's write, and must match another lane's last write when one
+/// recorded it. Whatever cannot be vouched for is `Unavailable`, never an
+/// empty file or a guess.
+pub(super) fn read_pre_agent_baseline(
+    history_root: &Path,
+    store: &Path,
+    read: &PreAgentRead,
+) -> crate::agent_lane::PreAgentBaseline {
+    use crate::agent_lane::{MAX_HASH_BYTES, PreAgentBaseline, content_hash};
+    // Too large to hash is too large to diff: the write was recorded at a
+    // size-and-mtime stamp, so no candidate can be checked against it.
+    if std::fs::metadata(&read.path).map_or(true, |m| m.len() > MAX_HASH_BYTES) {
+        return PreAgentBaseline::Unavailable;
+    }
+    let fits = |bytes: &[u8]| {
+        let hash = content_hash(bytes);
+        bytes.len() as u64 <= MAX_HASH_BYTES
+            && hash != read.written_hash
+            && read.before_hash.is_none_or(|want| hash == want)
+    };
+    let capture = |bytes: &[u8]| {
+        App::record_review_baseline(store, &read.path, bytes)
+            .map_or(PreAgentBaseline::Unavailable, |millis| {
+                PreAgentBaseline::Captured { millis }
+            })
+    };
+    if let Some(bytes) = read
+        .buffer
+        .as_deref()
+        .filter(|b| content_hash(b) != read.written_hash)
+    {
+        return capture(bytes);
+    }
+    if let Some(snap) = crate::history::entries_in(history_root, &read.path)
+        .into_iter()
+        .find(|s| s.millis <= read.cutoff_millis)
+        && std::fs::read(&snap.file).is_ok_and(|bytes| fits(&bytes))
+    {
+        return PreAgentBaseline::History {
+            millis: snap.millis,
+        };
+    }
+    // The repository that owns the FILE, asked from its own folder: a
+    // nested repository or submodule is not in the workspace's index.
+    let repo = read
+        .path
+        .parent()
+        .and_then(crate::git::repo_toplevel)
+        .and_then(|repo| Some((super::scm::relative_to_repo(&read.path, &repo)?, repo)));
+    if let Some((rel, repo)) = repo {
+        let index = crate::git::read_bytes_at_index(&repo, &rel);
+        if let Ok(bytes) = &index
+            && fits(bytes)
+        {
+            return capture(bytes);
+        }
+        let head = crate::git::read_bytes_at_head(&repo, &rel);
+        if let Ok(bytes) = &head
+            && fits(bytes)
+        {
+            return capture(bytes);
+        }
+        // Tracked, but neither version is from before the agent: it staged
+        // or committed its own write, or the file moved on since.
+        if index.is_ok() || head.is_ok() {
+            return PreAgentBaseline::Unavailable;
+        }
+    }
+    // Created, and no lane saw the file before: nothing was there.
+    if read.created && read.before_hash.is_none() {
+        return PreAgentBaseline::Empty;
+    }
+    PreAgentBaseline::Unavailable
+}
 
 impl App {
     /// Keep the language server's check in step with the proposal at the
@@ -2814,6 +2974,53 @@ impl App {
         names
     }
 
+    /// Before a sweep reloads open tabs from disk, keep what each held
+    /// (#1051): the reload replaces the text with the new write, and for a
+    /// file an agent is writing for the first time that text is the one
+    /// exact record of what was there before. Kept at the sweep itself,
+    /// whichever path ran it (the watcher's drain or the faster poll), and
+    /// for every tab the sweep will reload, not only the paths the current
+    /// drain named, so a write that lands between the two is not missed.
+    /// The first copy wins until the write is attributed: a second reload
+    /// before that holds the agent's own text.
+    pub(super) fn stash_pre_agent_buffers(&mut self) {
+        let working = self.working_agents();
+        if working.is_empty() {
+            // Nothing can be attributed, so nothing kept can be used.
+            self.pre_agent_buffers.clear();
+            return;
+        }
+        let root_canons = self.root_canons();
+        let mut found = Vec::new();
+        for ed in self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+        {
+            let Some(path) = ed.path.as_deref() else {
+                continue;
+            };
+            let Some(under_root) = self.path_under_roots(&root_canons, path) else {
+                continue;
+            };
+            if working
+                .iter()
+                .all(|agent| self.agent_ledger.has_entry(agent, &under_root))
+            {
+                continue;
+            }
+            if let Some(bytes) = ed
+                .bytes_before_external_change()
+                .filter(|b| b.len() as u64 <= crate::agent_lane::MAX_HASH_BYTES)
+            {
+                found.push((pre_agent_key(&under_root), bytes));
+            }
+        }
+        for (key, bytes) in found {
+            self.pre_agent_buffers.entry(key).or_insert(bytes);
+        }
+    }
+
     /// Record each changed file against every working agent, hashing its
     /// current content. A file that cannot be read right now is skipped
     /// rather than recorded at a stale hash.
@@ -2823,9 +3030,23 @@ impl App {
     /// otherwise sit in the queue forever pointing at a file that is not
     /// there (its lane staying visible with it). Only attribution — adding
     /// or updating a row — needs a working agent to attribute to.
+    #[cfg(test)]
     pub(super) fn attribute_writes_to_working_agents(
         &mut self,
         changed: &std::collections::BTreeSet<PathBuf>,
+    ) -> bool {
+        self.attribute_writes_to_working_agents_with(changed, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Self::attribute_writes_to_working_agents`], told which of `changed`
+    /// the watcher reported created. A row this creates gets its implicit
+    /// baseline (#1051) decided now, from what was true at this write: the
+    /// open tab's text the sweep kept, else Local History and git, read on a
+    /// job that settles the row's `Pending` baseline when it lands.
+    pub(super) fn attribute_writes_to_working_agents_with(
+        &mut self,
+        changed: &std::collections::BTreeSet<PathBuf>,
+        created: &std::collections::BTreeSet<PathBuf>,
     ) -> bool {
         let working = self.working_agents();
         let mut any = false;
@@ -2833,7 +3054,9 @@ impl App {
         // symlinked root the direct check never hits, so leaving it inside
         // would pay `files x roots` canonicalisations on every drain.
         let root_canons = self.root_canons();
-        for path in changed {
+        let cutoff_millis = now_millis();
+        let mut reads = Vec::new();
+        for orig in changed {
             // Only workspace files: an agent editing its own config under
             // $HOME is not part of this workspace's review queue. ANY root
             // counts, not just the primary — a secondary folder's files are
@@ -2848,7 +3071,7 @@ impl App {
             // The path is recorded in the form the ROOT uses, so the ledger's
             // keys match what the Explorer's rows are keyed on and a later
             // "mark reviewed" finds the row instead of adding a second.
-            let Some(under_root) = self.path_under_roots(&root_canons, path) else {
+            let Some(under_root) = self.path_under_roots(&root_canons, orig) else {
                 continue;
             };
             let path = &under_root;
@@ -2857,7 +3080,28 @@ impl App {
                 // agent's pane is no reason to blame it for the user's
                 // own save.
                 crate::agent_lane::Baseline::Hash(hash) if !working.is_empty() => {
-                    any |= self.agent_ledger.record_write(path, hash, &working);
+                    let first_write = working
+                        .iter()
+                        .any(|agent| !self.agent_ledger.has_entry(agent, path));
+                    let pre_agent = if first_write {
+                        self.pre_agent_token += 1;
+                        let token = self.pre_agent_token;
+                        reads.push(PreAgentRead {
+                            path: path.clone(),
+                            token,
+                            written_hash: hash,
+                            before_hash: self.agent_ledger.last_attributed_hash(path),
+                            buffer: self.pre_agent_buffers.remove(&pre_agent_key(path)),
+                            created: created.contains(orig) || created.contains(path),
+                            cutoff_millis,
+                        });
+                        crate::agent_lane::PreAgentBaseline::Pending { token }
+                    } else {
+                        crate::agent_lane::PreAgentBaseline::Unknown
+                    };
+                    any |= self
+                        .agent_ledger
+                        .record_write_with_baseline(path, hash, &working, pre_agent);
                 }
                 crate::agent_lane::Baseline::Hash(_) => {}
                 // The agent deleted it: the row goes, rather than sitting in
@@ -2869,7 +3113,211 @@ impl App {
                 crate::agent_lane::Baseline::Unreadable => {}
             }
         }
+        // A tab's kept pre-agent text is for the write this event reports:
+        // once the event is in, attributed or not, it is spent. One left
+        // behind would be offered to a later, unrelated first write.
+        if !self.pre_agent_buffers.is_empty() {
+            for path in changed {
+                self.pre_agent_buffers.remove(&pre_agent_key(path));
+            }
+        }
+        self.spawn_pre_agent_reads(reads);
         any
+    }
+
+    /// Start the job that decides each [`PreAgentRead`]'s baseline.
+    fn spawn_pre_agent_reads(&mut self, reads: Vec<PreAgentRead>) {
+        if reads.is_empty() {
+            return;
+        }
+        let names: Vec<(PathBuf, u64)> = reads.iter().map(|r| (r.path.clone(), r.token)).collect();
+        let history_root = self.history_root.clone();
+        let job = crate::jobs::Job::spawn("agent baseline", crate::jobs::Start::Now, move || {
+            let store = agent_baseline_store(&history_root);
+            reads
+                .iter()
+                .map(|read| {
+                    let baseline = read_pre_agent_baseline(&history_root, &store, read);
+                    (read.path.clone(), read.token, baseline)
+                })
+                .collect()
+        });
+        match job {
+            Ok(job) => self.pre_agent_jobs.push((names, job)),
+            // No thread, no read: say there is no baseline rather than leave
+            // the rows waiting forever.
+            Err(_) => {
+                for (path, token) in names {
+                    self.agent_ledger.settle_pre_agent(
+                        &path,
+                        token,
+                        crate::agent_lane::PreAgentBaseline::Unavailable,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Settle the rows whose implicit-baseline read has landed (#1051).
+    /// Returns whether any row changed, so its count gets drawn.
+    pub(super) fn poll_pre_agent_reads(&mut self) -> bool {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.pre_agent_jobs.len() {
+            let settled = match self.pre_agent_jobs[i].1.poll() {
+                crate::jobs::Poll::Pending => {
+                    i += 1;
+                    continue;
+                }
+                crate::jobs::Poll::Done(results) => results,
+                // The crash notice has said so; the rows say there is no
+                // baseline rather than wait forever.
+                crate::jobs::Poll::Died => self.pre_agent_jobs[i]
+                    .0
+                    .iter()
+                    .map(|(path, token)| {
+                        (
+                            path.clone(),
+                            *token,
+                            crate::agent_lane::PreAgentBaseline::Unavailable,
+                        )
+                    })
+                    .collect(),
+            };
+            self.pre_agent_jobs.remove(i);
+            for (path, token, baseline) in settled {
+                changed |= self.agent_ledger.settle_pre_agent(&path, token, baseline);
+            }
+        }
+        changed
+    }
+
+    /// Wait for every implicit-baseline read in flight and settle its rows.
+    #[cfg(test)]
+    pub(super) fn settle_pre_agent_reads(&mut self) {
+        for (names, job) in std::mem::take(&mut self.pre_agent_jobs) {
+            let settled = job.wait().unwrap_or_else(|| {
+                names
+                    .into_iter()
+                    .map(|(path, token)| {
+                        (
+                            path,
+                            token,
+                            crate::agent_lane::PreAgentBaseline::Unavailable,
+                        )
+                    })
+                    .collect()
+            });
+            for (path, token, baseline) in settled {
+                self.agent_ledger.settle_pre_agent(&path, token, baseline);
+            }
+        }
+    }
+
+    /// The baseline one agent-lane row diffs and counts against (#345,
+    /// #1051), as raw bytes, whether it is a review, and the Local History
+    /// snapshot it is when Restore Snapshot may write it back.
+    ///
+    /// A reviewed row uses exactly the snapshot recorded at its review. A
+    /// never-reviewed row uses the implicit baseline decided at the agent's
+    /// first write and nothing else: no live tab, index or `HEAD` is read
+    /// here, since by now each may already hold the agent's change. Anything
+    /// missing refuses rather than falls back to another baseline.
+    fn agent_lane_baseline(
+        &self,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
+    ) -> Result<(Vec<u8>, bool, Option<u64>), String> {
+        use crate::agent_lane::PreAgentBaseline;
+        let path = &row.path;
+        if row.reviewed_hash.is_some() {
+            let Some(millis) = row.reviewed_millis else {
+                return Err(format!(
+                    "{} was reviewed before a snapshot existed - nothing to diff against",
+                    path.display()
+                ));
+            };
+            let Some(snap_file) =
+                crate::history::snapshot_file_in(&self.history_root, path, millis)
+            else {
+                return Err(format!(
+                    "The snapshot {} was reviewed against is no longer available",
+                    path.display()
+                ));
+            };
+            let Ok(content) = std::fs::read(&snap_file) else {
+                return Err(format!(
+                    "Could not read the reviewed snapshot of {}",
+                    path.display()
+                ));
+            };
+            return Ok((content, true, Some(millis)));
+        }
+        let read = |root: &Path, millis: u64| {
+            crate::history::snapshot_file_in(root, path, millis)
+                .and_then(|file| std::fs::read(file).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "The copy of {} from before {agent} changed it is no longer available",
+                        path.display()
+                    )
+                })
+        };
+        match row.pre_agent {
+            PreAgentBaseline::History { millis } => {
+                Ok((read(&self.history_root, millis)?, false, Some(millis)))
+            }
+            PreAgentBaseline::Captured { millis } => Ok((
+                read(&agent_baseline_store(&self.history_root), millis)?,
+                false,
+                None,
+            )),
+            PreAgentBaseline::Empty => Ok((Vec::new(), false, None)),
+            PreAgentBaseline::Pending { .. } => Err(format!(
+                "Still reading what {} held before {agent} changed it",
+                path.display()
+            )),
+            PreAgentBaseline::Unknown | PreAgentBaseline::Unavailable => Err(format!(
+                "{} has not been reviewed yet, and croft has no record of it from before {agent} changed it",
+                path.display()
+            )),
+        }
+    }
+
+    /// Both sides of an agent-lane row's diff and `+n −m` (#345, #1051),
+    /// decoded as the file's tab decodes it (UTF-8 when no tab has it, a
+    /// byte-order mark first). Refuses a side that is not text in that
+    /// encoding: decoding it lossily turns different bytes into the same
+    /// replacement characters, and a count of `+0 −0` for a changed file
+    /// tells the reviewer there is nothing to look at.
+    pub(super) fn agent_lane_texts(
+        &self,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
+    ) -> Result<AgentLaneTexts, String> {
+        let path = &row.path;
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > crate::agent_lane::MAX_HASH_BYTES) {
+            return Err(format!("{} is too large to diff", path.display()));
+        }
+        let (baseline, reviewed, restore_millis) = self.agent_lane_baseline(agent, row)?;
+        let disk =
+            std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let encoding = self.open_tab_encoding(path);
+        let decode = |bytes: &[u8]| crate::widgets::editor::decode_blob(bytes, encoding);
+        let (Some(before), Some(after)) = (decode(&baseline), decode(&disk)) else {
+            return Err(format!(
+                "{} is not {} text - its changes cannot be shown line by line",
+                path.display(),
+                encoding.name()
+            ));
+        };
+        Ok(AgentLaneTexts {
+            before,
+            after,
+            reviewed,
+            restore: restore_millis.map(|millis| (millis, baseline)),
+            encoding,
+        })
     }
 
     /// `path` expressed under whichever workspace root owns it, or `None`
@@ -3007,7 +3455,7 @@ impl App {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
         let mut rows = Vec::new();
         self.pending_lane_picks.clear();
-        for row in self.agent_lane_panel_rows() {
+        for row in self.agent_lane_panel_rows(true) {
             if let LaneRow::File {
                 agent,
                 path,
@@ -3039,17 +3487,17 @@ impl App {
         ));
     }
 
-    /// Diff one agent-lane row against the snapshot that was its baseline
-    /// when the user last marked it reviewed (#345), rather than against
-    /// HEAD.
+    /// Diff one agent-lane row against the snapshot it was reviewed against
+    /// (#345) or, never reviewed, against what the file held before the agent
+    /// first wrote it (#1051), labelled `(reviewed)` or `(before <agent>)`.
     ///
-    /// Refuses rather than falling back to a different baseline. A row with
-    /// no recorded snapshot (never reviewed, or reviewed before the store
-    /// had one) and a row whose snapshot has since been PRUNED — the store
-    /// keeps 50 per file against a 1s autosave, so this is a live case, not
-    /// only a legacy one — both say so. A diff against a baseline other than
-    /// the one claimed is worse than no diff, because the user cannot see
-    /// which one they got.
+    /// Refuses rather than falling back to a different baseline. A reviewed
+    /// row whose snapshot was never recorded or has since been PRUNED — the
+    /// store keeps 50 per file against a 1s autosave, so this is a live case,
+    /// not only a legacy one — says so, and so does a never-reviewed row whose
+    /// content from before the agent croft has no record of. A diff against a
+    /// baseline other than the one claimed is worse than no diff, because the
+    /// user cannot see which one they got.
     pub(crate) fn diff_agent_lane_row(&mut self, agent: &str, path: &Path) {
         // "Restore Snapshot" writes to the path recorded here, and only
         // `open_timeline_diff` cleared it. Browsing a.txt's timeline and then
@@ -3064,58 +3512,63 @@ impl App {
             .lane(agent)
             .into_iter()
             .find(|f| f.path == path)
+            .cloned()
         else {
             self.status = format!("{} is not in {agent}'s lane", path.display());
             return;
         };
-        let Some(millis) = row.reviewed_millis else {
-            self.status = if row.reviewed_hash.is_some() {
-                format!(
-                    "{} was reviewed before a snapshot existed - nothing to diff against",
-                    path.display()
-                )
-            } else {
-                format!("{} has not been reviewed yet", path.display())
-            };
-            return;
+        let texts = match self.agent_lane_texts(agent, &row) {
+            Ok(texts) => texts,
+            Err(msg) => {
+                self.status = msg;
+                return;
+            }
         };
-        let Some(snap_file) = crate::history::snapshot_file_in(&self.history_root, path, millis)
-        else {
-            self.status = format!(
-                "The snapshot {} was reviewed against is no longer available",
-                path.display()
-            );
-            return;
-        };
-        let Ok(content) = std::fs::read(&snap_file) else {
-            self.status = format!("Could not read the reviewed snapshot of {}", path.display());
-            return;
-        };
-        // Snapshots hold raw bytes; decode like the local-history diff above
-        // so a UTF-16 file diffs as text rather than mojibake.
-        let enc = encoding_rs::Encoding::for_bom(&content)
-            .map(|(e, _)| e)
-            .unwrap_or(encoding_rs::UTF_8);
-        let text = enc.decode(&content).0.into_owned();
-        let rel = match path.strip_prefix(&self.tree.root) {
-            Ok(r) => r.to_string_lossy().into_owned(),
-            Err(_) => path.display().to_string(),
-        };
-        let label = std::path::PathBuf::from(format!("{rel} (reviewed)"));
-        let unsaved = self.unsaved_text_in_any_group(path);
-        if let Err(e) = self
-            .editor
-            .open_head_diff_with_text_resolved(label, &text, path, false, unsaved)
-        {
+        let rel = self
+            .roots
+            .owning_root(path)
+            .and_then(|root| path.strip_prefix(root).ok())
+            .or_else(|| path.strip_prefix(&self.tree.root).ok())
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let label = std::path::PathBuf::from(if texts.reviewed {
+            format!("{rel} (reviewed)")
+        } else {
+            format!("{rel} (before {agent})")
+        });
+        // The working side is the file on disk, as the row's count is: the
+        // agent's writes are there, and a tab's unsaved text is the user's.
+        if let Err(e) = self.editor.open_head_diff_with_texts(
+            label,
+            &texts.before,
+            &texts.after,
+            path,
+            false,
+            false,
+        ) {
             self.status = format!("Could not open the reviewed diff: {e}");
             return;
         }
-        self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft { left_text: text });
-        // Armed to the snapshot now on screen, matching `open_timeline_diff`:
-        // "Restore Snapshot" puts back the version the user reviewed.
-        self.history_restore = Some((path.to_path_buf(), millis, content));
+        self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft {
+            left_text: texts.before,
+        });
+        // A later write re-diffs the view in place, decoded the same way.
+        if let Some(diff) = self.editor.diff.as_mut() {
+            diff.text_encoding = texts.encoding;
+        }
+        // Armed only to a real Local History snapshot, matching
+        // `open_timeline_diff`: "Restore Snapshot" puts back the version on
+        // screen. A tab's re-encoded text or a git blob is never written
+        // back as if it were the file's original bytes.
+        self.history_restore = texts
+            .restore
+            .map(|(millis, content)| (path.to_path_buf(), millis, content));
         self.focus_pane(Pane::Editor);
-        self.status = format!("{rel}: changes since you last reviewed it");
+        self.status = if texts.reviewed {
+            format!("{rel}: changes since you last reviewed it")
+        } else {
+            format!("{rel}: changes since before {agent} wrote")
+        };
     }
 
     /// Mark one file reviewed in one agent's lane (#345): the content on

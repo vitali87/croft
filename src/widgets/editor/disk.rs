@@ -747,6 +747,55 @@ impl Editor {
         (!had_errors).then_some(encoded)
     }
 
+    /// The bytes this buffer last matched on disk (#1051): its current disk
+    /// representation when clean, or the newest clean undo/redo snapshot from
+    /// the current save generation when dirty. `None` for non-text views or
+    /// when the clean snapshot was trimmed past the undo limit.
+    ///
+    /// The text re-encoded the way a save would write it, not the bytes that
+    /// were read: a file with mixed line endings or bytes its encoding cannot
+    /// decode comes back normalised. Good for comparing against, never for
+    /// writing back as the original.
+    pub fn last_saved_bytes(&self) -> Option<Vec<u8>> {
+        if self.has_non_text_view() {
+            return None;
+        }
+        if !self.dirty {
+            return self.bytes_for_disk();
+        }
+        let snap = self
+            .undo_stack
+            .iter()
+            .rev()
+            .chain(self.redo_stack.iter().rev())
+            .find(|s| !s.dirty && s.save_seq == self.save_seq)?;
+        let mut content = snap
+            .lines
+            .iter()
+            .collect::<Vec<_>>()
+            .join(self.eol.sequence());
+        if snap.final_newline && !content.is_empty() {
+            content.push_str(self.eol.sequence());
+        }
+        let (encoded, had_errors) = self.encode_for_disk(&content);
+        (!had_errors).then_some(encoded)
+    }
+
+    /// [`Self::last_saved_bytes`], for the sweep about to reload this tab
+    /// (#1051): only while the text tab was in step with disk up to the
+    /// change just found. A tab already in conflict, or whose reload already
+    /// failed, never saw what was on disk before this change, so its text
+    /// says nothing about it.
+    pub fn bytes_before_external_change(&self) -> Option<Vec<u8>> {
+        if self.path.is_none() || self.diff.is_some() || self.has_non_text_view() {
+            return None;
+        }
+        if self.disk_conflict || self.disk_report.is_some() || !self.disk_changed_externally() {
+            return None;
+        }
+        self.last_saved_bytes()
+    }
+
     /// The map a save of this tab records beside its history snapshot
     /// (#349): the buffer's own for text, empty for a viewer, whose
     /// placeholder line no seat wrote. Read off the tab that was saved, never

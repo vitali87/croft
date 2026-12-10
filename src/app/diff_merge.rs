@@ -1928,7 +1928,10 @@ pub(super) fn rebuild_diff_view(
             if !written(&old.right_path) && !old.sides_moved_on_disk() {
                 return None;
             }
-            let right = std::fs::read_to_string(&old.right_path).ok()?;
+            // Decoded as the view was opened (#1051): a UTF-16 working file
+            // is not UTF-8, and reading it as such kept the view stale.
+            let right = std::fs::read(&old.right_path).ok()?;
+            let right = crate::widgets::editor::decode_blob(&right, old.text_encoding)?;
             two_sided(left_text, &right)
         }
         DiffSource::TwoFiles => {
