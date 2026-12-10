@@ -460,13 +460,30 @@ impl App {
                     session.select_thread(id);
                 }
                 self.debug.expanded.clear();
+                self.debug.revealed_stop = None;
+                self.clear_all_stop_lines();
             }
             DebugRowKind::Frame { id, .. } => {
-                if let Some(session) = self.debug.sessions.focused_mut() {
+                let loc = self.debug.sessions.focused_mut().and_then(|session| {
+                    let target = session
+                        .stack_frames
+                        .iter()
+                        .find(|f| f.id == id)
+                        .and_then(|f| f.path.clone().map(|p| (p, f.line)));
+                    if let Some(ref l) = target {
+                        session.current_location = Some(l.clone());
+                    }
                     session.load_frame(id);
-                }
+                    target
+                });
                 // Collapse expansions: variable refs are frame-scoped.
                 self.debug.expanded.clear();
+                if let Some((path, line)) = loc {
+                    self.debug.revealed_stop = Some((path.clone(), line));
+                    self.clear_inline_values();
+                    self.reveal_debug_location(&path, line);
+                    self.refresh_inline_values();
+                }
             }
             DebugRowKind::Variable {
                 reference,
@@ -612,6 +629,68 @@ impl App {
         } else {
             self.run_active_file();
         }
+    }
+
+    /// Clear the debugger stop arrow across every open tab in every editor
+    /// group, returning whether any tab had one set (#1031).
+    pub(in crate::app) fn clear_all_stop_lines(&mut self) -> bool {
+        let mut cleared = false;
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            for ed in &mut group.editors {
+                if ed.stop_line.take().is_some() {
+                    cleared = true;
+                }
+            }
+        }
+        cleared
+    }
+
+    /// Open `path` (reusing an existing tab in any editor group, otherwise the
+    /// active group's preview slot), center the 1-based `line`, and place the
+    /// yellow stop arrow there (#1031). Does not steal keyboard focus from the
+    /// Run & Debug sidebar so keyboard frame-stepping keeps working.
+    pub(in crate::app) fn reveal_debug_location(&mut self, path: &Path, line: usize) {
+        self.clear_all_stop_lines();
+        if let Some(tab_idx) = self.editor.find_source_tab(path) {
+            self.editor.select(tab_idx);
+        } else if let Some((dfs, tab_idx)) = (0..self.editor_layout.leaf_count()).find_map(|dfs| {
+            let group = self.editor_layout.group_ref_at_dfs(dfs)?;
+            group.find_source_tab(path).map(|tab_idx| (dfs, tab_idx))
+        }) {
+            let current = std::mem::take(&mut self.editor);
+            self.editor = self.editor_layout.refocus_to_dfs(current, dfs);
+            self.editor.select(tab_idx);
+            self.sync_focus_flags();
+        } else if self.editor.open_preview(path).is_ok() {
+            self.sync_open_file_poll_mtime();
+        } else {
+            // Unreadable or synthetic source path (e.g. `<frozen importlib>`):
+            // keep the active buffer untouched and still record `stop_line`.
+            self.editor.stop_line = Some((path.to_path_buf(), line));
+            return;
+        }
+        // A freshly opened or not-yet-rendered tab has an empty `last_inner`;
+        // inherit the destination group's rendered viewport before centering
+        // so the stop line lands in the middle instead of five lines from the
+        // top (#1031).
+        if self.editor.last_inner.height == 0
+            && let Some(group_inner) = self
+                .editor
+                .editors
+                .iter()
+                .map(|e| e.last_inner)
+                .find(|r| r.height > 0)
+        {
+            self.editor.last_inner = group_inner;
+        }
+        self.editor.cursor_col = 0;
+        self.editor.goto_line_centered(line.saturating_sub(1));
+        let stop_path = self
+            .editor
+            .path
+            .clone()
+            .unwrap_or_else(|| path.to_path_buf());
+        self.editor.stop_line = Some((stop_path, line));
     }
 
     /// Open and focus the Run and Debug view so the call stack, variables,

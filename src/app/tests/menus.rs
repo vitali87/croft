@@ -544,3 +544,85 @@ fn an_empty_user_menu_says_so_instead_of_opening() {
     assert!(app.context_menu.is_none());
     assert!(app.status.contains("User menu is empty"), "{}", app.status);
 }
+
+/// #1025: an editor context menu or references location picker must be
+/// dismissed when opening Quick Open (Ctrl+P) / Command Palette, switching
+/// files/tabs, or moving focus to another pane, so it never lingers over the
+/// new file and swallows keystrokes. Typing into an intentionally open menu
+/// also shows a status hint explaining how to navigate or close it.
+#[test]
+fn context_menu_and_location_picker_dismiss_on_overlay_switch_or_pane_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let index = tmp.path().join("index.ts");
+    let cart = tmp.path().join("cart.ts");
+    std::fs::write(&index, "export const a = 1;\n").unwrap();
+    std::fs::write(&cart, "export const b = 2;\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&index).unwrap();
+    app.focus_pane(Pane::Editor);
+    let _ = draw_buffer(&mut app, 120, 40);
+
+    // 1) References location picker dismissed by Ctrl+P; typing reaches new file.
+    app.open_location_picker(
+        vec![(index.clone(), 0, 0), (cart.clone(), 0, 0)],
+        "references",
+    );
+    assert!(app.context_menu.is_some(), "location picker opened");
+    app.open_file_finder();
+    assert!(
+        app.context_menu.is_none(),
+        "opening Quick Open must dismiss the location picker"
+    );
+    app.close_file_finder();
+    app.editor.open_pinned(&cart).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.editor.lines[0].starts_with('x'),
+        "keystrokes must reach cart.ts after switching: {:?}",
+        app.editor.lines
+    );
+
+    // 2) Editor right-click menu tied to its buffer: switching tabs directly
+    // automatically dismisses it before the next keystroke or render.
+    app.open_text_menu(0, 0, (4, 4));
+    assert!(app.context_menu.is_some(), "text menu opened");
+    app.editor.open_pinned(&index).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.context_menu.is_none(),
+        "switching editor tabs must dismiss a stale editor context menu"
+    );
+    assert!(
+        app.editor.lines[0].starts_with('z'),
+        "keystroke must reach index.ts instead of being swallowed: {:?}",
+        app.editor.lines
+    );
+
+    // 3) Focusing another pane dismisses an open context menu.
+    app.open_text_menu(0, 0, (4, 4));
+    assert!(app.context_menu.is_some());
+    app.focus_pane(Pane::Tree);
+    assert!(
+        app.context_menu.is_none(),
+        "moving focus to another pane must dismiss the context menu"
+    );
+
+    // 4) Typing a printable char into an intentionally open menu explains
+    // why the key did not reach the editor.
+    app.focus_pane(Pane::Editor);
+    app.open_text_menu(0, 0, (4, 4));
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.context_menu.is_some(),
+        "menu stays open until Esc or selection"
+    );
+    assert!(
+        app.status.contains("Esc to close"),
+        "swallowed typing should explain menu focus: {}",
+        app.status
+    );
+}

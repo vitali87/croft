@@ -722,6 +722,7 @@ fn parses_attach_command_with_and_without_path() {
         cli.command,
         Some(CliCommand::Attach {
             path: None,
+            session: None,
             solo: false
         })
     ));
@@ -729,6 +730,15 @@ fn parses_attach_command_with_and_without_path() {
     match cli.command {
         Some(CliCommand::Attach { path, .. }) => assert_eq!(path, Some(PathBuf::from("/work"))),
         _ => panic!("expected Attach"),
+    }
+    let cli = Cli::parse_from(["croft", "attach", "--session", "0db7-a1b2"]);
+    match cli.command {
+        Some(CliCommand::Attach {
+            path: None,
+            session,
+            solo: false,
+        }) => assert_eq!(session.as_deref(), Some("0db7-a1b2")),
+        _ => panic!("expected Attach --session"),
     }
 }
 
@@ -766,10 +776,12 @@ fn parses_session_host_probe_serve_and_inner_command() {
             serve,
             socket,
             workspace,
+            ephemeral,
             inner,
         }) => {
             assert!(!probe);
             assert!(serve);
+            assert!(!ephemeral);
             assert_eq!(socket, Some(PathBuf::from("/x/s.mux.sock")));
             assert_eq!(workspace, Some(PathBuf::from("/work/repo")));
             assert_eq!(inner, vec!["croft", "/work/repo"]);
@@ -948,18 +960,41 @@ fn parse_pair_provider_ollama_with_base_url() {
     assert!(Cli::try_parse_from(["croft", "pair", "--provider", "openai"]).is_err());
 }
 
+/// The default caret name follows the backend; a chosen name is kept.
+#[test]
+fn the_default_seat_name_follows_the_backend() {
+    assert_eq!(pair_seat_name(None, None, None), "claude");
+    assert_eq!(pair_seat_name(None, None, Some("ollama")), "local");
+    // A claude record switched to a local endpoint, and back.
+    assert_eq!(
+        pair_seat_name(None, Some("claude"), Some("ollama")),
+        "local"
+    );
+    assert_eq!(pair_seat_name(None, Some("local"), None), "claude");
+    // Names the user chose survive a provider switch, and --name wins.
+    assert_eq!(pair_seat_name(None, Some("ada"), Some("ollama")), "ada");
+    assert_eq!(
+        pair_seat_name(Some("claude".into()), Some("local"), Some("ollama")),
+        "claude"
+    );
+}
+
 /// `--base-url` alone implies the ollama provider, and ollama without an
 /// explicit endpoint defaults to the standard local port. Plain claude
 /// activations record neither.
 #[test]
 fn base_url_implies_ollama() {
     let (p, b) = resolve_pair_provider(None, Some(String::from("http://x:1234"))).unwrap();
-    assert_eq!(p.as_deref(), Some("ollama"));
+    assert_eq!(p.as_deref(), Some("local"));
     assert_eq!(b.as_deref(), Some("http://x:1234"));
 
-    let (p, b) = resolve_pair_provider(Some(String::from("ollama")), None).unwrap();
-    assert_eq!(p.as_deref(), Some("ollama"));
-    assert_eq!(b.as_deref(), Some("http://localhost:11434"));
+    // `local` and the older `ollama` are the same provider, recorded as
+    // `local`.
+    for spelling in ["local", "ollama"] {
+        let (p, b) = resolve_pair_provider(Some(String::from(spelling)), None).unwrap();
+        assert_eq!(p.as_deref(), Some("local"), "{spelling}");
+        assert_eq!(b.as_deref(), Some("http://localhost:11434"));
+    }
 
     let (p, b) = resolve_pair_provider(None, None).unwrap();
     assert_eq!(p, None);
@@ -1001,7 +1036,7 @@ fn parses_solo_viewport_flags() {
     // Local: an independent-viewport guest session for a workspace.
     let cli = Cli::parse_from(["croft", "attach", "--solo", "/work"]);
     match cli.command {
-        Some(CliCommand::Attach { path, solo }) => {
+        Some(CliCommand::Attach { path, solo, .. }) => {
             assert_eq!(path, Some(PathBuf::from("/work")));
             assert!(solo);
         }

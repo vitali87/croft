@@ -459,11 +459,13 @@ impl App {
     ) {
         // The active file changed on disk under a clean buffer: its coverage
         // marks describe the old text now, so they dim like an edit's (#263).
-        if let Some(active) = self.editor.path.as_ref()
-            && report.reloaded.contains(active)
-            && let Some(lens) = self.editor.coverage.as_mut()
+        if let Some(active) = self.editor.path.clone()
+            && report.reloaded.contains(&active)
         {
-            lens.stale = true;
+            if let Some(lens) = self.editor.coverage.as_mut() {
+                lens.stale = true;
+            }
+            self.invalidate_blame_for(&active);
         }
         self.refresh_git_status_debounced();
         match (
@@ -626,6 +628,7 @@ impl App {
     /// and drain any worker replies. Returns whether anything changed, so the
     /// main loop only repaints when it must. All the heavy work (`git log`,
     /// `cargo metadata`) runs on spawned threads — never on this tick.
+    #[inline(never)]
     pub(super) fn sync_explorer_panels(&mut self) -> bool {
         let mut changed = false;
 
