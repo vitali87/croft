@@ -2333,11 +2333,12 @@ fn binary_file_opens_in_the_hex_viewer_instead_of_erroring() {
 }
 
 #[test]
-fn oversized_binary_opens_in_hex_but_oversized_text_still_errors() {
-    // Only the head is sniffed, so the hex route must not read the
-    // whole file — an over-limit BINARY opens fine (windowed IO),
-    // while an over-limit TEXT file keeps the too-large error (the
-    // text editor genuinely would have to load it whole).
+fn oversized_binary_opens_in_hex_and_oversized_plain_text_opens_in_windowed_log() {
+    // Only the head is sniffed, so neither viewer loads the whole file:
+    // - an over-limit BINARY opens in the windowed hex viewer (#172);
+    // - an over-limit plain-TEXT file opens read-only in the windowed log
+    //   viewer (#935) instead of dead-ending with "File too large";
+    // - explicitly forcing text mode (`force_text`) still refuses past the cap.
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("huge.bin");
     let f = std::fs::File::create(&bin).unwrap();
@@ -2360,10 +2361,60 @@ fn oversized_binary_opens_in_hex_but_oversized_text_still_errors() {
         .set_len(MAX_FILE_BYTES + 5)
         .unwrap();
     let mut e2 = Editor::new();
+    e2.open(&txt).unwrap();
+    let log = e2
+        .log
+        .as_mut()
+        .expect("an over-limit plain-text log opens in windowed log view");
+    assert_eq!(
+        log.read_only_reason.as_deref(),
+        Some("read-only: larger than 50 MB")
+    );
+    assert!(
+        log.header_label("huge.log")
+            .contains("read-only: larger than 50 MB")
+    );
+    assert!(
+        log.indexing(),
+        "large plain-text open must defer indexing beyond the 64 KiB head chunk"
+    );
+    log.ensure(0, 1).unwrap();
+    let first_line = log
+        .visible_text(0)
+        .expect("single-line >50 MB plain-text file must still render a bounded preview");
+    assert!(
+        first_line.starts_with("aaaaaaaa") && first_line.contains("[line truncated]"),
+        "expected bounded preview with truncation marker, got len={}",
+        first_line.len()
+    );
+    assert!(e2.status.contains("larger than 50 MB"), "{}", e2.status);
+
+    // Negative: over-limit UTF-16 BOM files are refused explicitly rather than
+    // rendered with NULs/broken lines in the UTF-8 log viewer.
+    let utf16 = tmp.path().join("huge_utf16.txt");
+    {
+        let mut f = std::fs::File::create(&utf16).unwrap();
+        let mut head = vec![0xFFu8, 0xFE];
+        for ch in "hello world\n".encode_utf16() {
+            head.extend_from_slice(&ch.to_le_bytes());
+        }
+        f.write_all(&head).unwrap();
+        f.set_len(MAX_FILE_BYTES + 6).unwrap();
+    }
+    let mut e3 = Editor::new();
+    let utf16_err = e3.open(&utf16).unwrap_err().to_string();
+    assert!(
+        utf16_err.contains("UTF-16"),
+        "over-limit UTF-16 file must be rejected cleanly: {utf16_err}"
+    );
+
+    // Negative: explicit Reopen as Text (`force_text`) still refuses to load
+    // >50 MB into the editable in-memory text buffer.
+    e2.force_text = true;
     let err = e2.open(&txt).unwrap_err().to_string();
     assert!(
         err.contains("too large"),
-        "text keeps the size guard: {err}"
+        "forced text mode keeps the size guard: {err}"
     );
 }
 
@@ -9353,6 +9404,47 @@ fn latin1_decodes_the_issue_s_five_bytes() {
     let mut e = Editor::new();
     e.open(&file).unwrap();
     assert_eq!(e.lines[0], "GrüDe");
+}
+
+/// #935 review: a file over the in-memory cap opens in the windowed log
+/// view decoded as the encoding it declares, the way the text editor would
+/// decode it, not as UTF-8. One declared in an encoding whose lines are not
+/// split by `\n` bytes (UTF-16 without a BOM) is refused by name.
+#[test]
+fn an_oversized_file_opens_in_the_log_view_in_its_declared_encoding() {
+    let grow = |file: &Path| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 5)
+            .unwrap();
+    };
+    // Repeated past the 4 KiB head the sniff reads, so the head is text.
+    let (_dir, file) = project_1432(
+        Some("root = true\n[*]\ncharset = latin1\n"),
+        &LEGACY_1432.repeat(200),
+    );
+    grow(&file);
+    let mut e = Editor::new();
+    e.open(&file).unwrap();
+    assert_eq!(e.encoding, encoding_rs::WINDOWS_1252);
+    let log = e.log.as_mut().expect("over the cap: the windowed log view");
+    log.finish_index();
+    log.ensure(0, 2).unwrap();
+    assert_eq!(log.visible_text(0), Some("Grüße aus Köln"));
+    assert_eq!(log.visible_text(1), Some("Café crème"));
+
+    let (_dir, file) = project_1432(
+        Some("root = true\n[*]\ncharset = utf-16le\n"),
+        &b"plain ascii line\n".repeat(400),
+    );
+    grow(&file);
+    let err = Editor::new().open(&file).unwrap_err().to_string();
+    assert!(
+        err.contains("too large") && err.contains("UTF-16LE"),
+        "refused by name: {err}"
+    );
 }
 
 /// #1432: `charset = utf-8-bom` gives a file without the mark one on
