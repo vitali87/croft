@@ -692,7 +692,7 @@ impl App {
     /// the list (#928); [`Self::apply_resolved_completion`] adds it.
     pub(super) fn request_completion_imports(
         &mut self,
-        item: std::sync::Arc<lsp_types::CompletionItem>,
+        item: std::sync::Arc<crate::lsp::manager::ListedItem>,
         start: (usize, usize),
         undo: ImportUndo,
     ) -> Option<()> {

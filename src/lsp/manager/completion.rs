@@ -31,7 +31,17 @@ pub struct CompletionItem {
     /// resolves items lazily and the list left its imports out (#928):
     /// vtsls sends an auto-import only from `completionItem/resolve`, which
     /// the accept sends this back for.
-    pub resolve: Option<Arc<lsp_types::CompletionItem>>,
+    pub resolve: Option<Arc<ListedItem>>,
+}
+
+/// A completion item kept whole for `completionItem/resolve` (#928), with
+/// the server that listed it. The resolve goes back to that server: a
+/// sibling that finished installing after the list opened can sort ahead
+/// of it (#1119), and that sibling does not know the item's `data`.
+#[derive(Debug, Default)]
+pub struct ListedItem {
+    pub server: String,
+    pub item: lsp_types::CompletionItem,
 }
 
 /// A completion reply. A `completionItem/resolve` reply is one too, its
@@ -113,14 +123,10 @@ impl LspManager {
         })
     }
 
-    /// Ask the completion server for the rest of an item it listed (#928).
-    /// The reply comes through [`Self::drain_completion`] with this id, its
-    /// one item the resolved one, or none when the server failed.
-    pub fn request_completion_resolve(
-        &mut self,
-        path: PathBuf,
-        item: Arc<lsp_types::CompletionItem>,
-    ) -> u64 {
+    /// Ask the server that listed `item` for the rest of it (#928). The
+    /// reply comes through [`Self::drain_completion`] with this id, its one
+    /// item the resolved one, or none when the server failed.
+    pub fn request_completion_resolve(&mut self, path: PathBuf, item: Arc<ListedItem>) -> u64 {
         self.send_request(|request_id| Cmd::ResolveCompletion {
             request_id,
             path,
@@ -284,7 +290,7 @@ impl WorkerState {
             };
             let resp = client.completion(uri, line, character, trigger).await;
             drop(client);
-            let convert = |item| listed_item(item, resolves);
+            let convert = |item| listed_item(item, &server_name, resolves);
             let (is_incomplete, items): (Option<bool>, Vec<CompletionItem>) = match resp {
                 Ok(Some(CompletionResponse::Array(items))) => {
                     (None, items.into_iter().map(convert).collect())
@@ -329,25 +335,38 @@ impl WorkerState {
         });
     }
 
-    /// Send `completionItem/resolve` to the server `request_completion`
-    /// asks, the one that listed the item (#928), and its answer back as a
-    /// one-item completion reply, with no item when the server failed.
+    /// Send `completionItem/resolve` to the server that listed the item
+    /// (#928), and its answer back as a one-item completion reply, with no
+    /// item when the server failed. Not the server that completes first now:
+    /// a sibling installed since the list opened can sort ahead (#1119).
     pub(super) async fn resolve_completion(
         &mut self,
         request_id: u64,
         path: PathBuf,
-        item: Arc<lsp_types::CompletionItem>,
+        item: Arc<ListedItem>,
         tx: &std_mpsc::Sender<CompletionResult>,
     ) {
-        let Ok((server_name, client_arc)) =
-            self.pick_server(&path, |c| c.supports_completion).await
-        else {
+        let Some(doc) = self.docs.get(&path) else {
             return;
         };
+        let key: ClientKey = (doc.language, doc.project_root.clone());
+        let Some(client_arc) = self
+            .clients
+            .get(&key)
+            .and_then(|clients| clients.iter().find(|c| c.name == item.server))
+            .map(|c| c.client.clone())
+        else {
+            log_file::log(&format!(
+                "completion_resolve id={request_id} dropped: lsp[{}] that listed the item is not running",
+                item.server
+            ));
+            return;
+        };
+        let server_name = item.server.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
             let mut client = client_arc.lock().await.requests();
-            let items = match client.completion_resolve((*item).clone()).await {
+            let items = match client.completion_resolve(item.item.clone()).await {
                 Ok(item) => vec![into_item(item)],
                 Err(e) => {
                     log_file::log(&format!(
@@ -534,12 +553,21 @@ pub(super) fn into_item(item: lsp_types::CompletionItem) -> CompletionItem {
     }
 }
 
-/// [`into_item`] for an item of a list, kept whole for
-/// `completionItem/resolve` when its server `resolves` items and the list
+/// [`into_item`] for an item of a list from `server`, kept whole for
+/// `completionItem/resolve` when that server `resolves` items and the list
 /// left its imports out (#928).
-pub(super) fn listed_item(item: lsp_types::CompletionItem, resolves: bool) -> CompletionItem {
+pub(super) fn listed_item(
+    item: lsp_types::CompletionItem,
+    server: &str,
+    resolves: bool,
+) -> CompletionItem {
     let imports = item.additional_text_edits.as_ref();
-    let resolve = (resolves && imports.is_none_or(Vec::is_empty)).then(|| Arc::new(item.clone()));
+    let resolve = (resolves && imports.is_none_or(Vec::is_empty)).then(|| {
+        Arc::new(ListedItem {
+            server: server.to_string(),
+            item: item.clone(),
+        })
+    });
     CompletionItem {
         resolve,
         ..into_item(item)

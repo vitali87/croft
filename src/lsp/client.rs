@@ -533,6 +533,27 @@ fn with_spec_workspace_diagnostics(mut params: serde_json::Value) -> serde_json:
     params
 }
 
+/// The main loop task of a client still being started: aborted on drop
+/// unless [`AbortUnlessKept::keep`] hands it to the finished client.
+/// Otherwise a start that fails or is abandoned after the loop was spawned
+/// drops the loop's `ServerSocket` while the loop runs on, and the loop
+/// panics with "Sender is alive" (async-lsp lib.rs:621).
+struct AbortUnlessKept(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortUnlessKept {
+    fn keep(mut self) -> tokio::task::JoinHandle<()> {
+        self.0.take().expect("kept once")
+    }
+}
+
+impl Drop for AbortUnlessKept {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 pub struct LspClient {
     server: ServerSocket,
     /// A clone of `server` for requests; see [`LspRequests`].
@@ -693,6 +714,11 @@ impl LspClient {
             // loop cleanly, a broken pipe ends it with an error.
             exited_for_loop.store(true, Ordering::Release);
         });
+        // Until the client owns the loop, an early return below, or a caller
+        // that stops waiting for `initialize` (a late-installed server that
+        // never answers, #1119), must abort it before `server` drops, as
+        // `Drop for LspClient` does once it exists.
+        let mainloop_task = AbortUnlessKept(Some(mainloop_task));
 
         // `rootUri` and `rootPath` are deprecated for `workspaceFolders` but
         // still sent, as VS Code and Neovim do: `rootUri` is a required
@@ -729,7 +755,7 @@ impl LspClient {
             capabilities: init.capabilities,
             type_hierarchy,
             child,
-            mainloop_task,
+            mainloop_task: mainloop_task.keep(),
             exited,
             watched,
         })
