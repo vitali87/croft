@@ -582,6 +582,79 @@ fn exe_basename(tok: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Walk one shell segment's words past leading `VAR=val` assignments and
+/// transparent runners (`env`, `time`, `npx`, `uv run`, `poetry run`,
+/// `pnpm exec`, `bundle exec`, …) (#948): the runners worth naming
+/// (`uv`, `poetry`, `pipenv`), and the word that names the program it runs.
+fn segment_program(tokens: &[&str]) -> (Vec<String>, Option<usize>) {
+    let mut runners = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if is_env_assignment(tok) {
+            i += 1;
+            continue;
+        }
+        let base = exe_basename(tok);
+        if base.is_empty() {
+            i += 1;
+            continue;
+        }
+        match base.as_str() {
+            "env" => {
+                i += 1;
+                while i < tokens.len() {
+                    let t = tokens[i];
+                    if t == "-u" || t == "--unset" {
+                        i += 2;
+                    } else if t.starts_with('-') || is_env_assignment(t) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "time" | "nohup" | "command" | "exec" | "npx" | "bunx" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    i += 1;
+                }
+            }
+            "nice" | "sudo" => {
+                i += 1;
+                while i < tokens.len() {
+                    let t = tokens[i];
+                    if matches!(t, "-n" | "-u" | "-g") {
+                        i += 2;
+                    } else if t.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "uv" | "poetry" | "pipenv" if tokens.get(i + 1) == Some(&"run") => {
+                runners.push(base);
+                i += 2;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    i += 1;
+                }
+            }
+            "pnpm" | "yarn" | "npm" | "bun"
+                if matches!(tokens.get(i + 1), Some(&"exec" | &"dlx")) =>
+            {
+                i += 2;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    i += 1;
+                }
+            }
+            "bundle" if tokens.get(i + 1) == Some(&"exec") => i += 2,
+            _ => return (runners, Some(i)),
+        }
+    }
+    (runners, None)
+}
+
 /// Extract lowercased executable basenames invoked by `cmd`, unwrapping
 /// leading `VAR=val` assignments and transparent runners (`env`, `time`,
 /// `npx`, `uv run`, `poetry run`, `pnpm exec`, `bundle exec`, …) (#948).
@@ -589,87 +662,57 @@ pub fn command_executables(cmd: &str) -> Vec<String> {
     let mut exes = Vec::new();
     for seg in split_shell_segments(cmd) {
         let tokens: Vec<&str> = seg.split_whitespace().collect();
-        let mut i = 0usize;
-        while i < tokens.len() {
-            let tok = tokens[i];
-            if is_env_assignment(tok) {
-                i += 1;
-                continue;
-            }
-            let base = exe_basename(tok);
-            if base.is_empty() {
-                i += 1;
-                continue;
-            }
-            match base.as_str() {
-                "env" => {
-                    i += 1;
-                    while i < tokens.len() {
-                        let t = tokens[i];
-                        if t == "-u" || t == "--unset" {
-                            i += 2;
-                        } else if t.starts_with('-') || is_env_assignment(t) {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                "time" | "nohup" | "command" | "exec" | "npx" | "bunx" => {
-                    i += 1;
-                    while i < tokens.len() && tokens[i].starts_with('-') {
-                        i += 1;
-                    }
-                    continue;
-                }
-                "nice" | "sudo" => {
-                    i += 1;
-                    while i < tokens.len() {
-                        let t = tokens[i];
-                        if matches!(t, "-n" | "-u" | "-g") {
-                            i += 2;
-                        } else if t.starts_with('-') {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                "uv" | "poetry" | "pipenv" if tokens.get(i + 1) == Some(&"run") => {
-                    if !exes.contains(&base) {
-                        exes.push(base);
-                    }
-                    i += 2;
-                    while i < tokens.len() && tokens[i].starts_with('-') {
-                        i += 1;
-                    }
-                    continue;
-                }
-                "pnpm" | "yarn" | "npm" | "bun"
-                    if matches!(tokens.get(i + 1), Some(&"exec" | &"dlx")) =>
-                {
-                    i += 2;
-                    while i < tokens.len() && tokens[i].starts_with('-') {
-                        i += 1;
-                    }
-                    continue;
-                }
-                "bundle" if tokens.get(i + 1) == Some(&"exec") => {
-                    i += 2;
-                    continue;
-                }
-                _ => {
-                    if !exes.contains(&base) {
-                        exes.push(base);
-                    }
-                    break;
-                }
+        let (runners, program) = segment_program(&tokens);
+        for exe in runners
+            .into_iter()
+            .chain(program.map(|i| exe_basename(tokens[i])))
+        {
+            if !exes.contains(&exe) {
+                exes.push(exe);
             }
         }
     }
     exes
+}
+
+/// What each segment of `cmd` asks its program to do (#948): the program,
+/// and its first word that is not an option, the subcommand or script
+/// (`cargo build`, `python3 app.py`, `go test`). A package manager's `run`
+/// names its script too (`npm run build`); a program given only options
+/// (`npm --version`) or nothing (`make`) has none.
+fn command_invocations(cmd: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for seg in split_shell_segments(cmd) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let Some(at) = segment_program(&tokens).1 else {
+            continue;
+        };
+        let program = exe_basename(tokens[at]);
+        let mut words = tokens[at + 1..]
+            .iter()
+            .filter(|t| !t.starts_with('-'))
+            .map(|t| t.trim_matches(['"', '\'']));
+        let mut asked: Vec<String> = words.next().map(str::to_string).into_iter().collect();
+        if matches!(program.as_str(), "npm" | "pnpm" | "yarn" | "bun")
+            && matches!(
+                asked.first().map(String::as_str),
+                Some("run" | "run-script")
+            )
+        {
+            asked.extend(words.next().map(str::to_string));
+        }
+        let invocation = (program, asked);
+        if !out.contains(&invocation) {
+            out.push(invocation);
+        }
+    }
+    out
+}
+
+/// Whether `a` and `b` are the same command line, however it was spaced
+/// (#948).
+pub fn same_command_line(a: &str, b: &str) -> bool {
+    a.split_whitespace().next().is_some() && a.split_whitespace().eq(b.split_whitespace())
 }
 
 /// Whether built-in problem matcher `source` claims finished command `cmd`,
@@ -722,22 +765,23 @@ pub fn builtin_source_claims_command(source: &str, cmd: &str) -> bool {
     })
 }
 
-/// Whether `cmd` is a rerun of the producer command `prev_cmd` (#948): either
-/// the same trimmed command line, or sharing a non-navigation executable.
+/// Whether `cmd` is a rerun of the producer command `prev_cmd` (#948): the
+/// same command line, or one asking a program that is not a shell utility
+/// for the same subcommand or script (`cargo build --release` after
+/// `cargo build`, `npm run build -- --watch` after `npm run build`). The
+/// same program asked for something else (`npm --version`, `python3 b.py`
+/// after `python3 a.py`) is another command.
 pub fn same_producer_command(cmd: &str, prev_cmd: &str) -> bool {
-    let a = cmd.trim();
-    let b = prev_cmd.trim();
-    if a.is_empty() || b.is_empty() {
+    if prev_cmd.trim().is_empty() {
         return false;
     }
-    if a == b {
+    if same_command_line(cmd, prev_cmd) {
         return true;
     }
-    let a_exes = command_executables(a);
-    let b_exes = command_executables(b);
-    a_exes.iter().any(|exe| {
-        !NON_PRODUCER_COMMANDS.contains(&exe.as_str()) && b_exes.iter().any(|p| p == exe)
-    })
+    let prev = command_invocations(prev_cmd);
+    command_invocations(cmd)
+        .iter()
+        .any(|inv| !NON_PRODUCER_COMMANDS.contains(&inv.0.as_str()) && prev.contains(inv))
 }
 
 #[cfg(test)]
@@ -1110,6 +1154,36 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
             read_capped(&file, 3),
             None,
             "a file past the cap is not read"
+        );
+    }
+
+    /// #948: a rerun asks the same program for the same subcommand or
+    /// script; a runner asked for something else (`npm --version`) or the
+    /// interpreter given another script is another command.
+    #[test]
+    fn a_rerun_asks_the_same_program_for_the_same_thing() {
+        for (cmd, prev) in [
+            ("cargo  build", "cargo build"),
+            ("cargo build --release", "cargo build"),
+            ("npm run build -- --watch", "npm run build"),
+            ("RUST_LOG=1 cargo test", "cargo test -p app"),
+            ("uv run pytest -x", "pytest"),
+        ] {
+            assert!(same_producer_command(cmd, prev), "{cmd:?} reruns {prev:?}");
+        }
+        for (cmd, prev) in [
+            ("npm --version", "npm run build"),
+            ("npm run test", "npm run build"),
+            ("python3 b.py", "python3 a.py"),
+            ("git status", "git diff"),
+            ("ls", "cargo build"),
+            ("cargo build", ""),
+        ] {
+            assert!(!same_producer_command(cmd, prev), "{cmd:?} is not {prev:?}");
+        }
+        assert_eq!(
+            command_executables("FOO=1 uv run pytest && npx tsc"),
+            ["uv", "pytest", "tsc"]
         );
     }
 }

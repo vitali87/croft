@@ -803,6 +803,91 @@ fn unrelated_terminal_commands_preserve_problems_until_producer_reruns() {
     assert!(app.problems.groups().is_empty());
 }
 
+/// #948 review: a user matcher scoped to a command family (`cargo *`) runs
+/// alongside the built-ins, so a clean rerun within that family still clears
+/// the built-in rows (`cargo  build`, `cargo check` after `cargo build`),
+/// while a scoped command leaves another command's rows alone.
+#[test]
+fn a_scoped_user_matcher_does_not_stop_its_family_clearing_builtin_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.matchers = std::sync::Arc::new(crate::problem_matchers::MatcherSet::from_json(
+        r##"[ { "name": "cargo-notes",
+               "pattern": "^NOTE (?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+) (?P<message>.+)$",
+               "applies_to": "cargo *" } ]"##,
+    ));
+    let rustc = "error[E0425]: cannot find value `x` in this scope\n --> src/main.rs:2:5\n";
+    for clean in ["cargo  build", "cargo check"] {
+        assert!(app.apply_build_scan(0, Some(&cwd), "cargo build", rustc));
+        assert_eq!(app.problems.total_count(), 1, "{clean}: fixture");
+        assert!(app.apply_build_scan(0, Some(&cwd), clean, "Finished\n"));
+        assert_eq!(app.problems.total_count(), 0, "{clean} clears rustc's rows");
+    }
+    // A command the glob claims is not a rerun of a traceback's script.
+    let traceback = "Traceback (most recent call last):\n  File \"app.py\", line 2, in <module>\nNameError: name 'x' is not defined\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 app.py", traceback));
+    assert!(!app.apply_build_scan(0, Some(&cwd), "cargo build", "Finished\n"));
+    assert_eq!(app.problems.total_count(), 1, "cargo kept python's row");
+}
+
+/// #948 review: a user matcher may share a built-in's name. Rows the
+/// built-in `go` matcher found under `go build` go when `go build` reruns
+/// clean, though a user matcher named `go` is scoped to `mygo*`.
+#[test]
+fn a_user_matcher_sharing_a_builtin_name_does_not_own_its_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(cwd.join("main.go"), "package main\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.matchers = std::sync::Arc::new(crate::problem_matchers::MatcherSet::from_json(
+        r##"[ { "name": "go",
+               "pattern": "^MYGO (?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+) (?P<message>.+)$",
+               "applies_to": "mygo*" } ]"##,
+    ));
+    assert!(app.apply_build_scan(
+        0,
+        Some(&cwd),
+        "go build ./...",
+        "main.go:3:2: undefined: x\n"
+    ));
+    assert_eq!(app.problems.total_count(), 1);
+    assert!(app.apply_build_scan(0, Some(&cwd), "go build ./...", ""));
+    assert_eq!(app.problems.total_count(), 0, "the clean rerun cleared it");
+    // The user matcher's own rows still go only when its glob claims the
+    // command.
+    assert!(app.apply_build_scan(0, Some(&cwd), "mygo lint", "MYGO main.go:1:1 bad\n"));
+    assert!(!app.apply_build_scan(0, Some(&cwd), "go build ./...", ""));
+    assert_eq!(app.problems.total_count(), 1, "go build is not mygo");
+    assert!(app.apply_build_scan(0, Some(&cwd), "mygo lint", "ok\n"));
+    assert_eq!(app.problems.total_count(), 0);
+}
+
+/// #948 review: the runner alone is not the producer. After `npm run build`
+/// reports TypeScript errors, `npm --version` and `npm run test` keep them;
+/// `npm run build` clean clears them.
+#[test]
+fn a_runner_asked_for_something_else_keeps_its_scripts_problems() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let tsc = "src/a.ts(3,5): error TS2304: Cannot find name 'x'.\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "npm run build", tsc));
+    assert_eq!(app.problems.total_count(), 1);
+    for cmd in ["npm --version", "npm run test"] {
+        assert!(
+            !app.apply_build_scan(0, Some(&cwd), cmd, "10.9.0\n"),
+            "{cmd}"
+        );
+        assert_eq!(app.problems.total_count(), 1, "after {cmd}");
+    }
+    assert!(app.apply_build_scan(0, Some(&cwd), "npm run build", "done\n"));
+    assert_eq!(app.problems.total_count(), 0);
+}
+
 /// A checker that failed to RUN must not read as a clean project (#256).
 ///
 /// `tsc` prints global errors (`error TS5023: Unknown compiler option`)

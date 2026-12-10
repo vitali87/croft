@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// What last produced a terminal pane's PROBLEMS rows of one source (#948):
+/// the command line, and whether a user matcher of that name scanned it
+/// rather than the built-in table, so a later command clears them only when
+/// it reruns that producer.
+pub(super) struct BuildProducer {
+    pub(super) command: String,
+    pub(super) user_matcher: bool,
+}
+
 /// Rows the port toast takes: its box, a title line and a button row. The
 /// update card stacks above it when both are up.
 pub(super) const PORT_TOAST_HEIGHT: u16 = 4;
@@ -703,6 +712,7 @@ impl App {
         cmd: &str,
         new_diags: &[crate::build_matchers::BuildDiag],
     ) -> std::collections::HashSet<String> {
+        use crate::build_matchers::{builtin_source_claims_command, same_producer_command};
         let mut cleared = std::collections::HashSet::new();
         for d in new_diags {
             cleared.insert(d.source.clone());
@@ -710,42 +720,56 @@ impl App {
         let Some(producers) = self.build_diag_producers_by_pane.get(&pane) else {
             return cleared;
         };
-        // A command explicitly claimed by a scoped custom matcher (e.g.
-        // `applies_to: "python3 mylint.py*"`) owns its own matcher's rows and
-        // must not wipe unrelated built-in diagnostics that happen to share
-        // the same interpreter (`python3 app.py` -> `python`), unless it is a
-        // direct rerun of the exact command that produced them.
-        let claimed_by_scoped_custom = self
+        // The user matchers whose `applies_to` glob claims `cmd`: it runs
+        // their tool.
+        let claiming: Vec<_> = self
             .matchers
             .matchers
             .iter()
-            .any(|m| !m.applies_to_command("\x00") && m.applies_to_command(cmd));
-        for (source, prev_cmd) in producers {
+            .filter(|m| m.scoped() && m.applies_to_command(cmd))
+            .collect();
+        for (source, producer) in producers {
             if cleared.contains(source) {
                 continue;
             }
-            // Custom matchers with an explicit `applies_to` glob define
-            // exactly which commands may clear their own rows.
-            let custom_scoped: Vec<_> = self
-                .matchers
-                .matchers
-                .iter()
-                .filter(|m| m.name == *source && !m.applies_to_command("\x00"))
-                .collect();
-            if !custom_scoped.is_empty() {
-                if custom_scoped.iter().any(|m| m.applies_to_command(cmd)) {
+            if producer.user_matcher {
+                // A user matcher's rows go when it runs again: a scoped one
+                // when its glob claims `cmd`, one that scans every command
+                // when `cmd` reruns what produced them.
+                let scoped: Vec<_> = self
+                    .matchers
+                    .matchers
+                    .iter()
+                    .filter(|m| m.name == *source && m.scoped())
+                    .collect();
+                let reran = if scoped.is_empty() {
+                    same_producer_command(cmd, &producer.command)
+                } else {
+                    scoped.iter().any(|m| m.applies_to_command(cmd))
+                };
+                if reran {
                     cleared.insert(source.clone());
                 }
                 continue;
             }
-            if claimed_by_scoped_custom {
-                if !cmd.trim().is_empty() && cmd.trim() == prev_cmd.trim() {
+            // A built-in source. A command a scoped user matcher claims runs
+            // that matcher's tool, which leaves the built-in rows of another
+            // command alone (`python3 mylint.py` keeps `python3 app.py`'s
+            // traceback) unless it is that command again. Within the glob's
+            // own scope it reruns the producer as usual: under `cargo *`,
+            // `cargo check` clears what `cargo build` reported.
+            if !claiming.is_empty()
+                && !claiming
+                    .iter()
+                    .any(|m| m.applies_to_command(&producer.command))
+            {
+                if crate::build_matchers::same_command_line(cmd, &producer.command) {
                     cleared.insert(source.clone());
                 }
                 continue;
             }
-            if crate::build_matchers::builtin_source_claims_command(source, cmd)
-                || crate::build_matchers::same_producer_command(cmd, prev_cmd)
+            if builtin_source_claims_command(source, cmd)
+                || same_producer_command(cmd, &producer.command)
             {
                 cleared.insert(source.clone());
             }
@@ -863,10 +887,24 @@ impl App {
                 continue;
             }
             added_any = true;
+            // Whose rows these are: a user matcher may share a built-in's
+            // name (`go`), and each is rerun by different commands.
+            let user_matcher = scoped.is_some()
+                && self
+                    .matchers
+                    .matchers
+                    .iter()
+                    .any(|m| m.name == d.source && m.scans(producer_cmd));
             self.build_diag_producers_by_pane
                 .entry(pane)
                 .or_default()
-                .insert(d.source.clone(), producer_cmd.to_string());
+                .insert(
+                    d.source.clone(),
+                    BuildProducer {
+                        command: producer_cmd.to_string(),
+                        user_matcher,
+                    },
+                );
             let entry = self.build_diagnostics.entry(path.clone()).or_default();
             // Unconditionally: recording only when the entry was empty meant
             // the SECOND producer to reach a file never listed it, so its
