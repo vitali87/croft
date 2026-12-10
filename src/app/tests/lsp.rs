@@ -5573,6 +5573,48 @@ fn formatting_leaves_an_approval_checks_text_alone() {
     assert_eq!(server_text(&app, &file).as_deref(), Some(proposal));
 }
 
+/// #1089 (review): while one split waits on its format-on-save, an automatic
+/// write leaves the file's other splits alone: the deferred write would meet
+/// the disk they changed and report a conflict croft caused itself.
+#[test]
+fn auto_save_spares_other_splits_of_a_file_awaiting_format_on_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() { let clean = 1; }\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = true;
+    app.auto_save_on_focus_change = false;
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    let waiting = app.editor.buffer_id;
+    app.split_editor();
+    assert_ne!(app.editor.buffer_id, waiting);
+    // The split it is waiting on stands for a Cmd+S whose formatter has
+    // not answered yet.
+    app.arm_deferred_save_for(file.clone(), Some(waiting), false);
+
+    app.editor.lines[0] = String::from("fn main() { let other = 2; }");
+    app.editor.mark_dirty();
+    app.editor.last_edit_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(5));
+    app.tick_auto_save();
+    assert!(app.editor.dirty, "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn main() { let clean = 1; }\n"
+    );
+
+    // Once nothing waits on the file, the split is written as usual.
+    app.save_after_format = None;
+    app.save_after_format_buffer = None;
+    app.tick_auto_save();
+    assert!(!app.editor.dirty, "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn main() { let other = 2; }\n"
+    );
+}
+
 /// #1089: timing out a slow Prettier job during queued focus-change auto-save
 /// must drop that job so it cannot prematurely complete the next queued file,
 /// and a mismatched Prettier completion never completes another file's save.

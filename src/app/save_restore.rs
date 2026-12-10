@@ -1070,10 +1070,15 @@ impl App {
                         .as_ref()
                         .is_some_and(|p| collab_file_key(&root, p).is_some()))
                 // Do not overwrite a buffer whose format-on-save reply is
-                // already in flight or queued (#1089).
+                // already in flight or queued (#1089). An automatic write
+                // spares the file's other splits too: the deferred write
+                // would meet the disk they changed and report a conflict
+                // croft caused itself.
                 && !(pending_format.as_deref() == e.path.as_deref()
-                    && pending_format_buf.is_none_or(|id| id == e.buffer_id))
-                && !queued_format.iter().any(|(id, _)| *id == e.buffer_id)
+                    && (automatic || pending_format_buf.is_none_or(|id| id == e.buffer_id)))
+                && !queued_format.iter().any(|(id, p)| {
+                    *id == e.buffer_id || (automatic && e.path.as_ref() == Some(p))
+                })
                 && (!require_delay
                     || e.last_edit_at
                         .is_some_and(|t| t.elapsed() >= Self::AUTO_SAVE_DELAY))
