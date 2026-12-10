@@ -2692,16 +2692,32 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
         // A sheet whose cells cannot be streamed (a chart sheet, a broken
         // part) is skipped rather than built unmeasured, as one whose range
         // cannot be read is below.
+        // Formula cells with no cached result (#1125), `(row, col, formula)`:
+        // read in the same pass and counted in the extent, so the grid
+        // shows them, and makes room for them, within the cell budget.
+        let mut uncached: Vec<(u32, u32, String)> = Vec::new();
         let extent = match &mut workbook {
             calamine::Sheets::Xlsx(x) => {
                 let Ok(mut r) = x.worksheet_cells_reader(&name) else {
                     continue;
                 };
+                let mut shared = std::collections::HashMap::new();
                 let Ok(extent) = streamed_extent(|| {
-                    r.next_cell().map(|c| {
+                    r.next_cell_with_formula_metadata().map(|c| {
                         c.map(|c| {
-                            let (row, col) = c.get_position();
-                            (row, col, matches!(c.get_value(), calamine::DataRef::Empty))
+                            let (row, col) = c.pos;
+                            let empty = matches!(c.value, calamine::DataRef::Empty);
+                            let formula = c
+                                .formula
+                                .and_then(|f| xlsx_formula_text(&mut shared, c.pos, f, empty));
+                            let shown = match formula {
+                                Some(f) if (uncached.len() as u64) < MAX_SHEET_CELLS => {
+                                    uncached.push((row, col, f));
+                                    true
+                                }
+                                _ => false,
+                            };
+                            (row, col, empty && !shown)
                         })
                     })
                 }) else {
@@ -2734,39 +2750,13 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
             Ok(r) => r,
             Err(_) => continue,
         };
-        let origin = range.start().unwrap_or((0, 0));
+        let mut origin = range.start().unwrap_or((0, 0));
         let mut rows: Vec<Vec<String>> = Vec::with_capacity(range.height());
         for row in range.rows() {
             rows.push(row.iter().map(format_cell).collect());
         }
-        // A formula cell whose cached `<v>` was invalidated (e.g. after an
-        // edit saved by croft, #1125) reads as empty in `worksheet_range`;
-        // surface its formula text (`=SUM(...)`) so the grid never shows a
-        // silent blank or an outdated total.
-        if let Ok(formulas) = workbook.worksheet_formula(&name) {
-            let f_origin = formulas.start().unwrap_or((0, 0));
-            for (r, c, formula) in formulas.used_cells() {
-                if formula.trim().is_empty() {
-                    continue;
-                }
-                let abs_r = f_origin.0 as usize + r;
-                let abs_c = f_origin.1 as usize + c;
-                let Some(rel_r) = abs_r.checked_sub(origin.0 as usize) else {
-                    continue;
-                };
-                let Some(rel_c) = abs_c.checked_sub(origin.1 as usize) else {
-                    continue;
-                };
-                if let Some(cell) = rows.get_mut(rel_r).and_then(|row| row.get_mut(rel_c))
-                    && cell.is_empty()
-                {
-                    *cell = if formula.starts_with('=') {
-                        formula.clone()
-                    } else {
-                        format!("={formula}")
-                    };
-                }
-            }
+        if !uncached.is_empty() {
+            (origin, rows) = place_uncached_formulas(origin, rows, uncached);
         }
         let (headers, body) = split_header(rows);
         let col_widths = compute_col_widths(headers.as_ref(), &body);
@@ -2787,6 +2777,102 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
     }
     let _ = Data::Empty; // keeps the import explicit even if unused above
     Ok(out)
+}
+
+/// How a grid cell shows a formula whose result is not known (#1125):
+/// `=SUM(B3:B4)`, the way a spreadsheet's formula bar writes it. Empty for
+/// a formula whose text is not known either.
+pub fn formula_display(formula: &str) -> String {
+    if formula.is_empty() || formula.starts_with('=') {
+        formula.to_string()
+    } else {
+        format!("={formula}")
+    }
+}
+
+/// The formula text an xlsx cell shows when the file has no cached result
+/// for it (#1125), or `None` for a cell that has one or holds no formula.
+/// Each shared formula's anchor is remembered by its index as the cells
+/// stream past, so a later cell of the group gets its own expansion; an
+/// index is a key, never a size, so a crafted one allocates nothing.
+fn xlsx_formula_text(
+    shared: &mut std::collections::HashMap<usize, (String, (u32, u32))>,
+    pos: (u32, u32),
+    formula: calamine::XlsxFormulaMetadata,
+    uncached: bool,
+) -> Option<String> {
+    use calamine::XlsxFormulaMetadata as F;
+    let text = match formula {
+        F::Normal { formula } => formula,
+        F::Shared {
+            shared_index,
+            range,
+            formula,
+        } => {
+            let start = range.map_or(pos, |r| r.start);
+            shared.insert(shared_index, (formula.clone(), start));
+            formula
+        }
+        F::SharedDerived { shared_index } if uncached => {
+            let (template, start) = shared.get(&shared_index)?;
+            calamine::expand_shared_formula(template, *start, pos).ok()?
+        }
+        _ => return None,
+    };
+    (uncached && !text.trim().is_empty()).then_some(text)
+}
+
+/// Lay the formula cells that have no cached result into a sheet's grid
+/// as `=formula` (#1125). calamine's range spans the values only, so the
+/// grid grows to reach a formula outside it, on any side; the formulas
+/// were counted in the sheet's measured extent, so the grown grid is
+/// within the cell budget. Returns the grid's new origin and rows.
+fn place_uncached_formulas(
+    origin: (u32, u32),
+    rows: Vec<Vec<String>>,
+    formulas: Vec<(u32, u32, String)>,
+) -> ((u32, u32), Vec<Vec<String>>) {
+    let width = rows.first().map_or(0, Vec::len);
+    let values = !rows.is_empty() && width > 0;
+    let mut bounds = values.then(|| {
+        (
+            origin.0,
+            origin.1,
+            origin.0 + rows.len() as u32 - 1,
+            origin.1 + width as u32 - 1,
+        )
+    });
+    for &(r, c, _) in &formulas {
+        bounds = Some(match bounds {
+            None => (r, c, r, c),
+            Some((r0, c0, r1, c1)) => (r0.min(r), c0.min(c), r1.max(r), c1.max(c)),
+        });
+    }
+    let Some((r0, c0, r1, c1)) = bounds else {
+        return (origin, rows);
+    };
+    let (height, new_width) = ((r1 - r0) as usize + 1, (c1 - c0) as usize + 1);
+    let mut grid = if values && (r0, c0) == origin && (height, new_width) == (rows.len(), width) {
+        rows
+    } else {
+        let mut grid = vec![vec![String::new(); new_width]; height];
+        if values {
+            let (dr, dc) = ((origin.0 - r0) as usize, (origin.1 - c0) as usize);
+            for (ri, row) in rows.into_iter().enumerate() {
+                for (ci, cell) in row.into_iter().enumerate() {
+                    grid[dr + ri][dc + ci] = cell;
+                }
+            }
+        }
+        grid
+    };
+    for (r, c, formula) in formulas {
+        let cell = &mut grid[(r - r0) as usize][(c - c0) as usize];
+        if cell.is_empty() {
+            *cell = formula_display(&formula);
+        }
+    }
+    ((r0, c0), grid)
 }
 
 fn format_cell(d: &calamine::Data) -> String {
@@ -3364,6 +3450,135 @@ pub(crate) mod tests {
         let reopened = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
         assert_eq!(reopened.sheets[0].cell(0, 1), "4500");
         assert_eq!(reopened.sheets[0].cell(2, 1), "=SUM(B3:B4)");
+    }
+
+    /// The text of one zip member of the workbook at `path`.
+    fn zip_member(path: &std::path::Path, name: &str) -> String {
+        use std::io::Read as _;
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let mut text = String::new();
+        archive
+            .by_name(name)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
+
+    /// #1125: a save clears the cached result of every formula, shared ones
+    /// included, keeps each `<f>` as written, reports each cell's own
+    /// formula, and asks for a recalculation where the workbook had no
+    /// `<calcPr>`. Reopened, formulas outside the values' extent still show.
+    #[test]
+    fn an_xlsx_save_clears_every_formula_cache_shared_ones_included() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("shared.xlsx");
+        xlsx_with(
+            &p,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>n</t></is></c><c r="B1"><f>SUM(A2:A3)</f><v>3</v></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2"><f t="shared" ref="B2:B3" si="0">A2*2</f><v>2</v></c></row><row r="3"><c r="A3"><v>2</v></c><c r="B3"><f t="shared" si="0"/><v>4</v></c><c r="C3" t="str"><f>"x"&amp;A3</f><v>x2</v></c></row>"#,
+        );
+        let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        assert_eq!(view.sheets[0].headers, ["n", "3", ""]);
+        view.sheets[0].set_cell(0, 0, String::from("5"));
+        let report = super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false).unwrap();
+        assert_eq!(report.written, 1);
+        let cleared: Vec<_> = report
+            .cleared_formulas
+            .iter()
+            .map(|(s, r, c, f)| (s.as_str(), *r, *c, f.as_str()))
+            .collect();
+        assert_eq!(
+            cleared,
+            [
+                ("Sheet1", 1, 2, "SUM(A2:A3)"),
+                ("Sheet1", 2, 2, "A2*2"),
+                ("Sheet1", 3, 2, "A3*2"),
+                ("Sheet1", 3, 3, "\"x\"&A3"),
+            ]
+        );
+
+        let sheet = zip_member(&p, "xl/worksheets/sheet1.xml");
+        assert_strict_xml_valid(sheet.as_bytes());
+        assert!(!sheet.contains("<v>3</v>"), "{sheet}");
+        assert!(
+            !sheet.contains("<v>4</v>") && !sheet.contains("x2"),
+            "{sheet}"
+        );
+        assert!(
+            !sheet.contains(r#"t="str""#),
+            "a cleared result keeps no type: {sheet}"
+        );
+        assert!(sheet.contains(r#"<f t="shared" si="0"/>"#), "{sheet}");
+        assert!(
+            sheet.contains("<f>&quot;x&quot;&amp;A3</f>") || sheet.contains(r#"<f>"x"&amp;A3</f>"#),
+            "{sheet}"
+        );
+        assert!(sheet.contains("<v>5</v>"), "the edit landed: {sheet}");
+        let workbook = zip_member(&p, "xl/workbook.xml");
+        assert!(
+            workbook.contains(r#"<calcPr fullCalcOnLoad="1"/></workbook>"#),
+            "{workbook}"
+        );
+
+        let reopened = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        let s = &reopened.sheets[0];
+        assert_eq!(s.origin, (0, 0));
+        assert_eq!(s.headers, ["n", "=SUM(A2:A3)", ""]);
+        assert_eq!(s.rows, [["5", "=A2*2", ""], ["2", "=A3*2", "=\"x\"&A3"]]);
+    }
+
+    /// #1125: a formula with no cached result above, left of, below or right
+    /// of every value widens the grid to reach it instead of vanishing.
+    #[test]
+    fn uncached_formulas_outside_the_values_widen_the_grid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("around.xlsx");
+        xlsx_with(
+            &p,
+            r#"<row r="1"><c r="A1"><f>B2+1</f></c></row><row r="2"><c r="B2"><v>1</v></c><c r="C2"><v>2</v></c></row><row r="4"><c r="D4"><f>C2*2</f></c></row>"#,
+        );
+        let view = super::open_sheet(&p).unwrap();
+        let s = &view.sheets[0];
+        assert_eq!(s.origin, (0, 0));
+        assert_eq!(s.headers, ["=B2+1", "", "", ""]);
+        assert_eq!(
+            s.rows,
+            [["", "1", "2", ""], ["", "", "", ""], ["", "", "", "=C2*2"],]
+        );
+        assert_eq!(s.col_count(), 4);
+    }
+
+    /// #1125 (review): formulas count toward the cell budget like values, so
+    /// two at opposite corners are refused before any grid is built for them.
+    #[test]
+    fn an_xlsx_with_uncached_formulas_at_opposite_corners_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("corner-formulas.xlsx");
+        xlsx_with(
+            &p,
+            r#"<row r="1"><c r="A1"><f>1+1</f></c></row><row r="1048576"><c r="XFD1048576"><f>2+2</f></c></row>"#,
+        );
+        let Err(err) = super::open_sheet(&p) else {
+            panic!("must be refused");
+        };
+        let err = err.to_string();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    /// #1125: a shared formula's index is only a key: one far past any real
+    /// group allocates nothing, and the group's cells still expand.
+    #[test]
+    fn a_huge_shared_formula_index_opens_and_expands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("si.xlsx");
+        xlsx_with(
+            &p,
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="shared" ref="B1:B2" si="4000000000">A1*3</f></c></row><row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="shared" si="4000000000"/></c></row>"#,
+        );
+        let view = super::open_sheet(&p).unwrap();
+        let s = &view.sheets[0];
+        assert_eq!(s.headers, ["1", "=A1*3"]);
+        assert_eq!(s.rows, [["2", "=A2*3"]]);
     }
 
     /// #1125: `fullCalcOnLoad="1"` joins an existing `<calcPr>` (replacing
