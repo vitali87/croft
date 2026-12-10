@@ -1754,12 +1754,12 @@ impl App {
         jump.install_note = crate::zoxide::install_outcome();
         if crate::widgets::zoxide_jump::looks_like_path(&needle) {
             // Listing the folder a path names reads every entry, and the
-            // folder can be huge or on a slow mount: one thread lists it,
-            // only ever for the newest query (#949). A query typed while it
-            // is busy waits for it in place of the one before, so a mount
-            // that does not answer holds up one thread, not one per key.
-            // Until it answers the list is empty, so Enter never takes a
-            // stale row.
+            // folder can be huge or on a slow mount: the lister lists it off
+            // the input thread, only ever for the newest query (#949). A
+            // listing stuck on a mount that does not answer holds up only
+            // itself, and at most three threads are ever at it, not one per
+            // key. Until it answers the list is empty, so Enter never takes
+            // a stale row.
             jump.set_path_results(Vec::new());
             jump.listing = true;
             let typed = TypedPath {
@@ -1947,9 +1947,10 @@ impl App {
     /// row, it takes a typed path. Either way the folder is checked off the
     /// input thread, as it can be on a slow mount, and the Enter waits for
     /// the check ([`App::poll_zoxide_path_check`]) while keys, Esc
-    /// included, carry on (#949). The checks share one thread, which takes
-    /// only the newest Enter's, so Enters on a mount that does not answer
-    /// hold up one thread between them.
+    /// included, carry on (#949). Only the newest Enter's check is
+    /// answered; one stuck on a mount that does not answer holds up only
+    /// itself, and Enters on such a mount keep at most three threads busy
+    /// between them.
     pub(super) fn apply_zoxide_jump_selection(&mut self) {
         let Some(jump) = self.zoxide_jump.as_ref() else {
             return;
@@ -2313,6 +2314,12 @@ impl App {
     fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
         // The review queue being left is saved under its own root first.
         self.persist_agent_ledger(true);
+        // A jump or Add Folder popup open over the workspace being left
+        // goes with it, and so do its folder listing and the Enter waiting
+        // on its check: they were asked for in the old workspace (a
+        // relative path read against its root), and must not fill the
+        // popup or add a folder in the new one (#949).
+        self.close_zoxide_jump();
         let display = new_root.display().to_string();
         // The remembered task belongs to the old workspace; Rerun Last Task
         // must rediscover, not rerun the old project's command here.
@@ -3443,11 +3450,11 @@ impl WaitingEnter {
 }
 
 /// Checks the folder an Enter in the jump popup takes, handing back the
-/// folder, or `None` when a typed path is not one (#949).
+/// folder, or `None` when the typed path or row is not one (#949).
 pub(super) type PathChecker = crate::jobs::Latest<PathToCheck, Option<PathBuf>>;
 
-/// The jump popup's folder lister: one thread, for the newest query only
-/// (#949). No thread starts until a path is typed.
+/// The jump popup's folder lister, for the newest query only (#949). No
+/// thread starts until a path is typed.
 pub(super) fn path_lister() -> PathLister {
     crate::jobs::Latest::new("path-complete", |typed: TypedPath, unwanted| {
         let paths = list_typed_path(
@@ -3461,8 +3468,8 @@ pub(super) fn path_lister() -> PathLister {
     })
 }
 
-/// The jump popup's check of the folder Enter takes: one thread, for the
-/// newest Enter only (#949).
+/// The jump popup's check of the folder Enter takes, for the newest Enter
+/// only (#949).
 pub(super) fn path_checker() -> PathChecker {
     crate::jobs::Latest::new("path-check", |asked: PathToCheck, _| match asked {
         PathToCheck::Typed(typed) => crate::widgets::zoxide_jump::expand_path_query(
@@ -3470,19 +3477,27 @@ pub(super) fn path_checker() -> PathChecker {
             &typed.base,
             typed.home.as_deref(),
         )
-        .filter(|p| p.is_dir())
-        .map(|p| p.canonicalize().unwrap_or(p)),
-        // A zoxide row is a bare line from its database, so it can name a
-        // directory in a spelling nothing else in croft uses (a symlinked
-        // `/var/…` for `/private/var/…`). Normalise it here, where the
-        // untrusted path enters, so both of Enter's actions agree: the
-        // folder store keys on `roots.primary().display()`, and two
-        // spellings of one directory would file and restore under
-        // different keys. `add_workspace_folder` canonicalises internally;
-        // the re-root path must not, since its callers rely on the root
-        // being exactly what they passed.
-        PathToCheck::Row(row) => Some(row.canonicalize().unwrap_or(row)),
+        .and_then(checked_folder),
+        // A row can name a folder that has gone, or is a file now, since it
+        // was listed: it is checked as a typed path is (#949).
+        PathToCheck::Row(row) => checked_folder(row),
     })
+}
+
+/// `path` in its canonical spelling when it is a folder (through a
+/// symlink too), or `None` (#949). A zoxide row is a bare line from its
+/// database, so it can name a directory in a spelling nothing else in croft
+/// uses (a symlinked `/var/…` for `/private/var/…`). Normalise it here,
+/// where the untrusted path enters, so both of Enter's actions agree: the
+/// folder store keys on `roots.primary().display()`, and two spellings of
+/// one directory would file and restore under different keys.
+/// `add_workspace_folder` canonicalises internally; the re-root path must
+/// not, since its callers rely on the root being exactly what they passed.
+fn checked_folder(path: PathBuf) -> Option<PathBuf> {
+    if !path.is_dir() {
+        return None;
+    }
+    Some(path.canonicalize().unwrap_or(path))
 }
 
 /// The directories a typed path completes to (#949), with zoxide's matches

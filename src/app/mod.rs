@@ -3184,13 +3184,12 @@ pub struct App {
     /// True while the zoxide popup is picking a folder to ADD to the
     /// workspace (#147) rather than re-rooting; reset on close.
     pub zoxide_add_folder: bool,
-    /// Lists the folder a path typed into the popup names (#949): one
-    /// thread for the newest query, which a mount that does not answer
-    /// holds up without a thread per key piling on.
+    /// Lists the folder a path typed into the popup names (#949), for the
+    /// newest query: a mount that does not answer holds up only the
+    /// listing stuck on it, without a thread per key piling on.
     zoxide_path_lister: PathLister,
     /// Checks the folder an Enter in the popup takes, the highlighted row
-    /// or a typed path, off the input thread (#949): one thread for the
-    /// newest Enter.
+    /// or a typed path, off the input thread (#949), for the newest Enter.
     zoxide_path_checker: PathChecker,
     /// The Enter waiting on [`Self::zoxide_path_checker`] (#949); closing
     /// the popup or editing the text lets go of it.

@@ -2299,8 +2299,8 @@ impl Named for PathToCheck {
 
 /// A mount that does not answer, under the jump popup's path work (#949
 /// review): the work says which path it was handed and on which thread,
-/// waits until the test lets it go, then says whether it had heard that
-/// nobody wants its answer.
+/// and for a path on the mount waits until the test lets it go, then says
+/// whether it had heard that nobody wants its answer.
 struct StuckMount {
     asked: std::sync::mpsc::Receiver<(String, std::thread::ThreadId)>,
     heard: std::sync::mpsc::Receiver<(String, bool)>,
@@ -2309,9 +2309,19 @@ struct StuckMount {
 
 impl StuckMount {
     /// The work, answering each path it names with `answer`, on a thread
-    /// named `name`, behind a mount that does not answer.
+    /// named `name`, with every path behind a mount that does not answer.
     fn under<Req: Named, T: Send + 'static>(
         name: &str,
+        answer: impl Fn(&str) -> T + Send + Sync + 'static,
+    ) -> (Self, crate::jobs::Latest<Req, T>) {
+        Self::under_some(name, |_| true, answer)
+    }
+
+    /// [`Self::under`], with only the paths `on_mount` picks behind the
+    /// mount: the rest are local, and answered at once.
+    fn under_some<Req: Named, T: Send + 'static>(
+        name: &str,
+        on_mount: impl Fn(&str) -> bool + Send + Sync + 'static,
         answer: impl Fn(&str) -> T + Send + Sync + 'static,
     ) -> (Self, crate::jobs::Latest<Req, T>) {
         let (asked_tx, asked) = std::sync::mpsc::channel();
@@ -2323,9 +2333,11 @@ impl StuckMount {
             move |req: Req, unwanted: &std::sync::atomic::AtomicBool| {
                 let named = req.named();
                 let _ = asked_tx.send((named.clone(), std::thread::current().id()));
-                let _ = let_go.lock().unwrap().recv();
-                let told = unwanted.load(std::sync::atomic::Ordering::Relaxed);
-                let _ = heard_tx.send((named.clone(), told));
+                if on_mount(&named) {
+                    let _ = let_go.lock().unwrap().recv();
+                    let told = unwanted.load(std::sync::atomic::Ordering::Relaxed);
+                    let _ = heard_tx.send((named.clone(), told));
+                }
                 answer(&named)
             },
         );
@@ -2353,13 +2365,13 @@ impl StuckMount {
     }
 }
 
-/// #949 review: typing over a folder listing stuck on a mount that does
-/// not answer starts no other listing. Each key only replaces the query
-/// waiting for the one thread; once the mount answers, the stuck listing
-/// (told nobody wants it) is dropped, and only the newest query is listed,
-/// on the same thread, and shown.
+/// #949 review: typing over folder listings stuck on a mount that does not
+/// answer starts at most two more listings, each on a thread of its own;
+/// past that, each key only replaces the query waiting. Once the mount
+/// answers, the stuck listings (told nobody wants them) are dropped, and
+/// only the newest query is listed and shown.
 #[test]
-fn typing_over_a_stuck_folder_listing_lists_only_the_newest_query_on_one_thread() {
+fn typing_over_a_stuck_folder_listing_starts_at_most_two_more_and_lists_only_the_newest() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let (mount, lister) = StuckMount::under("path-complete", |text| {
@@ -2368,8 +2380,6 @@ fn typing_over_a_stuck_folder_listing_lists_only_the_newest_query_on_one_thread(
     app.zoxide_path_lister = lister;
 
     type_into_add_folder(&mut app, "/mnt");
-    let (first, thread) = mount.next_asked();
-    assert_eq!(first, "/", "the first key starts the one listing");
     let newest = "/mnt/slow/project/src";
     for c in newest["/mnt".len()..].chars() {
         app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
@@ -2378,22 +2388,36 @@ fn typing_over_a_stuck_folder_listing_lists_only_the_newest_query_on_one_thread(
     let jump = app.zoxide_jump.as_ref().unwrap();
     assert!(jump.listing && jump.results.is_empty());
     assert_eq!(jump.query, newest);
+    let stuck: std::collections::HashSet<(String, std::thread::ThreadId)> =
+        (0..3).map(|_| mount.next_asked()).collect();
+    let queries: std::collections::HashSet<String> =
+        stuck.iter().map(|(query, _)| query.clone()).collect();
+    let threads: std::collections::HashSet<_> = stuck.iter().map(|(_, thread)| *thread).collect();
+    assert_eq!(
+        queries,
+        std::collections::HashSet::from(["/", "/m", "/mn"].map(String::from)),
+        "the first keys' listings, and no more"
+    );
+    assert_eq!(threads.len(), 3, "each on a thread of its own");
 
-    assert_eq!(mount.answer(), (String::from("/"), true), "it was told");
+    for _ in 0..3 {
+        let (query, told) = mount.answer();
+        assert!(queries.contains(&query) && told, "it was told");
+    }
     let mut next = None;
     crate::test_budget::await_spawned(
         std::time::Duration::from_secs(1),
         "the newest query's listing to start",
         || {
-            assert!(!app.poll_zoxide_paths(), "the old listing is not shown");
+            assert!(!app.poll_zoxide_paths(), "an old listing is not shown");
             next = mount.asked.try_recv().ok();
             next.is_some()
         },
     );
     assert_eq!(
-        next,
-        Some((newest.to_string(), thread)),
-        "only the newest query is listed next, on the same thread"
+        next.map(|(query, _)| query).as_deref(),
+        Some(newest),
+        "only the newest query is listed next"
     );
     assert_eq!(mount.answer(), (newest.to_string(), false));
     settle_path_listing(&mut app);
@@ -2403,12 +2427,13 @@ fn typing_over_a_stuck_folder_listing_lists_only_the_newest_query_on_one_thread(
     assert!(mount.asked.try_recv().is_err(), "no other query was listed");
 }
 
-/// #949 review: Enters on typed paths whose check is stuck on a mount that
-/// does not answer share its one thread. Editing and pressing Enter again
-/// starts no other check; once the mount answers, only the newest Enter's
-/// path is checked, on the same thread, and its folder added.
+/// #949 review: Enters on typed paths whose checks are stuck on a mount
+/// that does not answer start at most two more checks, each on a thread of
+/// its own; past that, editing and pressing Enter again only replaces the
+/// Enter waiting. Once the mount answers, only the newest Enter's path is
+/// checked, and its folder added.
 #[test]
-fn enters_over_a_stuck_path_check_check_only_the_newest_on_one_thread() {
+fn enters_over_a_stuck_path_check_start_at_most_two_more_and_check_only_the_newest() {
     let tmp = tempfile::tempdir().unwrap();
     let webproj = tmp.path().join("webproj");
     let extra = tmp.path().join("extra_repo");
@@ -2426,37 +2451,47 @@ fn enters_over_a_stuck_path_check_check_only_the_newest_on_one_thread() {
         assert!(!app.poll_zoxide_path_check(), "nothing lands while stuck");
     };
 
-    type_into_add_folder(&mut app, "../extra_rep");
+    type_into_add_folder(&mut app, "../extra_r");
     press(&mut app, KeyCode::Enter);
-    let (first, thread) = mount.next_asked();
-    assert_eq!(first, "../extra_rep");
-    for code in [
-        KeyCode::Char('x'),
-        KeyCode::Enter,
-        KeyCode::Backspace,
-        KeyCode::Char('o'),
-        KeyCode::Enter,
-    ] {
-        press(&mut app, code);
+    for c in "epo".chars() {
+        press(&mut app, KeyCode::Char(c));
+        assert!(app.zoxide_path_check.is_none(), "an edit drops the Enter");
+        press(&mut app, KeyCode::Enter);
     }
     assert_eq!(
         app.zoxide_path_check.as_ref().map(|w| w.query.as_str()),
         Some("../extra_repo")
     );
     assert!(app.zoxide_jump.is_some(), "the newest Enter waits");
+    let stuck: std::collections::HashSet<(String, std::thread::ThreadId)> =
+        (0..3).map(|_| mount.next_asked()).collect();
+    let paths: std::collections::HashSet<String> =
+        stuck.iter().map(|(path, _)| path.clone()).collect();
+    let threads: std::collections::HashSet<_> = stuck.iter().map(|(_, thread)| *thread).collect();
+    assert_eq!(
+        paths,
+        std::collections::HashSet::from(
+            ["../extra_r", "../extra_re", "../extra_rep"].map(String::from)
+        ),
+        "the first Enters' checks, and no more"
+    );
+    assert_eq!(threads.len(), 3, "each on a thread of its own");
 
-    assert_eq!(mount.answer(), (String::from("../extra_rep"), true));
+    for _ in 0..3 {
+        let (path, told) = mount.answer();
+        assert!(paths.contains(&path) && told, "it was told");
+    }
     let mut next = None;
     crate::test_budget::await_spawned(
         std::time::Duration::from_secs(1),
         "the newest Enter's check to start",
         || {
-            assert!(!app.poll_zoxide_path_check(), "the old check is dropped");
+            assert!(!app.poll_zoxide_path_check(), "an old check is dropped");
             next = mount.asked.try_recv().ok();
             next.is_some()
         },
     );
-    assert_eq!(next, Some((String::from("../extra_repo"), thread)));
+    assert_eq!(next.map(|(path, _)| path).as_deref(), Some("../extra_repo"));
     assert_eq!(mount.answer(), (String::from("../extra_repo"), false));
     settle_path_check(&mut app);
     assert!(app.zoxide_jump.is_none(), "the checked folder closes it");
@@ -2472,8 +2507,9 @@ fn enters_over_a_stuck_path_check_check_only_the_newest_on_one_thread() {
 /// path check, as a row can name a folder on a mount that does not answer
 /// (a zoxide entry, or a listing that read only the mount's parent): the
 /// key press returns at once and the popup stays open. Esc lets go of the
-/// waiting Enter, a newer Enter on another row takes its place on the same
-/// thread, and the folder the check hands back is added once it answers.
+/// waiting Enter, a newer Enter on another row takes its place without
+/// waiting for the one still stuck, and the folder the check hands back is
+/// added once it answers.
 #[test]
 fn enter_on_a_highlighted_row_waits_for_a_check_off_the_input_thread() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2517,7 +2553,7 @@ fn enter_on_a_highlighted_row_waits_for_a_check_off_the_input_thread() {
 
     show_rows(&mut app);
     press(&mut app, KeyCode::Enter);
-    let (first, thread) = mount.next_asked();
+    let (first, _) = mount.next_asked();
     assert_eq!(first, named(&share), "a job checks the row's folder");
     assert!(app.zoxide_jump.is_some(), "Enter waits for the check");
     assert!(app.status.contains("checking"), "{}", app.status);
@@ -2533,10 +2569,12 @@ fn enter_on_a_highlighted_row_waits_for_a_check_off_the_input_thread() {
     assert!(!app.poll_zoxide_path_check());
     assert!(!added(&app, &share));
 
-    // An Enter on another row takes the place of the one still stuck.
+    // An Enter on another row takes the place of the one still stuck,
+    // without waiting for it: it is checked on a thread of its own.
     show_rows(&mut app);
     press(&mut app, KeyCode::Enter);
-    assert_eq!(next_asked(&mut app), (named(&share), thread));
+    let (again, stuck) = next_asked(&mut app);
+    assert_eq!(again, named(&share));
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
     assert_eq!(
@@ -2545,14 +2583,17 @@ fn enter_on_a_highlighted_row_waits_for_a_check_off_the_input_thread() {
             .and_then(|w| w.row.as_deref()),
         Some(other.as_path())
     );
-    assert_eq!(mount.answer(), (named(&share), true));
-    assert_eq!(
-        next_asked(&mut app),
-        (named(&other), thread),
-        "only the newest Enter's row is checked next, on the same thread"
-    );
+    let (newest, fresh) = next_asked(&mut app);
+    assert_eq!(newest, named(&other), "the newest Enter's row is checked");
+    assert_ne!(fresh, stuck, "on a thread of its own");
     assert!(app.zoxide_jump.is_some(), "the newest Enter waits");
-    assert_eq!(mount.answer(), (named(&other), false));
+    // The mount answers both, in whichever order: only the newest counts.
+    let answered: std::collections::HashSet<(String, bool)> =
+        (0..2).map(|_| mount.answer()).collect();
+    assert_eq!(
+        answered,
+        std::collections::HashSet::from([(named(&share), true), (named(&other), false)])
+    );
     settle_path_check(&mut app);
     assert!(
         app.zoxide_jump.is_none(),
@@ -2565,6 +2606,158 @@ fn enter_on_a_highlighted_row_waits_for_a_check_off_the_input_thread() {
     );
     assert!(!added(&app, &share));
     assert!(mount.asked.try_recv().is_err(), "no other path was checked");
+}
+
+/// #949 review: Esc on an Enter whose typed path is stuck on a mount that
+/// does not answer gives the popup back: reopened, a local folder's row is
+/// checked and added at once, while the mount is still stuck.
+#[test]
+fn after_esc_on_a_stuck_check_a_local_row_is_added_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let local = tmp.path().join("local");
+    for dir in [&webproj, &local] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut app = App::new(webproj).unwrap();
+    let on_mount = "/mnt/unavailable/project";
+    let (mount, checker) = StuckMount::under_some(
+        "path-check",
+        move |named| named == on_mount,
+        |named| Some(PathBuf::from(named)),
+    );
+    app.zoxide_path_checker = checker;
+
+    type_into_add_folder(&mut app, on_mount);
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(mount.next_asked().0, on_mount, "the check is stuck");
+    app.handle_zoxide_jump_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_none(), "Esc closes at once");
+
+    // Reopened, a local folder's row (zoxide's, say) is taken.
+    app.open_add_folder_picker();
+    app.zoxide_jump
+        .as_mut()
+        .unwrap()
+        .set_results(Some(vec![local.clone()]));
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    settle_path_check(&mut app);
+    assert_eq!(mount.next_asked().0, local.display().to_string());
+    assert!(app.zoxide_jump.is_none(), "the local row closes the popup");
+    let canon_local = local.canonicalize().unwrap();
+    assert!(
+        app.roots.iter().any(|r| r == canon_local.as_path()),
+        "the local row's folder is added with the mount still stuck: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+
+    // The mount answers at last; its Enter was let go of.
+    assert_eq!(mount.answer(), (on_mount.to_string(), true));
+    assert!(!app.poll_zoxide_path_check());
+    assert_eq!(app.roots.iter().count(), 2);
+}
+
+/// #949 review: the workspace changing under an open Add Folder popup (a
+/// clone that lands and opens its folder) closes it, and the folder listing
+/// and the Enter it was waiting on, both asked for in the old workspace,
+/// are dropped: neither fills the popup reopened in the new workspace nor
+/// adds a folder to it.
+#[test]
+fn a_new_primary_root_drops_the_popups_pending_listing_and_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_a = tmp.path().join("a");
+    let ws_c = tmp.path().join("c");
+    let folder_b = tmp.path().join("b");
+    for dir in [&ws_a, &ws_c, &folder_b] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut app = App::new(ws_a).unwrap();
+    let (list_mount, lister) = StuckMount::under("path-complete", |text| {
+        (text.to_string(), vec![PathBuf::from(text).join("listed")])
+    });
+    let (check_mount, checker) =
+        StuckMount::under("path-check", |named| Some(PathBuf::from(named)));
+    app.zoxide_path_lister = lister;
+    app.zoxide_path_checker = checker;
+    let typed = "../b";
+    let type_in = |app: &mut App| {
+        app.open_add_folder_picker();
+        let jump = app.zoxide_jump.as_mut().unwrap();
+        jump.set_results(None);
+        jump.query = typed.to_string();
+    };
+
+    type_in(&mut app);
+    app.refresh_zoxide_results();
+    assert_eq!(list_mount.next_asked().0, typed, "the listing is out");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(check_mount.next_asked().0, typed, "the check is out");
+
+    app.change_workspace_root(ws_c.clone());
+    assert!(app.zoxide_jump.is_none(), "the popup closes");
+    assert!(app.zoxide_path_check.is_none(), "its Enter is let go of");
+
+    // Reopened in the new workspace on the same text, the popup is not
+    // filled from the old one, and the old Enter adds nothing.
+    type_in(&mut app);
+    assert_eq!(list_mount.answer(), (typed.to_string(), true));
+    assert_eq!(check_mount.answer(), (typed.to_string(), true));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the old answers to come in",
+        || {
+            assert!(!app.poll_zoxide_paths(), "the old listing is not shown");
+            assert!(!app.poll_zoxide_path_check(), "the old Enter is not taken");
+            app.zoxide_path_lister.is_idle() && app.zoxide_path_checker.is_idle()
+        },
+    );
+    assert!(app.zoxide_jump.as_ref().unwrap().results.is_empty());
+    assert_eq!(app.roots.as_slice(), [ws_c].as_slice());
+}
+
+/// #949 review: Enter on a row whose folder was removed, or replaced by a
+/// file, since it was listed is refused: the check says it is not a
+/// directory and the popup stays open for another try, in Add Folder and
+/// in the jump alike.
+#[test]
+fn enter_on_a_row_whose_folder_is_gone_or_now_a_file_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let gone = tmp.path().join("gone");
+    let filed = tmp.path().join("filed");
+    for dir in [&webproj, &gone, &filed] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut app = App::new(webproj).unwrap();
+    let roots_before = app.roots.as_slice().to_vec();
+    // The rows were listed, then the folders changed under them.
+    std::fs::remove_dir(&gone).unwrap();
+    std::fs::remove_dir(&filed).unwrap();
+    std::fs::write(&filed, "not a folder").unwrap();
+
+    for add_folder in [true, false] {
+        for row in [&gone, &filed] {
+            if add_folder {
+                app.open_add_folder_picker();
+            } else {
+                app.open_zoxide_jump();
+            }
+            app.zoxide_jump
+                .as_mut()
+                .unwrap()
+                .set_results(Some(vec![row.clone()]));
+            app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+            settle_path_check(&mut app);
+            assert!(
+                app.zoxide_jump.is_some(),
+                "the popup stays for another try: {}",
+                row.display()
+            );
+            assert!(app.status.contains("not a directory"), "{}", app.status);
+            assert_eq!(app.roots.as_slice(), roots_before.as_slice());
+            app.close_zoxide_jump();
+        }
+    }
 }
 
 /// #1345: the Explorer hides a `files.exclude` folder, and only that:
