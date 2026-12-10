@@ -723,6 +723,138 @@ mod tests {
         assert_eq!(r.notes[&2][0].0, "n = 4");
     }
 
+    /// #1068: Live Run installs the buffer as the real `sys.modules["__main__"]`
+    /// module so `unittest.main(exit=False)` and `doctest.testmod()` discover
+    /// and run the script's tests instead of silently reporting green on the
+    /// instrumenter itself.
+    #[test]
+    fn unittest_and_doctest_see_the_script_as_main() {
+        let Ok(out) = Command::new("python3").arg("--version").output() else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        let ut_job = Job {
+            path: dir.path().join("tests_demo.py"),
+            lines: [
+                "import unittest",
+                "def net(price, tax=0.2):",
+                "    return round(price * (1 + tax), 2)",
+                "class TestNet(unittest.TestCase):",
+                "    def test_default_tax(self):",
+                "        self.assertEqual(net(10), 12.5)",
+                "unittest.main(exit=False)",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            python: PathBuf::from("python3"),
+        };
+        let ut = run(&ut_job).expect("unittest script runs");
+        assert!(
+            ut.stdout.contains("FAILED (failures=1)"),
+            "failing unittest must report FAILED, got: {:?}",
+            ut.stdout
+        );
+        assert_eq!(
+            ut.coverage.get(&5),
+            Some(&Coverage::Ran),
+            "unittest method body must run and be covered"
+        );
+
+        let dt_job = Job {
+            path: dir.path().join("doctest_demo.py"),
+            lines: [
+                "import doctest",
+                "def add(a, b):",
+                "    '''",
+                "    >>> add(1, 2)",
+                "    4",
+                "    '''",
+                "    return a + b",
+                "res = doctest.testmod()",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            python: PathBuf::from("python3"),
+        };
+        let dt = run(&dt_job).expect("doctest script runs");
+        let res_note = dt
+            .notes
+            .get(&7)
+            .and_then(|v| v.first())
+            .map(|(s, _)| s.as_str())
+            .unwrap_or("");
+        assert!(
+            res_note.contains("failed=1") && res_note.contains("attempted=1"),
+            "doctest.testmod() must discover and run examples in __main__, got: {res_note:?}"
+        );
+    }
+
+    /// #1068: installing a real `__main__` module lets `pickle.dumps`,
+    /// `typing.get_type_hints` (with `from __future__ import annotations`),
+    /// absent `__doc__`, and `sys.stdout.reconfigure`/`sys.stdout.buffer`
+    /// behave like a normal `python3 file.py` run.
+    #[test]
+    fn pickle_type_hints_and_stdout_stream_api_work_in_live_run() {
+        let Ok(out) = Command::new("python3").arg("--version").output() else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            path: dir.path().join("main_compat.py"),
+            lines: [
+                "from __future__ import annotations",
+                "import pickle, sys, typing",
+                "from dataclasses import dataclass",
+                "@dataclass",
+                "class Node:",
+                "    val: int",
+                "    nxt: typing.Optional[Node] = None",
+                "blob = pickle.dumps(Node(1))",
+                "restored = pickle.loads(blob)",
+                "hints = typing.get_type_hints(Node)",
+                "hints_ok = hints['val'] is int and 'nxt' in hints",
+                "doc_is_none = __doc__ is None",
+                "enc = sys.stdout.encoding",
+                "sys.stdout.reconfigure(encoding='utf-8')",
+                "sys.stdout.buffer.write(b'bytes-ok\\n')",
+                "n_raw = sys.stdout.buffer.write(b'\\xff\\xfe')",
+                "sys.stdout.buffer.write(b'tail\\xe2')",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            python: PathBuf::from("python3"),
+        };
+        let r = run(&job).expect("compat script runs");
+        assert!(
+            !r.notes
+                .values()
+                .flatten()
+                .any(|(_, k)| matches!(k, Kind::Error)),
+            "unexpected runtime error in notes: {:?}",
+            r.notes
+        );
+        assert!(
+            r.notes[&8][0].0.contains("Node(val=1, nxt=None)"),
+            "pickle round-trip failed: {:?}",
+            r.notes.get(&8)
+        );
+        assert_eq!(r.notes[&10][0].0, "hints_ok = True");
+        assert_eq!(r.notes[&11][0].0, "doc_is_none = True");
+        assert_eq!(r.notes[&12][0].0, "enc = 'utf-8'");
+        assert_eq!(r.notes[&15][0].0, "n_raw = 2");
+        assert_eq!(r.stdout, "bytes-ok\n\u{fffd}\u{fffd}tail\u{fffd}");
+    }
+
     /// What a script starts and leaves running is killed when its run ends,
     /// not left behind: Live Run re-runs the file on every pause in typing,
     /// so a script that starts a server would otherwise leave one more each

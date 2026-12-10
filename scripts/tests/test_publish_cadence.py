@@ -201,10 +201,55 @@ class Cli(unittest.TestCase):
         self.assertEqual(got["released"], "true")
         self.assertEqual(got["publish"], "false")
 
-    def test_a_release_alone_does_not_make_an_unpublished_head_due(self):
+    def test_a_released_unpublished_head_is_due_without_force(self):
+        # GitHub release went out first, then crates.io upload failed or timed
+        # out: even below the cadence, an already-released version missing from
+        # crates.io must be uploaded so GitHub Releases and crates.io stay 1:1.
         proc = self.run_cli("--every", "50", "--released")
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = self.outputs(proc)
+        self.assertEqual(got["version"], "0.2.5")
+        self.assertEqual(got["released"], "true")
+        self.assertEqual(got["already_published"], "false")
+        self.assertEqual(got["publish"], "true")
+
+    def test_a_released_unpublished_ancestor_is_selected_over_newer_head(self):
+        # Mirrors v0.2.257 released on GitHub while main moved on to 0.2.259
+        # and crates.io is still at 0.2.232: select 0.2.3 so its crates.io
+        # upload completes instead of abandoning it or cutting 0.2.5.
+        released = self.dir / "released.txt"
+        released.write_text("v0.2.3\nv0.2.2\nnightly\n")
+        proc = self.run_cli("--every", "50", "--released-file", str(released))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = self.outputs(proc)
+        self.assertEqual(got["version"], "0.2.3")
+        self.assertEqual(got["latest_published"], "0.2.2")
+        self.assertEqual(got["already_published"], "false")
+        self.assertEqual(got["released"], "true")
+        self.assertEqual(got["publish"], "true")
+
+    def test_released_only_never_starts_a_new_release_when_none_is_awaiting_upload(self):
+        # Used on workflow_run completions so a failed release.yml build never
+        # re-dispatches itself in a loop even when bumps >= every.
+        released = self.dir / "released.txt"
+        released.write_text("v0.2.2\n")
+        proc = self.run_cli(
+            "--every", "1", "--released-file", str(released), "--released-only"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.outputs(proc)["publish"], "false")
+
+    def test_released_only_uploads_a_github_release_missing_from_crates_io(self):
+        released = self.dir / "released.txt"
+        released.write_text("v0.2.4\nv0.2.2\n")
+        proc = self.run_cli(
+            "--every", "50", "--released-file", str(released), "--released-only"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = self.outputs(proc)
+        self.assertEqual(got["version"], "0.2.4")
+        self.assertEqual(got["released"], "true")
+        self.assertEqual(got["publish"], "true")
 
     def test_refuses_a_head_the_history_does_not_start_with(self):
         # A history whose first entry is not Cargo.toml's version was read

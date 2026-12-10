@@ -225,6 +225,8 @@ impl App {
                     self.run_debug.feedback_is_error = false;
                     self.watch_baseline_pending = true;
                     self.debug.pause_reason = Some(reason);
+                    self.debug.revealed_stop = None;
+                    self.clear_all_stop_lines();
                 }
                 // What the exception stop threw (#864): the panel's pill and
                 // the status line, which has the width the pill lacks.
@@ -283,6 +285,7 @@ impl App {
                     .focused()
                     .and_then(|s| s.stack_frames.first())
                     .map(|f| (f.name.clone(), f.path.is_some()));
+                let has_source = top.as_ref().is_some_and(|(_, s)| *s);
                 if let Some((frame, has_source)) = top
                     && let Some(reason) = self.debug.pause_reason.take()
                 {
@@ -291,10 +294,12 @@ impl App {
                     self.announce_event(said);
                     changed = true;
                 }
-                if let Some(loc) = loc
-                    && self.editor.stop_line.as_ref() != Some(&loc)
+                if has_source
+                    && let Some(loc) = loc
+                    && self.debug.revealed_stop.as_ref() != Some(&loc)
                 {
-                    self.editor.stop_line = Some(loc);
+                    self.debug.revealed_stop = Some(loc.clone());
+                    self.reveal_debug_location(&loc.0, loc.1);
                     // A re-stop at the same location can re-arm the arrow
                     // without a fresh InspectionUpdated on this tick; rebuild
                     // the trailers here too so arrow and values never split
@@ -305,7 +310,8 @@ impl App {
             }
             Some(SessionPhase::Terminated) => {
                 self.debug.pause_reason = None;
-                self.editor.stop_line = None;
+                self.debug.revealed_stop = None;
+                self.clear_all_stop_lines();
                 self.editor.unverified_breakpoints.clear();
                 // A session that ends on its own must take croft's own
                 // breakpoint with it, exactly as Shift+F5 does (#373):
@@ -407,7 +413,8 @@ impl App {
                 changed = true;
             }
             _ => {
-                if self.editor.stop_line.take().is_some() {
+                self.debug.revealed_stop = None;
+                if self.clear_all_stop_lines() {
                     // The trailers clear wherever the stop arrow clears
                     // (#136 review): this arm catches every phase change the
                     // four explicit resume sites don't, guarded the same way
