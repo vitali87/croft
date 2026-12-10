@@ -97,6 +97,50 @@ pub fn blame(root: &Path, rel_path: &str) -> Blame {
     )
 }
 
+/// Per-line blame for `rel_path` against unsaved buffer `contents` via
+/// `git blame --porcelain --contents - -- <path>` (#1079). Commits are
+/// aligned to the buffer's current lines so insertions and deletions do not
+/// blank blame across untouched committed lines before the file is saved.
+pub fn blame_contents(root: &Path, rel_path: &str, contents: &[u8]) -> Blame {
+    let (dir, name) = file_cwd(root, rel_path);
+    let Some(path_str) = dir.to_str() else {
+        return Blame::default();
+    };
+    let mut cmd = Git::new()
+        .without_optional_locks()
+        .at(path_str)
+        .args(["blame", "--porcelain", "--contents", "-", "--", &name])
+        .into_command();
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return Blame::default();
+    };
+    let stdin = child.stdin.take();
+    // Write stdin on a scoped thread while reading stdout so large buffers
+    // cannot deadlock on a full pipe.
+    let output = std::thread::scope(|s| {
+        if let Some(mut stdin) = stdin {
+            s.spawn(move || {
+                use std::io::Write as _;
+                let _ = stdin.write_all(contents);
+            });
+        }
+        child.wait_with_output()
+    });
+    let Ok(output) = output else {
+        return Blame::default();
+    };
+    if !output.status.success() {
+        return Blame::default();
+    }
+    parse_blame(
+        &String::from_utf8_lossy(&output.stdout),
+        current_unix_seconds(),
+    )
+}
+
 /// Parse `git blame --porcelain` output into the [`Blame`] of each source
 /// line, in order. Porcelain groups each line as a header (`<hash> <orig>
 /// <final> [group]`), then the commit's `author`, `author-time`, `summary`,

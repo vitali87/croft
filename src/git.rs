@@ -25,6 +25,7 @@ mod worktrees;
 pub use blame::Blame;
 pub use blame::BlameCommit;
 pub use blame::blame;
+pub use blame::blame_contents;
 #[cfg(test)]
 use blame::*;
 pub use branches::BranchInfo;

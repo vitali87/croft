@@ -27,6 +27,73 @@ pub(super) fn config_watch_paths(settings_chain: &[PathBuf]) -> Vec<PathBuf> {
     paths
 }
 
+/// Read an existing override layer file safely before updating it: a missing
+/// file returns empty text, while symlinks (when `reject_symlink` is true),
+/// non-regular files (such as FIFOs or directories), and files over 1 MiB are
+/// refused without blocking the UI thread.
+fn read_override_layer_file(
+    path: &std::path::Path,
+    reject_symlink: bool,
+) -> std::io::Result<String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 1024 * 1024;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if reject_symlink && m.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "is a symlink — refusing to write through it",
+            ));
+        }
+        Ok(m) if !m.file_type().is_symlink() && !m.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file — refusing to read",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_NONBLOCK;
+        if reject_symlink {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file — refusing to read",
+        ));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("larger than {MAX_BYTES} bytes — refusing to read"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("larger than {MAX_BYTES} bytes — refusing to read"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 impl App {
     /// Replace the gear menu with the Color Theme picker: one row per theme,
     /// a check on the active one. Selecting a row switches + persists it.
@@ -326,8 +393,9 @@ impl App {
             ListRow {
                 id: String::from("toggle:screen_reader"),
                 label: format!(
-                    "Accessibility: Screen Reader Mode: {}",
-                    on_off(self.screen_reader)
+                    "Accessibility: Screen Reader Mode: {}{}",
+                    on_off(self.screen_reader),
+                    prov("screen_reader")
                 ),
             },
         ];
@@ -335,6 +403,303 @@ impl App {
             ListPicker::new(ListPurpose::Settings, "Settings", rows),
             "No settings",
         );
+    }
+
+    /// Backing `Prefs` key, human label, next JSON value, and next display
+    /// string for every persisted toggle row in [`Self::open_settings_view`]
+    /// (#1055). Session-only toggles (`code_lens`, `terminal_suggestions`)
+    /// return `None`.
+    fn settings_hub_toggle_spec(
+        &self,
+        row_id: &str,
+    ) -> Option<(&'static str, &'static str, serde_json::Value, String)> {
+        let on_off = |b: bool| String::from(if b { "on" } else { "off" });
+        match row_id {
+            "toggle:auto_close_pairs" => {
+                let next = !self.auto_close_pairs;
+                Some((
+                    "disable_auto_close_pairs",
+                    "Auto Closing Pairs",
+                    serde_json::Value::Bool(!next),
+                    on_off(next),
+                ))
+            }
+            "toggle:format_on_save" => {
+                let next = !self.format_on_save;
+                Some((
+                    "format_on_save",
+                    "Format on Save",
+                    serde_json::Value::Bool(next),
+                    on_off(next),
+                ))
+            }
+            "toggle:auto_save" => {
+                let next = !self.auto_save;
+                Some((
+                    "auto_save",
+                    "Auto Save",
+                    serde_json::Value::Bool(next),
+                    on_off(next),
+                ))
+            }
+            "toggle:auto_save_on_focus_change" => {
+                let next = !self.auto_save_on_focus_change;
+                Some((
+                    "auto_save_on_focus_change",
+                    "Auto Save on Focus Change",
+                    serde_json::Value::Bool(next),
+                    on_off(next),
+                ))
+            }
+            "toggle:inline_blame" => {
+                let next = !self.inline_blame_enabled;
+                Some((
+                    "disable_inline_blame",
+                    "Inline Blame",
+                    serde_json::Value::Bool(!next),
+                    on_off(next),
+                ))
+            }
+            "toggle:indent_guides" => {
+                let next = !self.indent_guides_enabled;
+                Some((
+                    "disable_indent_guides",
+                    "Indent Guides",
+                    serde_json::Value::Bool(!next),
+                    on_off(next),
+                ))
+            }
+            "toggle:bracket_colors" => {
+                let next = !self.bracket_colors_enabled;
+                Some((
+                    "disable_bracket_colors",
+                    "Bracket Pair Colorization",
+                    serde_json::Value::Bool(!next),
+                    on_off(next),
+                ))
+            }
+            "toggle:render_whitespace" => {
+                let next = self.whitespace_mode.next();
+                Some((
+                    "render_whitespace",
+                    "Render Whitespace",
+                    serde_json::Value::String(next.pref_id().to_string()),
+                    next.label().to_string(),
+                ))
+            }
+            "toggle:line_numbers" => {
+                let next = self.line_numbers.next();
+                Some((
+                    "line_numbers",
+                    "Line Numbers",
+                    serde_json::Value::String(next.pref_id().to_string()),
+                    next.pref_id().to_string(),
+                ))
+            }
+            "toggle:vim_mode" => {
+                let next = !self.vim.enabled;
+                Some((
+                    "vim_mode",
+                    "Vim Mode",
+                    serde_json::Value::Bool(next),
+                    on_off(next),
+                ))
+            }
+            "toggle:multi_cursor_persist" => {
+                let next = !self.multi_cursor_persist;
+                Some((
+                    "multi_cursor_persist",
+                    "Multi-Cursor Persistence",
+                    serde_json::Value::Bool(next),
+                    on_off(next),
+                ))
+            }
+            "toggle:inline_values" => {
+                let next = !self.inline_values_enabled;
+                Some((
+                    "disable_inline_values",
+                    "Inline Values",
+                    serde_json::Value::Bool(!next),
+                    on_off(next),
+                ))
+            }
+            "toggle:inlay_hints" => {
+                let next = !self.inlay_hints_enabled;
+                Some((
+                    "disable_inlay_hints",
+                    "Inlay Hints",
+                    serde_json::Value::Bool(!next),
+                    on_off(next),
+                ))
+            }
+            "toggle:format_on_type" => {
+                let next = !self.format_on_type;
+                Some((
+                    "format_on_type",
+                    "Format on Type",
+                    serde_json::Value::Bool(next),
+                    on_off(next),
+                ))
+            }
+            "toggle:copy_on_select" => {
+                let next = !self.copy_on_select;
+                Some((
+                    "copy_on_select",
+                    "Copy on Selection",
+                    serde_json::Value::Bool(next),
+                    on_off(next),
+                ))
+            }
+            "toggle:log_highlight" => {
+                let next = !self.log_highlight;
+                Some((
+                    "disable_log_highlight",
+                    "Log Highlighting",
+                    serde_json::Value::Bool(!next),
+                    on_off(next),
+                ))
+            }
+            "toggle:secret_redaction" => {
+                let next = !self.secret_redaction;
+                Some((
+                    "disable_secret_redaction",
+                    "Redact Secrets",
+                    serde_json::Value::Bool(!next),
+                    on_off(next),
+                ))
+            }
+            "toggle:screen_reader" => {
+                let next = !self.screen_reader;
+                Some((
+                    "screen_reader",
+                    "Screen Reader Mode",
+                    serde_json::Value::Bool(next),
+                    on_off(next),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Merge settings for the hub: uses [`Self::merged_settings_here`] in
+    /// normal runs and when a test redirected `self.config_dir`, and
+    /// [`crate::config_layers::load_merged`] in default test runs so the
+    /// developer's `~/.config/croft` never leaks in.
+    fn merged_settings_for_hub(&self) -> crate::config_layers::MergedConfig {
+        if cfg!(test) && self.config_dir == crate::paths::config_dir() {
+            crate::config_layers::load_merged(Some(self.roots.primary()))
+        } else {
+            self.merged_settings_here()
+        }
+    }
+
+    /// Handle a Settings hub toggle when a layer above `User` currently decides
+    /// the key (#1055): write the flipped value to the winning local override
+    /// layer (`.croft/config.local.json` for workspace layers, `config.local.json`
+    /// for synced/user-local layers) and re-merge so the change persists across
+    /// settings reloads and relaunches instead of silently reverting. Returns
+    /// `true` when this method handled the toggle (either saved or refused on
+    /// write error without mutating runtime state).
+    pub(super) fn try_toggle_higher_layer_setting(&mut self, row_id: &str) -> bool {
+        use crate::config_layers::LayerKind;
+        // Preserve the disabled-extension guard in `toggle_vim_mode()` rather
+        // than saving `vim_mode: true` when the Vim extension is disabled.
+        if row_id == "toggle:vim_mode" && !self.is_extension_enabled("vim") {
+            return false;
+        }
+        let Some((key, name, next_val, val_label)) = self.settings_hub_toggle_spec(row_id) else {
+            return false;
+        };
+        let deciding = crate::config_layers::layer_of(&self.settings_provenance, key);
+        if deciding <= LayerKind::User {
+            return false;
+        }
+        let (path, target_label, already_there, workspace_local) = match deciding {
+            LayerKind::VsCodeWorkspace | LayerKind::Workspace | LayerKind::WorkspaceLocal => {
+                let root = self.roots.primary().to_path_buf();
+                if let Err(e) = crate::config_layers::ensure_workspace_local_ignored(&root) {
+                    self.status = format!("Could not prepare .croft/: {e}");
+                    return true;
+                }
+                (
+                    crate::config_layers::workspace_local_config_path(&root),
+                    ".croft/config.local.json",
+                    deciding == LayerKind::WorkspaceLocal,
+                    true,
+                )
+            }
+            LayerKind::Synced | LayerKind::UserLocal => {
+                if cfg!(test) && self.config_dir == crate::paths::config_dir() {
+                    self.status = format!(
+                        "{name} is set by {} (config.local.json); open it to change",
+                        deciding.label()
+                    );
+                    return true;
+                }
+                (
+                    self.config_dir.join("config.local.json"),
+                    "config.local.json",
+                    deciding == LayerKind::UserLocal,
+                    false,
+                )
+            }
+            LayerKind::Default | LayerKind::User => return false,
+        };
+        let text = match read_override_layer_file(&path, workspace_local) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("{target_label}: {e}");
+                return true;
+            }
+        };
+        let new = match crate::settings_editor::set_key_for_platform(
+            &text,
+            key,
+            next_val,
+            crate::config_layers::current_platform(),
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("{target_label}: {e}");
+                return true;
+            }
+        };
+        let written = if workspace_local {
+            // `.croft/` was already created and verified non-symlink by
+            // `ensure_workspace_local_ignored`; write without following links.
+            crate::config_sync::write_own_no_follow(&path, new)
+        } else {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| crate::config_sync::write_own(&path, new))
+        };
+        if let Err(e) = written {
+            self.status = format!("{target_label}: {e}");
+            return true;
+        }
+        let merged = self.merged_settings_for_hub();
+        for w in &merged.warnings {
+            crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
+        }
+        self.settings_chain = merged.chain;
+        let mut watch_paths = config_watch_paths(&self.settings_chain);
+        for p in self.project_snippet_watch_paths() {
+            if !watch_paths.contains(&p) {
+                watch_paths.push(p);
+            }
+        }
+        self.config_watch.set_paths(watch_paths);
+        self.settings_provenance = merged.provenance;
+        self.apply_merged_settings(&merged.prefs);
+        self.status = if already_there {
+            format!("{name}: {val_label} (saved to {target_label})")
+        } else {
+            format!(
+                "{name}: {val_label} (saved to {target_label}, overriding {})",
+                deciding.label()
+            )
+        };
+        true
     }
 
     /// Preferences: Open Workspace Settings (#251) — the committed
@@ -1499,6 +1864,7 @@ impl App {
         if !p.disable_inline_blame && !self.inline_blame_enabled {
             // Re-enabling refetches, like toggle_inline_blame.
             self.blame_fetched = None;
+            self.blame_fetched_seq = None;
         }
         self.inline_blame_enabled = !p.disable_inline_blame;
         self.editor.blame_enabled = self.inline_blame_enabled;
@@ -1547,6 +1913,7 @@ impl App {
             self.refresh_inline_values();
         }
         self.save_before_debug = !p.disable_save_before_debug;
+        self.quick_open_preview = p.quick_open_preview;
         self.explorer_views = ExplorerViewVisibility::from_prefs(p.explorer_views);
         self.set_host_accents(&p.host_accents);
         let old = std::mem::replace(&mut self.applied_settings, p.clone());

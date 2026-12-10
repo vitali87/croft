@@ -81,6 +81,10 @@ pub(super) const RESUME_CHILD_ENV: &str = "CROFT_SESSION_RESUME_CHILD";
 
 pub(super) const RESUME_TOKEN_ENV: &str = "CROFT_SESSION_RESUME_TOKEN";
 
+pub(super) const RESUME_OWNER_TOKEN_ENV: &str = "CROFT_SESSION_RESUME_OWNER_TOKEN";
+
+pub(super) const RESUME_EPHEMERAL_ENV: &str = "CROFT_SESSION_RESUME_EPHEMERAL";
+
 /// This process's SIGPIPE action, read without changing it.
 pub(super) fn sigpipe_action() -> Option<libc::sigaction> {
     let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -160,7 +164,9 @@ pub(super) fn swap_to_new_image(host: &Host, exe: &Path, handoff: &HandoffFds) -
         .env(RESUME_LISTENER_ENV, handoff.listener.to_string())
         .env(RESUME_MASTER_ENV, handoff.master.to_string())
         .env(RESUME_CHILD_ENV, handoff.child_pid.to_string())
-        .env(RESUME_TOKEN_ENV, &host.token);
+        .env(RESUME_TOKEN_ENV, &host.token)
+        .env(RESUME_OWNER_TOKEN_ENV, &host.owner_token)
+        .env(RESUME_EPHEMERAL_ENV, if host.ephemeral { "1" } else { "0" });
     use std::os::unix::process::CommandExt;
     // `exec` puts SIGPIPE back to its default for the new image before it
     // calls execve, and a failed exec leaves it there: this host would then
@@ -188,6 +194,8 @@ pub(super) struct ResumedSession {
     master: std::os::fd::RawFd,
     child_pid: u32,
     token: String,
+    owner_token: Option<String>,
+    ephemeral: bool,
 }
 
 /// Adopt a predecessor's session from the resume environment. `Ok(None)`
@@ -217,6 +225,8 @@ pub(super) fn resume_from(var: impl Fn(&str) -> Option<String>) -> Result<Option
         .parse()
         .context("resume child pid unparseable")?;
     let token = var(RESUME_TOKEN_ENV).context("resume var CROFT_SESSION_RESUME_TOKEN missing")?;
+    let owner_token = var(RESUME_OWNER_TOKEN_ENV);
+    let ephemeral = var(RESUME_EPHEMERAL_ENV).as_deref() == Some("1");
     // The fds were inherited without CLOEXEC by necessity; restore it so
     // they stop leaking into anything this image ever execs.
     set_cloexec(listener_fd, true)?;
@@ -232,6 +242,8 @@ pub(super) fn resume_from(var: impl Fn(&str) -> Option<String>) -> Result<Option
         master,
         child_pid,
         token,
+        owner_token,
+        ephemeral,
     }))
 }
 
@@ -255,9 +267,15 @@ pub(super) fn run_resumed(socket: &Path, resumed: ResumedSession) -> Result<i32>
     };
     let reader = dup(resumed.master)?;
     let writer = dup(resumed.master)?;
+    let owner_token = match resumed.owner_token.or_else(|| read_owner_token(socket)) {
+        Some(t) => t,
+        None => random_token()?,
+    };
     run_host(
         socket,
         &resumed.token,
+        &owner_token,
+        resumed.ephemeral,
         resumed.listener,
         Box::new(reader),
         Box::new(writer),
