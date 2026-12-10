@@ -1,0 +1,1 @@
+feature: End-to-end encrypted cloud client (`croft login`, `croft logout`, `croft status`, `croft daemon`) to observe and control running Croft workspaces remotely across devices, with silent screen mirroring, same-owner control claiming, ground-truth PTY sizing, and ephemeral per-window auto-hosting.

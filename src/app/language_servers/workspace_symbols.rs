@@ -10,6 +10,7 @@ impl App {
     /// after Quick Open's `#`). The query goes to every running language
     /// server; results stream in via [`Self::drain_lsp_workspace_symbols`].
     pub(in crate::app) fn open_workspace_symbols(&mut self, initial: &str) {
+        self.dismiss_context_menu();
         if self.workspace_symbols.is_some() {
             return;
         }

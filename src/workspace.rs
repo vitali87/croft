@@ -95,6 +95,11 @@ impl WorkspaceRoots {
     pub fn is_multi(&self) -> bool {
         self.roots.len() > 1
     }
+
+    /// Borrow the ordered slice of workspace root paths.
+    pub fn as_slice(&self) -> &[PathBuf] {
+        &self.roots
+    }
 }
 
 /// Display labels for a root set, disambiguated: the folder name alone

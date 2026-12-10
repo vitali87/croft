@@ -1,1 +1,1 @@
-- Saving `.xlsx` cell edits now clears stale cached formula results across the workbook, sets `fullCalcOnLoad="1"` in `xl/workbook.xml`, writes the workbook atomically, and displays `=<formula>` instead of stale totals in the grid until recalculated.
+fix: Saving cell edits to an `.xlsx` no longer leaves stale formula totals behind: every formula's cached result is cleared, the workbook asks Excel and LibreOffice to recalculate when it opens, and the grid shows the formula (`=SUM(B3:B4)`) wherever its result is no longer known.

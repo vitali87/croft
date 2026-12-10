@@ -41,7 +41,7 @@ pub const LAYOUT_CUSTOMIZE_SRC_SVG: &[u8] = include_bytes!("../assets/icons/layo
 /// the PNG path); the activity-bar icon now rasterises the SVG directly.
 pub const RUN_DEBUG_SRC_PNG: &[u8] = include_bytes!("../assets/icons/run_debug_src.png");
 pub const WELCOME_LOGO_PNG: &[u8] = include_bytes!("../assets/logo-tight-removebg-preview.png");
-/// Square (1254x1254) croft logo, used as the source for the macOS launcher
+/// Square (512x512) croft logo, used as the source for the macOS launcher
 /// app-bundle icon (`croft install-launcher` rasterises it into an `.icns`).
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/logo.png");
 /// Hero illustration shown in the Source Control sidebar when the
@@ -843,6 +843,133 @@ thread_local! {
 /// covers any camera photo while capping a crafted header (#1160).
 pub const MAX_DECODE_PIXELS: u64 = 128_000_000;
 
+/// Maximum width or height (in pixels) accepted for untrusted terminal
+/// OSC 1337 inline images.
+pub const MAX_TERMINAL_IMAGE_DIM: u32 = 8192;
+
+/// Maximum total pixel area accepted for untrusted terminal OSC 1337 inline
+/// images (16 megapixels ≈ 64 MiB RGBA8).
+pub const MAX_TERMINAL_IMAGE_PIXELS: u64 = 16_000_000;
+
+/// Maximum decoder buffer allocation allowed for untrusted terminal OSC 1337
+/// inline images.
+pub const MAX_TERMINAL_IMAGE_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Fast O(1) header validation for untrusted terminal OSC 1337 inline images
+/// before queuing or decoding: checks magic bytes and declared dimensions
+/// against [`MAX_TERMINAL_IMAGE_DIM`] and [`MAX_TERMINAL_IMAGE_PIXELS`].
+pub fn validate_terminal_inline_image(src: &[u8]) -> Result<(u32, u32), image::ImageError> {
+    let format = image::guess_format(src)?;
+    let (sw, sh) =
+        image::ImageReader::with_format(std::io::Cursor::new(src), format).into_dimensions()?;
+    if sw == 0 || sh == 0 {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(format.into(), "inline image has zero dimension"),
+        ));
+    }
+    if sw > MAX_TERMINAL_IMAGE_DIM || sh > MAX_TERMINAL_IMAGE_DIM {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(
+                format.into(),
+                format!(
+                    "{sw}x{sh} exceeds the {MAX_TERMINAL_IMAGE_DIM}px dimension cap for inline images"
+                ),
+            ),
+        ));
+    }
+    if sw as u64 * sh as u64 > MAX_TERMINAL_IMAGE_PIXELS {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(
+                format.into(),
+                format!(
+                    "{sw}x{sh} is over the {} megapixels an inline image decodes",
+                    MAX_TERMINAL_IMAGE_PIXELS / 1_000_000
+                ),
+            ),
+        ));
+    }
+    Ok((sw, sh))
+}
+
+fn fit_image_with_limits(
+    src: &[u8],
+    canvas_w_px: u32,
+    canvas_h_px: u32,
+    bg: Rgba<u8>,
+    max_dim: Option<u32>,
+    max_pixels: u64,
+    max_alloc: u64,
+) -> Result<Vec<u8>, image::ImageError> {
+    #[cfg(test)]
+    FIT_IMAGE_BAKES.with(|c| c.set(c.get() + 1));
+    // Sniffed once from the magic bytes; the header read and the decode
+    // each need their own reader over `src`.
+    let format = image::guess_format(src)?;
+    let make_reader = || {
+        let mut r = image::ImageReader::with_format(std::io::Cursor::new(src), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = max_dim;
+        limits.max_image_height = max_dim;
+        limits.max_alloc = Some(max_alloc);
+        r.limits(limits);
+        r
+    };
+    let (sw, sh) = make_reader().into_dimensions()?;
+    if sw == 0 || sh == 0 {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(format.into(), "image has zero dimension"),
+        ));
+    }
+    if let Some(cap) = max_dim
+        && (sw > cap || sh > cap)
+    {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(
+                format.into(),
+                format!("{sw}x{sh} exceeds the {cap}px dimension cap"),
+            ),
+        ));
+    }
+    // The header is cheap and the decode is not: a few hundred KB can
+    // declare a canvas that decodes to gigabytes (#1160).
+    if sw as u64 * sh as u64 > max_pixels {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(
+                format.into(),
+                format!(
+                    "{sw}x{sh} is over the {} megapixels a preview decodes",
+                    max_pixels / 1_000_000
+                ),
+            ),
+        ));
+    }
+    let img = make_reader().decode()?;
+    let scale = f64::min(
+        canvas_w_px as f64 / sw as f64,
+        canvas_h_px as f64 / sh as f64,
+    );
+    let new_w = ((sw as f64 * scale).round() as u32).max(1);
+    let new_h = ((sh as f64 * scale).round() as u32).max(1);
+    // For heavy downscales (> 4x), Triangle is orders of magnitude faster than
+    // Lanczos3 on the render path while remaining sharp at terminal cell sizes.
+    let filter = if scale < 0.25 {
+        image::imageops::FilterType::Triangle
+    } else {
+        image::imageops::FilterType::Lanczos3
+    };
+    // Resize in the source's own pixel format and only then go to RGBA8: a
+    // grayscale or RGB picture never pays for a full-size RGBA copy.
+    let scaled = img.resize_exact(new_w, new_h, filter).to_rgba8();
+    let mut canvas: RgbaImage = ImageBuffer::from_pixel(canvas_w_px, canvas_h_px, bg);
+    let off_x = ((canvas_w_px as i64) - (new_w as i64)) / 2;
+    let off_y = ((canvas_h_px as i64) - (new_h as i64)) / 2;
+    image::imageops::overlay(&mut canvas, &scaled, off_x, off_y);
+    let mut out = Vec::with_capacity(8192);
+    image::DynamicImage::ImageRgba8(canvas)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
+    Ok(out)
+}
+
 /// Same as `fit_image` but accepts any format `image` can decode (PNG,
 /// JPEG, GIF first frame, BMP, WebP). Bakes the result back to a PNG sized
 /// to the supplied canvas with `bg` as the letterbox fill.
@@ -852,46 +979,34 @@ pub fn fit_image_auto(
     canvas_h_px: u32,
     bg: Rgba<u8>,
 ) -> Result<Vec<u8>, image::ImageError> {
-    #[cfg(test)]
-    FIT_IMAGE_BAKES.with(|c| c.set(c.get() + 1));
-    // Sniffed once from the magic bytes; the header read and the decode
-    // each need their own reader over `src`.
-    let format = image::guess_format(src)?;
-    let reader = || image::ImageReader::with_format(std::io::Cursor::new(src), format);
-    let (sw, sh) = reader().into_dimensions()?;
-    // The header is cheap and the decode is not: a few hundred KB can
-    // declare a canvas that decodes to gigabytes (#1160).
-    if sw as u64 * sh as u64 > MAX_DECODE_PIXELS {
-        return Err(image::ImageError::Decoding(
-            image::error::DecodingError::new(
-                format.into(),
-                format!(
-                    "{sw}x{sh} is over the {} megapixels a preview decodes",
-                    MAX_DECODE_PIXELS / 1_000_000
-                ),
-            ),
-        ));
-    }
-    let img = reader().decode()?;
-    let scale = f64::min(
-        canvas_w_px as f64 / sw as f64,
-        canvas_h_px as f64 / sh as f64,
-    );
-    let new_w = ((sw as f64 * scale).round() as u32).max(1);
-    let new_h = ((sh as f64 * scale).round() as u32).max(1);
-    // Resize in the source's own pixel format and only then go to RGBA8: a
-    // grayscale or RGB picture never pays for a full-size RGBA copy.
-    let scaled = img
-        .resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3)
-        .to_rgba8();
-    let mut canvas: RgbaImage = ImageBuffer::from_pixel(canvas_w_px, canvas_h_px, bg);
-    let off_x = ((canvas_w_px as i64) - (new_w as i64)) / 2;
-    let off_y = ((canvas_h_px as i64) - (new_h as i64)) / 2;
-    image::imageops::overlay(&mut canvas, &scaled, off_x, off_y);
-    let mut out = Vec::with_capacity(8192);
-    image::DynamicImage::ImageRgba8(canvas)
-        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
-    Ok(out)
+    fit_image_with_limits(
+        src,
+        canvas_w_px,
+        canvas_h_px,
+        bg,
+        None,
+        MAX_DECODE_PIXELS,
+        MAX_DECODE_PIXELS * 4,
+    )
+}
+
+/// Like [`fit_image_auto`], but enforces the tighter dimension, pixel-area,
+/// and decoder-memory caps for untrusted OSC 1337 terminal inline images.
+pub fn fit_terminal_inline_image(
+    src: &[u8],
+    canvas_w_px: u32,
+    canvas_h_px: u32,
+    bg: Rgba<u8>,
+) -> Result<Vec<u8>, image::ImageError> {
+    fit_image_with_limits(
+        src,
+        canvas_w_px,
+        canvas_h_px,
+        bg,
+        Some(MAX_TERMINAL_IMAGE_DIM),
+        MAX_TERMINAL_IMAGE_PIXELS,
+        MAX_TERMINAL_IMAGE_ALLOC,
+    )
 }
 
 /// Inverse of [`fit_image_auto`]'s placement: the fraction of the SOURCE
@@ -1346,6 +1461,34 @@ mod tests {
             "the picture"
         );
         assert_eq!(img.get_pixel(200, 10).0, [0, 0, 0, 255], "the letterbox");
+    }
+
+    #[test]
+    fn terminal_inline_image_caps_reject_decompression_bombs_and_keep_normal_images() {
+        // 1-bit/8-bit PNG headers declaring 65535x8192, 65535x1953 (sub-128MP
+        // wide bomb), and 8193x10 (dimension cap) must all be refused in O(1)
+        // before decoding.
+        for (w, h) in [(65_535, 8192), (65_535, 1953), (8193, 10), (4096, 4096)] {
+            let bomb = declared_grayscale_png(w, h);
+            assert!(
+                validate_terminal_inline_image(&bomb).is_err(),
+                "{w}x{h} must be rejected at header validation"
+            );
+            assert!(
+                fit_terminal_inline_image(&bomb, 400, 300, Rgba([0, 0, 0, 255])).is_err(),
+                "{w}x{h} must be rejected by fit_terminal_inline_image"
+            );
+        }
+
+        // Control: ordinary 640x400 PNG passes both validation and baking.
+        let src = image::RgbaImage::from_pixel(640, 400, image::Rgba([0x20, 0x40, 0x60, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(src)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(validate_terminal_inline_image(&png).unwrap(), (640, 400));
+        let baked = fit_terminal_inline_image(&png, 320, 200, Rgba([0, 0, 0, 255])).unwrap();
+        assert!(!baked.is_empty());
     }
 
     #[test]
