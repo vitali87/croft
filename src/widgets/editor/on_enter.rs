@@ -140,14 +140,30 @@ impl Editor {
         };
         let pair_split = is_bracket_pair_split(self.lang, last_non_ws, next_char);
 
-        self.insert_newline_raw();
-
         let new_indent = if self.lang == Some(LangKind::Yaml) {
             let prefix: String = prefix_chars.iter().collect();
             yaml_newline_indent(&prefix, &unit)
+        } else if self.lang == Some(LangKind::Python) {
+            let prefix: String = prefix_chars.iter().collect();
+            let after: String = line.chars().skip(col).collect();
+            let in_multiline = self
+                .earlier_construct_end(row, self.byte_index(row, col))
+                .is_none();
+            python_newline_indent(
+                &self.lines,
+                row,
+                &prefix,
+                &after,
+                &leading,
+                &unit,
+                in_multiline,
+            )
         } else {
             format!("{leading}{extra}")
         };
+
+        self.insert_newline_raw();
+
         for c in new_indent.chars() {
             self.insert_char_raw(c);
         }
@@ -226,6 +242,58 @@ impl Editor {
                 self.cursor_col = col;
             }
         }
+    }
+
+    /// Auto-dedent a Python `else:` / `elif ...:` / `except ...:` / `finally:`
+    /// line to its matching opener's indentation when typing `:` completes the
+    /// clause header (#1067). Runs inside the `:` keystroke's undo step so one
+    /// Undo restores what was typed.
+    pub(super) fn maybe_dedent_python_clause(&mut self) {
+        if self.lang != Some(LangKind::Python) || !self.carets.is_empty() {
+            return;
+        }
+        let row = self.cursor_row;
+        let col = self.cursor_col;
+        let Some(line) = self.lines.get(row) else {
+            return;
+        };
+        if self
+            .earlier_construct_end(row, self.byte_index(row, col))
+            .is_none()
+            || python_in_multiline_string(&self.lines, row)
+        {
+            return;
+        }
+        let (code, in_quote) = python_code_before_comment(line);
+        if in_quote {
+            return;
+        }
+        let code_trimmed = code.trim_end();
+        if !code_trimmed.ends_with(':') || col != code_trimmed.chars().count() {
+            return;
+        }
+        let before_colon = &code_trimmed[..code_trimmed.len() - 1];
+        if !python_brackets_balanced(before_colon) {
+            return;
+        }
+        let Some(clause) = python_dedent_clause(before_colon) else {
+            return;
+        };
+        let tab_width = self.indent_preference().0.max(1) as usize;
+        let Some(target_ws) = python_matching_opener_indent(&self.lines, row, clause, tab_width)
+        else {
+            return;
+        };
+        let cur_ws = leading_ws(line);
+        if target_ws == cur_ws {
+            return;
+        }
+        let old_bytes = cur_ws.len();
+        let old_chars = cur_ws.chars().count();
+        let new_chars = target_ws.chars().count();
+        self.lines[row].replace_range(..old_bytes, &target_ws);
+        self.cursor_col = col.saturating_sub(old_chars) + new_chars;
+        self.last_edit_pos = Some((row, self.cursor_col));
     }
 }
 
@@ -395,6 +463,604 @@ pub(super) fn extra_indent_triggered(lang: Option<LangKind>, last_non_ws: Option
         | Some(LangKind::CSharp) => matches!(last, '(' | '[' | '{'),
         _ => false,
     }
+}
+
+/// Clause keywords that auto-dedent in Python when `:` completes them (#1067).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PythonClause {
+    Elif,
+    Except,
+    Finally,
+    Else,
+}
+
+fn leading_ws(line: &str) -> &str {
+    let bytes = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    &line[..bytes]
+}
+
+fn visual_indent_width(ws: &str, tab_width: usize) -> usize {
+    let mut w = 0;
+    for b in ws.bytes() {
+        match b {
+            b' ' => w += 1,
+            b'\t' => w += tab_width - (w % tab_width),
+            _ => break,
+        }
+    }
+    w
+}
+
+/// Split a Python line at the first `#` outside string literals, returning
+/// `(code_portion, ended_inside_string)` (#1067).
+fn python_code_before_comment(s: &str) -> (&str, bool) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<(u8, bool)> = None; // (quote byte, triple)
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'#' => return (&s[..i], false),
+            b'\'' | b'"' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                    quote = Some((b, true));
+                    i += 3;
+                } else {
+                    quote = Some((b, false));
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (s, quote.is_some())
+}
+
+/// Whether `()[]{}` brackets outside Python string literals are balanced in
+/// `code` (so typing `:` inside `elif items[1:` does not prematurely dedent).
+fn python_brackets_balanced(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<(u8, bool)> = None;
+    let mut depth = 0isize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                    quote = Some((b, true));
+                    i += 3;
+                } else {
+                    quote = Some((b, false));
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    depth == 0
+}
+
+/// The identifier `s` starts with, empty when it starts with none. A name
+/// runs on through every XID_Continue character, as Python's grammar
+/// defines identifiers, so `passé` and `elifé` are whole names and never
+/// the keyword they start with (#1067).
+fn python_ident_prefix(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !unicode_ident::is_xid_continue(c))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+/// Leading Python statement keyword on `line`, resolving `async def` /
+/// `async for` / `async with` to their inner keyword.
+fn python_leading_keyword(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let word = python_ident_prefix(trimmed);
+    if word.is_empty() {
+        return None;
+    }
+    if word == "async" {
+        let next = python_ident_prefix(trimmed[word.len()..].trim_start());
+        if matches!(next, "def" | "for" | "with") {
+            return Some(next);
+        }
+    }
+    Some(word)
+}
+
+fn is_python_block_keyword(kw: &str) -> bool {
+    matches!(
+        kw,
+        "def"
+            | "class"
+            | "if"
+            | "elif"
+            | "else"
+            | "for"
+            | "while"
+            | "try"
+            | "except"
+            | "finally"
+            | "with"
+            | "match"
+            | "case"
+    )
+}
+
+/// Classify a Python clause header (the code portion before its trailing `:`)
+/// as a dedentable clause (`else`, `elif`, `except`, `finally`).
+fn python_dedent_clause(before_colon: &str) -> Option<PythonClause> {
+    let trimmed = before_colon.trim();
+    let word = python_ident_prefix(trimmed);
+    // The name ran on as far as it could, so `rest` never continues it.
+    let rest = &trimmed[word.len()..];
+    match word {
+        "else" if rest.trim().is_empty() => Some(PythonClause::Else),
+        "finally" if rest.trim().is_empty() => Some(PythonClause::Finally),
+        "elif" if !rest.is_empty() => Some(PythonClause::Elif),
+        "except" if rest.is_empty() || rest.starts_with([' ', '\t', '*', '(']) => {
+            Some(PythonClause::Except)
+        }
+        _ => None,
+    }
+}
+
+/// Per-line string state for `0..=upto_row`: `starts[r]` is the quote byte of
+/// the Python triple-quoted string (`"""` or `'''`) that physical line `r`
+/// begins inside, opened on an earlier line, or None (#1067). Independent of
+/// background syntax highlighting, so auto-dedent / Enter never rewrite
+/// string contents or pick fake openers inside multiline strings.
+fn python_multiline_string_starts(lines: &[String], upto_row: usize) -> Vec<Option<u8>> {
+    let count = lines.len().min(upto_row.saturating_add(1));
+    let mut starts = Vec::with_capacity(count);
+    let mut triple: Option<u8> = None;
+    for line in lines.iter().take(count) {
+        starts.push(triple);
+        let Some(mut i) = python_string_close(line, triple) else {
+            continue;
+        };
+        triple = None;
+        let bytes = line.as_bytes();
+        let mut single: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = triple {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    triple = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(q) = single {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    single = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'#' => break,
+                b'\'' | b'"' => {
+                    if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                        triple = Some(b);
+                        i += 3;
+                    } else {
+                        single = Some(b);
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    starts
+}
+
+/// Whether `row` begins inside an unclosed Python triple-quoted string (#1067).
+fn python_in_multiline_string(lines: &[String], row: usize) -> bool {
+    python_multiline_string_starts(lines, row)
+        .get(row)
+        .is_some_and(Option::is_some)
+}
+
+/// Byte offset on `line` where its code starts, given `entry`, the quote of
+/// a triple-quoted string the line begins inside (#1067): 0 with no such
+/// string, just past the quotes that close it, or None while it runs on
+/// past the line's end.
+fn python_string_close(line: &str, entry: Option<u8>) -> Option<usize> {
+    let Some(q) = entry else {
+        return Some(0);
+    };
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i..].starts_with(&[q, q, q]) {
+            return Some(i + 3);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The code on `line`, which begins inside the triple-quoted string `entry`
+/// when that is set, read from where that string closes up to a `#`
+/// comment, and whether it ends inside a string (#1067). A line the string
+/// runs on past has no code.
+fn python_line_code(line: &str, entry: Option<u8>) -> (&str, bool) {
+    match python_string_close(line, entry) {
+        Some(start) => python_code_before_comment(&line[start..]),
+        None => ("", true),
+    }
+}
+
+/// The code on physical line `r` (see [`python_line_code`]), with `in_str`
+/// its string state from [`python_multiline_string_starts`].
+fn python_code_at<'a>(lines: &'a [String], in_str: &[Option<u8>], r: usize) -> &'a str {
+    python_line_code(&lines[r], in_str.get(r).copied().flatten()).0
+}
+
+/// If `code`, the code on physical line `row`, closes more brackets (`)`,
+/// `]`, `}`) than it opens, walk backward over earlier code lines to find the
+/// opening line where the bracket balance returns to `<= 0` (#1067). The walk
+/// goes as far back as the opener is, so a header of any length resolves.
+fn python_bracket_header_start(
+    lines: &[String],
+    in_str: &[Option<u8>],
+    row: usize,
+    code: &str,
+) -> Option<usize> {
+    let mut balance = python_bracket_close_minus_open(code);
+    if balance <= 0 {
+        return None;
+    }
+    for r in (0..row).rev() {
+        balance += python_bracket_close_minus_open(python_code_at(lines, in_str, r));
+        if balance <= 0 {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// The first physical line of the statement that physical line `row`, whose
+/// code is `code`, ends or continues (#1067): back over the lines a bracket
+/// closed on `row` was opened on, over lines that end in a `\`
+/// continuation, and over a triple-quoted string the line begins inside to
+/// the line that opened it. So the closing `):` of an `if (` header, an
+/// `enabled:` line after `if ready and \` and the `data""":` that closes
+/// the string of `if value == """expected` all resolve to their `if` line.
+/// A line inside a triple-quoted string is never taken for a `\`
+/// continuation.
+fn python_statement_start(
+    lines: &[String],
+    in_str: &[Option<u8>],
+    row: usize,
+    code: &str,
+) -> usize {
+    let mut start = row;
+    let mut code = code;
+    loop {
+        start = python_bracket_header_start(lines, in_str, start, code).unwrap_or(start);
+        let Some(prev) = start.checked_sub(1) else {
+            break;
+        };
+        let prev_code = python_code_at(lines, in_str, prev);
+        let continues_string = in_str.get(start).copied().flatten().is_some();
+        if !continues_string && !prev_code.trim_end().ends_with('\\') {
+            break;
+        }
+        start = prev;
+        code = prev_code;
+    }
+    start
+}
+
+/// Whether `kw` is a direct opener for `clause` (#1067).
+fn python_clause_matches_opener(clause: PythonClause, kw: Option<&str>) -> bool {
+    match clause {
+        PythonClause::Elif => matches!(kw, Some("if" | "elif")),
+        PythonClause::Except | PythonClause::Finally => matches!(kw, Some("try" | "except")),
+        PythonClause::Else => {
+            matches!(kw, Some("if" | "elif" | "for" | "while" | "try" | "except"))
+        }
+    }
+}
+
+/// Leading whitespace of the nearest enclosing Python block header that
+/// `clause` on `row` belongs to (#1067). Preserves a clause already aligned
+/// with its nearest matching opener (e.g. after Enter outdented past `return`)
+/// before searching strictly shallower lines, skips lines inside triple-quoted
+/// strings, and walks back across bracketed multiline headers (`if (\n...\n):`).
+fn python_matching_opener_indent(
+    lines: &[String],
+    row: usize,
+    clause: PythonClause,
+    tab_width: usize,
+) -> Option<String> {
+    let cur_ws = leading_ws(lines.get(row)?);
+    let cur_w = visual_indent_width(cur_ws, tab_width);
+    if cur_w == 0 {
+        return None;
+    }
+    let in_str = python_multiline_string_starts(lines, row);
+    // First check whether a matching opener already sits at `cur_w` with no
+    // shallower non-comment line between it and `row` (e.g. Enter after
+    // `return` already outdented to the inner `if`'s column).
+    let mut r = row;
+    while r > 0 {
+        r -= 1;
+        let code = python_code_at(lines, &in_str, r);
+        if code.trim().is_empty() {
+            continue;
+        }
+        r = python_statement_start(lines, &in_str, r, code);
+        let line = &lines[r];
+        let ws = leading_ws(line);
+        let w = visual_indent_width(ws, tab_width);
+        if w > cur_w {
+            continue;
+        }
+        if w < cur_w {
+            break;
+        }
+        let kw = python_leading_keyword(line);
+        if python_clause_matches_opener(clause, kw) {
+            return Some(ws.to_string());
+        }
+        if clause == PythonClause::Finally && kw == Some("else") {
+            continue;
+        }
+        break;
+    }
+    let mut min_w = cur_w;
+    let mut try_sibling_w: Option<usize> = None;
+    let mut r = row;
+    while r > 0 {
+        r -= 1;
+        let code = python_code_at(lines, &in_str, r);
+        if code.trim().is_empty() {
+            continue;
+        }
+        r = python_statement_start(lines, &in_str, r, code);
+        let line = &lines[r];
+        let ws = leading_ws(line);
+        let w = visual_indent_width(ws, tab_width);
+        if let Some(tw) = try_sibling_w {
+            if w > tw {
+                continue;
+            }
+            if w == tw {
+                let kw = python_leading_keyword(line);
+                if matches!(kw, Some("try" | "except")) {
+                    return Some(ws.to_string());
+                }
+                if kw == Some("else") {
+                    continue;
+                }
+                try_sibling_w = None;
+                if matches!(kw, Some("def" | "class")) {
+                    return None;
+                }
+                continue;
+            }
+            try_sibling_w = None;
+        }
+        if w >= min_w {
+            continue;
+        }
+        let kw = python_leading_keyword(line);
+        if python_clause_matches_opener(clause, kw) {
+            return Some(ws.to_string());
+        }
+        if clause == PythonClause::Finally && kw == Some("else") {
+            min_w = w;
+            try_sibling_w = Some(w);
+            continue;
+        }
+        if matches!(kw, Some("def" | "class")) {
+            return None;
+        }
+        min_w = w;
+    }
+    None
+}
+
+/// Net closing (`)`, `]`, `}`) minus opening (`(`, `[`, `{`) bracket count
+/// outside string literals in `code` (#1067).
+fn python_bracket_close_minus_open(code: &str) -> isize {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<(u8, bool)> = None;
+    let mut delta = 0isize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                    quote = Some((b, true));
+                    i += 3;
+                } else {
+                    quote = Some((b, false));
+                    i += 1;
+                }
+            }
+            b')' | b']' | b'}' => {
+                delta += 1;
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                delta -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    delta
+}
+
+/// Whether `code_trimmed` (ending in `:`), the code on `row` up to the caret,
+/// opens a Python suite, including multi-line headers whose closing `):`,
+/// `]:`, or `}:` sits on a continuation line, headers continued with a
+/// trailing `\`, and headers whose triple-quoted string closes on the
+/// colon's line (#1067). `in_str` is the string state of lines `0..=row`.
+fn python_colon_opens_block(
+    lines: &[String],
+    in_str: &[Option<u8>],
+    row: usize,
+    code_trimmed: &str,
+) -> bool {
+    // On a line that closes a string, the code after it continues the
+    // statement that opened the string rather than starting one.
+    let continues_string = in_str.get(row).copied().flatten().is_some();
+    if !continues_string
+        && python_leading_keyword(code_trimmed).is_some_and(is_python_block_keyword)
+    {
+        return true;
+    }
+    let header_r = python_statement_start(lines, in_str, row, code_trimmed);
+    if header_r == row {
+        return false;
+    }
+    python_leading_keyword(python_code_at(lines, in_str, header_r))
+        .is_some_and(is_python_block_keyword)
+}
+
+/// Compute the indentation for the line Enter opens in Python (#1067):
+/// - reads the caret's line from where a triple-quoted string it begins
+///   inside closes, keeping the indentation while the caret is still in a
+///   string;
+/// - strips trailing `# …` comments outside strings so `# note:` does not
+///   indent and `if ok:  # check` does;
+/// - indents after opening brackets (`(`, `[`, `{`) or compound-statement
+///   headers ending in `:`;
+/// - outdents one level after a complete `return` / `pass` / `raise` /
+///   `break` / `continue` statement.
+pub(super) fn python_newline_indent(
+    lines: &[String],
+    row: usize,
+    prefix: &str,
+    after: &str,
+    leading: &str,
+    unit: &str,
+    in_multiline: bool,
+) -> String {
+    if in_multiline {
+        return leading.to_string();
+    }
+    let in_str = python_multiline_string_starts(lines, row);
+    let (code, in_quote) = python_line_code(prefix, in_str.get(row).copied().flatten());
+    if in_quote {
+        return leading.to_string();
+    }
+    let code_trimmed = code.trim_end();
+    if let Some(last) = code_trimmed.chars().next_back()
+        && (matches!(last, '(' | '[' | '{')
+            || (last == ':' && python_colon_opens_block(lines, &in_str, row, code_trimmed)))
+    {
+        return format!("{leading}{unit}");
+    }
+    let after_is_trailing = {
+        let (after_code, _) = python_code_before_comment(after);
+        after_code.trim().is_empty()
+    };
+    if !leading.is_empty()
+        && after_is_trailing
+        && !code_trimmed.ends_with('\\')
+        && python_brackets_balanced(code_trimmed)
+        && matches!(
+            python_leading_keyword(code_trimmed),
+            Some("return" | "pass" | "raise" | "break" | "continue")
+        )
+    {
+        let unit_w = if unit.starts_with('\t') {
+            1
+        } else {
+            unit.len().max(1)
+        };
+        let cut = leading_outdent_chars(leading, unit_w);
+        return leading[..leading.len().saturating_sub(cut)].to_string();
+    }
+    leading.to_string()
 }
 
 /// What Enter does on a line a per-language rule recognises, in place of

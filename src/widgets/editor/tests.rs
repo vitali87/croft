@@ -7569,6 +7569,310 @@ fn insert_newline_python_stacks_indent_on_nested_colon() {
     assert_eq!(e.cursor_col, 8);
 }
 
+/// #1067: Python newline auto-indent strips trailing `# …` comments, requires
+/// block headers for `:`, dedents `else:` / `elif …:` / `except …:` /
+/// `finally:` to their opener when `:` is typed (in the same undo step), and
+/// outdents after `return`/`pass`/`raise`/`break`/`continue`.
+#[test]
+fn python_auto_indent_dedents_clauses_and_ignores_comment_colons() {
+    let type_text = |e: &mut Editor, s: &str| {
+        for ch in s.chars() {
+            if ch == '\n' {
+                e.insert_newline();
+            } else {
+                e.insert_char(ch);
+            }
+        }
+    };
+
+    // Exact issue repro: try / return / except OSError: / return None
+    let mut e = editor_with("");
+    e.lang = Some(LangKind::Python);
+    type_text(
+        &mut e,
+        "def load(path):\ntry:\nreturn open(path).read()\nexcept OSError:\nreturn None",
+    );
+    assert_eq!(
+        e.lines,
+        vec![
+            "def load(path):",
+            "    try:",
+            "        return open(path).read()",
+            "    except OSError:",
+            "        return None",
+        ]
+    );
+
+    // On-type dedent when the preceding line did NOT outdent (no `return`):
+    // `except`, `elif`, `else`, `finally` align with their matching openers.
+    let mut e2 = editor_with("");
+    e2.lang = Some(LangKind::Python);
+    type_text(
+        &mut e2,
+        "try:\nwork()\nexcept ValueError:\nhandle()\nelse:\nok()\nfinally:\ndone()",
+    );
+    assert_eq!(
+        e2.lines,
+        vec![
+            "try:",
+            "    work()",
+            "except ValueError:",
+            "    handle()",
+            "else:",
+            "    ok()",
+            "finally:",
+            "    done()",
+        ]
+    );
+
+    // Slice colon inside `elif items[1:2]:` must NOT dedent until the final `:`.
+    let mut e3 = editor_with("if cond:\n    work()\n    ");
+    e3.lang = Some(LangKind::Python);
+    e3.cursor_row = 2;
+    e3.cursor_col = 4;
+    type_text(&mut e3, "elif items[1:");
+    assert_eq!(
+        e3.lines[2], "    elif items[1:]",
+        "slice colon inside brackets must not dedent early"
+    );
+    type_text(&mut e3, "2]:");
+    assert_eq!(
+        e3.lines[2], "elif items[1:2]:",
+        "closing clause colon dedents to matching if"
+    );
+    // One undo reverts the typing burst including the dedent.
+    assert!(e3.undo());
+    assert_eq!(e3.lines[2], "    ");
+
+    // Nested `try` -> `if` -> `else` -> `finally:` aligns `finally:` with `try:`,
+    // NOT with the inner `if`'s `else:`.
+    let mut e4 = editor_with("try:\n    if ok:\n        a()\n    else:\n        b()\n        ");
+    e4.lang = Some(LangKind::Python);
+    e4.cursor_row = 5;
+    e4.cursor_col = 8;
+    type_text(&mut e4, "finally:");
+    assert_eq!(e4.lines[5], "finally:");
+
+    // Comment ending in `:` does NOT indent; block opener with trailing `# …` DOES.
+    let mut c1 = editor_with("");
+    c1.lang = Some(LangKind::Python);
+    type_text(&mut c1, "# Defaults:\nTIMEOUT = 30");
+    assert_eq!(c1.lines, vec!["# Defaults:", "TIMEOUT = 30"]);
+
+    let mut c2 = editor_with("");
+    c2.lang = Some(LangKind::Python);
+    type_text(&mut c2, "if ok:  # check\nrun()");
+    assert_eq!(c2.lines, vec!["if ok:  # check", "    run()"]);
+
+    // Multi-line def header closing `) -> str:` still indents its body.
+    let mut m = editor_with("def load(\n    path: str,\n) -> str:");
+    m.lang = Some(LangKind::Python);
+    m.cursor_row = 2;
+    m.cursor_col = m.line_char_len(2);
+    m.insert_newline();
+    assert_eq!(m.lines[3], "    ");
+
+    // Multi-line headers closing `]:` or `}:` also indent their suite (#1067 review).
+    let mut m_list = editor_with("for item in [\n    1,\n]:");
+    m_list.lang = Some(LangKind::Python);
+    m_list.cursor_row = 2;
+    m_list.cursor_col = m_list.line_char_len(2);
+    m_list.insert_newline();
+    assert_eq!(m_list.lines[3], "    ");
+
+    let mut m_set = editor_with("if x in {\n    1,\n}:");
+    m_set.lang = Some(LangKind::Python);
+    m_set.cursor_row = 2;
+    m_set.cursor_col = m_set.line_char_len(2);
+    m_set.insert_newline();
+    assert_eq!(m_set.lines[3], "    ");
+
+    // Nested `if outer:` / `if inner:` / `return 1` -> Enter already outdents
+    // to `if inner:`'s column; typing `else:` stays aligned with `if inner:`
+    // instead of jumping out to `if outer:` (#1067 review).
+    let mut nested = editor_with("");
+    nested.lang = Some(LangKind::Python);
+    type_text(
+        &mut nested,
+        "def f():\nif outer:\nif inner:\nreturn 1\nelse:\nreturn 2",
+    );
+    assert_eq!(
+        nested.lines,
+        vec![
+            "def f():",
+            "    if outer:",
+            "        if inner:",
+            "            return 1",
+            "        else:",
+            "            return 2",
+        ]
+    );
+
+    // Inside an unclosed triple-quoted string (even without background
+    // highlights computed), typing `else:` never strips indentation (#1067 review).
+    let mut s = editor_with("msg = \"\"\"if ready:\n    else");
+    s.lang = Some(LangKind::Python);
+    s.cursor_row = 1;
+    s.cursor_col = s.line_char_len(1);
+    s.insert_char(':');
+    assert_eq!(s.lines[1], "    else:");
+
+    // Earlier fake `if` lines inside a closed triple-quoted string are ignored
+    // when searching for the enclosing opener (#1067 review).
+    let mut fake = editor_with(
+        "if active:\n    if ready:\n        text = \"\"\"start\nif demo:\n        end\"\"\"\n        else",
+    );
+    fake.lang = Some(LangKind::Python);
+    fake.cursor_row = 5;
+    fake.cursor_col = fake.line_char_len(5);
+    fake.insert_char(':');
+    assert_eq!(fake.lines[5], "    else:");
+
+    // A multi-line `if (\n    ready\n):` header does not hide its `if` opener
+    // behind the closing `):` line when dedenting `else:` (#1067 review).
+    let mut ml = editor_with("if (\n    ready\n):\n    work()\n    else");
+    ml.lang = Some(LangKind::Python);
+    ml.cursor_row = 4;
+    ml.cursor_col = ml.line_char_len(4);
+    ml.insert_char(':');
+    assert_eq!(ml.lines[4], "else:");
+}
+
+/// #1067: a Python header continued with a trailing `\\` still opens its
+/// suite on Enter after its colon, and a bracketed header of any length
+/// resolves to its opener, both for Enter's indent and for the clause that
+/// `:` dedents. The colon line alone starts with no block keyword and
+/// closes no bracket, and the opener sat past a 50-line look-back.
+#[test]
+fn python_auto_indent_resolves_backslash_and_long_headers() {
+    let enter_at_end = |text: &str| {
+        let mut e = editor_with(text);
+        e.lang = Some(LangKind::Python);
+        e.cursor_row = e.lines.len() - 1;
+        e.cursor_col = e.line_char_len(e.cursor_row);
+        e.insert_newline();
+        e
+    };
+
+    let e = enter_at_end("if ready and \\\nenabled:");
+    assert_eq!(e.lines[2], "    ", "a `\\` continued `if` opens its suite");
+
+    let e = enter_at_end("while (ready and\n       busy) and \\\n      enabled:");
+    assert_eq!(
+        e.lines[3], "          ",
+        "brackets and `\\` continuations chain back to the `while`"
+    );
+
+    let e = enter_at_end("total = 1 + \\\n    other[1:");
+    assert_eq!(
+        e.lines[2], "    ",
+        "a colon that opens no suite still keeps the line's indent"
+    );
+
+    let params: String = (0..60).map(|i| format!("    a{i},\n")).collect();
+    let e = enter_at_end(&format!("def f(\n{params}):"));
+    assert_eq!(
+        e.lines.last().map(String::as_str),
+        Some("    "),
+        "a 60-line signature still indents its body"
+    );
+
+    let conds: String = (0..60).map(|i| format!("    a{i} and\n")).collect();
+    let mut e = editor_with(&format!("if (\n{conds}    done\n):\n    work()\n    else"));
+    e.lang = Some(LangKind::Python);
+    e.cursor_row = e.lines.len() - 1;
+    e.cursor_col = e.line_char_len(e.cursor_row);
+    e.insert_char(':');
+    assert_eq!(
+        e.lines[e.cursor_row], "else:",
+        "`else:` after a 60-line `if (` header aligns with the `if`"
+    );
+}
+
+/// #1067: a keyword ends where Python's identifiers do, so a letter such
+/// as `é`, or a combining accent, after `pass` or `elif` makes the whole
+/// word a name. Enter after `passé = 1` keeps the body's indent and the
+/// colon of `elifé:` leaves it inside its `if`, while a real `pass`,
+/// `return` and `elif` still dedent.
+#[test]
+fn python_keywords_end_at_unicode_identifier_boundaries() {
+    let python = |text: &str| {
+        let mut e = editor_with(text);
+        e.lang = Some(LangKind::Python);
+        e.cursor_row = e.lines.len() - 1;
+        e.cursor_col = e.line_char_len(e.cursor_row);
+        e
+    };
+
+    let mut e = python("def f():\n    passé = 1");
+    e.insert_newline();
+    assert_eq!(e.lines[2], "    ", "`passé` is a name, not `pass`");
+
+    let mut e = python("def f():\n    pass\u{301} = 1");
+    e.insert_newline();
+    assert_eq!(e.lines[2], "    ", "a combining accent continues the name");
+
+    let mut e = python("def f():\n    pass");
+    e.insert_newline();
+    assert_eq!(e.lines[2], "", "a real `pass` still ends the body");
+
+    let mut e = python("def f():\n    return 1");
+    e.insert_newline();
+    assert_eq!(e.lines[2], "", "a real `return` still ends the body");
+
+    let mut e = python("if enabled:\n    elifé");
+    e.insert_char(':');
+    assert_eq!(e.lines[1], "    elifé:", "`elifé` is a name, not `elif`");
+
+    let mut e = python("if enabled:\n    work()\n    elif ready");
+    e.insert_char(':');
+    assert_eq!(e.lines[2], "elif ready:", "a real `elif` still dedents");
+}
+
+/// #1067: a header whose triple-quoted string closes on the colon's own
+/// line is read from where that string closes, and resolves back to the
+/// `if` that opened it, so Enter after its colon indents the body. A caret
+/// still inside the string keeps the line's indentation.
+#[test]
+fn python_enter_after_a_header_closing_a_multiline_string_indents() {
+    let enter_at = |text: &str, col: Option<usize>| {
+        let mut e = editor_with(text);
+        e.lang = Some(LangKind::Python);
+        e.cursor_row = e.lines.len() - 1;
+        e.cursor_col = col.unwrap_or_else(|| e.line_char_len(e.cursor_row));
+        e.insert_newline();
+        e
+    };
+
+    let e = enter_at("if value == \"\"\"expected\ndata\"\"\":", None);
+    assert_eq!(e.lines[2], "    ", "the string closed before the colon");
+
+    let e = enter_at("if check(value, \"\"\"expected\ndata\"\"\"):", None);
+    assert_eq!(e.lines[2], "    ", "a bracket after the string's close");
+
+    let e = enter_at(
+        "if check(value, \"\"\"expected\ndata\"\"\", (1,\n    2)):",
+        None,
+    );
+    assert_eq!(
+        e.lines[3], "        ",
+        "brackets opened after the string's close resolve to the `if`"
+    );
+
+    let e = enter_at("if value == \"\"\"expected\n    data\"\"\":", Some(6));
+    assert_eq!(
+        e.lines[1..],
+        ["    da", "    ta\"\"\":"],
+        "a caret still inside the string keeps the indentation"
+    );
+
+    let e = enter_at("if value == \"\"\"expected\ndata\"\"\" + \"\"\"more:", None);
+    assert_eq!(
+        e.lines[2], "",
+        "a caret inside a string opened after the close"
+    );
+}
+
 #[test]
 fn shift_tab_dedents_current_line_when_no_selection() {
     let mut e = editor_with("        pass");
