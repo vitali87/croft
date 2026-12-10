@@ -1298,6 +1298,8 @@ fn a_zoxide_row_re_roots_under_the_same_key_as_the_add_branch() {
     app.zoxide_jump = Some(jump);
     app.zoxide_add_folder = false;
     app.apply_zoxide_jump_selection();
+    // The row's folder is checked off the input thread first (#949).
+    super::explorer::settle_path_check(&mut app);
     let jumped = app.roots.primary().to_path_buf();
 
     // Add mode: the same row through the other branch.
@@ -1307,6 +1309,7 @@ fn a_zoxide_row_re_roots_under_the_same_key_as_the_add_branch() {
     app2.zoxide_jump = Some(jump2);
     app2.zoxide_add_folder = true;
     app2.apply_zoxide_jump_selection();
+    super::explorer::settle_path_check(&mut app2);
     let added = app2
         .roots
         .iter()

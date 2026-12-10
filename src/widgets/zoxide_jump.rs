@@ -62,6 +62,13 @@ pub struct ZoxideJump {
     /// is installed but no hook feeds its database (#926), injected at
     /// popup open; `None` when there is nothing to offer.
     pub hook_offer: Option<String>,
+    /// True when opened from "Workspaces: Add Folder to Workspace" rather
+    /// than Explorer's Cmd+Z Jump: changes the popup title and empty-state
+    /// guidance so the user knows Enter adds a workspace folder (#949).
+    pub add_folder: bool,
+    /// A job is listing the folder a typed path names (#949): the results
+    /// show once it answers.
+    pub listing: bool,
 }
 
 impl Default for ZoxideJump {
@@ -82,6 +89,8 @@ impl Default for ZoxideJump {
             rc_hint: None,
             install_note: None,
             hook_offer: None,
+            add_folder: false,
+            listing: false,
         }
     }
 }
@@ -136,9 +145,10 @@ impl ZoxideJump {
     }
 
     /// Whether the popup is asking `[y/N]` rather than taking a query: the
-    /// install offer when zoxide is missing, or the hook offer (#926).
+    /// install offer when zoxide is missing (and the user hasn't started
+    /// typing a path), or the hook offer (#926, #949).
     pub fn asks_yes_no(&self) -> bool {
-        !self.available || self.hook_offer_shown()
+        (!self.available && self.query.is_empty()) || self.hook_offer_shown()
     }
 
     /// Whether the list shows the hook offer: zoxide is installed, nothing
@@ -182,6 +192,17 @@ impl ZoxideJump {
         self.available = true;
         self.results = paths;
         self.approximate = true;
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    /// Install filesystem directory-path completions while preserving whether
+    /// zoxide itself is installed, so typing `/path`, `~/dir`, `./` or `../`
+    /// works even without zoxide and clearing the query still restores any
+    /// zoxide offer (#949).
+    pub fn set_path_results(&mut self, paths: Vec<PathBuf>) {
+        self.results = paths;
+        self.approximate = false;
         self.selected = 0;
         self.scroll = 0;
     }
@@ -256,11 +277,161 @@ impl ZoxideJump {
 /// Collapse a leading `$HOME` to `~` for display, so the result list
 /// reads like the shell (`~/Documents/croft`) instead of a long absolute
 /// path. Purely cosmetic; the jump still uses the absolute `PathBuf`.
-fn display_path(path: &Path) -> String {
+pub fn display_path(path: &Path) -> String {
     match std::env::var_os("HOME") {
         Some(home) => collapse_home(path, &home.to_string_lossy()),
         None => path.to_string_lossy().into_owned(),
     }
+}
+
+/// Whether `query` looks like a filesystem path (`/…`, `~`, `~/…`, `.`, `..`,
+/// `./…`, `../…`, or any relative path containing `/`) rather than zoxide
+/// frecency keywords (#949).
+pub fn looks_like_path(query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    q.starts_with('/')
+        || q == "~"
+        || q.starts_with("~/")
+        || q == "."
+        || q == ".."
+        || q.starts_with("./")
+        || q.starts_with("../")
+        || q.contains('/')
+}
+
+/// `path` with every `..` meaning what the filesystem makes of it, as for
+/// any program handed the path (#949): the part up to the last `..` is
+/// resolved on disk, symlinks included, so `link/..` is the parent of where
+/// `link` points rather than the folder holding `link`. When that part is
+/// not there, the path stays as typed and the filesystem says so. A `.` is
+/// dropped.
+fn resolve_parent_segments(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let comps: Vec<Component> = path.components().collect();
+    let Some(last_up) = comps.iter().rposition(|c| *c == Component::ParentDir) else {
+        return comps.iter().collect();
+    };
+    let head: PathBuf = comps[..=last_up].iter().collect();
+    let Ok(real) = head.canonicalize() else {
+        return path.to_path_buf();
+    };
+    let rest: PathBuf = comps[last_up + 1..].iter().collect();
+    if rest.as_os_str().is_empty() {
+        real
+    } else {
+        real.join(rest)
+    }
+}
+
+/// Expand a typed path query against `base` (for relative paths) and `home`
+/// (for `~` / `~/…`) without consulting zoxide (#949). A `..` is resolved
+/// on disk ([`resolve_parent_segments`]).
+pub fn expand_path_query(query: &str, base: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let raw = if q == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = q.strip_prefix("~/") {
+        home?.join(rest)
+    } else if Path::new(q).is_absolute() {
+        PathBuf::from(q)
+    } else {
+        base.join(q)
+    };
+    Some(resolve_parent_segments(&raw))
+}
+
+/// Complete existing directory paths matching a typed filesystem path query
+/// (`/` / `~` / `./` / `../` / `a/b`) directly from the filesystem (#949).
+/// Exact directory matches sort first so typing a full path and pressing
+/// Enter selects it immediately. It reads a whole folder, which can be huge
+/// or on a slow mount, so it runs on a job: it gives up, listing nothing,
+/// once `unwanted` says a newer query replaced it.
+pub fn complete_directory_paths(
+    query: &str,
+    base: &Path,
+    home: Option<&Path>,
+    unwanted: &std::sync::atomic::AtomicBool,
+) -> Vec<PathBuf> {
+    const MAX_RESULTS: usize = 64;
+    if !looks_like_path(query) {
+        return Vec::new();
+    }
+    let q = query.trim();
+    let Some(expanded) = expand_path_query(q, base, home) else {
+        return Vec::new();
+    };
+    let browse_children = q.ends_with('/') || q == "~" || q == "." || q == "..";
+    let exact_dir = expanded.is_dir().then(|| expanded.clone());
+
+    let (parent_dir, prefix) = if browse_children {
+        (expanded.as_path(), String::new())
+    } else if let (Some(parent), Some(name)) = (expanded.parent(), expanded.file_name()) {
+        (parent, name.to_string_lossy().into_owned())
+    } else {
+        (expanded.as_path(), String::new())
+    };
+
+    let show_hidden = prefix.starts_with('.');
+    let prefix_lower = prefix.to_lowercase();
+    let mut exact_case: Vec<(String, PathBuf)> = Vec::new();
+    let mut folded_case: Vec<(String, PathBuf)> = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir(parent_dir) {
+        for entry in entries.flatten() {
+            if unwanted.load(std::sync::atomic::Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            // The entry's own type comes with the listing; only a symlink
+            // needs a look at where it points.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !(kind.is_dir() || (kind.is_symlink() && path.is_dir())) {
+                continue;
+            }
+            if exact_dir.as_ref().is_some_and(|e| e == &path) {
+                continue;
+            }
+            if prefix.is_empty() || name.starts_with(&prefix) {
+                exact_case.push((name, path));
+            } else if name.to_lowercase().starts_with(&prefix_lower) {
+                folded_case.push((name, path));
+            }
+        }
+    }
+    exact_case.sort_by(|a, b| {
+        a.0.to_lowercase()
+            .cmp(&b.0.to_lowercase())
+            .then(a.0.cmp(&b.0))
+    });
+    folded_case.sort_by(|a, b| {
+        a.0.to_lowercase()
+            .cmp(&b.0.to_lowercase())
+            .then(a.0.cmp(&b.0))
+    });
+
+    let mut out = Vec::new();
+    if let Some(dir) = exact_dir {
+        out.push(dir);
+    }
+    for (_, path) in exact_case.into_iter().chain(folded_case) {
+        if out.len() >= MAX_RESULTS {
+            break;
+        }
+        out.push(path);
+    }
+    out
 }
 
 /// The collapsing itself, with `home` passed in. Split out from
@@ -294,8 +465,13 @@ pub fn render_zoxide_jump(
     jump.last_rect = rect;
 
     Widget::render(Clear, rect, buf);
+    let title_text = if jump.add_folder {
+        " Add Folder to Workspace — type path or pick, Enter to add "
+    } else {
+        " Jump (zoxide) — Esc to close, ↑/↓ to navigate, Enter to jump "
+    };
     let title = Span::styled(
-        " Jump (zoxide) — Esc to close, ↑/↓ to navigate, Enter to jump ",
+        title_text,
         Style::default()
             .fg(theme.ui(Color::Rgb(0xff, 0xff, 0xff)))
             .add_modifier(Modifier::BOLD),
@@ -315,7 +491,8 @@ pub fn render_zoxide_jump(
     // Black theme: gradient border over the solid one, then re-stamp the title.
     if theme.framed_overlays() {
         crate::widgets::surface::paint_overlay_frame(buf, rect, theme);
-        buf.set_span(rect.x + 1, rect.y, &title, title.width() as u16);
+        let max_w = (title.width() as u16).min(rect.width.saturating_sub(2));
+        buf.set_span(rect.x + 1, rect.y, &title, max_w);
     }
     let sel_bg = if theme.gradient() {
         let (r, g, b) = crate::gradient::POPUP_SEL_BG;
@@ -387,12 +564,21 @@ pub fn render_zoxide_jump(
         return;
     }
 
-    if !jump.available {
+    if !jump.available && jump.query.trim().is_empty() {
         let style = Style::default().fg(theme.ui(Color::Rgb(0xe5, 0xc0, 0x7b)));
-        let msg: Vec<Line<'static>> = unavailable_message(jump)
-            .lines()
-            .map(|line| Line::from(Span::styled(line.to_string(), style)))
-            .collect();
+        let mut msg: Vec<Line<'static>> = Vec::new();
+        if jump.add_folder {
+            msg.push(Line::from(Span::styled(
+                "Type a directory path (/path, ~/dir, ../other) and press Enter.",
+                Style::default().fg(theme.ui(picker_colours::TEXT)),
+            )));
+            msg.push(Line::from(""));
+        }
+        msg.extend(
+            unavailable_message(jump)
+                .lines()
+                .map(|line| Line::from(Span::styled(line.to_string(), style))),
+        );
         // Wrapped, not clipped: the popup is as narrow as the Explorer
         // column (phone-width on Termux), and the install hint's tail is
         // the actionable part. Inset two cells so wrapped lines align.
@@ -445,6 +631,24 @@ pub fn render_zoxide_jump(
         let empty = if jump.query.trim().is_empty() {
             Line::from(Span::styled(
                 "  (no directories in the zoxide database yet)",
+                Style::default().fg(theme.ui(picker_colours::DIM)),
+            ))
+        } else if looks_like_path(&jump.query) && jump.listing {
+            Line::from(Span::styled(
+                "  Listing\u{2026}",
+                Style::default().fg(theme.ui(picker_colours::DIM)),
+            ))
+        } else if looks_like_path(&jump.query) {
+            Line::from(Span::styled(
+                format!("  No directory matching '{}'", jump.query.trim()),
+                Style::default().fg(theme.ui(picker_colours::DIM)),
+            ))
+        } else if !jump.available {
+            Line::from(Span::styled(
+                format!(
+                    "  No zoxide — type a path (/, ~/, ./, ../) instead of '{}'",
+                    jump.query.trim()
+                ),
                 Style::default().fg(theme.ui(picker_colours::DIM)),
             ))
         } else {
@@ -750,5 +954,127 @@ mod tests {
         );
         // No home at all leaves the path untouched.
         assert_eq!(collapse_home(Path::new("/Users/v"), ""), "/Users/v");
+    }
+
+    /// #949: filesystem path detection, expansion, directory completion,
+    /// non-empty query suppression of `[y/N]`, and Add Folder popup title.
+    #[test]
+    fn filesystem_path_completion_and_add_folder_title_work_without_zoxide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let webproj = tmp.path().join("webproj");
+        let goproj = tmp.path().join("goproj");
+        let goproj_old = tmp.path().join("goproj-old");
+        let nested = goproj.join("nested");
+        let hidden = tmp.path().join(".hidden");
+        std::fs::create_dir_all(&webproj).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&goproj_old).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(tmp.path().join("gofile.txt"), "not a dir").unwrap();
+
+        assert!(looks_like_path("/tmp/goproj"));
+        assert!(looks_like_path("~/goproj"));
+        assert!(looks_like_path("~"));
+        assert!(looks_like_path("../goproj"));
+        assert!(looks_like_path("./sub"));
+        assert!(!looks_like_path("goproj"));
+        assert!(!looks_like_path(""));
+
+        let wanted = std::sync::atomic::AtomicBool::new(false);
+        // Partial prefix completes matching sibling dirs and skips files/dotfiles.
+        let prefix_query = format!("{}/go", tmp.path().display());
+        let matches = complete_directory_paths(&prefix_query, &webproj, Some(tmp.path()), &wanted);
+        assert_eq!(matches, vec![goproj.clone(), goproj_old.clone()]);
+
+        // Exact dir sorts first even when sibling prefixes also match.
+        let exact_query = goproj.display().to_string();
+        let exact = complete_directory_paths(&exact_query, &webproj, Some(tmp.path()), &wanted);
+        assert_eq!(exact.first(), Some(&goproj));
+
+        // Relative `../` and `~/` expand against base and home respectively;
+        // a `..` is the parent on disk, so the names come out resolved.
+        let real = tmp.path().canonicalize().unwrap();
+        let rel = complete_directory_paths("../gopr", &webproj, Some(tmp.path()), &wanted);
+        assert_eq!(rel, vec![real.join("goproj"), real.join("goproj-old")]);
+        let tilde = complete_directory_paths("~/goproj/", &webproj, Some(tmp.path()), &wanted);
+        assert_eq!(tilde, vec![goproj.clone(), nested.clone()]);
+        // A listing a newer query replaced gives up.
+        let unwanted = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            complete_directory_paths("../gopr", &webproj, Some(tmp.path()), &unwanted).is_empty()
+        );
+
+        // Typing a path when zoxide is missing suppresses `[y/N]` and shows results.
+        let mut j = missing(InstallState::Failed, false);
+        j.add_folder = true;
+        assert!(j.asks_yes_no(), "empty query still offers [y/N]");
+        for c in exact_query.chars() {
+            j.push_char(c);
+        }
+        assert!(
+            !j.asks_yes_no(),
+            "typing a path must not let 'y'/'n' trigger install or close"
+        );
+        j.set_path_results(exact);
+        let rect = Rect::new(0, 0, 72, 10);
+        let mut buf = Buffer::empty(rect);
+        render_zoxide_jump(&mut j, rect, &mut buf, crate::theme::Theme::BLACK);
+        let screen: String = (0..rect.height)
+            .map(|y| {
+                (0..rect.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("Add Folder to Workspace"),
+            "add-folder mode should title the popup clearly: {screen}"
+        );
+        assert!(
+            screen.contains("goproj"),
+            "path completion results must render even without zoxide: {screen}"
+        );
+    }
+
+    /// #949 review: a `..` after a symlink is the parent of where the link
+    /// points, as the filesystem has it, not the folder holding the link:
+    /// `/work/link/..` with `link` -> `/external/child` is `/external`.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_segment_after_a_symlink_is_resolved_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let external = root.join("external");
+        std::fs::create_dir_all(external.join("child")).unwrap();
+        std::fs::create_dir_all(external.join("repo")).unwrap();
+        std::fs::create_dir_all(work.join("repo")).unwrap();
+        std::os::unix::fs::symlink(external.join("child"), work.join("link")).unwrap();
+        let typed = |rest: &str| format!("{}/link/{rest}", work.display());
+
+        assert_eq!(
+            expand_path_query(&typed(".."), &root, None),
+            Some(external.clone())
+        );
+        assert_eq!(
+            expand_path_query(&typed("../repo"), &root, None),
+            Some(external.join("repo"))
+        );
+        // Completing under it lists the real parent's folders.
+        let wanted = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            complete_directory_paths(&typed("../re"), &root, None, &wanted),
+            vec![external.join("repo")]
+        );
+        // A part that is not there stays as typed, so it is not a folder.
+        let missing = format!("{}/nope/../repo", work.display());
+        let kept = expand_path_query(&missing, &root, None).unwrap();
+        assert!(!kept.is_dir(), "{kept:?}");
+        // Without a `..`, the path keeps its spelling.
+        assert_eq!(
+            expand_path_query(&typed("./"), &root, None),
+            Some(work.join("link"))
+        );
     }
 }

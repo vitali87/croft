@@ -8,9 +8,15 @@
 //! [`Poll::Died`], never as still running: a hand-rolled channel whose sender
 //! the `App` also kept could not tell the two apart, and whatever it showed
 //! as in progress stayed that way until a restart (#2562).
+//!
+//! Work asked for again with every key, where only the newest request
+//! matters, goes to a [`Latest`] instead of a job per key: a few threads at
+//! most, so a request stuck on a slow disk neither holds up the next one nor
+//! lets others pile on (#949).
 
 use crate::idle_wait::SendToUi;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -521,6 +527,214 @@ fn start_worker_thread<Req: Send + 'static, Resp: Send + 'static>(
     Ok((req_tx, resp_rx, thread))
 }
 
+/// A request on its way to a [`Latest`]'s thread: its number, and the flag
+/// set once nobody wants its answer.
+type Asked<Req> = (u64, Req, Arc<AtomicBool>);
+
+/// The work a [`Latest`] does for each request.
+type LatestRun<Req, Resp> = Arc<dyn Fn(Req, &AtomicBool) -> Resp + Send + Sync>;
+
+/// A [`Worker`] for work asked for again with every key, where only the
+/// latest request's answer matters and the work can wait on a disk that
+/// does not answer, like listing the folder a typed path names (#949).
+///
+/// Its thread takes one request at a time. A new request tells the one the
+/// thread is busy with that nobody wants it any more, so it can stop early,
+/// and goes to a fresh thread, leaving the old one to finish on its own: a
+/// request stuck on a mount that does not answer holds up only itself, and
+/// a folder elsewhere asked for after it is answered at once. At most
+/// [`MAX_LEFT_BEHIND`] threads are left that way while still at work; past
+/// that, a request waits in a single slot, which a newer request takes over,
+/// until the thread is free or a thread left behind is done. So however
+/// many keys arrive while requests are stuck, no more than three threads
+/// are ever on requests, and once one is free only the latest runs. Each
+/// answer carries the request it answers, and only the latest request's is
+/// handed back.
+///
+/// No thread starts until the first request, and nothing here waits.
+pub struct Latest<Req, Resp> {
+    name: String,
+    run: LatestRun<Req, Resp>,
+    worker: Option<Worker<Asked<Req>, (u64, Resp)>>,
+    /// How many requests have been made: the number of the newest.
+    asked: u64,
+    /// The request the thread is on, with the flag that tells it nobody
+    /// wants it any more.
+    running: Option<(u64, Arc<AtomicBool>)>,
+    /// The latest request made while the thread was busy: it goes next.
+    queued: Option<(u64, Req)>,
+    /// The request whose answer is wanted.
+    wanted: Option<u64>,
+    /// The flags of the requests whose threads were left on them. A thread
+    /// holds its request's flag until it is done with it, so a flag held
+    /// only here is a thread that is done.
+    left_behind: Vec<Arc<AtomicBool>>,
+}
+
+/// How many threads a [`Latest`] leaves on requests nobody wants any more,
+/// while they are still at work, before a new request waits instead of
+/// taking a fresh thread (#949).
+const MAX_LEFT_BEHIND: usize = 2;
+
+impl<Req: Send + 'static, Resp: Send + 'static> Latest<Req, Resp> {
+    /// Do `run` for each request on a thread named `name`. `run` is handed
+    /// a flag that is set once nobody wants its answer.
+    pub fn new(name: &str, run: impl Fn(Req, &AtomicBool) -> Resp + Send + Sync + 'static) -> Self {
+        Self {
+            name: name.to_string(),
+            run: Arc::new(run),
+            worker: None,
+            asked: 0,
+            running: None,
+            queued: None,
+            wanted: None,
+            left_behind: Vec::new(),
+        }
+    }
+
+    /// Ask for `req`'s answer in place of any earlier request's. It starts
+    /// at once when the thread is free, or on a fresh thread when the
+    /// thread can be left behind ([`Self::free_a_thread`]); otherwise it
+    /// waits in place of whatever waited before. Fails only when no thread
+    /// can be started at all.
+    pub fn ask(&mut self, req: Req) -> std::io::Result<()> {
+        self.forget();
+        // An answer already in says the thread is free.
+        let _ = self.collect();
+        self.asked += 1;
+        let id = self.asked;
+        self.wanted = Some(id);
+        if !self.free_a_thread() {
+            self.queued = Some((id, req));
+            return Ok(());
+        }
+        let started = self.start(id, req);
+        if started.is_err() {
+            self.wanted = None;
+        }
+        started
+    }
+
+    /// Nothing asked so far is wanted any more: a request still waiting is
+    /// dropped, and the thread's request is told so.
+    pub fn forget(&mut self) {
+        self.wanted = None;
+        self.queued = None;
+        if let Some((_, unwanted)) = &self.running {
+            unwanted.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The latest request's answer once it is in ([`Poll::Done`]), or
+    /// [`Poll::Died`] when its work panicked; [`Poll::Pending`] until then,
+    /// and when nothing is wanted. Answers to earlier requests are dropped,
+    /// and the request waiting goes to the thread once it is free, or to a
+    /// fresh one once a thread left behind is done.
+    pub fn poll(&mut self) -> Poll<Resp> {
+        let landed = self.collect();
+        if self.queued.is_some()
+            && self.free_a_thread()
+            && let Some((id, req)) = self.queued.take()
+            && self.start(id, req).is_err()
+        {
+            self.wanted = None;
+            return Poll::Died;
+        }
+        landed
+    }
+
+    /// Whether a request can start now: the thread is free, or it is on a
+    /// request nobody wants any more (a newer one is being asked for) and
+    /// is left to finish it on its own, so the next request gets a fresh
+    /// thread. False, leaving the thread busy, while [`MAX_LEFT_BEHIND`]
+    /// threads left before are still at work.
+    fn free_a_thread(&mut self) -> bool {
+        if self.running.is_none() {
+            return true;
+        }
+        self.left_behind.retain(|flag| Arc::strong_count(flag) > 1);
+        if self.left_behind.len() >= MAX_LEFT_BEHIND {
+            return false;
+        }
+        if let Some((_, unwanted)) = self.running.take() {
+            self.left_behind.push(unwanted);
+        }
+        // Its channels close with it: the thread ends once its request is
+        // done, and the answer it sends goes nowhere.
+        self.worker = None;
+        true
+    }
+
+    /// Whether no request is at work on the thread or waiting for it, for
+    /// a test that must see an answer nobody wants come in and be dropped.
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        self.running.is_none() && self.queued.is_none()
+    }
+
+    /// Read what the thread has said, up to the wanted request's answer,
+    /// noting when it is free.
+    fn collect(&mut self) -> Poll<Resp> {
+        let Some(worker) = self.worker.as_mut() else {
+            return Poll::Pending;
+        };
+        loop {
+            match worker.poll() {
+                WorkerPoll::Answer((id, resp)) => {
+                    if self.running.as_ref().is_some_and(|(on, _)| *on == id) {
+                        self.running = None;
+                    }
+                    if self.wanted == Some(id) {
+                        self.wanted = None;
+                        return Poll::Done(resp);
+                    }
+                }
+                WorkerPoll::Idle => return Poll::Pending,
+                // The thread ended, and the request it was on went with it.
+                WorkerPoll::Restarted | WorkerPoll::Stopped => {
+                    let lost = self.running.take().map(|(id, _)| id);
+                    if lost.is_some() && lost == self.wanted {
+                        self.wanted = None;
+                        return Poll::Died;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hand request `id` to the thread, starting one if there is none yet
+    /// or it stopped after crashing.
+    fn start(&mut self, id: u64, req: Req) -> std::io::Result<()> {
+        let worker = match self.worker.as_mut() {
+            Some(worker) => {
+                if worker.is_stopped() {
+                    worker.restart()?;
+                }
+                worker
+            }
+            None => {
+                let run = Arc::clone(&self.run);
+                self.worker.insert(Worker::spawn(
+                    &self.name,
+                    Start::Now,
+                    move |rx: Receiver<Asked<Req>>, tx: Sender<(u64, Resp)>| {
+                        for (id, req, unwanted) in rx {
+                            let resp = run(req, &unwanted);
+                            if tx.send_to_ui((id, resp)).is_err() {
+                                return;
+                            }
+                        }
+                    },
+                )?)
+            }
+        };
+        let unwanted = Arc::new(AtomicBool::new(false));
+        worker.send((id, req, Arc::clone(&unwanted)));
+        self.running = Some((id, unwanted));
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +1032,172 @@ mod tests {
         let job = Job::finished("done");
         assert!(matches!(job.poll(), Poll::Done("done")));
         assert!(matches!(job.poll(), Poll::Died));
+    }
+
+    /// Poll `latest` until it has something other than `Pending` to say.
+    fn settle_latest<Req: Send + 'static, Resp: Send + 'static>(
+        latest: &mut Latest<Req, Resp>,
+    ) -> Poll<Resp> {
+        let mut last = Poll::Pending;
+        crate::test_budget::await_spawned(Duration::from_secs(1), "the answer to land", || {
+            last = latest.poll();
+            !matches!(last, Poll::Pending)
+        });
+        last
+    }
+
+    /// A [`Latest`] whose requests below 100 name folders on a mount that
+    /// does not answer (#949 review): each request says what it was and on
+    /// which thread it runs, and one on the mount waits until the test lets
+    /// it go, then says whether it had heard nobody wants its answer. The
+    /// most requests ever at work at once is kept.
+    struct StuckMount {
+        latest: Latest<u32, u32>,
+        asked: Receiver<(u32, std::thread::ThreadId)>,
+        heard: Receiver<(u32, bool)>,
+        go: Sender<()>,
+        most_at_work: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StuckMount {
+        fn new() -> Self {
+            use std::sync::atomic::AtomicUsize;
+            let (asked_tx, asked) = std::sync::mpsc::channel();
+            let (heard_tx, heard) = std::sync::mpsc::channel();
+            let (go, let_go) = std::sync::mpsc::channel::<()>();
+            let let_go = std::sync::Mutex::new(let_go);
+            let at_work = AtomicUsize::new(0);
+            let most_at_work = Arc::new(AtomicUsize::new(0));
+            let most = Arc::clone(&most_at_work);
+            let latest = Latest::new("stuck-mount", move |n: u32, unwanted: &AtomicBool| {
+                let now = at_work.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                let _ = asked_tx.send((n, std::thread::current().id()));
+                if n < 100 {
+                    let _ = let_go.lock().unwrap().recv();
+                    let _ = heard_tx.send((n, unwanted.load(Ordering::Relaxed)));
+                }
+                at_work.fetch_sub(1, Ordering::SeqCst);
+                n
+            });
+            Self {
+                latest,
+                asked,
+                heard,
+                go,
+                most_at_work,
+            }
+        }
+
+        fn budget() -> Duration {
+            crate::test_budget::spawn_budget(Duration::from_secs(1))
+        }
+
+        /// The request the work was handed next, and its thread.
+        fn next_asked(&self) -> (u32, std::thread::ThreadId) {
+            self.asked
+                .recv_timeout(Self::budget())
+                .expect("the work was handed a request")
+        }
+
+        /// Let the mount answer one request stuck on it: which, and whether
+        /// it had heard by then that nobody wants its answer.
+        fn answer(&self) -> (u32, bool) {
+            self.go.send(()).unwrap();
+            self.heard
+                .recv_timeout(Self::budget())
+                .expect("the work goes on once the mount answers")
+        }
+    }
+
+    /// #949 review: a request made after the one a [`Latest`]'s thread is
+    /// stuck on was let go of (Esc on a folder on a mount that does not
+    /// answer) is answered at once, on a fresh thread, with the mount still
+    /// stuck. The stuck request's answer, once it comes, is dropped.
+    #[test]
+    fn a_latest_stuck_on_a_request_let_go_answers_the_next_on_a_fresh_thread() {
+        let mut mount = StuckMount::new();
+        mount.latest.ask(1).unwrap();
+        let (_, stuck) = mount.next_asked();
+        mount.latest.forget();
+
+        mount.latest.ask(100).unwrap();
+        assert!(
+            matches!(settle_latest(&mut mount.latest), Poll::Done(100)),
+            "answered without waiting for the mount"
+        );
+        let (local, fresh) = mount.next_asked();
+        assert_eq!(local, 100);
+        assert_ne!(fresh, stuck, "on a thread of its own");
+
+        assert_eq!(mount.answer(), (1, true), "the stuck request was told");
+        mount.latest.ask(101).unwrap();
+        assert!(
+            matches!(settle_latest(&mut mount.latest), Poll::Done(101)),
+            "the stuck request's answer is dropped"
+        );
+        assert_eq!(mount.next_asked().0, 101);
+    }
+
+    /// #949 review: however many requests follow ones stuck on a mount that
+    /// does not answer, a [`Latest`] leaves at most two threads behind on
+    /// them. Past that the newest request waits, and the ones it replaced
+    /// never run; once a stuck request is done, only the newest runs and is
+    /// answered. No more than three requests are ever at work at once.
+    #[test]
+    fn a_latest_leaves_at_most_two_threads_behind_then_runs_only_the_newest() {
+        let mut mount = StuckMount::new();
+        for n in 1..=20 {
+            mount.latest.ask(n).unwrap();
+            assert!(matches!(mount.latest.poll(), Poll::Pending));
+        }
+        mount.latest.ask(150).unwrap();
+        assert!(matches!(mount.latest.poll(), Poll::Pending));
+
+        let mut started = std::collections::HashSet::new();
+        let mut threads = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let (n, thread) = mount.next_asked();
+            started.insert(n);
+            threads.insert(thread);
+        }
+        assert_eq!(
+            started,
+            std::collections::HashSet::from([1, 2, 3]),
+            "two fresh threads, no more"
+        );
+        assert_eq!(threads.len(), 3, "each on a thread of its own");
+        assert!(
+            mount.latest.queued.as_ref().is_some_and(|(_, n)| *n == 150),
+            "the newest waits"
+        );
+
+        let (done, told) = mount.answer();
+        assert!(started.contains(&done) && told, "it was told");
+        assert!(
+            matches!(settle_latest(&mut mount.latest), Poll::Done(150)),
+            "the newest runs once a stuck request is done"
+        );
+        assert_eq!(mount.next_asked().0, 150);
+        for _ in 0..2 {
+            let (n, told) = mount.answer();
+            assert!(started.contains(&n) && told);
+        }
+        assert!(mount.asked.try_recv().is_err(), "nothing else ran");
+        assert!(mount.most_at_work.load(Ordering::SeqCst) <= 3);
+    }
+
+    /// A [`Latest`] request whose work panicked reads as dead, and the
+    /// next request is answered on a fresh thread.
+    #[test]
+    fn a_latest_request_whose_work_panicked_reads_as_dead() {
+        let mut latest = Latest::new("echo-latest", |n: u32, _: &AtomicBool| {
+            assert!(n != 0, "the work panicked (on purpose, in a test)");
+            n
+        });
+        latest.ask(0).unwrap();
+        assert!(matches!(settle_latest(&mut latest), Poll::Died));
+        latest.ask(5).unwrap();
+        assert!(matches!(settle_latest(&mut latest), Poll::Done(5)));
     }
 }

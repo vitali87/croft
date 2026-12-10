@@ -2822,7 +2822,12 @@ impl App {
             } else {
                 j.selected_path().map(|p| p.display().to_string())
             };
-            return picker("Jump to Directory", item);
+            let heading = if j.add_folder {
+                "Add Folder to Workspace"
+            } else {
+                "Jump to Directory"
+            };
+            return picker(heading, item);
         }
         if let Some(p) = &self.process_picker {
             return picker(
