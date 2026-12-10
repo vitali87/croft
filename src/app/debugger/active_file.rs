@@ -273,22 +273,9 @@ impl App {
             self.debug_error(lldb_dap_missing_message());
             return;
         }
-        let is_rust = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
-        if !is_rust {
-            self.begin_debug_build(path);
-            return;
-        }
-        // Compiled source: build a debuggable binary first, then debug it.
-        let binary = match self.build_debuggable_binary(path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.debug_error(format!("Build for debug failed: {e}"));
-                return;
-            }
-        };
-        self.launch_lldb(&binary, path);
+        // Compiled source: build a debuggable binary off the UI thread
+        // (#1359, #997); `poll_debug_build` debugs it once it is built.
+        self.begin_debug_build(path);
     }
 
     /// Spawn a fresh PTY at the resolved working directory, seed it with the
