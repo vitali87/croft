@@ -6440,6 +6440,45 @@ fn f5_builds_the_project_of_the_files_own_workspace_folder() {
     });
 }
 
+/// #997: F5 on a Rust file starts its build on a thread and returns, as a
+/// C/C++ file's does (#1359), so a cold `cargo build` or a held Cargo lock
+/// never freezes the editor; the program lands through the same
+/// `poll_debug_build`. A loose file keeps the build quick (`rustc -g`).
+#[test]
+fn f5_on_a_rust_file_builds_it_off_the_ui_thread() {
+    use crate::lsp::manager::is_on_path;
+    if lldb_dap_path().is_none() || !is_on_path("rustc") {
+        return;
+    }
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let main = root.join("solo.rs");
+    std::fs::write(&main, "fn main() { println!(\"hi\"); }\n").unwrap();
+    with_relay_home(tmp.path(), || {
+        let mut app = App::new(root.clone()).unwrap();
+        app.editor.open_pinned(&main).unwrap();
+        app.start_debug_session();
+        assert_eq!(app.status, "Building solo.rs for debugging…");
+        assert!(app.debug.build.is_some(), "F5 returns while it builds");
+        assert!(
+            app.debug.sessions.is_empty(),
+            "nothing launches before the build lands"
+        );
+        let (source, built) = finished_debug_build(&mut app);
+        assert_eq!(source, main);
+        let built = built.unwrap_or_else(|f| panic!("{}\n{}", f.summary, f.output));
+        assert_eq!(built.how, "rustc -g");
+        assert!(built.binary.is_file(), "{}", built.binary.display());
+        assert!(
+            built.binary.starts_with(tmp.path().join(".cache")),
+            "the program lands in croft's cache: {}",
+            built.binary.display()
+        );
+    });
+}
+
 /// #1392: Stop Debugging while cargo is still building drops the pending
 /// launch, so the debuggee does not start after the user stopped; and a
 /// compound with two cargo members queues both builds instead of keeping

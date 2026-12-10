@@ -71,11 +71,13 @@ impl App {
 }
 
 impl App {
-    /// Start building the program F5 on the C/C++ file `path` debugs
-    /// (#1359): the project's CMake target, else the file with its
-    /// `compile_commands.json` flags, else the file alone. The build runs
-    /// on its own thread so a long one leaves the UI live; F5 again
-    /// replaces it.
+    /// Start building the program F5 on the C/C++ or Rust file `path`
+    /// debugs. C/C++ (#1359): the project's CMake target, else the file
+    /// with its `compile_commands.json` flags, else the file alone. Rust
+    /// (#997): `cargo build` of the target the file belongs to, else the
+    /// loose file with `rustc`. The build runs on its own thread so a long
+    /// one (a cold `cargo build`, a held Cargo lock) leaves the UI live; F5
+    /// again replaces it.
     pub(in crate::app) fn begin_debug_build(&mut self, path: &Path) {
         let (tx, rx) = std::sync::mpsc::channel();
         // The root that owns the file: an added folder's project, not the
@@ -87,10 +89,15 @@ impl App {
             .to_path_buf();
         let source = path.to_path_buf();
         let cache = croft_cache_dir().join("debug-builds");
+        let rust = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
         std::thread::spawn(move || {
-            let _ = tx.send(crate::cpp_build::build_for_debug(
-                &workspace, &source, &cache,
-            ));
+            let _ = tx.send(if rust {
+                build_rust_debug_binary(&source, &cache, &[])
+            } else {
+                crate::cpp_build::build_for_debug(&workspace, &source, &cache)
+            });
         });
         let name = path
             .file_name()
@@ -103,7 +110,7 @@ impl App {
         self.debug.build = Some((path.to_path_buf(), rx));
     }
 
-    /// F5's C/C++ build, once it is done: the source it debugs and the
+    /// F5's C/C++ or Rust build, once it is done: the source it debugs and the
     /// build's result. `None` while it runs or when none was started.
     pub(in crate::app) fn take_debug_build(
         &mut self,
@@ -124,7 +131,7 @@ impl App {
         Some((source, result))
     }
 
-    /// Launch lldb-dap once F5's C/C++ build is done, or report why it
+    /// Launch lldb-dap once F5's C/C++ or Rust build is done, or report why it
     /// failed with the build's whole output in OUTPUT's "Debug Build"
     /// channel. True when the build finished this tick.
     pub(in crate::app) fn poll_debug_build(&mut self) -> bool {
@@ -198,18 +205,6 @@ impl App {
                 self.debug_error(format!("Failed to start lldb-dap: {e}"));
             }
         }
-    }
-
-    /// Build a debuggable binary for the Rust source file `path` (#997).
-    /// When `path` lives inside a Cargo package, builds via `cargo build`
-    /// (preserving edition, dependencies, `build.rs`, and target selection);
-    /// for a loose `.rs` file outside any crate, compiles with
-    /// `rustc --edition 2021 -g` into the debug-builds cache directory so no
-    /// `*.dbg` artifact pollutes the source tree. C and C++ build through
-    /// their project instead (`begin_debug_build`, #1359).
-    pub(in crate::app) fn build_debuggable_binary(&self, path: &Path) -> std::io::Result<PathBuf> {
-        let cache = croft_cache_dir().join("debug-builds");
-        build_rust_debug_binary(path, &cache, &[])
     }
 }
 
@@ -319,10 +314,19 @@ pub(in crate::app) fn cargo_spec_for_rust_source(
         && let Some(ref val) = manifest
         && let Some(pkg) = val.get("package")
     {
-        if let Some(default_run) = pkg.get("default-run").and_then(toml::Value::as_str) {
+        let pkg_name = pkg.get("name").and_then(toml::Value::as_str);
+        let main_rs = pkg_dir.join("src/main.rs");
+        // `src/main.rs` is the package's own binary, named after the
+        // package: it names the target before `default-run` can, which
+        // only picks one for a file no target claims (a module).
+        if let Some(pkg_name) = pkg_name
+            && matches_source(main_rs.clone())
+        {
+            chosen = Some(("bin", pkg_name.to_string()));
+        } else if let Some(default_run) = pkg.get("default-run").and_then(toml::Value::as_str) {
             chosen = Some(("bin", default_run.to_string()));
-        } else if let Some(pkg_name) = pkg.get("name").and_then(toml::Value::as_str)
-            && pkg_dir.join("src/main.rs").is_file()
+        } else if let Some(pkg_name) = pkg_name
+            && main_rs.is_file()
         {
             chosen = Some(("bin", pkg_name.to_string()));
         }
@@ -342,33 +346,53 @@ pub(in crate::app) fn cargo_spec_for_rust_source(
         }
         None => (Some(String::from("bin")), None),
     };
+    // A program built to debug carries full debug info whatever the
+    // project's dev profile says (`debug = false`, `strip = true`), as
+    // `rustc -g` did. Both values are the dev profile's defaults, so a
+    // project that keeps them builds exactly what `cargo build` does.
+    let env = [
+        ("CARGO_PROFILE_DEV_DEBUG", "true"),
+        ("CARGO_PROFILE_DEV_STRIP", "false"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
     crate::dap::configs::CargoSpec {
         args,
         name,
         kind,
-        env: std::collections::BTreeMap::new(),
+        env,
         cwd: Some(pkg_dir.to_path_buf()),
     }
 }
 
 /// Build `path` via Cargo when it belongs to a package, or with `rustc
 /// --edition 2021 -g` into `cache_dir` when it is a standalone `.rs` file
-/// (#997). `extra_env` lets tests isolate `CARGO_TARGET_DIR`.
+/// (#997). `extra_env` lets tests isolate `CARGO_TARGET_DIR`. Blocking:
+/// F5 runs it on `begin_debug_build`'s thread.
 pub(in crate::app) fn build_rust_debug_binary(
     path: &Path,
     cache_dir: &Path,
     extra_env: &[(&str, &Path)],
-) -> std::io::Result<PathBuf> {
+) -> Result<crate::cpp_build::Built, crate::cpp_build::Failed> {
+    use crate::cpp_build::{Built, Failed};
+    let failed = |summary: String, output: String| Failed { summary, output };
     if let Some(pkg_dir) = find_cargo_package_dir(path) {
         let mut spec = cargo_spec_for_rust_source(&pkg_dir, path);
         for (k, v) in extra_env {
             spec.env
                 .insert((*k).to_string(), v.to_string_lossy().into_owned());
         }
-        return crate::dap::configs::build_cargo_program(&spec, &pkg_dir)
-            .map_err(std::io::Error::other);
+        return match crate::dap::configs::build_cargo_program(&spec, &pkg_dir) {
+            Ok(binary) => Ok(Built {
+                binary,
+                how: format!("cargo {}", spec.args.join(" ")),
+            }),
+            Err(e) => Err(failed(e.clone(), e)),
+        };
     }
-    std::fs::create_dir_all(cache_dir)?;
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| failed(format!("{}: {e}", cache_dir.display()), String::new()))?;
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(&canon, &mut hasher);
@@ -389,16 +413,27 @@ pub(in crate::app) fn build_rust_debug_binary(
         .arg("-o")
         .arg(&out)
         .arg(path)
-        .output()?;
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| failed(format!("rustc: {e}"), String::new()))?;
     if !cmd_out.status.success() {
-        let stderr = String::from_utf8_lossy(&cmd_out.stderr);
-        return Err(std::io::Error::other(format!(
-            "rustc exited with {}: {}",
-            cmd_out.status,
-            stderr.trim()
-        )));
+        let stderr = String::from_utf8_lossy(&cmd_out.stderr).into_owned();
+        let first_error = stderr
+            .lines()
+            .find(|l| l.contains("error"))
+            .or_else(|| stderr.lines().find(|l| !l.trim().is_empty()))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        return Err(failed(
+            format!("rustc failed ({}): {first_error}", cmd_out.status),
+            stderr,
+        ));
     }
-    Ok(out)
+    Ok(Built {
+        binary: out,
+        how: String::from("rustc -g"),
+    })
 }
 
 #[cfg(test)]
@@ -406,8 +441,10 @@ mod tests {
     use super::*;
 
     /// #997: debugging a Rust file inside a Cargo crate builds via `cargo build`
-    /// (honoring edition 2021+, `[[bin]]` / `src/bin/*`, and leaving no `src/main.dbg`),
-    /// while a loose `.rs` file compiles with `--edition 2021` into the cache dir.
+    /// (honoring edition 2021+, `[[bin]]` / `src/bin/*`, `src/main.rs` before
+    /// `default-run`, full debug info whatever the dev profile says, and leaving
+    /// no `src/main.dbg`), while a loose `.rs` file compiles with
+    /// `--edition 2021` into the cache dir.
     #[test]
     fn rust_debug_build_uses_cargo_for_crates_and_cache_edition_2021_for_loose_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -415,13 +452,17 @@ mod tests {
 
         let crate_dir = tmp.path().join("rdbg");
         std::fs::create_dir_all(crate_dir.join("src/bin")).unwrap();
+        // `default-run` names another binary, and the dev profile carries
+        // no debug info: neither may change what F5 debugs or how.
         std::fs::write(
             crate_dir.join("Cargo.toml"),
-            "[package]\nname = \"rdbg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"rdbg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             default-run = \"tool\"\n\n[profile.dev]\ndebug = false\nstrip = true\n",
         )
         .unwrap();
         let main_rs = crate_dir.join("src/main.rs");
         let tool_rs = crate_dir.join("src/bin/tool.rs");
+        let helper_rs = crate_dir.join("src/helper.rs");
         std::fs::write(
             &main_rs,
             "fn main() { let id = u32::try_from(42i64).unwrap(); println!(\"{id}\"); }\n",
@@ -438,15 +479,41 @@ mod tests {
             Some(crate_dir.as_path())
         );
         let main_spec = cargo_spec_for_rust_source(&crate_dir, &main_rs);
-        assert_eq!(main_spec.args, vec!["build", "--bin", "rdbg"]);
+        assert_eq!(
+            main_spec.args,
+            vec!["build", "--bin", "rdbg"],
+            "src/main.rs is the package's own binary, whatever default-run says"
+        );
+        assert_eq!(
+            main_spec
+                .env
+                .get("CARGO_PROFILE_DEV_DEBUG")
+                .map(String::as_str),
+            Some("true")
+        );
         let tool_spec = cargo_spec_for_rust_source(&crate_dir, &tool_rs);
         assert_eq!(tool_spec.args, vec!["build", "--bin", "tool"]);
+        // A module no target claims debugs the package's default-run.
+        let helper_spec = cargo_spec_for_rust_source(&crate_dir, &helper_rs);
+        assert_eq!(helper_spec.args, vec!["build", "--bin", "tool"]);
 
         let target_dir = tmp.path().join("cargo-target");
-        let bin = build_rust_debug_binary(&main_rs, &cache, &[("CARGO_TARGET_DIR", &target_dir)])
+        let built = build_rust_debug_binary(&main_rs, &cache, &[("CARGO_TARGET_DIR", &target_dir)])
             .expect("cargo build must succeed for edition 2021 crate");
+        let bin = built.binary;
         assert!(bin.is_file(), "built binary must exist: {}", bin.display());
         assert_eq!(bin.file_name().and_then(|n| n.to_str()), Some("rdbg"));
+        assert_eq!(built.how, "cargo build --bin rdbg");
+        #[cfg(all(
+            target_os = "linux",
+            target_endian = "little",
+            target_pointer_width = "64"
+        ))]
+        assert!(
+            elf_section_names(&bin).iter().any(|s| s == ".debug_info"),
+            "the debug build carries debug info despite `debug = false`: {:?}",
+            elf_section_names(&bin)
+        );
         assert!(
             !crate_dir.join("src/main.dbg").exists(),
             "no src/main.dbg artifact may be written into the crate source tree"
@@ -454,7 +521,8 @@ mod tests {
 
         let tool_bin =
             build_rust_debug_binary(&tool_rs, &cache, &[("CARGO_TARGET_DIR", &target_dir)])
-                .expect("cargo build --bin tool must succeed");
+                .expect("cargo build --bin tool must succeed")
+                .binary;
         assert_eq!(tool_bin.file_name().and_then(|n| n.to_str()), Some("tool"));
 
         // Loose `.rs` file outside any Cargo crate compiles with edition 2021 into cache dir.
@@ -468,7 +536,8 @@ mod tests {
         .unwrap();
         assert_eq!(find_cargo_package_dir(&loose_rs), None);
         let loose_bin = build_rust_debug_binary(&loose_rs, &cache, &[])
-            .expect("loose edition 2021 file must compile with rustc");
+            .expect("loose edition 2021 file must compile with rustc")
+            .binary;
         assert!(loose_bin.is_file());
         assert!(
             loose_bin.starts_with(&cache),
@@ -479,5 +548,32 @@ mod tests {
             !loose_dir.join("solo.dbg").exists(),
             "loose .rs debug binary must not pollute the source directory"
         );
+    }
+
+    /// The section names of the 64-bit little-endian ELF program `bin`.
+    #[cfg(all(
+        target_os = "linux",
+        target_endian = "little",
+        target_pointer_width = "64"
+    ))]
+    fn elf_section_names(bin: &Path) -> Vec<String> {
+        let b = std::fs::read(bin).unwrap();
+        assert_eq!(&b[..4], b"\x7fELF", "{} is an ELF program", bin.display());
+        let u16_at = |o: usize| usize::from(u16::from_le_bytes([b[o], b[o + 1]]));
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
+        // e_shoff, e_shentsize, e_shnum and e_shstrndx; then each section
+        // header's sh_name, and the name table's sh_offset.
+        let (shoff, shentsize, shnum, shstrndx) =
+            (u64_at(0x28), u16_at(0x3a), u16_at(0x3c), u16_at(0x3e));
+        let header = |i: usize| shoff + i * shentsize;
+        let names = u64_at(header(shstrndx) + 0x18);
+        (0..shnum)
+            .map(|i| {
+                let start = names + u32_at(header(i));
+                let len = b[start..].iter().position(|&c| c == 0).unwrap();
+                String::from_utf8_lossy(&b[start..start + len]).into_owned()
+            })
+            .collect()
     }
 }
