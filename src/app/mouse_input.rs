@@ -3151,7 +3151,7 @@ impl App {
                             data.cur_row = r;
                             data.cur_col = c;
                             if was_here && editable && view.editing.is_none() {
-                                let value = view.sheets[current].cell(r, c).to_string();
+                                let value = view.sheets[current].cell_value(r, c).to_string();
                                 let cursor = value.len();
                                 view.editing = Some(crate::sheet::CellEdit { value, cursor });
                             }

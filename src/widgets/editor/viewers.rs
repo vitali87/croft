@@ -2015,7 +2015,7 @@ impl Editor {
                     .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
                     .filter_map(|&(s, r, c)| {
                         let data = view.sheets.get(s)?;
-                        Some((data.name.clone(), r, c, data.cell(r, c).to_string()))
+                        Some((data.name.clone(), r, c, data.cell_value(r, c).to_string()))
                     })
                     .collect();
                 if let Some((s, r, c, value)) = pending

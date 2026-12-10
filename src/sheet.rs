@@ -174,6 +174,12 @@ pub struct SheetData {
     /// SQLite page has any, and its rows never move: sorting and row edits
     /// are CSV/TSV only.
     pub null_cells: std::collections::HashSet<(usize, usize)>,
+    /// `(row, col)` of the xlsx body cells shown in a display form (a date,
+    /// `21%`, `$1,234.50`; #1004), with the number the file stores for each,
+    /// written as an unformatted cell shows it (`0.21`, the date's serial).
+    /// Editing starts from it and the save writes it, so committing a cell
+    /// as it was keeps the number and its format. Empty elsewhere.
+    pub raw_values: std::collections::HashMap<(usize, usize), String>,
 }
 
 impl SheetData {
@@ -205,6 +211,7 @@ pub fn sheet_data_from_parts(
         row_base: 0,
         revision: 0,
         null_cells: Default::default(),
+        raw_values: Default::default(),
     }
 }
 
@@ -378,6 +385,7 @@ pub fn parse_delimited(bytes: &[u8], delim: u8, sheet_name: &str) -> Result<Shee
         row_base: 0,
         revision: 0,
         null_cells: Default::default(),
+        raw_values: Default::default(),
     })
 }
 
@@ -441,6 +449,12 @@ impl SheetData {
     /// column widths so the grid re-lays-out immediately.
     pub fn set_cell(&mut self, row: usize, col: usize, value: String) {
         self.revision += 1;
+        // A formatted cell set to the number it already holds keeps showing
+        // its format (#1004); any other value replaces both.
+        if self.raw_values.get(&(row, col)) == Some(&value) {
+            return;
+        }
+        self.raw_values.remove(&(row, col));
         let Some(r) = self.rows.get_mut(row) else {
             return;
         };
@@ -457,6 +471,15 @@ impl SheetData {
             .and_then(|r| r.get(col))
             .map(String::as_str)
             .unwrap_or("")
+    }
+
+    /// The cell's value as the file holds it: the number behind a date or a
+    /// number format (#1004), the shown text for every other cell. The cell
+    /// editor starts from it, and an xlsx save writes it.
+    pub fn cell_value(&self, row: usize, col: usize) -> &str {
+        self.raw_values
+            .get(&(row, col))
+            .map_or_else(|| self.cell(row, col), String::as_str)
     }
 
     pub fn insert_row(&mut self, at: usize) {
@@ -780,7 +803,7 @@ pub fn save_xlsx_edits(
         };
         let col = data.origin.1 + c as u32 + 1;
         let row = data.origin.0 + r as u32 + 2;
-        let value = data.cell(r, c).to_string();
+        let value = data.cell_value(r, c).to_string();
         edits_by_entry
             .entry(entry_path.clone())
             .or_insert_with(|| (data.name.clone(), BTreeMap::new()))
@@ -2335,16 +2358,19 @@ fn open_calamine(
 }
 
 fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>, WorkbookError> {
-    use calamine::{Data, Reader};
+    use calamine::{Data, DataRef, Reader};
+    use std::collections::HashMap;
     let mut workbook = open_calamine(path, kind)?;
-    let xlsx_styles = if kind == SheetKind::Xlsx {
-        XlsxStyleIndex::load(path)
-    } else {
-        None
-    };
+    // The xlsx number formats croft shows (#1004), one per entry of the
+    // style palette calamine read with the workbook. Cells refer to them by
+    // index, and no part of the file is read again for them.
+    let mut number_formats: Option<Vec<Option<XlsxNumFmt>>> = None;
     let sheet_names = workbook.sheet_names();
     let mut out: Vec<SheetData> = Vec::with_capacity(sheet_names.len());
     for name in sheet_names {
+        // Absolute (row, col) -> palette index of each number cell whose
+        // style has a format croft shows, read in the measuring pass below.
+        let mut formatted: HashMap<(u32, u32), usize> = HashMap::new();
         // xlsx and xlsb build a dense range from sparse cells, so two values
         // at opposite corners ask for the whole grid between them.
         // A sheet whose cells cannot be streamed (a chart sheet, a broken
@@ -2355,11 +2381,25 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
                 let Ok(mut r) = x.worksheet_cells_reader(&name) else {
                     continue;
                 };
+                let formats = number_formats.get_or_insert_with(|| {
+                    r.styles().iter().map(xlsx_style_number_format).collect()
+                });
+                let any_format = formats.iter().any(Option::is_some);
                 let Ok(extent) = streamed_extent(|| {
-                    r.next_cell().map(|c| {
-                        c.map(|c| {
+                    r.next_cell_with_style_id().map(|c| {
+                        c.map(|(c, style)| {
                             let (row, col) = c.get_position();
-                            (row, col, matches!(c.get_value(), calamine::DataRef::Empty))
+                            let value = c.get_value();
+                            // More distinct cells than a sheet may hold fail
+                            // the extent check, so the map stops there.
+                            if any_format
+                                && matches!(value, DataRef::Float(_) | DataRef::Int(_))
+                                && formats.get(style).is_some_and(Option::is_some)
+                                && (formatted.len() as u64) < MAX_SHEET_CELLS
+                            {
+                                formatted.insert((row, col), style);
+                            }
+                            (row, col, matches!(value, DataRef::Empty))
                         })
                     })
                 }) else {
@@ -2393,13 +2433,42 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
             Err(_) => continue,
         };
         let origin = range.start().unwrap_or((0, 0));
+        // Only an xlsx grid takes edits, so only it keeps the numbers
+        // behind what it shows.
+        let keep_raw = kind == SheetKind::Xlsx;
+        let mut raw_values = HashMap::new();
         let mut rows: Vec<Vec<String>> = Vec::with_capacity(range.height());
-        for row in range.rows() {
-            rows.push(row.iter().map(format_cell).collect());
+        for (ri, row) in range.rows().enumerate() {
+            let mut shown = Vec::with_capacity(row.len());
+            for (ci, d) in row.iter().enumerate() {
+                let format = (!formatted.is_empty())
+                    .then(|| formatted.get(&(origin.0 + ri as u32, origin.1 + ci as u32)))
+                    .flatten()
+                    .and_then(|&style| number_formats.as_ref()?.get(style)?.as_ref());
+                let (text, raw) = match (d, format) {
+                    (Data::Float(f), Some(fmt)) => (format_xlsx_number(*f, fmt), format_float(*f)),
+                    (Data::Int(i), Some(fmt)) => {
+                        (format_xlsx_number(*i as f64, fmt), i.to_string())
+                    }
+                    (Data::DateTime(dt), _) => {
+                        (format_excel_datetime(dt), format_float(dt.as_f64()))
+                    }
+                    _ => {
+                        shown.push(format_cell(d));
+                        continue;
+                    }
+                };
+                // Row 0 is the header row, which is never edited.
+                if keep_raw && ri > 0 && raw != text {
+                    raw_values.insert((ri - 1, ci), raw);
+                }
+                shown.push(text);
+            }
+            rows.push(shown);
         }
         let (headers, body) = split_header(rows);
         let col_widths = compute_col_widths(headers.as_ref(), &body);
-        let mut sheet = SheetData {
+        out.push(SheetData {
             name,
             headers: headers.unwrap_or_default(),
             rows: body,
@@ -2412,14 +2481,8 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
             row_base: 0,
             revision: 0,
             null_cells: Default::default(),
-        };
-        if let Some(styles) = &xlsx_styles {
-            let cell_fmts = styles.sheet_cell_formats(path, &sheet.name);
-            if !cell_fmts.is_empty() {
-                apply_xlsx_number_formats(&mut sheet, &range, &cell_fmts);
-            }
-        }
-        out.push(sheet);
+            raw_values,
+        });
     }
     let _ = Data::Empty; // keeps the import explicit even if unused above
     Ok(out)
@@ -2503,40 +2566,19 @@ enum XlsxNumFmt {
     },
 }
 
-fn builtin_xlsx_num_fmt(id: u32) -> Option<XlsxNumFmt> {
-    match id {
-        3 | 37 | 38 => Some(XlsxNumFmt::Number {
-            prefix: String::new(),
-            suffix: String::new(),
-            thousands: true,
-            min_decimals: 0,
-            max_decimals: 0,
-        }),
-        4 | 39 | 40 => Some(XlsxNumFmt::Number {
-            prefix: String::new(),
-            suffix: String::new(),
-            thousands: true,
-            min_decimals: 2,
-            max_decimals: 2,
-        }),
-        9 => Some(XlsxNumFmt::Percent {
-            min_decimals: 0,
-            max_decimals: 0,
-        }),
-        10 => Some(XlsxNumFmt::Percent {
-            min_decimals: 2,
-            max_decimals: 2,
-        }),
-        _ => None,
-    }
-}
+/// The longest number format code Excel accepts.
+const MAX_NUM_FMT_CODE_CHARS: usize = 255;
 
 /// Parse the positive (first) section of an Excel `formatCode` into an
 /// [`XlsxNumFmt`] when it describes a percentage, thousands-grouped, or
 /// currency/affixed number (#1004). Date/time, scientific, fraction, and
 /// trailing-comma-scaled formats return `None` so callers keep their default
-/// formatting.
+/// formatting, as does a code longer than Excel takes, so a workbook cannot
+/// pad every cell it formats with a huge literal.
 fn parse_xlsx_num_fmt(code: &str) -> Option<XlsxNumFmt> {
+    if code.chars().count() > MAX_NUM_FMT_CODE_CHARS {
+        return None;
+    }
     let mut prefix = String::new();
     let mut suffix = String::new();
     let mut seen_digit = false;
@@ -2618,9 +2660,12 @@ fn parse_xlsx_num_fmt(code: &str) -> Option<XlsxNumFmt> {
                 seen_dot = true;
                 trailing_comma = false;
             }
+            // Between digit placeholders a comma groups thousands. After
+            // the last one, in the integer or the decimal part (`0,`,
+            // `0.0,, "M"`), each comma divides the number by 1,000.
             ',' => {
-                if seen_digit && !seen_dot {
-                    thousands = true;
+                if seen_digit {
+                    thousands |= !seen_dot;
                     trailing_comma = true;
                 }
             }
@@ -2727,318 +2772,11 @@ fn format_xlsx_number(val: f64, fmt: &XlsxNumFmt) -> String {
     }
 }
 
-/// Parse an Excel A1 cell coordinate (e.g. `"E2"`) into 0-based `(row, col)`.
-fn parse_a1_ref(r: &str) -> Option<(u32, u32)> {
-    let bytes = r.as_bytes();
-    let mut i = 0usize;
-    let mut col: u32 = 0;
-    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-        let letter = bytes[i].to_ascii_uppercase();
-        col = col
-            .checked_mul(26)?
-            .checked_add((letter - b'A') as u32 + 1)?;
-        i += 1;
-    }
-    if col == 0 || i == bytes.len() {
-        return None;
-    }
-    let row: u32 = r[i..].parse().ok()?;
-    if row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
-}
-
-/// Styles and sheet-path index loaded from an `.xlsx` workbook's metadata
-/// parts (`xl/styles.xml`, `xl/workbook.xml`, `xl/_rels/workbook.xml.rels`),
-/// keeping worksheet XML scans lazy until after `check_sheet_extent` accepts a
-/// sheet (#1004).
-struct XlsxStyleIndex {
-    style_fmts: Vec<Option<XlsxNumFmt>>,
-    sheet_targets: std::collections::HashMap<String, String>,
-}
-
-const MAX_XLSX_META_XML_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_XLSX_SHEET_XML_BYTES: u64 = 64 * 1024 * 1024;
-
-fn read_zip_xml_bounded(
-    archive: &mut zip::ZipArchive<std::fs::File>,
-    name: &str,
-    limit: u64,
-) -> Option<String> {
-    use std::io::Read as _;
-    let f = archive.by_name(name).ok()?;
-    let mut xml = String::new();
-    let read = f.take(limit + 1).read_to_string(&mut xml).ok()?;
-    (read as u64 <= limit).then_some(xml)
-}
-
-impl XlsxStyleIndex {
-    fn load(path: &Path) -> Option<Self> {
-        use quick_xml::Reader;
-        use quick_xml::events::Event;
-        use std::collections::HashMap;
-
-        let file = std::fs::File::open(path).ok()?;
-        let mut archive = zip::ZipArchive::new(file).ok()?;
-
-        // 1. Parse xl/styles.xml: custom <numFmts> + <cellXfs> style table.
-        let styles_xml =
-            read_zip_xml_bounded(&mut archive, "xl/styles.xml", MAX_XLSX_META_XML_BYTES)?;
-        let mut custom: HashMap<u32, Option<XlsxNumFmt>> = HashMap::new();
-        let mut style_fmts: Vec<Option<XlsxNumFmt>> = Vec::new();
-        let mut in_cell_xfs = false;
-        let mut reader = Reader::from_str(&styles_xml);
-        let mut buf = Vec::new();
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) if e.local_name().as_ref() == b"cellXfs" => {
-                    in_cell_xfs = true;
-                }
-                Ok(Event::End(e)) if e.local_name().as_ref() == b"cellXfs" => {
-                    in_cell_xfs = false;
-                }
-                Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == b"numFmt" => {
-                    let mut id = None;
-                    let mut code = None;
-                    for attr in e.attributes().flatten() {
-                        match attr.key.local_name().as_ref() {
-                            b"numFmtId" => {
-                                id = std::str::from_utf8(&attr.value)
-                                    .ok()
-                                    .and_then(|s| s.parse::<u32>().ok());
-                            }
-                            b"formatCode" => {
-                                code = attr.unescape_value().ok().map(|c| c.into_owned());
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let (Some(id), Some(code)) = (id, code) {
-                        custom.insert(id, parse_xlsx_num_fmt(&code));
-                    }
-                }
-                Ok(Event::Start(e) | Event::Empty(e))
-                    if in_cell_xfs && e.local_name().as_ref() == b"xf" =>
-                {
-                    let num_fmt_id = e.attributes().flatten().find_map(|attr| {
-                        (attr.key.local_name().as_ref() == b"numFmtId").then(|| {
-                            std::str::from_utf8(&attr.value)
-                                .ok()
-                                .and_then(|s| s.parse::<u32>().ok())
-                        })?
-                    });
-                    let fmt = num_fmt_id.and_then(|id| {
-                        custom
-                            .get(&id)
-                            .cloned()
-                            .unwrap_or_else(|| builtin_xlsx_num_fmt(id))
-                    });
-                    style_fmts.push(fmt);
-                }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-            buf.clear();
-        }
-        if !style_fmts.iter().any(Option::is_some) {
-            return None;
-        }
-
-        // 2. Map sheet name -> worksheet archive path via workbook.xml + rels.
-        let mut rels: HashMap<String, String> = HashMap::new();
-        if let Some(xml) = read_zip_xml_bounded(
-            &mut archive,
-            "xl/_rels/workbook.xml.rels",
-            MAX_XLSX_META_XML_BYTES,
-        ) {
-            let mut reader = Reader::from_str(&xml);
-            let mut buf = Vec::new();
-            loop {
-                match reader.read_event_into(&mut buf) {
-                    Ok(Event::Start(e) | Event::Empty(e))
-                        if e.local_name().as_ref() == b"Relationship" =>
-                    {
-                        let mut id = None;
-                        let mut target = None;
-                        for attr in e.attributes().flatten() {
-                            match attr.key.local_name().as_ref() {
-                                b"Id" => id = attr.unescape_value().ok().map(|v| v.into_owned()),
-                                b"Target" => {
-                                    target = attr.unescape_value().ok().map(|v| v.into_owned())
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let (Some(id), Some(target)) = (id, target) {
-                            let full = if let Some(stripped) = target.strip_prefix('/') {
-                                stripped.to_string()
-                            } else if target.starts_with("xl/") {
-                                target
-                            } else {
-                                format!("xl/{target}")
-                            };
-                            rels.insert(id, full);
-                        }
-                    }
-                    Ok(Event::Eof) | Err(_) => break,
-                    _ => {}
-                }
-                buf.clear();
-            }
-        }
-
-        let mut sheet_targets: HashMap<String, String> = HashMap::new();
-        if let Some(xml) =
-            read_zip_xml_bounded(&mut archive, "xl/workbook.xml", MAX_XLSX_META_XML_BYTES)
-        {
-            let mut reader = Reader::from_str(&xml);
-            let mut buf = Vec::new();
-            loop {
-                match reader.read_event_into(&mut buf) {
-                    Ok(Event::Start(e) | Event::Empty(e))
-                        if e.local_name().as_ref() == b"sheet" =>
-                    {
-                        let mut name = None;
-                        let mut rid = None;
-                        for attr in e.attributes().flatten() {
-                            match attr.key.as_ref() {
-                                b"name" => {
-                                    name = attr.unescape_value().ok().map(|v| v.into_owned())
-                                }
-                                b"r:id" => rid = attr.unescape_value().ok().map(|v| v.into_owned()),
-                                _ if attr.key.local_name().as_ref() == b"id" => {
-                                    rid = attr.unescape_value().ok().map(|v| v.into_owned())
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let (Some(name), Some(rid)) = (name, rid)
-                            && let Some(target) = rels.get(&rid)
-                        {
-                            sheet_targets.insert(name, target.clone());
-                        }
-                    }
-                    Ok(Event::Eof) | Err(_) => break,
-                    _ => {}
-                }
-                buf.clear();
-            }
-        }
-
-        Some(Self {
-            style_fmts,
-            sheet_targets,
-        })
-    }
-
-    fn sheet_cell_formats(
-        &self,
-        path: &Path,
-        sheet_name: &str,
-    ) -> std::collections::HashMap<(u32, u32), XlsxNumFmt> {
-        use quick_xml::Reader;
-        use quick_xml::events::Event;
-        use std::collections::HashMap;
-
-        let mut map = HashMap::new();
-        let Some(target) = self.sheet_targets.get(sheet_name) else {
-            return map;
-        };
-        let Ok(file) = std::fs::File::open(path) else {
-            return map;
-        };
-        let Ok(mut archive) = zip::ZipArchive::new(file) else {
-            return map;
-        };
-        let Some(xml) = read_zip_xml_bounded(&mut archive, target, MAX_XLSX_SHEET_XML_BYTES) else {
-            return map;
-        };
-        let mut reader = Reader::from_str(&xml);
-        let mut buf = Vec::new();
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == b"c" => {
-                    let mut coord = None;
-                    let mut style_idx = None;
-                    let mut non_numeric = false;
-                    for attr in e.attributes().flatten() {
-                        match attr.key.local_name().as_ref() {
-                            b"r" => {
-                                coord =
-                                    std::str::from_utf8(&attr.value).ok().and_then(parse_a1_ref);
-                            }
-                            b"s" => {
-                                style_idx = std::str::from_utf8(&attr.value)
-                                    .ok()
-                                    .and_then(|s| s.parse::<usize>().ok());
-                            }
-                            b"t" => {
-                                if matches!(
-                                    attr.value.as_ref(),
-                                    b"s" | b"str" | b"inlineStr" | b"b" | b"e"
-                                ) {
-                                    non_numeric = true;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !non_numeric
-                        && let (Some(coord), Some(s)) = (coord, style_idx)
-                        && let Some(Some(fmt)) = self.style_fmts.get(s)
-                    {
-                        map.insert(coord, fmt.clone());
-                    }
-                }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-            buf.clear();
-        }
-        map
-    }
-}
-
-fn apply_xlsx_number_formats(
-    sheet: &mut SheetData,
-    range: &calamine::Range<calamine::Data>,
-    fmts: &std::collections::HashMap<(u32, u32), XlsxNumFmt>,
-) {
-    let origin = sheet.origin;
-    let has_header = !sheet.headers.is_empty();
-    let mut changed = false;
-    for (ri, row) in range.rows().enumerate() {
-        let target_row: Option<&mut Vec<String>> = if has_header {
-            if ri == 0 {
-                Some(&mut sheet.headers)
-            } else {
-                sheet.rows.get_mut(ri - 1)
-            }
-        } else {
-            sheet.rows.get_mut(ri)
-        };
-        let Some(target_row) = target_row else {
-            continue;
-        };
-        for (ci, cell) in row.iter().enumerate() {
-            let num = match cell {
-                calamine::Data::Float(f) => *f,
-                calamine::Data::Int(i) => *i as f64,
-                _ => continue,
-            };
-            let abs = (origin.0 + ri as u32, origin.1 + ci as u32);
-            if let Some(fmt) = fmts.get(&abs)
-                && let Some(slot) = target_row.get_mut(ci)
-            {
-                *slot = format_xlsx_number(num, fmt);
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        sheet.recompute_widths();
-    }
+/// The number format of one entry of an xlsx style palette (#1004), when it
+/// is one croft shows (see [`parse_xlsx_num_fmt`]). calamine fills a
+/// built-in format's code in from its id.
+fn xlsx_style_number_format(style: &calamine::Style) -> Option<XlsxNumFmt> {
+    parse_xlsx_num_fmt(&style.number_format.as_ref()?.format_code)
 }
 
 /// A float as a spreadsheet shows a number with no format of its own:
@@ -4231,20 +3969,24 @@ pub(crate) mod tests {
         assert_eq!(format_cell(&Data::DateTime(time_1904)), "09:30");
     }
 
-    #[test]
-    fn xlsx_preview_formats_dates_times_percents_currency_and_1904_workbook() {
-        let tmp = tempfile::tempdir().unwrap();
-        let build_xlsx = |name: &str, date1904: bool, date_serial: &str| {
-            let p = tmp.path().join(name);
-            let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
-            let o = zip::write::SimpleFileOptions::default();
-            let wb_pr = if date1904 {
-                r#"<workbookPr date1904="1"/>"#
-            } else {
-                ""
-            };
-            z.start_file("[Content_Types].xml", o).unwrap();
-            z.write_all(
+    /// A one-row "Report" workbook (#1004): an order number, then a date
+    /// (`date_serial`), a time, a datetime, euros, 0%, 0.00% and dollars.
+    fn formatted_report_xlsx(
+        dir: &Path,
+        name: &str,
+        date1904: bool,
+        date_serial: &str,
+    ) -> std::path::PathBuf {
+        let p = dir.join(name);
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        let wb_pr = if date1904 {
+            r#"<workbookPr date1904="1"/>"#
+        } else {
+            ""
+        };
+        z.start_file("[Content_Types].xml", o).unwrap();
+        z.write_all(
                 br#"<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -4255,16 +3997,16 @@ pub(crate) mod tests {
 </Types>"#,
             )
             .unwrap();
-            z.start_file("_rels/.rels", o).unwrap();
-            z.write_all(
+        z.start_file("_rels/.rels", o).unwrap();
+        z.write_all(
                 br#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>"#,
             )
             .unwrap();
-            z.start_file("xl/workbook.xml", o).unwrap();
-            z.write_all(
+        z.start_file("xl/workbook.xml", o).unwrap();
+        z.write_all(
                 format!(
                     r#"<?xml version="1.0" encoding="UTF-8"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
@@ -4275,8 +4017,8 @@ pub(crate) mod tests {
                 .as_bytes(),
             )
             .unwrap();
-            z.start_file("xl/_rels/workbook.xml.rels", o).unwrap();
-            z.write_all(
+        z.start_file("xl/_rels/workbook.xml.rels", o).unwrap();
+        z.write_all(
                 br#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
@@ -4284,11 +4026,11 @@ pub(crate) mod tests {
 </Relationships>"#,
             )
             .unwrap();
-            // cellXfs indices: 0=General, 1=yyyy-mm-dd, 2=hh:mm, 3=yyyy-mm-dd hh:mm,
-            // 4=currency euro, 5=builtin 0% (id 9), 6=builtin 0.00% (id 10), 7=USD.
-            z.start_file("xl/styles.xml", o).unwrap();
-            z.write_all(
-                r##"<?xml version="1.0" encoding="UTF-8"?>
+        // cellXfs indices: 0=General, 1=yyyy-mm-dd, 2=hh:mm, 3=yyyy-mm-dd hh:mm,
+        // 4=currency euro, 5=builtin 0% (id 9), 6=builtin 0.00% (id 10), 7=USD.
+        z.start_file("xl/styles.xml", o).unwrap();
+        z.write_all(
+            r##"<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <numFmts count="5">
     <numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>
@@ -4309,13 +4051,13 @@ pub(crate) mod tests {
     <xf numFmtId="168" applyNumberFormat="1"/>
   </cellXfs>
 </styleSheet>"##
-                    .as_bytes(),
-            )
-            .unwrap();
-            z.start_file("xl/worksheets/sheet1.xml", o).unwrap();
-            z.write_all(
-                format!(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
+                .as_bytes(),
+        )
+        .unwrap();
+        z.start_file("xl/worksheets/sheet1.xml", o).unwrap();
+        z.write_all(
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
     <row r="1">
@@ -4340,15 +4082,18 @@ pub(crate) mod tests {
     </row>
   </sheetData>
 </worksheet>"#
-                )
-                .as_bytes(),
             )
-            .unwrap();
-            z.finish().unwrap();
-            p
-        };
+            .as_bytes(),
+        )
+        .unwrap();
+        z.finish().unwrap();
+        p
+    }
 
-        let p1900 = build_xlsx("report1900.xlsx", false, "46266");
+    #[test]
+    fn xlsx_preview_formats_dates_times_percents_currency_and_1904_workbook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p1900 = formatted_report_xlsx(tmp.path(), "report1900.xlsx", false, "46266");
         let view = open_sheet(&p1900).unwrap();
         let row = &view.sheets[0].rows[0];
         assert_eq!(row[0], "1001");
@@ -4360,10 +4105,86 @@ pub(crate) mod tests {
         assert_eq!(row[6], "21.50%");
         assert_eq!(row[7], "-$1,234.50");
 
-        let p1904 = build_xlsx("report1904.xlsx", true, "44804");
+        let p1904 = formatted_report_xlsx(tmp.path(), "report1904.xlsx", true, "44804");
         let view1904 = open_sheet(&p1904).unwrap();
         assert_eq!(view1904.sheets[0].rows[0][1], "2026-09-01");
         assert_eq!(view1904.sheets[0].rows[0][2], "09:30");
+    }
+
+    #[test]
+    fn a_formatted_xlsx_cell_edits_and_saves_as_the_number_it_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = formatted_report_xlsx(tmp.path(), "report.xlsx", false, "46266");
+        let mut view = open_sheet(&p).unwrap();
+        let shown = view.sheets[0].rows[0].clone();
+        let data = &view.sheets[0];
+        // The editor starts from the number, not from what the cell shows.
+        assert_eq!(data.cell(0, 5), "21%");
+        assert_eq!(data.cell_value(0, 5), "0.21");
+        assert_eq!(data.cell_value(0, 1), "46266", "a date's serial");
+        assert_eq!(data.cell_value(0, 3), "46268.73958333334");
+        assert_eq!(data.cell_value(0, 7), "-1234.5");
+        assert_eq!(
+            data.cell_value(0, 0),
+            "1001",
+            "an unformatted cell is as shown"
+        );
+
+        // F2 then Enter on every cell: each is committed as it was.
+        for c in 0..shown.len() {
+            view.sheets[0].cur_row = 0;
+            view.sheets[0].cur_col = c;
+            let value = view.sheets[0].cell_value(0, c).to_string();
+            view.editing = Some(super::CellEdit {
+                cursor: value.len(),
+                value,
+            });
+            assert_eq!(view.commit_edit(), Some((0, c)));
+        }
+        assert_eq!(view.cell_edits.len(), shown.len());
+        assert_eq!(
+            view.sheets[0].rows[0], shown,
+            "the cells still show their formats"
+        );
+        super::save_xlsx_edits(&p, &view.sheets, &view.cell_edits, false).unwrap();
+        let again = open_sheet(&p).unwrap();
+        assert_eq!(
+            again.sheets[0].rows[0], shown,
+            "the saved cells are the same numbers under the same formats"
+        );
+
+        // A new number keeps the cell's format: it shows as typed until the
+        // workbook is read again.
+        let mut view = again;
+        view.sheets[0].set_cell(0, 5, String::from("0.3"));
+        assert_eq!(view.sheets[0].cell(0, 5), "0.3");
+        assert_eq!(view.sheets[0].cell_value(0, 5), "0.3");
+        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 5)], false).unwrap();
+        assert_eq!(open_sheet(&p).unwrap().sheets[0].rows[0][5], "30%");
+    }
+
+    #[test]
+    fn number_formats_that_scale_or_run_too_long_are_left_to_the_default() {
+        // Commas after the last digit placeholder divide by 1,000 each.
+        for code in ["0.0,, \"M\"", "#,##0,", "0.00,", "#,##0.0,,\"M\""] {
+            assert_eq!(parse_xlsx_num_fmt(code), None, "{code}");
+        }
+        assert_eq!(
+            parse_xlsx_num_fmt("#,##0.0"),
+            Some(XlsxNumFmt::Number {
+                prefix: String::new(),
+                suffix: String::new(),
+                thousands: true,
+                min_decimals: 1,
+                max_decimals: 1,
+            }),
+            "a grouping comma still groups"
+        );
+        // A literal no longer than Excel takes is kept; a longer one is not.
+        let fits = format!("0 \"{}\"", "x".repeat(MAX_NUM_FMT_CODE_CHARS - 4));
+        assert!(parse_xlsx_num_fmt(&fits).is_some());
+        let too_long = format!("0 \"{}\"", "x".repeat(MAX_NUM_FMT_CODE_CHARS));
+        assert_eq!(parse_xlsx_num_fmt(&too_long), None);
     }
 
     fn make_minimal_xlsx(
