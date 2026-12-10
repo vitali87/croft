@@ -1,0 +1,1 @@
+- Running a single Rust doctest from the Testing view now invokes `cargo test --doc` without `--exact` so doctest rows execute and update properly, and a single-test run whose filter matches nothing clears its stale status to Not Run instead of keeping the prior result.
