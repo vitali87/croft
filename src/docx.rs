@@ -524,11 +524,23 @@ fn odt_to_md(
     let mut para_stack: Vec<OdtPara> = Vec::new();
     let mut note_stack: Vec<OdtNote> = Vec::new();
     let mut footnotes: Vec<(String, String)> = Vec::new();
+    // Labels already given out, and the next number to try for a note whose
+    // citation is empty or taken (at least one past the notes so far). The
+    // counter only moves forward, so every note costs one set lookup plus
+    // its share of a single upward walk, not a scan of every earlier note.
+    let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next_label = 1usize;
     // Depth inside ignored subtrees (`text:tracked-changes`, `office:annotation`,
     // non-body metadata/style containers). Incremented only on `Event::Start`.
     let mut skip_depth = 0usize;
     let mut list_depth = 0usize;
     let mut table: Option<Vec<Vec<String>>> = None;
+    // How many paragraphs were open when the current table cell opened. A
+    // paragraph opened at exactly that depth is the cell's own content and
+    // joins the cell, even when the whole table sits in a text box anchored
+    // inside an outer paragraph; a deeper one (a text box inside the cell's
+    // paragraph) is not.
+    let mut cell_para_depth: Option<usize> = None;
     // The open row's and cell's `number-*-repeated` counts.
     let mut row_repeat = 1usize;
     let mut cell_repeat = 1usize;
@@ -616,7 +628,10 @@ fn odt_to_md(
                     continue;
                 }
                 match name {
-                    b"table" if !empty => table = Some(Vec::new()),
+                    b"table" if !empty => {
+                        table = Some(Vec::new());
+                        cell_para_depth = None;
+                    }
                     b"table-row" => {
                         if let Some(t) = table.as_mut() {
                             t.push(Vec::new());
@@ -635,6 +650,8 @@ fn odt_to_md(
                             cell_repeat = attr_count(e, dec, b"number-columns-repeated");
                             if empty {
                                 repeat_last(row, cell_repeat);
+                            } else {
+                                cell_para_depth = Some(para_stack.len());
                             }
                         }
                     }
@@ -647,10 +664,7 @@ fn odt_to_md(
                                 level = v.parse().unwrap_or(1);
                             }
                         }
-                        let in_table_cell = table
-                            .as_ref()
-                            .and_then(|t| t.last())
-                            .is_some_and(|r| !r.is_empty());
+                        let in_table_cell = cell_para_depth == Some(para_stack.len());
                         para_stack.push(OdtPara {
                             heading: level,
                             in_table_cell,
@@ -658,10 +672,7 @@ fn odt_to_md(
                         });
                     }
                     b"p" if !empty => {
-                        let in_table_cell = table
-                            .as_ref()
-                            .and_then(|t| t.last())
-                            .is_some_and(|r| !r.is_empty());
+                        let in_table_cell = cell_para_depth == Some(para_stack.len());
                         para_stack.push(OdtPara {
                             in_table_cell,
                             ..Default::default()
@@ -728,19 +739,23 @@ fn odt_to_md(
                                         .chars()
                                         .filter(|c| !c.is_whitespace() && *c != '[' && *c != ']')
                                         .collect();
-                                    let mut label = if cleaned.is_empty() {
-                                        (footnotes.len() + 1).to_string()
-                                    } else {
-                                        cleaned
-                                    };
-                                    if footnotes.iter().any(|(k, _)| k == &label) {
-                                        let mut n = footnotes.len() + 1;
-                                        while footnotes.iter().any(|(k, _)| k == &n.to_string()) {
-                                            n += 1;
-                                        }
-                                        label = n.to_string();
-                                    }
-                                    let marker = format!("[^{label}]");
+                                    let label =
+                                        if !cleaned.is_empty() && !used_labels.contains(&cleaned) {
+                                            cleaned
+                                        } else {
+                                            next_label = next_label.max(footnotes.len() + 1);
+                                            while used_labels.contains(&next_label.to_string()) {
+                                                next_label += 1;
+                                            }
+                                            let n = next_label;
+                                            next_label += 1;
+                                            n.to_string()
+                                        };
+                                    used_labels.insert(label.clone());
+                                    // Plain, escaped `[label]` text: the preview's
+                                    // renderer has no footnote syntax, so `[^1]`
+                                    // would turn into a link and hide the note.
+                                    let marker = md_escape(&format!("[{label}]"));
                                     if let Some(parent_note) = note_stack.last_mut() {
                                         if let Some(p) = parent_note.para_stack.last_mut() {
                                             p.push_str(&marker);
@@ -780,8 +795,20 @@ fn odt_to_md(
                 match name {
                     b"table" => {
                         if let Some(rows) = table.take() {
-                            push_table(&mut md, rows, false);
+                            // A table in a text box anchored inside a paragraph
+                            // follows that paragraph's text, like the text box's
+                            // other paragraphs.
+                            if let Some(parent) = para_stack.last_mut() {
+                                let mut block = String::new();
+                                push_table(&mut block, rows, false);
+                                if !block.is_empty() {
+                                    parent.deferred_blocks.push(block);
+                                }
+                            } else {
+                                push_table(&mut md, rows, false);
+                            }
                         }
+                        cell_para_depth = None;
                     }
                     b"table-row" => {
                         if let Some(t) = table.as_mut() {
@@ -794,13 +821,38 @@ fn odt_to_md(
                             repeat_last(row, cell_repeat);
                         }
                         cell_repeat = 1;
+                        cell_para_depth = None;
                     }
                     b"h" | b"p" => {
                         let Some(finished) = para_stack.pop() else {
                             continue;
                         };
                         let text = finished.text.trim();
-                        if !para_stack.is_empty() {
+                        // Text inside a table cell joins that cell (#1225), checked
+                        // first so a table in a text box inside an outer paragraph
+                        // keeps its rows and columns.
+                        if finished.in_table_cell
+                            && let Some(cell) = table
+                                .as_mut()
+                                .and_then(|t| t.last_mut())
+                                .and_then(|r| r.last_mut())
+                        {
+                            if !text.is_empty() {
+                                if !cell.is_empty() {
+                                    cell.push(' ');
+                                }
+                                cell.push_str(text);
+                            }
+                            for block in finished.deferred_blocks {
+                                let t = block.trim();
+                                if !t.is_empty() {
+                                    if !cell.is_empty() {
+                                        cell.push(' ');
+                                    }
+                                    cell.push_str(&t.replace('\n', " "));
+                                }
+                            }
+                        } else if !para_stack.is_empty() {
                             // Nested paragraph (e.g. inside `<draw:text-box>`):
                             // queue it after the enclosing paragraph instead of
                             // overwriting the outer buffer (#1146).
@@ -818,28 +870,6 @@ fn odt_to_md(
                                 }
                             } else if let Some(parent) = para_stack.last_mut() {
                                 parent.deferred_blocks.extend(finished.deferred_blocks);
-                            }
-                        } else if finished.in_table_cell
-                            && let Some(cell) = table
-                                .as_mut()
-                                .and_then(|t| t.last_mut())
-                                .and_then(|r| r.last_mut())
-                        {
-                            // Text inside a table cell joins that cell (#1225).
-                            if !text.is_empty() {
-                                if !cell.is_empty() {
-                                    cell.push(' ');
-                                }
-                                cell.push_str(text);
-                            }
-                            for block in finished.deferred_blocks {
-                                let t = block.trim();
-                                if !t.is_empty() {
-                                    if !cell.is_empty() {
-                                        cell.push(' ');
-                                    }
-                                    cell.push_str(&t.replace('\n', " "));
-                                }
                             }
                         } else {
                             if !text.is_empty() {
@@ -875,10 +905,18 @@ fn odt_to_md(
             _ => {}
         }
     }
+    // Notes go under a rule as ordinary visible paragraphs, `[label] text`,
+    // since the preview renders plain markdown without footnote syntax. The
+    // rule needs text above it: a leading `---` would open front matter.
     if !footnotes.is_empty() {
-        md.push_str("---\n\n");
+        if !md.is_empty() {
+            md.push_str("---\n\n");
+        }
         for (label, body) in footnotes {
-            md.push_str(&format!("[^{label}]: {body}\n\n"));
+            md.push_str(&md_escape(&format!("[{label}]")));
+            md.push(' ');
+            md.push_str(&body);
+            md.push_str("\n\n");
         }
     }
     md
@@ -1184,9 +1222,9 @@ mod tests {
         z.finish().unwrap();
 
         let md = to_markdown(&p, tmp.path()).expect("recognised");
-        assert!(md.contains("# Quarterly results[^1]"), "{md}");
+        assert!(md.contains("# Quarterly results\\[1\\]"), "{md}");
         assert!(
-            md.contains("Revenue grew 12% in Q3[^2] and margins held."),
+            md.contains("Revenue grew 12% in Q3\\[2\\] and margins held."),
             "{md}"
         );
         assert!(
@@ -1198,12 +1236,119 @@ mod tests {
         assert!(md.contains("Keep   gaps here."), "{md}");
         assert!(md.contains("Side callout."), "{md}");
         assert!(md.contains("END"), "{md}");
-        assert!(md.contains("[^1]: Draft."), "{md}");
-        assert!(md.contains("[^2]: Unaudited figures."), "{md}");
+        assert!(md.contains("\\[1\\] Draft."), "{md}");
+        assert!(md.contains("\\[2\\] Unaudited figures."), "{md}");
         assert!(!md.contains("Clause 4 is removed."), "{md}");
         assert!(!md.contains("Ann"), "{md}");
         assert!(!md.contains("Bob"), "{md}");
         assert!(!md.contains("Check with legal"), "{md}");
+
+        // What the preview shows, not just the markdown handed to it: the
+        // markers and the note text are both on screen.
+        let shown = rendered(&md);
+        assert!(
+            shown.iter().any(|l| l == "Quarterly results[1]"),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Revenue grew 12% in Q3[2] and margins held."),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|l| l == "[1] Draft."), "{shown:?}");
+        assert!(
+            shown.iter().any(|l| l == "[2] Unaudited figures."),
+            "{shown:?}"
+        );
+    }
+
+    /// The preview's lines as plain text, through the same markdown renderer
+    /// `open_doc_preview` uses.
+    fn rendered(md: &str) -> Vec<String> {
+        crate::markdown::render_markdown(
+            md,
+            crate::theme::Theme::default(),
+            &mut crate::highlight::LangRegistry::new(),
+        )
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .map(|l| l.trim_end().to_string())
+        .collect()
+    }
+
+    /// #1146 review: a table in a text box anchored inside a paragraph keeps
+    /// its rows and columns, and lands after that paragraph's own text.
+    #[test]
+    fn odt_table_in_a_text_box_inside_a_paragraph_stays_a_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("boxed.odt");
+        let rows = [odt_row(&["Region", "Q1"]), odt_row(&["North", "10"])].concat();
+        odt_fixture(
+            &p,
+            &format!(
+                "<text:p>See figures<draw:frame xmlns:draw=\"d\"><draw:text-box>\
+<table:table>{rows}</table:table></draw:text-box></draw:frame> below.</text:p>\
+<text:p>after</text:p>"
+            ),
+        );
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert_eq!(
+            md,
+            "See figures below.\n\n|Region|Q1|\n|---|---|\n|North|10|\n\nafter\n\n"
+        );
+    }
+
+    /// #1146 review: a text box inside a table cell's paragraph still joins
+    /// that cell, after the cell's own text, rather than becoming a cell of
+    /// its own or leaving the table.
+    #[test]
+    fn odt_text_box_inside_a_cell_paragraph_joins_that_cell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("cellbox.odt");
+        let cell = "<table:table-cell><text:p>North<draw:frame xmlns:draw=\"d\"><draw:text-box>\
+<text:p>boxed</text:p></draw:text-box></draw:frame></text:p></table:table-cell>\
+<table:table-cell><text:p>10</text:p></table:table-cell>";
+        let rows = format!(
+            "{}<table:table-row>{cell}</table:table-row>",
+            odt_row(&["Region", "Q1"])
+        );
+        odt_fixture(&p, &format!("<table:table>{rows}</table:table>"));
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert_eq!(md, "|Region|Q1|\n|---|---|\n|North boxed|10|\n\n");
+    }
+
+    /// #1146 review: repeated or empty note citations still get labels of
+    /// their own, numbered past the ones already in use.
+    #[test]
+    fn odt_repeated_and_empty_note_citations_get_distinct_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("notes.odt");
+        let note = |cite: &str, body: &str| {
+            format!(
+                "<text:note><text:note-citation>{cite}</text:note-citation>\
+<text:note-body><text:p>{body}</text:p></text:note-body></text:note>"
+            )
+        };
+        let body = format!(
+            "<text:p>a{}b{}c{}d{}</text:p>",
+            note("2", "first"),
+            note("2", "second"),
+            note("", "third"),
+            note("*", "fourth"),
+        );
+        odt_fixture(&p, &body);
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert_eq!(
+            md,
+            "a\\[2\\]b\\[3\\]c\\[4\\]d\\[\\*\\]\n\n---\n\n\
+\\[2\\] first\n\n\\[3\\] second\n\n\\[4\\] third\n\n\\[\\*\\] fourth\n\n"
+        );
     }
 
     /// #1225: a .docx cell merged across two columns (`gridSpan`) holds both,
