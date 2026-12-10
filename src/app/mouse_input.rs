@@ -636,7 +636,9 @@ impl App {
                 std::time::Instant::now(),
             );
         }
+        let vim_command_editor = self.vim_command_editor();
         self.recording_file_switches(|app| app.handle_mouse_inner(m));
+        self.cancel_vim_command_left_behind(vim_command_editor);
         self.drop_unkeyed_palette_macro_keys();
         self.trim_auto_indents();
     }

@@ -1465,7 +1465,12 @@ impl App {
                 self.status.clear();
             }
             VimAction::RunEx(cmd) => self.vim_run_ex(&cmd),
-            VimAction::Search(dir, term) => self.vim_search(dir, &term),
+            VimAction::Search {
+                dir,
+                pattern,
+                count,
+                op,
+            } => self.vim_search(dir, &pattern, count, op),
             VimAction::ClearPending => {
                 self.editor.clear_selection();
                 self.vim_visual_line = false;
@@ -2044,19 +2049,56 @@ impl App {
         }
     }
 
-    pub(super) fn vim_search(&mut self, dir: crate::vim::SearchDir, term: &str) {
+    pub(super) fn vim_search(
+        &mut self,
+        dir: crate::vim::SearchDir,
+        term: &str,
+        count: usize,
+        op: Option<crate::vim::Op>,
+    ) {
+        let compiled = match crate::vim::compile_vim_search(term) {
+            Ok(c) => c,
+            Err(_) => {
+                self.editor.active_search_match = None;
+                self.editor
+                    .set_search_highlight(None, crate::search::SearchOpts::default());
+                self.status = format!("Invalid pattern: {term}");
+                return;
+            }
+        };
+        let opts = crate::search::SearchOpts {
+            case_sensitive: compiled.case_sensitive,
+            whole_word: false,
+            use_regex: true,
+            preserve_case: false,
+        };
         self.editor
-            .set_search_highlight(Some(term.to_string()), crate::search::SearchOpts::default());
-        match self.vim_find_match(dir, term) {
-            Some((row, col)) => {
+            .set_search_highlight(Some(compiled.regex_source), opts);
+        let start = (self.editor.cursor_row, self.editor.cursor_col);
+        match crate::vim::find_vim_match(&self.editor.lines, &compiled.regex, dir, start, count) {
+            Some((row, col, match_len)) => {
+                if let Some(op) = op {
+                    if (row, col) != start {
+                        let (lo, hi) = if start < (row, col) {
+                            (start, (row, col))
+                        } else {
+                            ((row, col), start)
+                        };
+                        self.vim_operate_exclusive(op, lo, hi);
+                    }
+                    self.editor.active_search_match = None;
+                    return;
+                }
                 self.editor.cursor_row = row;
                 self.editor.cursor_col = col;
                 self.editor.ensure_cursor_col_visible();
+                // In Visual mode the search is a motion: the selection
+                // reaches the match, so `v/bar<Enter>d` deletes through it.
+                self.vim_sync_visual_selection();
                 // Record the hit the cursor jumped to so the renderer paints it
                 // in the distinct active colour (orange) while the remaining
-                // matches keep the regular yellow. Literal search, so the match
-                // is exactly `term` long in characters.
-                self.editor.active_search_match = Some((row, col, term.chars().count()));
+                // matches keep the regular yellow.
+                self.editor.active_search_match = Some((row, col, match_len));
                 self.status = match dir {
                     crate::vim::SearchDir::Forward => format!("/{term}"),
                     crate::vim::SearchDir::Backward => format!("?{term}"),
@@ -2069,40 +2111,33 @@ impl App {
         }
     }
 
-    pub(super) fn vim_find_match(
-        &self,
-        dir: crate::vim::SearchDir,
-        term: &str,
-    ) -> Option<(usize, usize)> {
-        use crate::vim::SearchDir;
-        let lines = &self.editor.lines;
-        if term.is_empty() || lines.is_empty() {
-            return None;
+    /// Apply `op` over `lo..hi`, the span of an exclusive charwise motion
+    /// (`d/foo`), with Vim's rule for one that ends in column 1 of a later
+    /// line (`:help exclusive-linewise`): the span stops at the end of the
+    /// line before, keeping its line break, and when it starts at or before
+    /// the first non-blank it covers those whole lines instead. A change is
+    /// one undo step with the text typed after it, as `cw` is (#934).
+    fn vim_operate_exclusive(
+        &mut self,
+        op: crate::vim::Op,
+        lo: (usize, usize),
+        mut hi: (usize, usize),
+    ) {
+        if op == crate::vim::Op::Change {
+            self.editor.begin_undo_group();
         }
-        let (cr, cc) = (self.editor.cursor_row, self.editor.cursor_col);
-        let total = lines.len();
-        match dir {
-            SearchDir::Forward => {
-                for off in 0..=total {
-                    let row = (cr + off) % total;
-                    let from = if off == 0 { cc + 1 } else { 0 };
-                    if let Some(col) = find_char_index(&lines[row], term, from) {
-                        return Some((row, col));
-                    }
-                }
-                None
+        if hi.1 == 0 && hi.0 > lo.0 {
+            if lo.1 <= self.vim_first_non_blank(lo.0) {
+                self.vim_operate_lines(op, lo.0, hi.0 - lo.0);
+                return;
             }
-            SearchDir::Backward => {
-                for off in 0..=total {
-                    let row = (cr + total - off) % total;
-                    let limit = if off == 0 { cc } else { usize::MAX };
-                    if let Some(col) = rfind_char_index(&lines[row], term, limit) {
-                        return Some((row, col));
-                    }
-                }
-                None
-            }
+            hi = (hi.0 - 1, self.vim_line_len(hi.0 - 1));
         }
+        self.editor.selection = Some(crate::widgets::editor::EditorSelection {
+            anchor: lo,
+            head: hi,
+        });
+        self.vim_apply_operator_to_selection(op, lo);
     }
 
     pub(super) fn vim_sync_visual_selection(&mut self) {
@@ -2119,6 +2154,44 @@ impl App {
             });
         }
     }
+
+    /// The editor a half-typed Vim command belongs to, taken before a key or
+    /// click runs: `None` when no command is half typed.
+    pub(super) fn vim_command_editor(&self) -> Option<VimCommandEditor> {
+        (self.vim.enabled && self.vim.has_half_typed_command()).then(|| VimCommandEditor {
+            group: self.editor_group_identity(),
+            tab: self.editor.active_index(),
+            path: self.editor.path.clone(),
+            untitled: self.editor.untitled,
+        })
+    }
+
+    /// Cancel the half-typed Vim command when the key or click that just ran
+    /// took the active editor away from `typed_in`, the one it was typed in
+    /// (#1043): another tab, a closed tab or another split. Vim's command
+    /// line keeps every key, so it never sees this; here the shortcuts that
+    /// switch tabs run ahead of it, and `d/foo` finished after one deleted
+    /// from a buffer it was never typed in.
+    pub(super) fn cancel_vim_command_left_behind(&mut self, typed_in: Option<VimCommandEditor>) {
+        let Some(typed_in) = typed_in else {
+            return;
+        };
+        if self.vim.has_half_typed_command()
+            && self.vim_command_editor().as_ref() != Some(&typed_in)
+        {
+            self.vim.cancel_half_typed_command();
+        }
+    }
+}
+
+/// Where a half-typed Vim command was typed: the focused editor group, its
+/// active tab and that tab's file.
+#[derive(PartialEq, Eq)]
+pub(super) struct VimCommandEditor {
+    group: (usize, usize),
+    tab: usize,
+    path: Option<std::path::PathBuf>,
+    untitled: Option<usize>,
 }
 
 impl App {
@@ -3235,30 +3308,6 @@ pub(super) fn vim_motion_is_forward_inclusive(motion: crate::vim::Motion) -> boo
             | Motion::Find(FindKind::CharForward, _)
             | Motion::Find(FindKind::TillForward, _)
     )
-}
-
-/// First char index `>= from` where `term` begins in `line`, comparing by
-/// char (not byte) so the result indexes the editor's char-based cursor.
-pub(super) fn find_char_index(line: &str, term: &str, from: usize) -> Option<usize> {
-    let chars: Vec<char> = line.chars().collect();
-    let needle: Vec<char> = term.chars().collect();
-    let tlen = needle.len();
-    if tlen == 0 || chars.len() < tlen {
-        return None;
-    }
-    (from..=chars.len() - tlen).find(|&i| chars[i..i + tlen] == needle[..])
-}
-
-/// Last char index `< limit` where `term` begins in `line`.
-pub(super) fn rfind_char_index(line: &str, term: &str, limit: usize) -> Option<usize> {
-    let chars: Vec<char> = line.chars().collect();
-    let needle: Vec<char> = term.chars().collect();
-    let tlen = needle.len();
-    if tlen == 0 || chars.len() < tlen {
-        return None;
-    }
-    let upper = limit.min(chars.len() - tlen + 1);
-    (0..upper).rev().find(|&i| chars[i..i + tlen] == needle[..])
 }
 
 pub(super) fn is_plain_letter(key: KeyEvent, letter: char) -> bool {

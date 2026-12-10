@@ -766,7 +766,9 @@ impl App {
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press;
         let before = zen_esc.then(|| self.esc_fingerprint());
+        let vim_command_editor = self.vim_command_editor();
         let result = self.recording_file_switches(|app| app.handle_key_inner(key));
+        self.cancel_vim_command_left_behind(vim_command_editor);
         // A line Enter only indented is cleared once the caret leaves it.
         self.trim_auto_indents();
         if leader_armed {
