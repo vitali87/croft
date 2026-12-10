@@ -1548,14 +1548,9 @@ impl App {
         match motion {
             Motion::Left => {
                 let row = self.editor.cursor_row;
-                for _ in 0..n {
-                    if self.editor.cursor_col == 0 {
-                        break;
-                    }
-                    self.editor.cursor_col = self
-                        .editor
-                        .prev_grapheme_col_at(row, self.editor.cursor_col);
-                }
+                self.editor.cursor_col =
+                    self.editor
+                        .prev_grapheme_col_n_at(row, self.editor.cursor_col, n);
             }
             Motion::Right => {
                 // In Normal/Visual mode `l` stops on the last grapheme
@@ -1568,15 +1563,9 @@ impl App {
                 } else {
                     self.vim_max_normal_col(row)
                 };
-                for _ in 0..n {
-                    let next = self
-                        .editor
-                        .next_grapheme_col_at(row, self.editor.cursor_col);
-                    if next > limit || next == self.editor.cursor_col {
-                        break;
-                    }
-                    self.editor.cursor_col = next;
-                }
+                (self.editor.cursor_col, _) =
+                    self.editor
+                        .next_grapheme_col_n_at(row, self.editor.cursor_col, n, limit);
             }
             Motion::Up => {
                 for _ in 0..n {
@@ -1608,8 +1597,14 @@ impl App {
                 self.editor.cursor_col = self.vim_first_non_blank(self.editor.cursor_row);
             }
             Motion::LineEnd => {
+                // A count reaches that many lines down, stopping at the last
+                // one rather than spinning on it for the rest of the count.
                 for _ in 1..n {
+                    let before = (self.editor.cursor_row, self.editor.cursor_col);
                     self.editor.move_down();
+                    if (self.editor.cursor_row, self.editor.cursor_col) == before {
+                        break;
+                    }
                 }
                 self.editor.cursor_col = self.vim_max_normal_col(self.editor.cursor_row);
                 // `$` sets a sticky end-of-line column (`curswant = MAX`) so
@@ -1992,23 +1987,17 @@ impl App {
             return;
         };
         let chars: Vec<char> = line.chars().collect();
-        let n = count.max(1);
         let col = self.editor.cursor_col;
-        let mut end = col;
-        for _ in 0..n {
-            let next = self.editor.next_grapheme_col_at(row, end);
-            if next == end {
-                break;
-            }
-            end = next;
-        }
-        if col < end {
+        // Bounded by the clusters the line really has, so a huge count on a
+        // short line does as much work as deleting to its end.
+        let (end, clusters) =
+            self.editor
+                .next_grapheme_col_n_at(row, col, count.max(1), chars.len());
+        if clusters > 0 {
             let deleted: String = chars[col..end].iter().collect();
             self.copy_where_pasted(&deleted);
-            for _ in 0..n {
-                if self.editor.cursor_col < self.vim_line_len(row) {
-                    self.editor.delete_forward();
-                }
+            for _ in 0..clusters {
+                self.editor.delete_forward();
             }
         }
         self.vim_clamp_normal_col();
@@ -2059,11 +2048,12 @@ impl App {
             }
         } else {
             let block = text.repeat(n);
+            // After the whole cluster under the cursor, so `$p` on a line
+            // ending in `e` + combining accent never splits the pair.
             if at == PasteAt::After {
-                let len = self.vim_line_len(self.editor.cursor_row);
-                if self.editor.cursor_col < len {
-                    self.editor.cursor_col += 1;
-                }
+                self.editor.cursor_col = self
+                    .editor
+                    .next_grapheme_col_at(self.editor.cursor_row, self.editor.cursor_col);
             }
             self.editor.insert_str(&block);
         }

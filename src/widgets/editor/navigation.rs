@@ -121,6 +121,27 @@ impl Editor {
             .map_or(0, |line| next_grapheme_col(line, col))
     }
 
+    /// [`next_grapheme_col_n`] on `row`: `n` clusters right of `col`, no
+    /// further than `limit`, with the number of clusters stepped (#1041).
+    pub fn next_grapheme_col_n_at(
+        &self,
+        row: usize,
+        col: usize,
+        n: usize,
+        limit: usize,
+    ) -> (usize, usize) {
+        self.lines
+            .get(row)
+            .map_or((col, 0), |line| next_grapheme_col_n(line, col, n, limit))
+    }
+
+    /// [`prev_grapheme_col_n`] on `row`: `n` clusters left of `col` (#1041).
+    pub fn prev_grapheme_col_n_at(&self, row: usize, col: usize, n: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col_n(line, col, n))
+    }
+
     /// The Up arrow: [`Self::move_up`], and on the first line (or wrapped
     /// row) the caret goes to the start of the line, as in VS Code, so
     /// Shift+Up selects to the start of the file (#1563). Vim's `k` keeps
@@ -870,6 +891,59 @@ pub(super) fn next_grapheme_col(line: &str, col: usize) -> usize {
         }
     }
     end
+}
+
+/// Char column `n` grapheme cluster boundaries after `col` on `line`, never
+/// past `limit`, and how many clusters were actually stepped over. One pass
+/// over the line however large `n` is, so a counted `l` or `x` costs the
+/// line's length, not the count times it (#1041).
+pub(super) fn next_grapheme_col_n(
+    line: &str,
+    col: usize,
+    n: usize,
+    limit: usize,
+) -> (usize, usize) {
+    if line.is_ascii() {
+        let steps = n.min(line.len().min(limit).saturating_sub(col));
+        return (col + steps, steps);
+    }
+    let (mut cur, mut steps, mut pos) = (col, 0, 0);
+    for g in line.graphemes(true) {
+        if steps == n {
+            break;
+        }
+        let end = pos + g.chars().count();
+        if end > cur {
+            if end > limit {
+                break;
+            }
+            cur = end;
+            steps += 1;
+        }
+        pos = end;
+    }
+    (cur, steps)
+}
+
+/// Char column `n` grapheme cluster boundaries before `col` on `line`,
+/// stopping at `0`, in one pass over the line (#1041).
+pub(super) fn prev_grapheme_col_n(line: &str, col: usize, n: usize) -> usize {
+    if n == 0 {
+        return col;
+    }
+    if line.is_ascii() {
+        return col.saturating_sub(n);
+    }
+    let mut starts = Vec::new();
+    let mut start = 0;
+    for g in line.graphemes(true) {
+        if start >= col {
+            break;
+        }
+        starts.push(start);
+        start += g.chars().count();
+    }
+    starts.len().checked_sub(n).map_or(0, |i| starts[i])
 }
 
 /// `col` moved back to the start of the grapheme cluster it falls inside, so

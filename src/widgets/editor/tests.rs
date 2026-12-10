@@ -7117,6 +7117,31 @@ fn move_left_steps_over_a_flag_whole() {
     assert_eq!(e.cursor_col, 0, "one Left crosses both regional indicators");
 }
 
+/// #1041: counted steps cross whole clusters in one walk, stop at the
+/// limit or the line's end, and report how many clusters they crossed.
+#[test]
+fn counted_grapheme_steps_cross_whole_clusters_and_stop_at_the_ends() {
+    let e = editor_with(&format!("a{FAMILY}b{FLAG}"));
+    // Clusters start at 0 (a), 1 (family), 6 (b), 7 (flag); the line ends at 9.
+    assert_eq!(e.next_grapheme_col_n_at(0, 0, 2, usize::MAX), (6, 2));
+    assert_eq!(
+        e.next_grapheme_col_n_at(0, 0, 1_000_000, usize::MAX),
+        (9, 4)
+    );
+    assert_eq!(e.next_grapheme_col_n_at(0, 0, 1_000_000, 7), (7, 3));
+    assert_eq!(e.next_grapheme_col_n_at(0, 9, 3, usize::MAX), (9, 0));
+    assert_eq!(e.prev_grapheme_col_n_at(0, 9, 1), 7);
+    assert_eq!(e.prev_grapheme_col_n_at(0, 9, 3), 1);
+    assert_eq!(e.prev_grapheme_col_n_at(0, 9, 1_000_000), 0);
+    assert_eq!(e.prev_grapheme_col_n_at(0, 6, 0), 6);
+
+    let ascii = editor_with("hello");
+    assert_eq!(ascii.next_grapheme_col_n_at(0, 1, 2, usize::MAX), (3, 2));
+    assert_eq!(ascii.next_grapheme_col_n_at(0, 1, 99, 4), (4, 3));
+    assert_eq!(ascii.next_grapheme_col_n_at(0, 1, 99, usize::MAX), (5, 4));
+    assert_eq!(ascii.prev_grapheme_col_n_at(0, 4, 99), 0);
+}
+
 #[test]
 fn typing_after_two_rights_lands_after_the_emoji() {
     let mut e = editor_with(&format!("a{FAMILY}b"));

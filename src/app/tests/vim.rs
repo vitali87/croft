@@ -862,3 +862,71 @@ fn vim_normal_mode_eol_clamp_and_sticky_dollar() {
         assert_eq!(app.editor.cursor_col, 0);
     }
 }
+
+/// #1041 review: `p` after `$` puts the text after the whole last cluster,
+/// so a trailing `e` + combining accent stays one letter.
+#[test]
+fn vim_put_after_dollar_keeps_a_trailing_cluster_whole() {
+    let (mut app, _t) = vim_app("cafe\u{0301}");
+    app.clipboard_reader = || Some(String::from("X"));
+    type_keys(&mut app, "$p");
+    assert_eq!(app.editor.lines[0], "cafe\u{0301}X");
+
+    let (mut app, _t) = vim_app("abc");
+    app.clipboard_reader = || Some(String::from("X"));
+    type_keys(&mut app, "$p");
+    assert_eq!(app.editor.lines[0], "abcX");
+    type_keys(&mut app, "0p");
+    assert_eq!(app.editor.lines[0], "aXbcX");
+}
+
+/// #1041 review: a count far past what the line or buffer holds ends with
+/// the line or buffer, instead of spinning through the rest of the count
+/// and freezing the editor.
+#[test]
+fn vim_huge_counts_stop_at_the_end_of_the_line_or_buffer() {
+    let (mut app, _t) = vim_app("abc\nnext");
+    app.clipboard_reader = || None;
+    type_keys(&mut app, "999999999999x");
+    assert_eq!(app.editor.lines, vec!["", "next"]);
+    assert_eq!(app.editor.cursor_col, 0);
+    type_keys(&mut app, "jp");
+    assert_eq!(app.editor.lines[1], "nabcext", "x copied what it deleted");
+
+    // Counted `x` steps by cluster: `2x` takes the accented `e` whole.
+    let (mut app, _t) = vim_app("e\u{0301}bc");
+    type_keys(&mut app, "2x");
+    assert_eq!(app.editor.lines[0], "c");
+
+    let (mut app, _t) = vim_app("one line");
+    type_keys(&mut app, "999999999999$");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 7));
+
+    // A count within reach still moves down that many lines first.
+    let (mut app, _t) = vim_app("ab\ncdef\ngh");
+    type_keys(&mut app, "2$");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    type_keys(&mut app, "gg5$");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (2, 1));
+}
+
+/// #1041 review: counted `l` and `h` on a long line of multi-code-point
+/// clusters land on cluster starts and walk the line once, not once per
+/// step.
+#[test]
+fn vim_counted_h_and_l_cross_long_unicode_lines() {
+    let line = "e\u{0301}".repeat(100_000);
+    let (mut app, _t) = vim_app(&line);
+    type_keys(&mut app, "99998l");
+    assert_eq!(app.editor.cursor_col, 2 * 99_998);
+    type_keys(&mut app, "1000000l");
+    assert_eq!(
+        app.editor.cursor_col,
+        2 * 99_999,
+        "stops on the last cluster"
+    );
+    type_keys(&mut app, "3h");
+    assert_eq!(app.editor.cursor_col, 2 * 99_996);
+    type_keys(&mut app, "1000000h");
+    assert_eq!(app.editor.cursor_col, 0);
+}
