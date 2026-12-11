@@ -182,7 +182,7 @@ regex-syntax = "0.8"
 # direct dep adds no new version to the lock.
 url = "2"
 csv = "1.4"
-calamine = "0.38"
+calamine = "0.40"
 # xlsx WRITE path patches worksheet XML directly through `zip` + `quick-xml`
 # (see `src/sheet.rs`); `umya-spreadsheet` stays in `[dev-dependencies]` as
 # the test fixture / OOXML round-trip oracle.
