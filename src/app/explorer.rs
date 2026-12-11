@@ -583,6 +583,11 @@ impl App {
                 self.kick_file_finder_index_rebuild();
             }
         }
+        // A root manifest no watch covers (the root is a boundary dir on
+        // macOS) refreshes Dependencies through the same debounce (#1074).
+        if poll.manifest_changed {
+            self.schedule_dependencies_refresh();
+        }
         // Git used outside croft writes only to git's own folder, which the
         // watcher skips: a few stamps there, on the same cadence (#2577).
         // The status it asks for lands through `drain_git_responses`.
@@ -854,9 +859,21 @@ impl App {
         // is hidden and dropped from the ⋯ menu (the rule every reference editor
         // follows). The fetch only fires when the section is actually shown. ---
         // Compared in place: the root is copied only when it moved (#2062).
+        if self
+            .deps_refresh_at
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.invalidate_dependencies();
+        }
         if self.deps_fetched.as_ref() != Some(&self.tree.root) {
+            self.deps_refresh_at = None;
+            self.deps_refetch_queued = false;
             let root = self.tree.root.clone();
             self.deps_fetched = Some(root.clone());
+            // Stamped before detection reads them, so a write from here on
+            // is seen by the poll even where no watch covers the root (#1074).
+            self.fs_watch
+                .watch_manifests(&crate::dependencies::root_manifest_paths(&root));
             self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
             self.dependencies
                 .set_header(crate::widgets::dependencies::header_label(
@@ -900,6 +917,12 @@ impl App {
                 None => self.dependencies.set_failed(),
             }
             changed = true;
+            // A manifest change arrived while this lookup was still running:
+            // run one fresh lookup now that the previous job finished instead
+            // of spawning overlapping `cargo metadata` processes (#1074).
+            if std::mem::take(&mut self.deps_refetch_queued) {
+                self.deps_fetched = None;
+            }
         }
 
         changed
@@ -1113,7 +1136,7 @@ impl App {
         if now_visible {
             match view {
                 ExplorerView::Timeline => self.timeline_fetched = None,
-                ExplorerView::Dependencies => self.deps_fetched = None,
+                ExplorerView::Dependencies => self.invalidate_dependencies(),
                 _ => {}
             }
         }
@@ -1417,6 +1440,16 @@ impl App {
             // (#471): an agent rewriting the working file, or a save from a
             // sibling tab, re-diffs it in place.
             self.refresh_open_diff_views(false, &[], &drain.changed_files);
+            let touched_manifest = drain
+                .changed_files
+                .iter()
+                .chain(drain.created_files.iter())
+                .chain(drain.moved_in.iter())
+                .chain(drain.vanished.iter())
+                .any(|p| crate::dependencies::is_manifest_or_lockfile(&self.tree.root, p));
+            if touched_manifest {
+                self.schedule_dependencies_refresh();
+            }
         }
         // Attribute the writes to whichever agents were working when they
         // landed (#345). Done after the reload so an agent's write to the
@@ -1436,6 +1469,7 @@ impl App {
         // dropped writes may have landed a moment ago, while the pane's
         // sampled status has since flipped to idle.
         if drain.rescan_dropped_events {
+            self.schedule_dependencies_refresh();
             self.agent_ledger.note_dropped_events();
             if !self.working_agents().is_empty() {
                 self.status = String::from(
@@ -1445,6 +1479,33 @@ impl App {
         }
         let polled = self.poll_filesystem_changes();
         drain.got_any || init_changed || polled
+    }
+
+    /// Schedule a debounced refresh of the Explorer's Dependencies section
+    /// after an external manifest/lockfile change on disk (#1074).
+    pub(super) fn schedule_dependencies_refresh(&mut self) {
+        const DEPS_REFRESH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+        self.deps_refresh_at = Some(std::time::Instant::now() + DEPS_REFRESH_DEBOUNCE);
+    }
+
+    /// Trigger a Dependencies refresh without spawning a concurrent lookup
+    /// while one is already running for the current workspace root (#1074).
+    pub(super) fn invalidate_dependencies(&mut self) {
+        self.deps_refresh_at = None;
+        if self.deps_fetch.is_some() && self.deps_fetched.as_ref() == Some(&self.tree.root) {
+            self.deps_refetch_queued = true;
+        } else {
+            self.deps_fetched = None;
+            self.deps_refetch_queued = false;
+        }
+    }
+
+    /// Immediately invalidate the cached Dependencies list when `path` is a
+    /// manifest or lockfile saved from croft (#1074).
+    pub(super) fn refresh_dependencies_if_manifest(&mut self, path: &Path) {
+        if crate::dependencies::is_manifest_or_lockfile(&self.tree.root, path) {
+            self.invalidate_dependencies();
+        }
     }
 
     /// Tell the language servers about files that changed on disk (#908):
