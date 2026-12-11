@@ -224,6 +224,32 @@ fn error_result(text: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": text.into() }], "isError": true })
 }
 
+/// Present a collab document's line-joined text to an MCP agent as normal
+/// whole-file text, appending `\n` only when the owner tracks an implicit
+/// trailing newline (`final_newline == true`) and the document is non-empty
+/// (#1098).
+fn to_agent_text(doc: &str, final_newline: bool) -> String {
+    if !final_newline || doc.is_empty() {
+        doc.to_string()
+    } else {
+        format!("{doc}\n")
+    }
+}
+
+/// Convert an MCP agent's whole-file text into the line-joined representation
+/// used by `CollabSession`. When the owner tracks an implicit trailing newline
+/// (`final_newline == true`), strips at most one trailing `\n` or `\r\n` so
+/// saving does not double it; when `final_newline == false`, preserves the
+/// caller's text verbatim so trailing newlines are not silently lost (#1098).
+fn from_agent_text(text: &str, final_newline: bool) -> &str {
+    if !final_newline {
+        return text;
+    }
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
 /// Run one collab tool; `None` means the tool name is unknown.
 fn call_tool(state: &Mutex<AgentState>, tool: &str, args: &Value) -> Option<Value> {
     let file = args
@@ -247,7 +273,8 @@ fn call_tool(state: &Mutex<AgentState>, tool: &str, args: &Value) -> Option<Valu
                 {
                     let st = state.lock().unwrap();
                     if let Some(text) = st.session.doc_text(&file) {
-                        break text_result(text);
+                        let has_nl = st.session.doc_final_newline(&file);
+                        break text_result(to_agent_text(text, has_nl));
                     }
                     if !st.session.is_bootstrapping(&file) || Instant::now() >= deadline {
                         // Only a session croft hosts serves the seat, so a
@@ -264,10 +291,13 @@ fn call_tool(state: &Mutex<AgentState>, tool: &str, args: &Value) -> Option<Valu
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        "collab_read" => match state.lock().unwrap().session.doc_text(&file) {
-            Some(text) => text_result(text),
-            None => not_live(),
-        },
+        "collab_read" => {
+            let st = state.lock().unwrap();
+            match st.session.doc_text(&file) {
+                Some(text) => text_result(to_agent_text(text, st.session.doc_final_newline(&file))),
+                None => not_live(),
+            }
+        }
         "collab_replace" => {
             let Some(text) = args.get("text").and_then(Value::as_str) else {
                 return Some(error_result("missing required argument: text"));
@@ -276,8 +306,28 @@ fn call_tool(state: &Mutex<AgentState>, tool: &str, args: &Value) -> Option<Valu
             if !st.session.is_live(&file) {
                 not_live()
             } else {
-                st.session.local_change(&file, text);
-                text_result(st.session.doc_text(&file).unwrap_or_default())
+                let mut has_nl = st.session.doc_final_newline(&file);
+                if has_nl && (text == "\n" || text == "\r\n") {
+                    // `Editor::content_for_disk` suppresses its implicit final
+                    // newline on an empty buffer, so stripping a sole newline
+                    // would save 0 bytes. Clear `final_newline` via DocMeta and
+                    // replicate `"\n"` directly so the owner saves one blank
+                    // line (#1098).
+                    st.session.set_doc_final_newline(&file, false);
+                    has_nl = false;
+                }
+                let body = if !has_nl && text == "\r\n" {
+                    "\n"
+                } else {
+                    from_agent_text(text, has_nl)
+                };
+                st.session.local_change(&file, body);
+                text_result(
+                    st.session
+                        .doc_text(&file)
+                        .map(|doc| to_agent_text(doc, has_nl))
+                        .unwrap_or_default(),
+                )
             }
         }
         "collab_caret" => {
@@ -332,8 +382,8 @@ fn tool_definitions() -> Value {
         {
             "name": "collab_open",
             "description": "Join a workspace file in the live croft session and \
-                return its current text. Call this once per file before reading \
-                or editing it.",
+                return its current text (including its final newline for non-empty \
+                files). Call this once per file before reading or editing it.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "file": file_prop },
@@ -342,8 +392,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "collab_read",
-            "description": "The file's current text, including edits other \
-                participants just made.",
+            "description": "The file's current text (including its final newline \
+                for non-empty files), including edits other participants just made.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "file": file_prop },
@@ -352,15 +402,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "collab_replace",
-            "description": "Replace the file's entire text; the diff is broadcast \
-                to every participant as live edits (the session owner persists them \
-                to disk). Returns the post-apply text. Read or open first so the \
+            "description": "Replace the file's entire text (the file's content, \
+                including its final newline); the diff is broadcast to every \
+                participant as live edits (the session owner persists them to \
+                disk). Returns the post-apply text. Read or open first so the \
                 replacement builds on the latest text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": file_prop,
-                    "text": { "type": "string", "description": "The complete new file text" },
+                    "text": { "type": "string", "description": "The complete new file text (including its final newline)" },
                 },
                 "required": ["file", "text"],
             },
@@ -658,20 +709,24 @@ mod tests {
         };
 
         let opened = call(&state, 1, "collab_open", json!({ "file": "src/f.rs" }));
-        assert_eq!(text_of(&opened), "hello world");
+        assert_eq!(text_of(&opened), "hello world\n");
 
         let replaced = call(
             &state,
             2,
             "collab_replace",
-            json!({ "file": "src/f.rs", "text": "hello brave world" }),
+            json!({ "file": "src/f.rs", "text": "hello brave world\n" }),
         );
-        assert_eq!(text_of(&replaced), "hello brave world");
+        assert_eq!(text_of(&replaced), "hello brave world\n");
         let deadline = Instant::now() + Duration::from_secs(5);
         while owner.lock().unwrap().doc_text("src/f.rs") != Some("hello brave world") {
             assert!(Instant::now() < deadline, "owner never converged");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Reading back preserves the single final newline without accumulating
+        // an empty line at EOF on repeated round trips (#1098).
+        let read = call(&state, 20, "collab_read", json!({ "file": "src/f.rs" }));
+        assert_eq!(text_of(&read), "hello brave world\n");
 
         call(
             &state,
@@ -695,6 +750,165 @@ mod tests {
         let status_text = text_of(&status);
         assert!(status_text.contains("src/f.rs"), "status lists the file");
         assert!(status_text.contains("live"), "status shows the live state");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = (owner_pump.join(), agent_pump.join());
+    }
+
+    #[test]
+    fn agent_text_round_trips_final_newline_without_adding_blank_eof_lines() {
+        // Files with owner-tracked final newline (`final_newline == true`).
+        assert_eq!(to_agent_text("", true), "");
+        assert_eq!(from_agent_text("", true), "");
+        assert_eq!(to_agent_text("a\nb", true), "a\nb\n");
+        assert_eq!(from_agent_text("a\nb\n", true), "a\nb");
+        assert_eq!(from_agent_text("a\nb\r\n", true), "a\nb");
+        assert_eq!(from_agent_text("a\nb", true), "a\nb");
+        // An explicit trailing blank line (`\n\n`) loses only the single EOF newline.
+        assert_eq!(from_agent_text("a\nb\n\n", true), "a\nb\n");
+        assert_eq!(to_agent_text("a\nb\n", true), "a\nb\n\n");
+
+        // Files without owner-tracked final newline (`final_newline == false`):
+        // reads do not fabricate a newline and writes preserve trailing newlines verbatim.
+        assert_eq!(to_agent_text("", false), "");
+        assert_eq!(to_agent_text("a", false), "a");
+        assert_eq!(from_agent_text("b\n", false), "b\n");
+        assert_eq!(from_agent_text("a\n\n", false), "a\n\n");
+        assert_eq!(to_agent_text("a\n\n", false), "a\n\n");
+    }
+
+    #[test]
+    fn collab_agent_preserves_newlines_when_owner_has_no_final_newline() {
+        let (_dir, socket, state) = agent_over_relay();
+        let state = Arc::new(state);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let owner = loop {
+            if let Some(ch) = CollabChannel::connect(&socket, CollabRole::Owner) {
+                break CollabSession::new(ch, "owner".into());
+            }
+            assert!(Instant::now() < deadline, "relay never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let owner = Arc::new(Mutex::new(owner));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let owner_pump = {
+            let (owner, stop) = (owner.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    {
+                        let mut o = owner.lock().unwrap();
+                        let _ = o.poll_with_meta(|_| Some(("a".to_string(), false)));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let agent_pump = {
+            let (state, stop) = (state.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    pump(&state);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+
+        let opened = call(&state, 1, "collab_open", json!({ "file": "no_nl.txt" }));
+        assert_eq!(
+            text_of(&opened),
+            "a",
+            "unterminated file must not gain a fabricated newline on open"
+        );
+
+        let replaced = call(
+            &state,
+            2,
+            "collab_replace",
+            json!({ "file": "no_nl.txt", "text": "b\n" }),
+        );
+        assert_eq!(text_of(&replaced), "b\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while owner.lock().unwrap().doc_text("no_nl.txt") != Some("b\n") {
+            assert!(
+                Instant::now() < deadline,
+                "owner should receive b\\n verbatim when final_newline is false"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let replaced2 = call(
+            &state,
+            3,
+            "collab_replace",
+            json!({ "file": "no_nl.txt", "text": "a\n\n" }),
+        );
+        assert_eq!(text_of(&replaced2), "a\n\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while owner.lock().unwrap().doc_text("no_nl.txt") != Some("a\n\n") {
+            assert!(
+                Instant::now() < deadline,
+                "owner should receive a\\n\\n verbatim when final_newline is false"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let read = call(&state, 4, "collab_read", json!({ "file": "no_nl.txt" }));
+        assert_eq!(text_of(&read), "a\n\n");
+
+        // Live metadata broadcast: when the owner flips `final_newline` to true
+        // after the agent already joined, the agent picks it up immediately.
+        owner
+            .lock()
+            .unwrap()
+            .set_doc_final_newline("no_nl.txt", true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.lock().unwrap().session.doc_final_newline("no_nl.txt") {
+            assert!(
+                Instant::now() < deadline,
+                "agent must receive live DocMeta final_newline flip from owner"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let replaced3 = call(
+            &state,
+            5,
+            "collab_replace",
+            json!({ "file": "no_nl.txt", "text": "x\n" }),
+        );
+        assert_eq!(text_of(&replaced3), "x\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while owner.lock().unwrap().doc_text("no_nl.txt") != Some("x") {
+            assert!(
+                Instant::now() < deadline,
+                "after DocMeta flip to true, trailing newline is stripped to avoid double EOF"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Single-newline replacement (`"\n"`) on a `final_newline == true` file
+        // clears `final_newline` via DocMeta and replicates `"\n"` instead of
+        // collapsing to an empty 0-byte document.
+        let replaced4 = call(
+            &state,
+            6,
+            "collab_replace",
+            json!({ "file": "no_nl.txt", "text": "\n" }),
+        );
+        assert_eq!(text_of(&replaced4), "\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let o = owner.lock().unwrap();
+            if o.doc_text("no_nl.txt") == Some("\n") && !o.doc_final_newline("no_nl.txt") {
+                break;
+            }
+            drop(o);
+            assert!(
+                Instant::now() < deadline,
+                "single-newline replace must preserve \\n and clear owner final_newline"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         stop.store(true, Ordering::Relaxed);
         let _ = (owner_pump.join(), agent_pump.join());

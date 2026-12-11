@@ -475,6 +475,21 @@ impl Envelope {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// When a participant set a file's `final_newline` flag (#1098): a Lamport
+/// version and the setter's site id, compared as a pair. Every participant
+/// keeps the value with the highest stamp, so concurrent changes settle on
+/// the same winner everywhere whatever order the relay delivers them in.
+/// Site ids are unique per participant, so two stamps never tie.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MetaStamp {
+    pub version: u64,
+    pub site: u64,
+}
+
 /// Everything the collab socket carries: edit ops plus the bootstrap
 /// handshake. The relay stays a dumb fan-out (every message is a
 /// `Frame::Bytes` broadcast to the other participants); peers filter by
@@ -499,6 +514,23 @@ pub enum CollabMsg {
         assigned_site: u64,
         text: String,
         replica: Vec<u8>,
+        /// Whether the owner's buffer writes an implicit final newline outside
+        /// its line-joined `text` (#1098). Defaults to `true` for older owners.
+        #[serde(default = "default_true")]
+        final_newline: bool,
+        /// When `final_newline` was last set, so a `DocMeta` the joiner saw
+        /// while bootstrapping wins only when it is newer (#1098).
+        #[serde(default)]
+        final_newline_stamp: MetaStamp,
+    },
+    /// A participant's `final_newline` flag for `file` changed while live
+    /// (owner reload/undo/formatter, or an agent replacing with a single
+    /// newline, #1098). Receivers keep it only when `stamp` is newer than
+    /// the one they hold. Older peers drop this variant in `drain`.
+    DocMeta {
+        file: String,
+        final_newline: bool,
+        stamp: MetaStamp,
     },
     /// A participant's caret moved: peers with the file open paint it as a
     /// ghost caret in that participant's color, with a name tag while it
@@ -854,6 +886,9 @@ enum DocState {
         /// see [`SNAPSHOT_RESEND`] and [`SNAPSHOT_RESEND_CAP`]).
         resend_every: std::time::Duration,
         buffered: Vec<Envelope>,
+        /// The newest `DocMeta` update that arrived while bootstrapping
+        /// (#1098), weighed against the `SnapshotReply`'s own stamp.
+        buffered_final_newline: Option<(bool, MetaStamp)>,
     },
     // Boxed: CollabDoc is an order of magnitude larger than the bootstrap
     // variant, and per-file states live in a map for the session's life.
@@ -885,6 +920,8 @@ pub enum CollabEvent {
     /// No owner answered within the deadline: lift the input gate and treat
     /// the file as local-only.
     BootstrapTimedOut { file: String },
+    /// A peer's `final_newline` metadata for `file` changed (#1098).
+    DocMeta { file: String, final_newline: bool },
     /// A peer's caret moved in `file`.
     Caret {
         file: String,
@@ -925,6 +962,10 @@ pub struct CollabSession {
     pub role: CollabRole,
     channel: CollabChannel,
     docs: std::collections::HashMap<String, DocState>,
+    /// Whether the owner's buffer for each shared file tracks an implicit
+    /// trailing newline outside its line-joined CRDT text (#1098), and the
+    /// stamp of the change that set it.
+    doc_final_newline: std::collections::HashMap<String, (bool, MetaStamp)>,
     /// Owner: next site id to hand a joiner (the owner itself is site 1).
     /// Only the owner allocates, so ids never collide (a collision would
     /// permanently break convergence).
@@ -960,6 +1001,7 @@ impl CollabSession {
             role: channel.role,
             channel,
             docs: std::collections::HashMap::new(),
+            doc_final_newline: std::collections::HashMap::new(),
             // pid-seeded: a restarted owner allocating "2, 3, ..." again
             // would re-issue ids that guests surviving from the previous
             // owner already hold, permanently breaking convergence. Each
@@ -1030,6 +1072,65 @@ impl CollabSession {
         }
     }
 
+    /// Record whether the owner's buffer for `file` tracks an implicit final
+    /// newline outside its line-joined CRDT text, broadcasting a
+    /// [`CollabMsg::DocMeta`] update to live peers when the value changes
+    /// (#1098). The change is stamped one version past the newest this
+    /// participant has seen, so it wins over every change it saw before.
+    pub fn set_doc_final_newline(&mut self, file: &str, final_newline: bool) {
+        let prev = self.doc_final_newline.get(file).copied();
+        if prev.is_some_and(|(value, _)| value == final_newline) {
+            return;
+        }
+        let site = match self.docs.get(file) {
+            Some(DocState::Live(doc)) => doc.site_id(),
+            _ if self.role == CollabRole::Owner => OWNER_SITE,
+            _ => 0,
+        };
+        let stamp = MetaStamp {
+            version: prev.map_or(0, |(_, stamp)| stamp.version) + 1,
+            site,
+        };
+        self.doc_final_newline
+            .insert(file.to_string(), (final_newline, stamp));
+        if self.is_live(file) && !self.channel.is_dead() {
+            self.channel.send(&CollabMsg::DocMeta {
+                file: file.to_string(),
+                final_newline,
+                stamp,
+            });
+        }
+    }
+
+    /// Keep a peer's `final_newline` for `file` when its stamp is newer than
+    /// the one held (#1098). Returns whether the flag's value changed.
+    fn merge_doc_final_newline(
+        &mut self,
+        file: &str,
+        final_newline: bool,
+        stamp: MetaStamp,
+    ) -> bool {
+        let prev = self.doc_final_newline.get(file).copied();
+        if prev.is_some_and(|(_, held)| held >= stamp) {
+            return false;
+        }
+        self.doc_final_newline
+            .insert(file.to_string(), (final_newline, stamp));
+        prev.is_none_or(|(value, _)| value != final_newline)
+    }
+
+    /// Whether `file`'s owner buffer tracks an implicit final newline outside
+    /// its line-joined CRDT text (#1098). Defaults to `true` when unknown.
+    pub fn doc_final_newline(&self, file: &str) -> bool {
+        self.known_doc_final_newline(file).unwrap_or(true)
+    }
+
+    /// Recorded implicit final-newline flag for `file`, or `None` if neither
+    /// bootstrap nor `DocMeta` has established one yet (#1098).
+    pub fn known_doc_final_newline(&self, file: &str) -> Option<bool> {
+        self.doc_final_newline.get(file).map(|&(value, _)| value)
+    }
+
     /// Every live file's current replicated text. Harvested as the offline
     /// merge base when the relay link is lost: it is the last text every
     /// participant agreed on, so a reconnect can replay only this side's
@@ -1083,6 +1184,7 @@ impl CollabSession {
                 resend_at: now + SNAPSHOT_RESEND,
                 resend_every: SNAPSHOT_RESEND,
                 buffered: Vec::new(),
+                buffered_final_newline: None,
             },
         );
     }
@@ -1180,6 +1282,16 @@ impl CollabSession {
     /// bootstrapped: return its current text (opening it if needed) or None
     /// to decline (unreadable, binary). Guests ignore the callback.
     pub fn poll(&mut self, mut owner_text: impl FnMut(&str) -> Option<String>) -> Vec<CollabEvent> {
+        self.poll_with_meta(|file| owner_text(file).map(|text| (text, true)))
+    }
+
+    /// Like [`Self::poll`], but `owner_doc` also supplies the owner buffer's
+    /// `final_newline` flag so guests (such as `collab-agent`, #1098) know
+    /// whether the owner tracks an implicit trailing newline outside `text`.
+    pub fn poll_with_meta(
+        &mut self,
+        mut owner_doc: impl FnMut(&str) -> Option<(String, bool)>,
+    ) -> Vec<CollabEvent> {
         let mut events = Vec::new();
         for msg in self.channel.drain() {
             match msg {
@@ -1208,9 +1320,10 @@ impl CollabSession {
                         continue;
                     }
                     if !self.docs.contains_key(&file) {
-                        let Some(text) = owner_text(&file) else {
+                        let Some((text, final_newline)) = owner_doc(&file) else {
                             continue;
                         };
+                        self.set_doc_final_newline(&file, final_newline);
                         self.docs.insert(
                             file.clone(),
                             DocState::Live(Box::new(CollabDoc::new(OWNER_SITE, &text))),
@@ -1221,12 +1334,19 @@ impl CollabSession {
                     };
                     let assigned_site = self.next_site;
                     self.next_site += 1;
+                    let (final_newline, final_newline_stamp) = self
+                        .doc_final_newline
+                        .get(&file)
+                        .copied()
+                        .unwrap_or((true, MetaStamp::default()));
                     self.channel.send(&CollabMsg::SnapshotReply {
                         file,
                         nonce,
                         assigned_site,
                         text: doc.text().to_string(),
                         replica: doc.encode(),
+                        final_newline,
+                        final_newline_stamp,
                     });
                 }
                 CollabMsg::SnapshotReply {
@@ -1235,10 +1355,13 @@ impl CollabSession {
                     assigned_site,
                     text,
                     replica,
+                    final_newline,
+                    final_newline_stamp,
                 } => {
                     let Some(DocState::Bootstrapping {
                         nonce: want,
                         buffered,
+                        buffered_final_newline,
                         ..
                     }) = self.docs.get_mut(&file)
                     else {
@@ -1251,6 +1374,7 @@ impl CollabSession {
                         continue;
                     }
                     let buffered = std::mem::take(buffered);
+                    let buffered_fnl = buffered_final_newline.take();
                     let Ok(mut doc) = CollabDoc::from_snapshot(assigned_site, &text, &replica)
                     else {
                         // Corrupt snapshot: give up as if nobody answered.
@@ -1265,12 +1389,40 @@ impl CollabSession {
                         let _ = doc.apply_remote(&env.op);
                     }
                     let final_text = doc.text().to_string();
+                    // The snapshot's flag, unless a change stamped after it
+                    // arrived while bootstrapping.
+                    let resolved = buffered_fnl
+                        .filter(|&(_, stamp)| stamp > final_newline_stamp)
+                        .unwrap_or((final_newline, final_newline_stamp));
+                    self.doc_final_newline.insert(file.clone(), resolved);
                     self.docs
                         .insert(file.clone(), DocState::Live(Box::new(doc)));
                     events.push(CollabEvent::Bootstrapped {
                         file,
                         text: final_text,
                     });
+                }
+                CollabMsg::DocMeta {
+                    file,
+                    final_newline,
+                    stamp,
+                } => {
+                    if let Some(DocState::Bootstrapping {
+                        buffered_final_newline,
+                        ..
+                    }) = self.docs.get_mut(&file)
+                    {
+                        if buffered_final_newline.is_none_or(|(_, held)| held < stamp) {
+                            *buffered_final_newline = Some((final_newline, stamp));
+                        }
+                        continue;
+                    }
+                    if self.merge_doc_final_newline(&file, final_newline, stamp) {
+                        events.push(CollabEvent::DocMeta {
+                            file,
+                            final_newline,
+                        });
+                    }
                 }
                 CollabMsg::Caret {
                     file,
@@ -1634,6 +1786,16 @@ mod tests {
                 assigned_site: 2,
                 text: a.text().to_string(),
                 replica: a.encode(),
+                final_newline: true,
+                final_newline_stamp: MetaStamp::default(),
+            },
+            CollabMsg::DocMeta {
+                file: "src/f.rs".into(),
+                final_newline: false,
+                stamp: MetaStamp {
+                    version: 3,
+                    site: 2,
+                },
             },
         ] {
             let bytes = serde_json::to_vec(&msg).expect("serialize");
@@ -2491,5 +2653,182 @@ mod tests {
         assert_eq!(got.file, "f.rs");
         assert_eq!(b.text(), a.text());
         assert_eq!(b.text(), "YabcZ");
+    }
+
+    /// #1098: a `DocMeta` that arrives while a guest is bootstrapping is
+    /// weighed against the `SnapshotReply` by stamp: one set after the
+    /// snapshot was taken survives adoption, and one set before it does not
+    /// overwrite the snapshot's newer flag.
+    #[test]
+    fn bootstrap_reconciles_racing_doc_meta_over_stale_snapshot_flag() {
+        use crate::session_host::{Frame, FrameReader};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        /// Ask for `file` and read the request's nonce off `peer`. The relay
+        /// may register `peer` after the first request went out (`connect`
+        /// returns before the accept loop adds it), so the guest is polled
+        /// while waiting: that re-sends the request, as a real guest does.
+        fn request_nonce(
+            guest: &mut CollabSession,
+            peer: &mut UnixStream,
+            reader: &mut FrameReader,
+            file: &str,
+        ) -> u64 {
+            guest.request_file(file);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut buf = [0u8; 4096];
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "{file}: no request reached the peer"
+                );
+                guest.poll(|_| None);
+                let n = match peer.read(&mut buf) {
+                    Ok(0) => panic!("relay closed the peer"),
+                    Ok(n) => n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("peer read failed: {e}"),
+                };
+                for frame in reader.push(&buf[..n]) {
+                    if let Frame::Bytes(payload) = frame
+                        && let Ok(CollabMsg::SnapshotRequest { file: asked, nonce }) =
+                            serde_json::from_slice(&payload)
+                        && asked == file
+                    {
+                        return nonce;
+                    }
+                }
+            }
+        }
+
+        /// Poll the guest until `file` is live.
+        fn await_bootstrap(guest: &mut CollabSession, file: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !guest.is_live(file) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{file}: guest never bootstrapped"
+                );
+                guest.poll(|_| None);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("r.sock");
+        let s = sock.clone();
+        std::thread::spawn(move || {
+            let _ = relay_serve(&s);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline, "relay never bound");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut guest = CollabSession::new(
+            CollabChannel::connect(&sock, CollabRole::Guest).expect("guest connects"),
+            String::from("guest"),
+        );
+        // `peer` stands in for the owner.
+        let mut peer = UnixStream::connect(&sock).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut reader = FrameReader::new();
+        let snap_doc = CollabDoc::new(OWNER_SITE, "\n");
+        let reply =
+            |file: &str, nonce: u64, final_newline: bool, version: u64| CollabMsg::SnapshotReply {
+                file: file.to_string(),
+                nonce,
+                assigned_site: 2,
+                text: snap_doc.text().to_string(),
+                replica: snap_doc.encode(),
+                final_newline,
+                final_newline_stamp: MetaStamp {
+                    version,
+                    site: OWNER_SITE,
+                },
+            };
+        let meta = |file: &str, final_newline: bool, version: u64| CollabMsg::DocMeta {
+            file: file.to_string(),
+            final_newline,
+            stamp: MetaStamp {
+                version,
+                site: OWNER_SITE,
+            },
+        };
+
+        // A change made after the snapshot was taken races ahead of it.
+        let nonce = request_nonce(&mut guest, &mut peer, &mut reader, "newer.txt");
+        peer.write_all(&meta("newer.txt", false, 2).encode())
+            .unwrap();
+        peer.write_all(&reply("newer.txt", nonce, true, 1).encode())
+            .unwrap();
+        await_bootstrap(&mut guest, "newer.txt");
+        assert!(
+            !guest.doc_final_newline("newer.txt"),
+            "a DocMeta stamped after the snapshot must survive its adoption"
+        );
+
+        // A change the snapshot already superseded arrives before it.
+        let nonce = request_nonce(&mut guest, &mut peer, &mut reader, "older.txt");
+        peer.write_all(&meta("older.txt", false, 1).encode())
+            .unwrap();
+        peer.write_all(&reply("older.txt", nonce, true, 2).encode())
+            .unwrap();
+        await_bootstrap(&mut guest, "older.txt");
+        assert!(
+            guest.doc_final_newline("older.txt"),
+            "a DocMeta stamped before the snapshot must not overwrite its newer flag"
+        );
+    }
+
+    /// #1098: concurrent `final_newline` changes settle on the same
+    /// value for every participant. The owner removes and restores the
+    /// final newline while the guest, before seeing either, clears it; each
+    /// side receives the other's changes after making its own. Taking the
+    /// last message received left the owner on `false` and the guest on
+    /// `true` for good, so they saved and read the file differently.
+    #[test]
+    fn concurrent_final_newline_changes_converge_on_one_value() {
+        let (_dir, mut owner, mut guest) = session_pair();
+        guest.request_file("f.txt");
+        pump(&mut owner, &mut guest, "a", |_, ge| {
+            ge.iter()
+                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. }))
+        });
+        assert!(owner.doc_final_newline("f.txt") && guest.doc_final_newline("f.txt"));
+
+        owner.set_doc_final_newline("f.txt", false);
+        owner.set_doc_final_newline("f.txt", true);
+        guest.set_doc_final_newline("f.txt", false);
+        // A caret sent after the changes arrives after them, so seeing each
+        // other's caret means each side has taken in the other's changes.
+        owner.send_caret("f.txt", 0, 0);
+        guest.send_caret("f.txt", 0, 0);
+        let caret = |events: &[CollabEvent]| {
+            events
+                .iter()
+                .any(|e| matches!(e, CollabEvent::Caret { .. }))
+        };
+        pump(&mut owner, &mut guest, "a", |oe, ge| caret(oe) && caret(ge));
+
+        assert_eq!(
+            owner.doc_final_newline("f.txt"),
+            guest.doc_final_newline("f.txt"),
+            "owner and guest must agree on the final newline"
+        );
+        assert!(
+            owner.doc_final_newline("f.txt"),
+            "the owner's restore was made after more changes than the guest's clear had seen"
+        );
     }
 }
