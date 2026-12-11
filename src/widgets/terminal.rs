@@ -177,6 +177,11 @@ struct ScrollClock {
     /// `history_size` at the last tick: fallback delta source for the rare
     /// windows where the tracer died (screen clear, alt-screen round trip).
     hist: i64,
+    /// Where the reader's next timestamp pass starts, set by a resize that
+    /// re-wrapped the rows (#953 review): the reader's own record of the
+    /// cursor's row id predates the re-wrap and would stamp rows the cursor
+    /// never passed.
+    stamp_cursor: Option<i64>,
 }
 
 /// One destructive clear [`WipeSniffer::scan`] found: the chunk offset just
@@ -420,6 +425,9 @@ pub struct PtyTerminal {
     /// Paint the right-edge HH:MM:SS gutter (the "Terminal: Toggle
     /// Timestamps" palette command flips this on every pane).
     pub show_timestamps: bool,
+    /// Columns the timestamps gutter took at the last paint: a change is the
+    /// gutter opening or closing, which re-wraps the rows (#953 review).
+    ts_gutter: u16,
     /// Paint redact-trigger matches as themselves for a moment ("Terminal:
     /// Reveal Redacted Secrets"); the app sets it on every pane per frame.
     pub reveal_redactions: bool,

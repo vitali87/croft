@@ -928,6 +928,7 @@ impl PtyTerminal {
             progress,
             line_times,
             show_timestamps: false,
+            ts_gutter: 0,
             reveal_redactions: false,
             redacted_on_screen: 0,
             annotations: Vec::new(),
