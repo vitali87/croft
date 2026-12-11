@@ -19115,6 +19115,160 @@ fn narrow_viewport_clips_gutter_and_wrapped_continuation_without_panicking() {
     (&mut ed).render(area, &mut buf);
 }
 
+#[test]
+fn enter_expands_bracket_pairs_and_indents_after_open_bracket_in_c_cpp_bash_and_unknown_langs() {
+    // Pair split (`{|}`, `[|]`, `(|)`) works across C, C++, Bash, Java, and
+    // files with no recognised grammar (`None`, e.g. `.zig`/`.kt`).
+    for lang in [
+        Some(LangKind::C),
+        Some(LangKind::Cpp),
+        Some(LangKind::Bash),
+        Some(LangKind::Java),
+        None,
+    ] {
+        let mut e = editor_with("  int sum() {}");
+        e.lang = lang;
+        e.cursor_col = 13;
+        e.insert_newline();
+        assert_eq!(
+            e.lines,
+            vec!["  int sum() {", "      ", "  }"],
+            "pair split failed for {lang:?}"
+        );
+        assert_eq!((e.cursor_row, e.cursor_col), (1, 6));
+
+        // Single opening bracket at EOL (no closer after caret) also indents.
+        let mut open = editor_with("int main() {");
+        open.lang = lang;
+        open.cursor_col = open.line_char_len(0);
+        open.insert_newline();
+        assert_eq!(
+            open.lines,
+            vec!["int main() {", "    "],
+            "single-brace extra indent failed for {lang:?}"
+        );
+        assert_eq!((open.cursor_row, open.cursor_col), (1, 4));
+    }
+
+    // Markdown prose keeps its exception: `(|)` / `[|]` / `{|}` do not open blocks.
+    let mut md = editor_with("[link]()");
+    md.lang = Some(LangKind::Markdown);
+    md.cursor_col = 7;
+    md.insert_newline();
+    assert_eq!(md.lines, vec!["[link](", ")"]);
+    assert_eq!((md.cursor_row, md.cursor_col), (1, 0));
+}
+
+#[test]
+fn enter_splits_matching_markup_and_jsx_tag_pairs_onto_indented_lines() {
+    for (lang, input, col, expected) in [
+        (
+            LangKind::Html,
+            "  <section class=\"hero\"></section>",
+            24,
+            vec!["  <section class=\"hero\">", "      ", "  </section>"],
+        ),
+        (
+            LangKind::Html,
+            "  <DIV title=\"a > b\"></div>",
+            21,
+            vec!["  <DIV title=\"a > b\">", "      ", "  </div>"],
+        ),
+        (
+            LangKind::Xml,
+            "  <ns:item id=\"1\"></ns:item>",
+            18,
+            vec!["  <ns:item id=\"1\">", "      ", "  </ns:item>"],
+        ),
+        (
+            LangKind::Tsx,
+            "  <Button onClick={() => go()}></Button>",
+            31,
+            vec!["  <Button onClick={() => go()}>", "      ", "  </Button>"],
+        ),
+        (LangKind::Tsx, "  <></>", 4, vec!["  <>", "      ", "  </>"]),
+        (
+            LangKind::Vue,
+            "<script setup></script>",
+            14,
+            vec!["<script setup>", "    ", "</script>"],
+        ),
+    ] {
+        let mut e = editor_with(input);
+        e.lang = Some(lang);
+        e.cursor_col = col;
+        e.insert_newline();
+        assert_eq!(
+            e.lines, expected,
+            "tag pair split failed for {lang:?}: {input}"
+        );
+        assert_eq!(e.cursor_row, 1);
+    }
+
+    // Mismatched tags, self-closing tags, and void elements at EOL stay flat.
+    let mut mismatched = editor_with("<div></span>");
+    mismatched.lang = Some(LangKind::Html);
+    mismatched.cursor_col = 5;
+    mismatched.insert_newline();
+    assert_eq!(mismatched.lines, vec!["<div>", "</span>"]);
+
+    let mut self_closing = editor_with("<br/></div>");
+    self_closing.lang = Some(LangKind::Html);
+    self_closing.cursor_col = 5;
+    self_closing.insert_newline();
+    assert_eq!(self_closing.lines, vec!["<br/>", "</div>"]);
+
+    let mut void_eol = editor_with("  <input type=\"text\">");
+    void_eol.lang = Some(LangKind::Html);
+    void_eol.cursor_col = void_eol.line_char_len(0);
+    void_eol.insert_newline();
+    assert_eq!(void_eol.lines, vec!["  <input type=\"text\">", "  "]);
+
+    let mut open_eol = editor_with("  <body>");
+    open_eol.lang = Some(LangKind::Html);
+    open_eol.cursor_col = open_eol.line_char_len(0);
+    open_eol.insert_newline();
+    assert_eq!(open_eol.lines, vec!["  <body>", "      "]);
+}
+
+/// #1021 review: a tag may follow text with no space between them, in
+/// markup and in JSX alike, and Enter still splits the pair (or indents
+/// after a bare open tag in markup). A tag pair inside a script string
+/// is still text and stays flat.
+#[test]
+fn enter_splits_a_tag_pair_that_follows_text_directly() {
+    for lang in [
+        LangKind::Html,
+        LangKind::Xml,
+        LangKind::Vue,
+        LangKind::Svelte,
+        LangKind::Tsx,
+    ] {
+        let mut e = editor_with("<p>Hello<strong></strong></p>");
+        e.lang = Some(lang);
+        e.cursor_col = 16;
+        e.insert_newline();
+        assert_eq!(
+            e.lines,
+            vec!["<p>Hello<strong>", "    ", "</strong></p>"],
+            "tag pair after text failed for {lang:?}"
+        );
+        assert_eq!((e.cursor_row, e.cursor_col), (1, 4));
+    }
+
+    let mut open = editor_with("<p>Hello<strong>");
+    open.lang = Some(LangKind::Html);
+    open.cursor_col = open.line_char_len(0);
+    open.insert_newline();
+    assert_eq!(open.lines, vec!["<p>Hello<strong>", "    "]);
+
+    let mut in_string = editor_with("const s = \"Hello<b></b>\";");
+    in_string.lang = Some(LangKind::Tsx);
+    in_string.cursor_col = 19;
+    in_string.insert_newline();
+    assert_eq!(in_string.lines, vec!["const s = \"Hello<b>", "</b>\";"]);
+}
+
 /// #1038: sheet grid (CSV/TSV/xlsx) and SQLite viewer text, headers, title
 /// bar, zebra rows, and edit-mode caret must stay readable (>= 4.5:1 WCAG
 /// contrast) across every bundled light and dark theme.

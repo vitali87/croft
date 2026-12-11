@@ -133,12 +133,17 @@ impl Editor {
         let next_char = line.chars().nth(col);
 
         let unit = self.indent_unit();
-        let extra = if extra_indent_triggered(self.lang, last_non_ws) {
+        let byte_col = self.byte_index(row, col);
+        let tag_pair_split = is_tag_pair_split(self.lang, &self.lines, row, byte_col);
+        let extra = if tag_pair_split
+            || extra_indent_triggered(self.lang, last_non_ws)
+            || opening_tag_extra_indent(self.lang, &self.lines, row, byte_col)
+        {
             unit.as_str()
         } else {
             ""
         };
-        let pair_split = is_bracket_pair_split(self.lang, last_non_ws, next_char);
+        let pair_split = tag_pair_split || is_bracket_pair_split(self.lang, last_non_ws, next_char);
 
         self.insert_newline_raw();
 
@@ -376,24 +381,14 @@ pub(super) fn block_closed_below(below: &[String]) -> bool {
 }
 
 pub(super) fn extra_indent_triggered(lang: Option<LangKind>, last_non_ws: Option<char>) -> bool {
-    let last = match last_non_ws {
-        Some(c) => c,
-        None => return false,
+    let Some(last) = last_non_ws else {
+        return false;
     };
     match lang {
+        // Markdown prose uses `(note)`, `[link]` and `{...}` without block indentation (#1021).
+        Some(LangKind::Markdown) => false,
         Some(LangKind::Python) => matches!(last, ':' | '(' | '[' | '{'),
-        Some(LangKind::Rust)
-        | Some(LangKind::JavaScript)
-        | Some(LangKind::TypeScript)
-        | Some(LangKind::Tsx)
-        | Some(LangKind::Json)
-        | Some(LangKind::Go)
-        | Some(LangKind::Css)
-        | Some(LangKind::Lua)
-        | Some(LangKind::Ql)
-        | Some(LangKind::Java)
-        | Some(LangKind::CSharp) => matches!(last, '(' | '[' | '{'),
-        _ => false,
+        _ => matches!(last, '(' | '[' | '{'),
     }
 }
 
@@ -601,28 +596,215 @@ pub(super) fn is_bracket_pair_split(
     prev: Option<char>,
     next: Option<char>,
 ) -> bool {
-    let bracket_aware = matches!(
-        lang,
-        Some(LangKind::Rust)
-            | Some(LangKind::Python)
-            | Some(LangKind::JavaScript)
-            | Some(LangKind::TypeScript)
-            | Some(LangKind::Tsx)
-            | Some(LangKind::Json)
-            | Some(LangKind::Go)
-            | Some(LangKind::Css)
-            | Some(LangKind::Lua)
-            | Some(LangKind::Ql)
-            | Some(LangKind::Java)
-            | Some(LangKind::CSharp)
-    );
-    if !bracket_aware {
+    if lang == Some(LangKind::Markdown) {
         return false;
     }
     matches!(
         (prev, next),
         (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')'))
     )
+}
+
+/// If `before_trimmed` ends with a non-self-closing opening tag `<name ...>`
+/// (or `<>` in JS/TSX), return `(byte_offset_of_lt, tag_name)` (#1021).
+fn opening_tag_at_end(before_trimmed: &str, lang: Option<LangKind>) -> Option<(usize, &str)> {
+    if !before_trimmed.ends_with('>') {
+        return None;
+    }
+    let jsx_like = matches!(lang, Some(LangKind::Tsx | LangKind::JavaScript));
+    let has_braces = jsx_like || lang == Some(LangKind::Svelte);
+    let mut in_tag: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut brace_depth = 0usize;
+    let mut escaped = false;
+    let mut last_tag: Option<(usize, usize)> = None;
+    for (i, c) in before_trimmed.char_indices() {
+        if in_tag.is_some() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if jsx_like && c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            } else if brace_depth > 0 {
+                match c {
+                    '"' | '\'' | '`' => quote = Some(c),
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth -= 1,
+                    _ => {}
+                }
+            } else {
+                match c {
+                    '"' | '\'' => quote = Some(c),
+                    '{' if has_braces => brace_depth += 1,
+                    '<' => in_tag = Some(i),
+                    '>' => {
+                        if let Some(start) = in_tag.take() {
+                            last_tag = Some((start, i));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if c == '<' {
+            in_tag = Some(i);
+            quote = None;
+            brace_depth = 0;
+            escaped = false;
+        }
+    }
+    let (start, end) = last_tag?;
+    if end + 1 != before_trimmed.len() {
+        return None;
+    }
+    let inner = &before_trimmed[start + 1..end];
+    if inner.trim_end().ends_with('/') || inner.starts_with(['/', '!', '?']) {
+        return None;
+    }
+    if jsx_like && ends_in_script_string_or_comment(&before_trimmed[..start]) {
+        return None;
+    }
+    if inner.is_empty() {
+        return jsx_like.then_some((start, ""));
+    }
+    // No "`<` may not follow a word character" rule here, unlike the `>`
+    // auto-close: a tag may follow text directly (`<p>Hello<strong>`), and
+    // neither caller needs it to rule out generics or comparisons. The
+    // pair split also needs the matching `</name>` right after the caret,
+    // which `foo<T>` or `a<b>` never has, and the bare-open indent runs
+    // only in markup, where a `<` in text is always a tag.
+    let name_len = inner
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+        .unwrap_or(inner.len());
+    let name = &inner[..name_len];
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|f| f.is_alphabetic() || f == '_')
+    {
+        return None;
+    }
+    let rest = &inner[name_len..];
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if jsx_like {
+        let attrs = rest.trim_start();
+        let first = attrs
+            .split(|c: char| c.is_whitespace() || c == '=')
+            .next()
+            .unwrap_or("");
+        if attrs.starts_with('=') || first == "extends" {
+            return None;
+        }
+    }
+    Some((start, name))
+}
+
+/// If `after` begins with a closing tag `</name>` (or `</>` in JS/TSX), return
+/// `name` (#1021).
+fn closing_tag_at_start(after: &str, lang: Option<LangKind>) -> Option<&str> {
+    let rest = after.strip_prefix("</")?;
+    let jsx_like = matches!(lang, Some(LangKind::Tsx | LangKind::JavaScript));
+    if rest.starts_with('>') {
+        return jsx_like.then_some("");
+    }
+    let name_len = rest
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+        .unwrap_or(rest.len());
+    let name = &rest[..name_len];
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|f| f.is_alphabetic() || f == '_')
+    {
+        return None;
+    }
+    rest[name_len..]
+        .trim_start()
+        .starts_with('>')
+        .then_some(name)
+}
+
+/// Whether Enter at `(row, byte_col)` sits between a matching opening and
+/// closing markup/JSX tag (`<tag ...>|</tag>`) and should split onto an
+/// indented line with `</tag>` at the outer indent (#1021).
+pub(super) fn is_tag_pair_split(
+    lang: Option<LangKind>,
+    lines: &[String],
+    row: usize,
+    byte_col: usize,
+) -> bool {
+    if !lang_auto_closes_tags(lang) {
+        return false;
+    }
+    let Some(line) = lines.get(row) else {
+        return false;
+    };
+    let (Some(before), Some(after)) = (line.get(..byte_col), line.get(byte_col..)) else {
+        return false;
+    };
+    let Some((open_start, open_name)) = opening_tag_at_end(before.trim_end(), lang) else {
+        return false;
+    };
+    if matches!(lang, Some(LangKind::Vue | LangKind::Svelte))
+        && in_sfc_script_or_style(lines, row, open_start)
+    {
+        return false;
+    }
+    let Some(close_name) = closing_tag_at_start(after, lang) else {
+        return false;
+    };
+    if lang == Some(LangKind::Html) {
+        open_name.eq_ignore_ascii_case(close_name)
+    } else {
+        open_name == close_name
+    }
+}
+
+/// Whether Enter after an unclosed non-void opening tag in a markup file
+/// (`<body>|`) should indent the next line one step (#1021).
+pub(super) fn opening_tag_extra_indent(
+    lang: Option<LangKind>,
+    lines: &[String],
+    row: usize,
+    byte_col: usize,
+) -> bool {
+    if !matches!(
+        lang,
+        Some(LangKind::Html | LangKind::Xml | LangKind::Vue | LangKind::Svelte)
+    ) {
+        return false;
+    }
+    let Some(line) = lines.get(row) else {
+        return false;
+    };
+    let (Some(before), Some(after)) = (line.get(..byte_col), line.get(byte_col..)) else {
+        return false;
+    };
+    if !after.trim().is_empty() {
+        return false;
+    }
+    let Some((open_start, open_name)) = opening_tag_at_end(before.trim_end(), lang) else {
+        return false;
+    };
+    if matches!(lang, Some(LangKind::Vue | LangKind::Svelte))
+        && in_sfc_script_or_style(lines, row, open_start)
+    {
+        return false;
+    }
+    if matches!(
+        lang,
+        Some(LangKind::Html | LangKind::Vue | LangKind::Svelte)
+    ) && VOID_ELEMENTS
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(open_name))
+    {
+        return false;
+    }
+    true
 }
 
 /// Shift highlight spans left by `byte_start`, dropping spans that fall
