@@ -66,6 +66,7 @@ pub use commits::unmerged_paths;
 pub use commits::worktree_fingerprint;
 use commits::*;
 pub use contents::read_bytes_at_head;
+pub use contents::read_bytes_at_index;
 pub use contents::read_file_at_head;
 pub use contents::read_file_at_rev;
 pub use contents::read_file_at_stage;

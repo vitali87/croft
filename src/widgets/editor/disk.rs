@@ -858,6 +858,7 @@ impl Editor {
         // The git-gutter baseline was decoded with the old encoding: drop it
         // so the next sweep refetches HEAD decoded the new way (#1242).
         self.git_baseline_for = None;
+        self.git_index_for = None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.sync_bookmarks_to_buffer();
         self.recompute_highlights();

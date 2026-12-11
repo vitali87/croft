@@ -1095,14 +1095,29 @@ impl Theme {
         Color::Rgb(0x2e, 0xa0, 0x43)
     }
 
+    /// Git gutter bar for a staged added line (darker green).
+    pub fn git_added_staged(self) -> Color {
+        Color::Rgb(0x1a, 0x6a, 0x2e)
+    }
+
     /// Git gutter bar for a modified line (VS Code `editorGutter.modifiedBackground`).
     pub fn git_modified(self) -> Color {
         Color::Rgb(0x0c, 0x7d, 0xc4)
     }
 
+    /// Git gutter bar for a staged modified line (darker blue).
+    pub fn git_modified_staged(self) -> Color {
+        Color::Rgb(0x08, 0x58, 0x8e)
+    }
+
     /// Git gutter bar marking a deletion (VS Code `editorGutter.deletedBackground`).
     pub fn git_deleted(self) -> Color {
         Color::Rgb(0xf8, 0x51, 0x49)
+    }
+
+    /// Git gutter bar for a staged deletion (darker red).
+    pub fn git_deleted_staged(self) -> Color {
+        Color::Rgb(0xae, 0x39, 0x35)
     }
 
     /// The deletion/failure red as raw sRGB bytes, baked into the Testing
