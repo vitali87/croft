@@ -655,7 +655,7 @@ dependencies = [
  "bzip2",
  "calamine",
  "cc",
- "cfb 0.14.0",
+ "cfb 0.17.0",
  "clap",
  "cola",
  "color_quant",
