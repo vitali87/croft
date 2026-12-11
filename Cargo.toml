@@ -102,7 +102,7 @@ async-lsp = { version = "0.2", default-features = false, features = ["stdio", "t
 lsp-types = { version = "0.95", features = ["proposed"] }
 tower = "0.5"
 tui-input = "0.15"
-plist = "1.9"
+plist = "1.10"
 notify = "8.2"
 notify-debouncer-full = "0.7"
 base64 = "0.22"
