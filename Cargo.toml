@@ -210,7 +210,7 @@ tar = "0.4"
 # XML pull parsing for the docx/odt read-only preview (#181): walk
 # word/document.xml / content.xml paragraph runs. Already in the tree
 # transitively (calamine, umya-spreadsheet), so no new lock version.
-quick-xml = "0.39"
+quick-xml = "0.41"
 # OLE compound files for the Word 97-2003 `.doc` preview (#1979): a `.doc`
 # keeps its text in the WordDocument and table streams of one. Already in
 # the tree through calamine's `.xls` reader, so no new lock version.
