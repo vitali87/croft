@@ -377,6 +377,12 @@ impl App {
                 }
                 true
             }
+            // Cmd+K Cmd+C: File: Compare Active File with Clipboard (#993).
+            // Must precede the plain Cmd+K C (Compare with Selected) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'c') => {
+                self.compare_active_file_with_clipboard();
+                true
+            }
             // Cmd+K C: diff the active file against the compare anchor.
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'c') => {
                 match (self.compare_anchor.clone(), self.editor.path.clone()) {
@@ -582,6 +588,12 @@ impl App {
                     self.show_terminal = true;
                 }
                 self.restore_all_terminal_panes();
+                true
+            }
+            // Cmd+K Cmd+D: File: Compare Active File with Saved (#993). Must
+            // precede the plain Cmd+K D (Terminal: Open Scrollback) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'d') => {
+                self.compare_active_file_with_saved();
                 true
             }
             // Cmd+K D: dump the active terminal's scrollback into a scratch

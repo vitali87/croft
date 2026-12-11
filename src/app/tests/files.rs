@@ -2443,8 +2443,13 @@ fn sudo_save_guards_non_permission_errors_untitled_conflict_and_concurrent_pane(
     assert_eq!(app.terminals.len(), panes, "nothing staged yet");
     assert_eq!(app.pending_sudo_saves.len(), pending_before);
     assert!(app.editor.disk_conflict);
+    let expected_save = if cfg!(target_os = "macos") {
+        "Cmd+S again"
+    } else {
+        "Ctrl+S again"
+    };
     assert!(
-        app.status.contains("changed on disk") && app.status.contains("Cmd+S again"),
+        app.status.contains("changed on disk") && app.status.contains(expected_save),
         "{}",
         app.status
     );

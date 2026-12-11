@@ -137,6 +137,8 @@ Per platform:
 | `Cmd+K` `Shift+M` | Move the minimap to the editor's other edge |
 | `Cmd+K` `S` | Select the active file as the compare anchor |
 | `Cmd+K` `C` | Diff the active file against the compare anchor |
+| `Cmd+K` `Cmd+D` | File: Compare Active File with Saved: diff the file on disk against the active buffer |
+| `Cmd+K` `Cmd+C` | File: Compare Active File with Clipboard: diff the clipboard text against the active buffer |
 | `Cmd+K` `W` | Close all editor tabs in every split, keeping pinned and unsaved tabs. `Cmd+K` `Shift+W` reopens them |
 | `Cmd+K` `U` | Close the focused group's saved tabs, keeping unsaved and pinned ones |
 | `Cmd+K` `E` | Reveal the active file in the Explorer tree |
