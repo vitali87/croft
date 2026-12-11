@@ -119,6 +119,122 @@ fn git_gutter_baselines_are_fetched_for_inactive_split_groups() {
     }
 }
 
+/// #3125 review: a tab on a file outside any repository must still get BOTH
+/// gutter markers (HEAD and index). Skipping it instead leaves the "nothing
+/// is stale" idle pass permanently false, and every tick re-reads HEAD and
+/// the index for the repo tabs beside it.
+#[test]
+fn a_file_outside_any_repo_still_gets_both_gutter_markers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git_init_with_identity(root);
+    let f = root.join("seed.txt");
+    std::fs::write(&f, "one\ntwo\n").unwrap();
+    for args in [vec!["add", "."], vec!["commit", "-m", "init", "--quiet"]] {
+        let _ = git_succeeds(root, &args);
+    }
+    let loose = tempfile::tempdir().unwrap();
+    let outside = loose.path().join("loose.txt");
+    std::fs::write(&outside, "x\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.editor.open_pinned(&outside).unwrap();
+    app.sync_git_gutters();
+    let tab = app
+        .editor
+        .iter_tabs()
+        .find(|e| e.path.as_deref() == Some(outside.as_path()))
+        .expect("the loose file is open");
+    assert_eq!(
+        tab.git_baseline_for.as_deref(),
+        Some(outside.as_path()),
+        "the HEAD marker must update even with no repo, or the idle pass never holds"
+    );
+    assert_eq!(
+        tab.git_index_for.as_deref(),
+        Some(outside.as_path()),
+        "the index marker likewise"
+    );
+    assert_eq!(tab.git_head_lines, None);
+    assert_eq!(tab.git_index_lines, None);
+}
+
+/// Round 7 review: an external `git add` moves the porcelain from " M" to
+/// "M " while the GitStatus summary stays equal — one change, a Modified
+/// decoration, both times — so the status drain reports no change. The
+/// index marker must still drop on the reply's ARRIVAL, or the staged
+/// line keeps its vivid unstaged bar until someone opens Source Control.
+#[test]
+fn external_git_add_flips_the_gutter_bar_even_with_an_equal_status_summary() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    // Unstaged edit: the vivid bar sits on the edited line (row 1).
+    std::fs::write(&f, "A\nB2\nC\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    assert!(
+        matches!(
+            app.editor.current_git_mark_at(1),
+            Some(crate::widgets::editor::GitMark::Modified { staged: false })
+        ),
+        "the fixture must put the unstaged bar on the edited line"
+    );
+    // Let the worker's seeded first reply land — it CHANGES the summary
+    // (empty to one modified) and so drops the markers even under the
+    // old gate.
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the first status reply",
+        || {
+            run_git_ticks(&mut app);
+            app.git.reported()
+        },
+    );
+    // Re-arm the markers on the pre-add content: after this the only
+    // invalidation left that can flip the bar is the reply the external
+    // add provokes, and that one is equal-summary.
+    app.sync_git_gutters();
+    assert!(
+        matches!(
+            app.editor.current_git_mark_at(1),
+            Some(crate::widgets::editor::GitMark::Modified { staged: false })
+        ),
+        "the first reply must not have staged anything"
+    );
+    // Prime the git-state stamps on the pre-add state: the first call for
+    // a repo only takes stamps (#2577), and the external add must land
+    // after them for the watcher's poll to notice it.
+    app.git.refresh_if_git_moved(false);
+    // Stage outside croft: the porcelain moves, the summary does not.
+    git_ok(root, &["add", "letters.txt"]);
+    let before = app.git.status().clone();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the staged bar through the equal-summary reply",
+        || {
+            run_git_ticks(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.sync_git_gutters();
+            matches!(
+                app.editor.current_git_mark_at(1),
+                Some(crate::widgets::editor::GitMark::Modified { staged: true })
+            )
+        },
+    );
+    assert_eq!(
+        app.git.status(),
+        &before,
+        "the premise of the scenario: the summary stayed equal across the \
+        add, so no drain reported a change"
+    );
+}
+
 /// #2860: Source Control's change-list scrollbar jumps on track click and
 /// drags smoothly to the top, and clicking a change row below a stale
 /// `tree.last_area` still selects it.
@@ -1072,6 +1188,265 @@ fn editor_hunk_actions_stage_revert_and_refuse_invalid_targets() {
         app.status,
         "Hunk actions need a working-tree diff from Source Control"
     );
+}
+
+/// #3125 review: a staged insertion of Z, then Z taken back off the disk
+/// and F added at the end unstaged. The bar at B marks the unstaged
+/// deletion of Z, but HEAD and the disk agree on B — a HEAD-vs-disk patch
+/// cannot express it, and the old code picked the NEXT change (F) and
+/// reverted that instead. Refuse, and leave F and the index alone.
+#[test]
+fn hunk_actions_in_the_editor_refuse_a_bar_that_head_and_disk_agree_on() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\nD\nE\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    // Stage an insertion of Z after A...
+    std::fs::write(&f, "A\nZ\nB\nC\nD\nE\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    // ...then take Z back off the disk and add F at the end, unstaged.
+    std::fs::write(&f, "A\nB\nC\nD\nE\nF\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    // The bar at B (row 1) marks the unstaged deletion of Z.
+    assert!(
+        matches!(
+            app.editor.current_git_mark_at(1),
+            Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+        ),
+        "the fixture must put an unstaged deletion bar on B"
+    );
+    app.editor.cursor_row = 1;
+    app.run_command(crate::widgets::command_palette::Command::RevertHunk);
+    assert!(app.pending_revert_hunk.is_none(), "{}", app.status);
+    assert!(app.status.contains("against HEAD"), "{}", app.status);
+    let disk = std::fs::read_to_string(&f).unwrap();
+    assert!(disk.contains("F\n"), "F must survive: {disk}");
+    let staged = git_stdout(root, &["diff", "--cached"]);
+    assert!(staged.contains("+Z"), "Z must stay staged: {staged}");
+}
+
+/// #3125 review round 2: a deletion at end of file has no line after the
+/// run, so its bar (and the caret) sits on the file's last line with the
+/// Removed row just BELOW — the action must still reach it, not refuse.
+#[test]
+fn stage_hunk_in_the_editor_reaches_a_deletion_at_end_of_file() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    // Delete the last line, unstaged; its bar sits on B (row 1).
+    std::fs::write(&f, "A\nB\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    assert!(
+        matches!(
+            app.editor.current_git_mark_at(1),
+            Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+        ),
+        "the fixture must put the deletion bar on the last line"
+    );
+    app.editor.cursor_row = 1;
+    app.run_command(crate::widgets::command_palette::Command::StageHunk);
+    let staged = git_stdout(root, &["diff", "--cached"]);
+    assert!(staged.contains("-C"), "{staged}\n{}", app.status);
+}
+
+/// The staged form likewise: unstage reaches a staged deletion at end of
+/// file through the editor tab's bar.
+#[test]
+fn unstage_hunk_in_the_editor_reaches_a_staged_deletion_at_end_of_file() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    // Delete the last line and stage it; the dim bar sits on B (row 1).
+    std::fs::write(&f, "A\nB\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    assert!(
+        matches!(
+            app.editor.current_git_mark_at(1),
+            Some(crate::widgets::editor::GitMark::Deleted { staged: true })
+        ),
+        "the fixture must put a staged deletion bar on the last line"
+    );
+    app.editor.cursor_row = 1;
+    app.run_command(crate::widgets::command_palette::Command::UnstageHunk);
+    let staged = git_stdout(root, &["diff", "--cached"]);
+    assert!(
+        staged.is_empty(),
+        "the staged deletion must unstage: [{staged}]\n{}",
+        app.status
+    );
+    let unstaged = git_stdout(root, &["diff", "--name-only"]);
+    assert!(
+        unstaged.contains("letters.txt"),
+        "and reappear as unstaged: {unstaged}"
+    );
+}
+
+/// Round 3: the trailing run may be several lines long — HEAD A B C D,
+/// disk A B, the bar on B must still stage both C and D.
+#[test]
+fn stage_hunk_in_the_editor_reaches_a_multi_line_trailing_deletion() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\nD\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    std::fs::write(&f, "A\nB\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    assert!(
+        matches!(
+            app.editor.current_git_mark_at(1),
+            Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+        ),
+        "the fixture must put the deletion bar on the last line"
+    );
+    app.editor.cursor_row = 1;
+    app.run_command(crate::widgets::command_palette::Command::StageHunk);
+    let staged = git_stdout(root, &["diff", "--cached"]);
+    assert!(
+        staged.contains("-C") && staged.contains("-D"),
+        "{staged}\n{}",
+        app.status
+    );
+}
+
+/// Round 5: an edit above a trailing deletion (HEAD A B C D, disk X B).
+/// The bar on B must anchor the hunk on the trailing run — Revert Hunk
+/// restores C and D and leaves the X edit alone, not the reverse.
+#[test]
+fn revert_hunk_anchors_on_a_trailing_deletion_not_the_edit_above_it() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\nD\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    // Edit line 1 and delete the tail, all unstaged; the deletion bar sits on B.
+    std::fs::write(&f, "X\nB\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    assert!(
+        matches!(
+            app.editor.current_git_mark_at(1),
+            Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+        ),
+        "the fixture must put the deletion bar on B"
+    );
+    app.editor.cursor_row = 1;
+    app.run_command(crate::widgets::command_palette::Command::RevertHunk);
+    assert!(app.pending_revert_hunk.is_some(), "{}", app.status);
+    app.confirm_pending_revert_hunk();
+    let disk = std::fs::read_to_string(&f).unwrap();
+    assert!(
+        disk.starts_with("X\n"),
+        "the edit above the run must survive: {disk}"
+    );
+    assert!(
+        disk.contains("C\n") && disk.contains("D\n"),
+        "the deleted tail must come back: {disk}"
+    );
+}
+
+/// Round 6: the trailing run must be a pure deletion — a Replaced row at
+/// EOF is not the caret's deletion. HEAD A B C, index A Z B C (Z staged),
+/// disk A B X (X replaces C unstaged): the bar on B marks the deletion of
+/// Z, but the HEAD-vs-disk tail is a replacement — refuse, X and staged Z
+/// both survive.
+#[test]
+fn hunk_actions_refuse_a_deletion_bar_whose_tail_is_a_replacement() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    std::fs::write(&f, "A\nZ\nB\nC\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    std::fs::write(&f, "A\nB\nX\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    assert!(
+        matches!(
+            app.editor.current_git_mark_at(1),
+            Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+        ),
+        "the fixture must put the deletion bar on B"
+    );
+    app.editor.cursor_row = 1;
+    app.run_command(crate::widgets::command_palette::Command::RevertHunk);
+    assert!(app.pending_revert_hunk.is_none(), "{}", app.status);
+    assert!(app.status.contains("against HEAD"), "{}", app.status);
+    let disk = std::fs::read_to_string(&f).unwrap();
+    assert!(
+        disk.contains("X\n"),
+        "the unstaged replacement must survive: {disk}"
+    );
+    let staged = git_stdout(root, &["diff", "--cached"]);
+    assert!(staged.contains("+Z"), "Z must stay staged: {staged}");
+}
+
+/// Round 3: a deletion bar whose HEAD-vs-disk neighbour is a Replaced run
+/// (a staged edit plus a staged insertion later deleted on disk) must be
+/// refused too — the row above the caret is a modification, not the
+/// caret's deletion, and acting on it would eat an edit the caret is not
+/// on.
+#[test]
+fn hunk_actions_refuse_a_deletion_bar_beside_a_replaced_run() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\nD\nE\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    // Stage an edit of B to X and an insertion of Z after it...
+    std::fs::write(&f, "A\nX\nZ\nC\nD\nE\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    // ...then delete Z from the disk, unstaged.
+    std::fs::write(&f, "A\nX\nC\nD\nE\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    assert!(
+        matches!(
+            app.editor.current_git_mark_at(2),
+            Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+        ),
+        "the fixture must put the deletion bar on C"
+    );
+    app.editor.cursor_row = 2;
+    app.run_command(crate::widgets::command_palette::Command::RevertHunk);
+    assert!(app.pending_revert_hunk.is_none(), "{}", app.status);
+    assert!(app.status.contains("against HEAD"), "{}", app.status);
+    let disk = std::fs::read_to_string(&f).unwrap();
+    assert!(disk.contains("X\n"), "the staged edit must survive: {disk}");
+    let staged = git_stdout(root, &["diff", "--cached"]);
+    assert!(staged.contains("+Z"), "Z must stay staged: {staged}");
 }
 
 /// A committed repo with a bare `origin` it has pushed `main` to (#1582).
@@ -5207,7 +5582,7 @@ fn scrubbing_steps_through_history_reuses_views_and_renders_git_marks() {
     assert_eq!(view.lines, vec!["v1", "v2", "v3"]);
     assert_eq!(
         view.git_mark_at(2),
-        Some(crate::widgets::editor::GitMark::Added)
+        Some(crate::widgets::editor::GitMark::Added { staged: false })
     );
     assert_eq!(view.git_mark_at(1), None, "unchanged in that commit");
 
@@ -5217,7 +5592,7 @@ fn scrubbing_steps_through_history_reuses_views_and_renders_git_marks() {
     assert_eq!(view.lines, vec!["v1", "v2"]);
     assert_eq!(
         view.git_mark_at(1),
-        Some(crate::widgets::editor::GitMark::Added)
+        Some(crate::widgets::editor::GitMark::Added { staged: false })
     );
 
     // Stepping back to HEAD reuses its finished view immediately.
@@ -5239,7 +5614,7 @@ fn scrubbing_steps_through_history_reuses_views_and_renders_git_marks() {
     assert_eq!(view.lines, vec!["v1"]);
     assert_eq!(
         view.git_mark_at(0),
-        Some(crate::widgets::editor::GitMark::Added),
+        Some(crate::widgets::editor::GitMark::Added { staged: false }),
         "a root commit adds every line"
     );
     let screen = draw_screen(&mut app, 120, 30);
@@ -5326,7 +5701,7 @@ fn scrubbing_follows_renames_names_old_path_and_marks_unborn_files() {
     assert_eq!(view.lines, lines_of(texts[1]), "v2 shows old.py's text");
     assert_eq!(
         view.git_mark_at(4),
-        Some(crate::widgets::editor::GitMark::Added),
+        Some(crate::widgets::editor::GitMark::Added { staged: false }),
         "v2's own change is marked against v1 in old.py"
     );
     assert_eq!(view.git_mark_at(0), None);

@@ -1475,9 +1475,12 @@ impl Editor {
         // as a first cut, the colour already disambiguates.
         if first_row && let Some(mark) = self.git_marks.get(&line_idx) {
             let color = match mark {
-                GitMark::Added => self.theme.git_added(),
-                GitMark::Modified => self.theme.git_modified(),
-                GitMark::Deleted => self.theme.git_deleted(),
+                GitMark::Added { staged: false } => self.theme.git_added(),
+                GitMark::Added { staged: true } => self.theme.git_added_staged(),
+                GitMark::Modified { staged: false } => self.theme.git_modified(),
+                GitMark::Modified { staged: true } => self.theme.git_modified_staged(),
+                GitMark::Deleted { staged: false } => self.theme.git_deleted(),
+                GitMark::Deleted { staged: true } => self.theme.git_deleted_staged(),
             };
             // ┃ heavy vertical; ▎ left quarter block on a `surfaces`
             // theme, a crisp stripe on the cell edge rather than a line

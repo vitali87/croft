@@ -265,7 +265,8 @@ impl App {
             // news to an open staged / branch / previous-commit diff (#471):
             // those read the index or a ref, which porcelain status does
             // not fully describe.
-            if w.take_status_arrival() {
+            let arrived = w.take_status_arrival();
+            if arrived {
                 status_arrived = true;
             }
             // Its worker crashed again soon after being started again, so
@@ -276,6 +277,36 @@ impl App {
                     "Git status stopped after its worker crashed twice: Source Control: Refresh starts it again",
                 );
                 claim_background_panic(git_worker::THREAD);
+            }
+            // The index may have moved in THIS repo — a stage/unstage in
+            // croft or outside it, a commit, a stash — so the gutter's
+            // staged bars for ITS files are stale. ANY reply arrival
+            // invalidates, not only one that changed the summary: an
+            // external `git add` moves the porcelain from " M" to "M "
+            // while the summary stays equal (one change, a Modified
+            // decoration, both times), and the bar must still flip to its
+            // staged shade. Croft's own staging bypasses the status
+            // debounce, so its bars land a tick after the command.
+            // ponytail: any reply invalidates, not only ones that touch
+            // staged lines — telling those apart means parsing the
+            // porcelain per file, and the refetch is one `git show :0:`
+            // per repo tab on these event ticks. Nothing is requested on
+            // an idle tick, so nothing arrives and the idle sweep still
+            // shells out nothing.
+            if arrived {
+                let ws_root = ws_root.to_path_buf();
+                for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+                    for ed in &mut group.editors {
+                        let owned = ed
+                            .path
+                            .as_deref()
+                            .and_then(|p| self.roots.owning_root(p))
+                            .is_some_and(|r| r == ws_root);
+                        if owned {
+                            ed.git_index_for = None;
+                        }
+                    }
+                }
             }
             if !this_changed {
                 continue;
@@ -533,15 +564,23 @@ impl App {
     /// ponytail: synchronous fetch on the tick. Move to the git worker thread
     /// if opening a file in a huge repo ever visibly hitches.
     pub(super) fn sync_git_gutters(&mut self) {
-        // Nothing to fetch on most passes: every tab's baseline is already
-        // for its file. Looked at before anything is built, so an idle pass
-        // allocates nothing here (#2062).
-        let stale = self
+        // Nothing to fetch on most passes: every tab's HEAD and index
+        // baselines are already for their file. Looked at before anything
+        // is built, so an idle pass allocates nothing here (#2062). The
+        // index has its own marker because staging moves it without the
+        // file path or HEAD moving; the status poll drops it when a
+        // repo's reply arrives, equal or not.
+        let head_stale = self
             .editor_layout
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .any(|ed| ed.path.is_some() && ed.git_baseline_for.as_deref() != ed.path.as_deref());
-        if !stale {
+        let index_stale = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .any(|ed| ed.path.is_some() && ed.git_index_for.as_deref() != ed.path.as_deref());
+        if !(head_stale || index_stale) {
             return;
         }
         // `HEAD:<rel>` pathspecs resolve against the toplevel (#139), and
@@ -571,36 +610,58 @@ impl App {
                 .or_else(|| path.parent().and_then(crate::git::repo_toplevel))
         };
         // Keyed by encoding too: the same file open in two tabs under two
-        // encodings needs HEAD decoded each tab's way (#1242).
-        let mut fetched: std::collections::HashMap<
+        // encodings needs each reading decoded the tab's way (#1242).
+        let mut fetched_head: std::collections::HashMap<
+            (PathBuf, &str),
+            Option<crate::packed_lines::PackedLines>,
+        > = std::collections::HashMap::new();
+        let mut fetched_index: std::collections::HashMap<
             (PathBuf, &str),
             Option<crate::packed_lines::PackedLines>,
         > = std::collections::HashMap::new();
         let groups = self.editor_layout.all_groups_mut(&mut self.editor);
         for ed in groups.flat_map(|g| g.editors.iter_mut()) {
-            if ed.path.is_none() || ed.git_baseline_for.as_deref() == ed.path.as_deref() {
-                continue;
-            }
             let Some(path) = ed.path.clone() else {
                 continue;
             };
-            // Untracked files / non-repo dirs yield Err here, so the gutter
-            // simply shows nothing; the baseline-for marker still updates so we
-            // don't re-shell every tick.
+            // Untracked files / non-repo dirs yield None here, so the
+            // gutter simply shows nothing; BOTH baseline markers still
+            // update so we don't re-shell every tick.
             let enc = ed.encoding;
-            let head = fetched
-                .entry((path.clone(), enc.name()))
-                .or_insert_with(|| {
-                    let root = repo_for(&path)?;
-                    path.strip_prefix(&root)
-                        .ok()
-                        .and_then(|rel| rel.to_str())
-                        .and_then(|rel| crate::git::read_bytes_at_head(&root, rel).ok())
-                        .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
-                        .map(|text| text.lines().collect())
-                })
-                .clone();
-            ed.set_git_head_lines(path, head);
+            if ed.git_baseline_for.as_deref() != ed.path.as_deref() {
+                let head = fetched_head
+                    .entry((path.clone(), enc.name()))
+                    .or_insert_with(|| {
+                        let root = repo_for(&path)?;
+                        path.strip_prefix(&root)
+                            .ok()
+                            .and_then(|rel| rel.to_str())
+                            .and_then(|rel| crate::git::read_bytes_at_head(&root, rel).ok())
+                            .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
+                            .map(|text| text.lines().collect())
+                    })
+                    .clone();
+                ed.set_git_head_lines(path.clone(), head);
+            }
+            // The staged bars come from the index's version, `git show
+            // :0:`. Files outside a repo and new files not in the index
+            // yield None, and the marker updates just the same — no
+            // re-shell every tick.
+            if ed.git_index_for.as_deref() != ed.path.as_deref() {
+                let index = fetched_index
+                    .entry((path.clone(), enc.name()))
+                    .or_insert_with(|| {
+                        let root = repo_for(&path)?;
+                        let rel = path.strip_prefix(&root).ok().and_then(|r| r.to_str())?;
+                        crate::git::read_bytes_at_index(&root, rel)
+                            .ok()
+                            .flatten()
+                            .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
+                            .map(|text| text.lines().collect())
+                    })
+                    .clone();
+                ed.set_git_index_lines(path, index);
+            }
         }
     }
 
@@ -3629,7 +3690,7 @@ impl App {
         // The diff row showing this line; a deletion bar sits on the line
         // after the removed run, so its hunk is the row just above.
         use crate::diff::DiffRow;
-        let at = data
+        let i = data
             .rows
             .iter()
             .position(|r| match *r {
@@ -3638,14 +3699,48 @@ impl App {
                 | DiffRow::Replaced { right, .. } => right == row,
                 DiffRow::Removed { .. } => false,
             })
-            .map(|i| {
-                if mark == crate::widgets::editor::GitMark::Deleted {
-                    i.saturating_sub(1)
-                } else {
-                    i
-                }
-            })
             .ok_or("No change at the cursor")?;
+        let del = matches!(mark, crate::widgets::editor::GitMark::Deleted { .. });
+        let mut at = if del { i.saturating_sub(1) } else { i };
+        // The marks are index-relative now: a bar at the caret can come
+        // from the staged pass, or from a deletion the INDEX made while
+        // HEAD and the disk still agree on the line. A patch of HEAD
+        // against the disk cannot express those, and hunk_range_at would
+        // quietly pick the NEXT change — staging or reverting a hunk the
+        // caret is not on. Refuse instead.
+        let actionable = if del {
+            // The bar sits on the line after the removed run, so the run
+            // is the row just above. Only a pure Removed run counts: a
+            // Replaced row there is a modification, not the caret's
+            // deletion, and acting on it would eat an edit the caret is
+            // not on.
+            if matches!(data.rows[at], DiffRow::Removed { .. }) {
+                true
+            } else if i + 1 < data.rows.len()
+                && data.rows[i + 1..]
+                    .iter()
+                    .all(|r| matches!(r, DiffRow::Removed { .. }))
+            {
+                // A deletion run at end of file: no line sits after it, so
+                // the bar (and the caret) lands on the file's last line and
+                // the run is just below the caret's row — accept when
+                // everything below the caret is that pure-Removed run, of
+                // any length, and anchor on the run itself so the hunk
+                // picked is the one under the bar, not an edit or
+                // replacement sitting in or above it.
+                at = i + 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            !matches!(data.rows[at], DiffRow::Equal { .. })
+        };
+        if !actionable {
+            return Err(
+                "No change against HEAD at the cursor: that bar marks a staged change or a neighbouring hunk",
+            );
+        }
         let range = data.hunk_range_at(at).ok_or("No change at the cursor")?;
         Ok((rel.clone(), data.hunk_patch(&rel, range)))
     }

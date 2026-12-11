@@ -1950,10 +1950,10 @@ fn git_gutter_marks_added_modified_and_deleted_lines() {
     e.set_git_head_lines(PathBuf::from("f.rs"), head(&["a", "b", "c", "d"]));
     e.refresh_git_marks();
     assert_eq!(e.git_mark_at(0), None, "unchanged line carries no mark");
-    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified));
-    assert_eq!(e.git_mark_at(2), Some(GitMark::Added));
+    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified { staged: false }));
+    assert_eq!(e.git_mark_at(2), Some(GitMark::Added { staged: false }));
     // `c` survives at line 3 with the deletion of `d` just below it.
-    assert_eq!(e.git_mark_at(3), Some(GitMark::Deleted));
+    assert_eq!(e.git_mark_at(3), Some(GitMark::Deleted { staged: false }));
 }
 
 #[test]
@@ -1975,7 +1975,7 @@ fn git_gutter_recomputes_after_an_edit() {
     e.cursor_col = 1;
     e.insert_char('X');
     e.refresh_git_marks();
-    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified));
+    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified { staged: false }));
 }
 
 /// The provenance lens paints a bar in the seat's hue in the gutter's
