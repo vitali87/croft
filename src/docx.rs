@@ -342,6 +342,99 @@ pub(crate) fn push_table(md: &mut String, mut rows: Vec<Vec<String>>, mut cut: b
     }
 }
 
+/// Open `<w:tbl>` frame on the `.docx` walker's table stack (#1145).
+struct DocxTable {
+    rows: Vec<Vec<String>>,
+    /// How many grid columns the open cell covers (`<w:gridSpan>`, #1225).
+    span: usize,
+    /// Some nested-table text in this table was clipped at
+    /// [`MAX_NESTED_TABLE_BYTES`], so the preview must say the table is not
+    /// shown in full.
+    cut: bool,
+}
+
+/// Maximum tracked `.docx` table nesting depth (#1145). Deeper nested tables
+/// stream directly into the deepest tracked cell so a crafted deeply nested
+/// document cannot trigger quadratic cell-copying.
+const MAX_NESTED_TABLE_DEPTH: usize = 8;
+
+/// Byte cap for nested-table text flattened into a single outer Markdown table
+/// cell (#1145). Only nested content is capped: an ordinary top-level cell
+/// keeps all of its own text, and any clip is reported under the table.
+const MAX_NESTED_TABLE_BYTES: usize = 64 * 1024;
+
+/// Append `text` to a table cell, space-separated from what is already there.
+/// With a `limit`, the cell stops at that many bytes and the clip point is
+/// marked with `…`. Returns whether any of `text` was dropped, so the caller
+/// can flag the table as cut and the preview says so (#1145).
+fn push_cell_text(cell: &mut String, text: &str, limit: Option<usize>) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let sep = usize::from(!cell.is_empty());
+    let Some(limit) = limit.filter(|&l| cell.len() + sep + text.len() > l) else {
+        if sep == 1 {
+            cell.push(' ');
+        }
+        cell.push_str(text);
+        return false;
+    };
+    let mut end = limit.saturating_sub(cell.len() + sep);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // `md_escape` writes `\` before metacharacters: a clip must not keep the
+    // escape and drop the character it escapes.
+    let trailing = text[..end]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    end -= trailing % 2;
+    if end > 0 {
+        if sep == 1 {
+            cell.push(' ');
+        }
+        cell.push_str(&text[..end]);
+    }
+    if !cell.ends_with('\u{2026}') {
+        cell.push('\u{2026}');
+    }
+    true
+}
+
+/// Open `<w:p>` frame on the `.docx` walker's paragraph stack (#1145), so
+/// nested paragraphs (e.g. inside text boxes) do not wipe the enclosing
+/// paragraph's text.
+#[derive(Default)]
+struct DocxPara {
+    text: String,
+    heading: usize,
+    listed: bool,
+    /// Active tracked table stack depth (`tables.len()`) when this paragraph
+    /// opened, so a table inside a text box inside an outer paragraph routes
+    /// its cell paragraphs into the table cell rather than the outer paragraph.
+    table_depth: usize,
+}
+
+/// Flatten a nested table's non-empty cells into single-line text suitable for
+/// placement inside an outer Markdown pipe-table cell (which cannot nest pipe
+/// tables or contain unescaped `|`) (#1145).
+fn flatten_nested_table(rows: &[Vec<String>]) -> String {
+    let mut flat_rows = Vec::new();
+    for row in rows {
+        let cells: Vec<&str> = row
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !cells.is_empty() {
+            flat_rows.push(cells.join(" \u{00b7} "));
+        }
+    }
+    flat_rows.join("; ")
+}
+
 fn docx_to_md(
     xml: &str,
     rels: &str,
@@ -353,111 +446,217 @@ fn docx_to_md(
     let mut md = String::new();
     let mut r = quick_xml::Reader::from_str(xml);
     let dec = r.decoder();
-    let mut para = String::new();
-    let mut heading = 0usize;
-    let mut listed = false;
+    let mut para_stack: Vec<DocxPara> = Vec::new();
     let mut bold = false;
     let mut italic = false;
     let mut in_rpr = false;
-    let mut table: Option<Vec<Vec<String>>> = None;
-    // How many grid columns the open cell covers (`<w:gridSpan>`, #1225).
-    let mut span = 1usize;
+    let mut tables: Vec<DocxTable> = Vec::new();
+    // Tracked deletions (`<w:del>`, `<w:delText>`, `<w:moveFrom>`) and field
+    // instructions (`<w:instrText>`, `<w:delInstrText>`, `<w:fldData>`, and
+    // complex fields between `begin` and `separate`) are hidden in Word's
+    // final view and must not render as live body text (#1145).
+    let mut del_depth = 0usize;
+    let mut hidden_text_depth = 0usize;
+    // Stack of open complex fields (`<w:fldChar>`): `false` while reading
+    // instructions (`begin`..`separate`), `true` once past `separate` (result).
+    // `instr_fields` tracks how many stack entries are `false` so every text
+    // event checks instruction state in O(1) time (#1145).
+    let mut field_stack: Vec<bool> = Vec::new();
+    let mut instr_fields = 0usize;
+    let mut table_nesting = 0usize;
     while let Ok(ev) = r.read_event() {
+        let is_start = matches!(&ev, Event::Start(_));
         match &ev {
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
-                b"p" => {
-                    para.clear();
-                    heading = 0;
-                    listed = false;
+                b"del" | b"moveFrom" if is_start => del_depth += 1,
+                b"delText" | b"instrText" | b"delInstrText" | b"fldData" if is_start => {
+                    hidden_text_depth += 1;
                 }
-                b"gridSpan" => span = attr_count(e, dec, b"val"),
-                b"rPr" => in_rpr = true,
-                b"b" if in_rpr => bold = true,
-                b"i" if in_rpr => italic = true,
-                b"pStyle" => {
+                b"fldChar" if del_depth == 0 => {
                     for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == b"val"
+                        if a.key.local_name().as_ref() == b"fldCharType"
                             && let Ok(v) = a.decode_and_unescape_value(dec)
-                            && let Some(n) = v.strip_prefix("Heading")
                         {
-                            heading = n.parse().unwrap_or(0);
+                            match v.as_ref() {
+                                "begin" => {
+                                    field_stack.push(false);
+                                    instr_fields += 1;
+                                }
+                                "separate" => {
+                                    if let Some(top) = field_stack.last_mut()
+                                        && !*top
+                                    {
+                                        *top = true;
+                                        instr_fields = instr_fields.saturating_sub(1);
+                                    }
+                                }
+                                "end" => {
+                                    if let Some(in_result) = field_stack.pop()
+                                        && !in_result
+                                    {
+                                        instr_fields = instr_fields.saturating_sub(1);
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
-                b"numPr" => listed = true,
-                b"tbl" => table = Some(Vec::new()),
-                b"tr" => {
-                    if let Some(t) = table.as_mut() {
-                        t.push(Vec::new());
+                b"p" if is_start => para_stack.push(DocxPara {
+                    table_depth: tables.len(),
+                    ..DocxPara::default()
+                }),
+                b"gridSpan" if table_nesting == tables.len() => {
+                    if let Some(t) = tables.last_mut() {
+                        t.span = attr_count(e, dec, b"val");
                     }
                 }
-                b"tc" => {
-                    span = 1;
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        row.push(String::new());
+                b"rPr" if is_start => in_rpr = true,
+                b"b" if in_rpr => bold = true,
+                b"i" if in_rpr => italic = true,
+                b"pStyle" => {
+                    if let Some(p) = para_stack.last_mut() {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"val"
+                                && let Ok(v) = a.decode_and_unescape_value(dec)
+                                && let Some(n) = v.strip_prefix("Heading")
+                            {
+                                p.heading = n.parse().unwrap_or(0);
+                            }
+                        }
                     }
                 }
-                b"blip" => {
+                b"numPr" => {
+                    if let Some(p) = para_stack.last_mut() {
+                        p.listed = true;
+                    }
+                }
+                b"tbl" if is_start => {
+                    table_nesting += 1;
+                    if table_nesting <= MAX_NESTED_TABLE_DEPTH {
+                        tables.push(DocxTable {
+                            rows: Vec::new(),
+                            span: 1,
+                            cut: false,
+                        });
+                    }
+                }
+                b"tr" if is_start && table_nesting == tables.len() => {
+                    if let Some(t) = tables.last_mut() {
+                        t.rows.push(Vec::new());
+                    }
+                }
+                b"tc" if table_nesting == tables.len() => {
+                    if let Some(t) = tables.last_mut() {
+                        t.span = 1;
+                        if let Some(row) = t.rows.last_mut() {
+                            row.push(String::new());
+                        }
+                    }
+                }
+                b"blip" if del_depth == 0 => {
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == b"embed"
                             && let Ok(id) = a.decode_and_unescape_value(dec)
                             && let Some(member) = targets.get(id.as_ref())
                             && let Some(p) = extract_image(z, member, scratch, used_scratch)
+                            && let Some(para) = para_stack.last_mut()
                         {
-                            para.push_str(&format!("![image]({})", p.display()));
+                            para.text.push_str(&format!("![image]({})", p.display()));
                         }
                     }
                 }
                 _ => {}
             },
             Event::End(e) => match e.local_name().as_ref() {
+                b"del" | b"moveFrom" => del_depth = del_depth.saturating_sub(1),
+                b"delText" | b"instrText" | b"delInstrText" | b"fldData" => {
+                    hidden_text_depth = hidden_text_depth.saturating_sub(1);
+                }
                 b"rPr" => in_rpr = false,
                 b"r" => {
                     bold = false;
                     italic = false;
                 }
                 b"p" => {
-                    let text = para.trim();
-                    if let Some(row) = table
-                        .as_mut()
-                        .and_then(|t| t.last_mut())
-                        .and_then(|r| r.last_mut())
+                    let Some(finished) = para_stack.pop() else {
+                        continue;
+                    };
+                    let text = finished.text.trim();
+                    // Cells of a nested table, and text streamed in from tables
+                    // nested past the depth cap, are nested content and capped;
+                    // an ordinary top-level cell keeps all of its text.
+                    let nested = tables.len() > 1 || table_nesting > tables.len();
+                    if let Some(outer) = para_stack.last_mut()
+                        && outer.table_depth == finished.table_depth
                     {
                         if !text.is_empty() {
-                            if !row.is_empty() {
-                                row.push(' ');
+                            if !outer.text.is_empty() {
+                                outer.text.push(' ');
                             }
-                            row.push_str(text);
+                            outer.text.push_str(text);
+                        }
+                    } else if finished.table_depth > 0
+                        && let Some(t) = tables.last_mut()
+                        && let Some(cell) = t.rows.last_mut().and_then(|r| r.last_mut())
+                    {
+                        if push_cell_text(cell, text, nested.then_some(MAX_NESTED_TABLE_BYTES)) {
+                            t.cut = true;
                         }
                     } else if !text.is_empty() {
-                        if heading > 0 {
-                            md.push_str(&"#".repeat(heading.min(6)));
+                        if finished.heading > 0 {
+                            md.push_str(&"#".repeat(finished.heading.min(6)));
                             md.push(' ');
-                        } else if listed {
+                        } else if finished.listed {
                             md.push_str("- ");
                         }
                         md.push_str(text);
                         md.push_str("\n\n");
                     }
-                    para.clear();
                 }
                 // A merged cell holds every grid column it covers, so the
                 // cells after it stay under their own headers.
-                b"tc" => {
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        row.extend(std::iter::repeat_n(String::new(), span - 1));
+                b"tc" if table_nesting == tables.len() => {
+                    if let Some(t) = tables.last_mut() {
+                        if let Some(row) = t.rows.last_mut() {
+                            row.extend(std::iter::repeat_n(
+                                String::new(),
+                                t.span.saturating_sub(1),
+                            ));
+                        }
+                        t.span = 1;
                     }
-                    span = 1;
                 }
                 b"tbl" => {
-                    if let Some(rows) = table.take() {
-                        push_table(&mut md, rows, false);
+                    if table_nesting == tables.len()
+                        && let Some(finished) = tables.pop()
+                    {
+                        let parent_is_top = tables.len() == 1;
+                        if let Some(parent) = tables.last_mut()
+                            && let Some(cell) = parent.rows.last_mut().and_then(|r| r.last_mut())
+                        {
+                            let flat = flatten_nested_table(&finished.rows);
+                            // A top-level cell keeps its own text in full;
+                            // only the nested table is capped.
+                            let own = if parent_is_top { cell.len() } else { 0 };
+                            let limit = own + MAX_NESTED_TABLE_BYTES;
+                            let clipped = push_cell_text(cell, &flat, Some(limit));
+                            parent.cut |= finished.cut || clipped;
+                        } else {
+                            push_table(&mut md, finished.rows, finished.cut);
+                        }
                     }
+                    table_nesting = table_nesting.saturating_sub(1);
                 }
                 _ => {}
             },
             Event::Text(t) => {
-                if let Ok(text) = t.xml_content() {
+                if del_depth > 0 || hidden_text_depth > 0 || instr_fields > 0 {
+                    continue;
+                }
+                if let Ok(text) = t.xml_content()
+                    && let Some(para) = para_stack.last_mut()
+                {
                     let text = md_escape(&text);
                     let styled = if bold && italic {
                         format!("***{text}***")
@@ -468,7 +667,7 @@ fn docx_to_md(
                     } else {
                         text
                     };
-                    para.push_str(&styled);
+                    para.text.push_str(&styled);
                 }
             }
             Event::Eof => break,
@@ -954,6 +1153,171 @@ mod tests {
         z.write_all(b"x").unwrap();
         z.finish().unwrap();
         assert!(to_markdown(&p, tmp.path()).is_none());
+    }
+
+    /// #1145: `.docx` preview omits tracked deletions (`<w:del>` /
+    /// `<w:delText>`), skips field instruction codes (`<w:instrText>` and text
+    /// before `separate`) while keeping field results, and preserves all outer
+    /// cells when a table contains a nested table.
+    #[test]
+    fn docx_skips_tracked_deletions_and_field_codes_and_preserves_nested_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("contract.docx");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("word/document.xml", o).unwrap();
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Outer A1</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner X</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Inner Y</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t></w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Outer A2</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Outer B2</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl>"#,
+            r#"<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr>"#,
+            r#"<w:r><w:t xml:space="preserve">Tracked: </w:t></w:r>"#,
+            r#"<w:ins w:id="1" w:author="a"><w:r><w:t>INSERTED-TEXT</w:t></w:r></w:ins>"#,
+            r#"<w:del w:id="2" w:author="a"><w:r><w:delText>DELETED-TEXT</w:delText></w:r></w:del></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>3</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> of contents: </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText>TOC \o "1-3" \h \z \u</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>Section 1</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        z.write_all(xml.as_bytes()).unwrap();
+        z.finish().unwrap();
+
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert!(md.contains("|Outer A1|Inner X \u{00b7} Inner Y|"), "{md}");
+        assert!(md.contains("|Outer A2|Outer B2|"), "{md}");
+        assert!(md.contains("Tracked: INSERTED-TEXT"), "{md}");
+        assert!(!md.contains("DELETED-TEXT"), "deleted text leaked: {md}");
+        assert!(md.contains("Page 3 of contents: Section 1"), "{md}");
+        assert!(!md.contains("PAGE"), "PAGE field code leaked: {md}");
+        assert!(!md.contains("TOC"), "TOC field code leaked: {md}");
+
+        // Text-box table nested inside an anchor paragraph keeps its table
+        // structure, and deep table/field nesting stays bounded (#3040 review).
+        let p2 = tmp.path().join("textbox_and_deep.docx");
+        let f2 = std::fs::File::create(&p2).unwrap();
+        let mut z2 = zip::ZipWriter::new(f2);
+        z2.start_file("word/document.xml", o).unwrap();
+        let mut xml2 = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        );
+        xml2.push_str(
+            r#"<w:p><w:r><w:t>Anchor text</w:t></w:r><w:r><w:drawing><w:txbxContent><w:tbl>"#,
+        );
+        xml2.push_str(
+            r#"<w:tr><w:tc><w:p><w:r><w:t>BoxH1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BoxH2</w:t></w:r></w:p></w:tc></w:tr>"#,
+        );
+        xml2.push_str(
+            r#"<w:tr><w:tc><w:p><w:r><w:t>BoxV1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BoxV2</w:t></w:r></w:p></w:tc></w:tr>"#,
+        );
+        xml2.push_str(r#"</w:tbl></w:txbxContent></w:drawing></w:r></w:p>"#);
+        for _ in 0..40 {
+            xml2.push_str(r#"<w:tbl><w:tr><w:tc>"#);
+        }
+        xml2.push_str(r#"<w:p><w:r><w:t>DeepCell</w:t></w:r></w:p>"#);
+        for _ in 0..40 {
+            xml2.push_str(r#"</w:tc></w:tr></w:tbl>"#);
+        }
+        xml2.push_str(r#"</w:body></w:document>"#);
+        z2.write_all(xml2.as_bytes()).unwrap();
+        z2.finish().unwrap();
+
+        let md2 = to_markdown(&p2, tmp.path()).expect("recognised");
+        assert!(md2.contains("|BoxH1|BoxH2|"), "text-box table lost: {md2}");
+        assert!(
+            md2.contains("|BoxV1|BoxV2|"),
+            "text-box table row lost: {md2}"
+        );
+        assert!(md2.contains("Anchor text"), "anchor paragraph lost: {md2}");
+        assert!(md2.contains("DeepCell"), "deeply nested cell lost: {md2}");
+    }
+
+    /// #3040 review: the nested-table byte cap applies to nested content only.
+    /// An ordinary cell keeps every paragraph however long it is, and when a
+    /// nested table is clipped the preview marks the cut and says so under the
+    /// table instead of dropping text silently.
+    #[test]
+    fn docx_caps_only_nested_table_text_and_reports_the_clip() {
+        const NOTE: &str = "*The rest of this table is too large to preview.*";
+        let tmp = tempfile::tempdir().unwrap();
+        let long = "a".repeat(MAX_NESTED_TABLE_BYTES + 1024);
+        let render = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+            let o = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("word/document.xml", o).unwrap();
+            z.write_all(
+                format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            z.finish().unwrap();
+            to_markdown(&p, tmp.path()).expect("recognised")
+        };
+        let para = |t: &str| format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>");
+
+        // An ordinary top-level cell: the paragraph after a 65 KiB one stays.
+        let md = render(
+            "plain.docx",
+            &format!(
+                "<w:tbl><w:tr><w:tc>{}{}</w:tc><w:tc>{}</w:tc></w:tr></w:tbl>",
+                para(&long),
+                para("TailText"),
+                para("Next"),
+            ),
+        );
+        assert!(
+            md.contains(&format!("|{long} TailText|Next|")),
+            "cell text lost"
+        );
+        assert!(
+            !md.contains('\u{2026}') && !md.contains(NOTE),
+            "nothing was cut"
+        );
+
+        // A nested table past the cap is clipped, marked, and reported, while
+        // the outer cell's own text and the other rows stay whole.
+        let md = render(
+            "nested.docx",
+            &format!(
+                "<w:tbl><w:tr><w:tc>{}</w:tc><w:tc><w:tbl><w:tr><w:tc>{}{}</w:tc></w:tr></w:tbl>{}</w:tc></w:tr>\
+                 <w:tr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr></w:tbl>",
+                para("Outer"),
+                para(&long),
+                para("NestedTail"),
+                para("OwnTail"),
+                para("R2A"),
+                para("R2B"),
+            ),
+        );
+        assert!(md.starts_with("|Outer|"), "outer cell lost");
+        assert!(md.contains("\u{2026} OwnTail|"), "clip not marked");
+        assert!(
+            !md.contains("NestedTail"),
+            "text past the cap must be dropped"
+        );
+        assert!(md.contains("|R2A|R2B|"), "later rows lost");
+        assert!(md.contains(NOTE), "clipped nested table not reported");
     }
 
     #[cfg(unix)]
