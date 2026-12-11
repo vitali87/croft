@@ -174,6 +174,12 @@ pub struct SheetData {
     /// SQLite page has any, and its rows never move: sorting and row edits
     /// are CSV/TSV only.
     pub null_cells: std::collections::HashSet<(usize, usize)>,
+    /// `(row, col)` of the xlsx body cells shown in a display form (a date,
+    /// `21%`, `$1,234.50`; #1004), with the number the file stores for each,
+    /// written as an unformatted cell shows it (`0.21`, the date's serial).
+    /// Editing starts from it and the save writes it, so committing a cell
+    /// as it was keeps the number and its format. Empty elsewhere.
+    pub raw_values: std::collections::HashMap<(usize, usize), String>,
 }
 
 impl SheetData {
@@ -205,6 +211,7 @@ pub fn sheet_data_from_parts(
         row_base: 0,
         revision: 0,
         null_cells: Default::default(),
+        raw_values: Default::default(),
     }
 }
 
@@ -378,6 +385,7 @@ pub fn parse_delimited(bytes: &[u8], delim: u8, sheet_name: &str) -> Result<Shee
         row_base: 0,
         revision: 0,
         null_cells: Default::default(),
+        raw_values: Default::default(),
     })
 }
 
@@ -441,6 +449,12 @@ impl SheetData {
     /// column widths so the grid re-lays-out immediately.
     pub fn set_cell(&mut self, row: usize, col: usize, value: String) {
         self.revision += 1;
+        // A formatted cell set to the number it already holds keeps showing
+        // its format (#1004); any other value replaces both.
+        if self.raw_values.get(&(row, col)) == Some(&value) {
+            return;
+        }
+        self.raw_values.remove(&(row, col));
         let Some(r) = self.rows.get_mut(row) else {
             return;
         };
@@ -457,6 +471,15 @@ impl SheetData {
             .and_then(|r| r.get(col))
             .map(String::as_str)
             .unwrap_or("")
+    }
+
+    /// The cell's value as the file holds it: the number behind a date or a
+    /// number format (#1004), the shown text for every other cell. The cell
+    /// editor starts from it, and an xlsx save writes it.
+    pub fn cell_value(&self, row: usize, col: usize) -> &str {
+        self.raw_values
+            .get(&(row, col))
+            .map_or_else(|| self.cell(row, col), String::as_str)
     }
 
     pub fn insert_row(&mut self, at: usize) {
@@ -780,7 +803,7 @@ pub fn save_xlsx_edits(
         };
         let col = data.origin.1 + c as u32 + 1;
         let row = data.origin.0 + r as u32 + 2;
-        let value = data.cell(r, c).to_string();
+        let value = data.cell_value(r, c).to_string();
         edits_by_entry
             .entry(entry_path.clone())
             .or_insert_with(|| (data.name.clone(), BTreeMap::new()))
@@ -2335,11 +2358,19 @@ fn open_calamine(
 }
 
 fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>, WorkbookError> {
-    use calamine::{Data, Reader};
+    use calamine::{Data, DataRef, Reader};
+    use std::collections::HashMap;
     let mut workbook = open_calamine(path, kind)?;
+    // The xlsx number formats croft shows (#1004), one per entry of the
+    // style palette calamine read with the workbook. Cells refer to them by
+    // index, and no part of the file is read again for them.
+    let mut number_formats: Option<Vec<Option<XlsxNumFmt>>> = None;
     let sheet_names = workbook.sheet_names();
     let mut out: Vec<SheetData> = Vec::with_capacity(sheet_names.len());
     for name in sheet_names {
+        // Absolute (row, col) -> palette index of each number cell whose
+        // style has a format croft shows, read in the measuring pass below.
+        let mut formatted: HashMap<(u32, u32), usize> = HashMap::new();
         // xlsx and xlsb build a dense range from sparse cells, so two values
         // at opposite corners ask for the whole grid between them.
         // A sheet whose cells cannot be streamed (a chart sheet, a broken
@@ -2350,11 +2381,25 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
                 let Ok(mut r) = x.worksheet_cells_reader(&name) else {
                     continue;
                 };
+                let formats = number_formats.get_or_insert_with(|| {
+                    r.styles().iter().map(xlsx_style_number_format).collect()
+                });
+                let any_format = formats.iter().any(Option::is_some);
                 let Ok(extent) = streamed_extent(|| {
-                    r.next_cell().map(|c| {
-                        c.map(|c| {
+                    r.next_cell_with_style_id().map(|c| {
+                        c.map(|(c, style)| {
                             let (row, col) = c.get_position();
-                            (row, col, matches!(c.get_value(), calamine::DataRef::Empty))
+                            let value = c.get_value();
+                            // More distinct cells than a sheet may hold fail
+                            // the extent check, so the map stops there.
+                            if any_format
+                                && matches!(value, DataRef::Float(_) | DataRef::Int(_))
+                                && formats.get(style).is_some_and(Option::is_some)
+                                && (formatted.len() as u64) < MAX_SHEET_CELLS
+                            {
+                                formatted.insert((row, col), style);
+                            }
+                            (row, col, matches!(value, DataRef::Empty))
                         })
                     })
                 }) else {
@@ -2388,9 +2433,38 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
             Err(_) => continue,
         };
         let origin = range.start().unwrap_or((0, 0));
+        // Only an xlsx grid takes edits, so only it keeps the numbers
+        // behind what it shows.
+        let keep_raw = kind == SheetKind::Xlsx;
+        let mut raw_values = HashMap::new();
         let mut rows: Vec<Vec<String>> = Vec::with_capacity(range.height());
-        for row in range.rows() {
-            rows.push(row.iter().map(format_cell).collect());
+        for (ri, row) in range.rows().enumerate() {
+            let mut shown = Vec::with_capacity(row.len());
+            for (ci, d) in row.iter().enumerate() {
+                let format = (!formatted.is_empty())
+                    .then(|| formatted.get(&(origin.0 + ri as u32, origin.1 + ci as u32)))
+                    .flatten()
+                    .and_then(|&style| number_formats.as_ref()?.get(style)?.as_ref());
+                let (text, raw) = match (d, format) {
+                    (Data::Float(f), Some(fmt)) => (format_xlsx_number(*f, fmt), format_float(*f)),
+                    (Data::Int(i), Some(fmt)) => {
+                        (format_xlsx_number(*i as f64, fmt), i.to_string())
+                    }
+                    (Data::DateTime(dt), _) => {
+                        (format_excel_datetime(dt), format_float(dt.as_f64()))
+                    }
+                    _ => {
+                        shown.push(format_cell(d));
+                        continue;
+                    }
+                };
+                // Row 0 is the header row, which is never edited.
+                if keep_raw && ri > 0 && raw != text {
+                    raw_values.insert((ri - 1, ci), raw);
+                }
+                shown.push(text);
+            }
+            rows.push(shown);
         }
         let (headers, body) = split_header(rows);
         let col_widths = compute_col_widths(headers.as_ref(), &body);
@@ -2407,6 +2481,7 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
             row_base: 0,
             revision: 0,
             null_cells: Default::default(),
+            raw_values,
         });
     }
     let _ = Data::Empty; // keeps the import explicit even if unused above
@@ -2420,7 +2495,7 @@ fn format_cell(d: &calamine::Data) -> String {
         calamine::Data::Float(f) => format_float(*f),
         calamine::Data::Int(i) => i.to_string(),
         calamine::Data::Bool(b) => b.to_string(),
-        calamine::Data::DateTime(dt) => dt.to_string(),
+        calamine::Data::DateTime(dt) => format_excel_datetime(dt),
         calamine::Data::DateTimeIso(s) | calamine::Data::DurationIso(s) => s.clone(),
         // The code the file stores and every spreadsheet shows (`#DIV/0!`,
         // `#N/A`), not the Rust variant name (`#Div0`, `#NA`) (#1144).
@@ -2431,6 +2506,277 @@ fn format_cell(d: &calamine::Data) -> String {
         }
         calamine::Data::Error(e) => e.to_string(),
     }
+}
+
+/// Format an Excel date, time, datetime, or duration serial cell for display
+/// (#1004). Uses `calamine::ExcelDateTime::to_ymd_hms_milli`, which handles
+/// both the 1900 (including Excel's 1900-02-29 quirk) and 1904 date systems.
+fn format_excel_datetime(dt: &calamine::ExcelDateTime) -> String {
+    let val = dt.as_f64();
+    if !val.is_finite() {
+        return dt.to_string();
+    }
+    if dt.is_duration() {
+        if val.abs() > 1e9 {
+            return dt.to_string();
+        }
+        let neg = val < 0.0;
+        let total_secs = (val.abs() * 86_400.0).round() as u64;
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        let sign = if neg && total_secs > 0 { "-" } else { "" };
+        return format!("{sign}{h}:{m:02}:{s:02}");
+    }
+    if val < 0.0 {
+        return dt.to_string();
+    }
+    let (y, mo, d, h, m, s, ms) = dt.to_ymd_hms_milli();
+    // Serial values strictly below 1.0 represent time-only cells (`09:30`),
+    // except 0.0 in the 1904 epoch which is the literal date 1904-01-01.
+    if val < 1.0 && ((y, mo, d) == (1899, 12, 31) || val > 0.0) {
+        if s == 0 && ms == 0 {
+            format!("{h:02}:{m:02}")
+        } else {
+            format!("{h:02}:{m:02}:{s:02}")
+        }
+    } else if h == 0 && m == 0 && s == 0 && ms == 0 {
+        format!("{y:04}-{mo:02}-{d:02}")
+    } else if s == 0 && ms == 0 {
+        format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}")
+    } else {
+        format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}")
+    }
+}
+
+/// Subset of Excel numeric formats (percentages, thousands grouping, currency
+/// affixes) parsed from `xl/styles.xml` for xlsx preview display (#1004).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum XlsxNumFmt {
+    Percent {
+        min_decimals: u8,
+        max_decimals: u8,
+    },
+    Number {
+        prefix: String,
+        suffix: String,
+        thousands: bool,
+        min_decimals: u8,
+        max_decimals: u8,
+    },
+}
+
+/// The longest number format code Excel accepts.
+const MAX_NUM_FMT_CODE_CHARS: usize = 255;
+
+/// Parse the positive (first) section of an Excel `formatCode` into an
+/// [`XlsxNumFmt`] when it describes a percentage, thousands-grouped, or
+/// currency/affixed number (#1004). Date/time, scientific, fraction, and
+/// trailing-comma-scaled formats return `None` so callers keep their default
+/// formatting, as does a code longer than Excel takes, so a workbook cannot
+/// pad every cell it formats with a huge literal.
+fn parse_xlsx_num_fmt(code: &str) -> Option<XlsxNumFmt> {
+    if code.chars().count() > MAX_NUM_FMT_CODE_CHARS {
+        return None;
+    }
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    let mut thousands = false;
+    let mut trailing_comma = false;
+    let mut is_percent = false;
+    let mut min_decimals: u8 = 0;
+    let mut max_decimals: u8 = 0;
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ';' => break,
+            '"' => {
+                let mut lit = String::new();
+                for q in chars.by_ref() {
+                    if q == '"' {
+                        break;
+                    }
+                    lit.push(q);
+                }
+                if seen_digit {
+                    suffix.push_str(&lit);
+                } else {
+                    prefix.push_str(&lit);
+                }
+            }
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    if seen_digit {
+                        suffix.push(esc);
+                    } else {
+                        prefix.push(esc);
+                    }
+                }
+            }
+            '_' | '*' => {
+                let _ = chars.next();
+            }
+            '[' => {
+                let mut content = String::new();
+                for b in chars.by_ref() {
+                    if b == ']' {
+                        break;
+                    }
+                    content.push(b);
+                }
+                // Currency bracket token: `[$€-407]` or `[$$-409]`.
+                if let Some(rest) = content.strip_prefix('$') {
+                    let sym = rest.split('-').next().unwrap_or("");
+                    if !sym.is_empty() {
+                        if seen_digit {
+                            suffix.push_str(sym);
+                        } else {
+                            prefix.push_str(sym);
+                        }
+                    }
+                }
+            }
+            '0' => {
+                seen_digit = true;
+                trailing_comma = false;
+                if seen_dot {
+                    min_decimals = min_decimals.saturating_add(1).min(6);
+                    max_decimals = max_decimals.saturating_add(1).min(6);
+                }
+            }
+            '#' | '?' => {
+                seen_digit = true;
+                trailing_comma = false;
+                if seen_dot {
+                    max_decimals = max_decimals.saturating_add(1).min(6);
+                }
+            }
+            '.' => {
+                if seen_dot {
+                    return None;
+                }
+                seen_dot = true;
+                trailing_comma = false;
+            }
+            // Between digit placeholders a comma groups thousands. After
+            // the last one, in the integer or the decimal part (`0,`,
+            // `0.0,, "M"`), each comma divides the number by 1,000.
+            ',' => {
+                if seen_digit {
+                    thousands |= !seen_dot;
+                    trailing_comma = true;
+                }
+            }
+            '%' => {
+                is_percent = true;
+            }
+            'e' | 'E' | '/' | 'y' | 'Y' | 'm' | 'M' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' | '@' => {
+                return None;
+            }
+            '$' | '€' | '£' | '¥' | ' ' => {
+                if seen_digit {
+                    suffix.push(c);
+                } else if c != ' ' || !prefix.is_empty() {
+                    prefix.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !seen_digit || trailing_comma {
+        return None;
+    }
+    if is_percent {
+        return Some(XlsxNumFmt::Percent {
+            min_decimals,
+            max_decimals,
+        });
+    }
+    let suffix_trimmed = suffix.trim_end().to_string();
+    let prefix_trimmed = prefix.trim_start().to_string();
+    if thousands || !prefix_trimmed.is_empty() || !suffix_trimmed.is_empty() {
+        Some(XlsxNumFmt::Number {
+            prefix: prefix_trimmed,
+            suffix: suffix_trimmed,
+            thousands,
+            min_decimals,
+            max_decimals,
+        })
+    } else {
+        None
+    }
+}
+
+fn format_xlsx_number(val: f64, fmt: &XlsxNumFmt) -> String {
+    if !val.is_finite() {
+        return format_float(val);
+    }
+    let (scaled, prefix, suffix, thousands, min_dec, max_dec) = match fmt {
+        XlsxNumFmt::Percent {
+            min_decimals,
+            max_decimals,
+        } => (val * 100.0, "", "%", false, *min_decimals, *max_decimals),
+        XlsxNumFmt::Number {
+            prefix,
+            suffix,
+            thousands,
+            min_decimals,
+            max_decimals,
+        } => (
+            val,
+            prefix.as_str(),
+            suffix.as_str(),
+            *thousands,
+            *min_decimals,
+            *max_decimals,
+        ),
+    };
+    if !scaled.is_finite() || scaled.abs() >= 1e15 {
+        return format_float(val);
+    }
+    let raw = format!("{:.prec$}", scaled.abs(), prec = max_dec as usize);
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => {
+            let mut f = f;
+            while f.len() > min_dec as usize && f.ends_with('0') {
+                f = &f[..f.len() - 1];
+            }
+            (i, f)
+        }
+        None => (raw.as_str(), ""),
+    };
+    let is_zero = int_part.bytes().all(|b| b == b'0') && frac_part.bytes().all(|b| b == b'0');
+    let sign = if scaled < 0.0 && !is_zero { "-" } else { "" };
+    let grouped = if thousands && int_part.len() > 3 {
+        let mut out = String::with_capacity(int_part.len() + int_part.len() / 3);
+        let lead = int_part.len() % 3;
+        if lead > 0 {
+            out.push_str(&int_part[..lead]);
+        }
+        for (idx, chunk) in int_part.as_bytes()[lead..].chunks(3).enumerate() {
+            if lead > 0 || idx > 0 {
+                out.push(',');
+            }
+            out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        }
+        out
+    } else {
+        int_part.to_string()
+    };
+    if frac_part.is_empty() {
+        format!("{sign}{prefix}{grouped}{suffix}")
+    } else {
+        format!("{sign}{prefix}{grouped}.{frac_part}{suffix}")
+    }
+}
+
+/// The number format of one entry of an xlsx style palette (#1004), when it
+/// is one croft shows (see [`parse_xlsx_num_fmt`]). calamine fills a
+/// built-in format's code in from its id.
+fn xlsx_style_number_format(style: &calamine::Style) -> Option<XlsxNumFmt> {
+    parse_xlsx_num_fmt(&style.number_format.as_ref()?.format_code)
 }
 
 /// A float as a spreadsheet shows a number with no format of its own:
@@ -3420,6 +3766,259 @@ pub(crate) mod tests {
             String::from_utf8(serialize_delimited(&d, b',', false, quoted_lf)).unwrap(),
             "\"first\nsecond\",b\r\n3,2\r\n"
         );
+    }
+
+    #[test]
+    fn excel_datetime_formats_dates_times_datetimes_durations_and_1904_epoch() {
+        use calamine::{Data, ExcelDateTime, ExcelDateTimeType};
+
+        // 1900 epoch: date-only, datetime, datetime with seconds, time-only, midnight.
+        let date = ExcelDateTime::new(46266.0, ExcelDateTimeType::DateTime, false);
+        assert_eq!(format_cell(&Data::DateTime(date)), "2026-09-01");
+
+        let dt = ExcelDateTime::new(46268.73958333334, ExcelDateTimeType::DateTime, false);
+        assert_eq!(format_cell(&Data::DateTime(dt)), "2026-09-03 17:45");
+
+        let dt_secs = ExcelDateTime::new(46268.73975694444, ExcelDateTimeType::DateTime, false);
+        assert_eq!(format_cell(&Data::DateTime(dt_secs)), "2026-09-03 17:45:15");
+
+        let time = ExcelDateTime::new(0.3958333333333333, ExcelDateTimeType::DateTime, false);
+        assert_eq!(format_cell(&Data::DateTime(time)), "09:30");
+
+        let midnight = ExcelDateTime::new(0.0, ExcelDateTimeType::DateTime, false);
+        assert_eq!(format_cell(&Data::DateTime(midnight)), "00:00");
+
+        // Duration (`[h]:mm:ss`): positive > 24h and negative.
+        let dur = ExcelDateTime::new(1.5, ExcelDateTimeType::TimeDelta, false);
+        assert_eq!(format_cell(&Data::DateTime(dur)), "36:00:00");
+        let neg_dur = ExcelDateTime::new(-0.25, ExcelDateTimeType::TimeDelta, false);
+        assert_eq!(format_cell(&Data::DateTime(neg_dur)), "-6:00:00");
+
+        // 1904 epoch: serial 44804 is 2026-09-01, serial 0 is 1904-01-01, fractional is time.
+        let date_1904 = ExcelDateTime::new(44804.0, ExcelDateTimeType::DateTime, true);
+        assert_eq!(format_cell(&Data::DateTime(date_1904)), "2026-09-01");
+        let epoch_1904 = ExcelDateTime::new(0.0, ExcelDateTimeType::DateTime, true);
+        assert_eq!(format_cell(&Data::DateTime(epoch_1904)), "1904-01-01");
+        let time_1904 = ExcelDateTime::new(0.3958333333333333, ExcelDateTimeType::DateTime, true);
+        assert_eq!(format_cell(&Data::DateTime(time_1904)), "09:30");
+    }
+
+    /// A one-row "Report" workbook (#1004): an order number, then a date
+    /// (`date_serial`), a time, a datetime, euros, 0%, 0.00% and dollars.
+    fn formatted_report_xlsx(
+        dir: &Path,
+        name: &str,
+        date1904: bool,
+        date_serial: &str,
+    ) -> std::path::PathBuf {
+        let p = dir.join(name);
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        let wb_pr = if date1904 {
+            r#"<workbookPr date1904="1"/>"#
+        } else {
+            ""
+        };
+        z.start_file("[Content_Types].xml", o).unwrap();
+        z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+        z.start_file("_rels/.rels", o).unwrap();
+        z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+        z.start_file("xl/workbook.xml", o).unwrap();
+        z.write_all(
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  {wb_pr}
+  <sheets><sheet name="Report" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        z.start_file("xl/_rels/workbook.xml.rels", o).unwrap();
+        z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+        // cellXfs indices: 0=General, 1=yyyy-mm-dd, 2=hh:mm, 3=yyyy-mm-dd hh:mm,
+        // 4=currency euro, 5=builtin 0% (id 9), 6=builtin 0.00% (id 10), 7=USD.
+        z.start_file("xl/styles.xml", o).unwrap();
+        z.write_all(
+            r##"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="5">
+    <numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>
+    <numFmt numFmtId="165" formatCode="hh:mm"/>
+    <numFmt numFmtId="166" formatCode="yyyy-mm-dd hh:mm"/>
+    <numFmt numFmtId="167" formatCode="#,##0.00 &quot;€&quot;"/>
+    <numFmt numFmtId="168" formatCode="$#,##0.00"/>
+  </numFmts>
+  <cellStyleXfs count="1"><xf numFmtId="0"/></cellStyleXfs>
+  <cellXfs count="8">
+    <xf numFmtId="0"/>
+    <xf numFmtId="164" applyNumberFormat="1"/>
+    <xf numFmtId="165" applyNumberFormat="1"/>
+    <xf numFmtId="166" applyNumberFormat="1"/>
+    <xf numFmtId="167" applyNumberFormat="1"/>
+    <xf numFmtId="9" applyNumberFormat="1"/>
+    <xf numFmtId="10" applyNumberFormat="1"/>
+    <xf numFmtId="168" applyNumberFormat="1"/>
+  </cellXfs>
+</styleSheet>"##
+                .as_bytes(),
+        )
+        .unwrap();
+        z.start_file("xl/worksheets/sheet1.xml", o).unwrap();
+        z.write_all(
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Order</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Date</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>Time</t></is></c>
+      <c r="D1" t="inlineStr"><is><t>Stamp</t></is></c>
+      <c r="E1" t="inlineStr"><is><t>Amount</t></is></c>
+      <c r="F1" t="inlineStr"><is><t>Tax</t></is></c>
+      <c r="G1" t="inlineStr"><is><t>Rate</t></is></c>
+      <c r="H1" t="inlineStr"><is><t>Usd</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" s="0"><v>1001</v></c>
+      <c r="B2" s="1"><v>{date_serial}</v></c>
+      <c r="C2" s="2"><v>0.3958333333333333</v></c>
+      <c r="D2" s="3"><v>46268.73958333334</v></c>
+      <c r="E2" s="4"><v>1234.5</v></c>
+      <c r="F2" s="5"><v>0.21</v></c>
+      <c r="G2" s="6"><v>0.215</v></c>
+      <c r="H2" s="7"><v>-1234.5</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        z.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn xlsx_preview_formats_dates_times_percents_currency_and_1904_workbook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p1900 = formatted_report_xlsx(tmp.path(), "report1900.xlsx", false, "46266");
+        let view = open_sheet(&p1900).unwrap();
+        let row = &view.sheets[0].rows[0];
+        assert_eq!(row[0], "1001");
+        assert_eq!(row[1], "2026-09-01");
+        assert_eq!(row[2], "09:30");
+        assert_eq!(row[3], "2026-09-03 17:45");
+        assert_eq!(row[4], "1,234.50 €");
+        assert_eq!(row[5], "21%");
+        assert_eq!(row[6], "21.50%");
+        assert_eq!(row[7], "-$1,234.50");
+
+        let p1904 = formatted_report_xlsx(tmp.path(), "report1904.xlsx", true, "44804");
+        let view1904 = open_sheet(&p1904).unwrap();
+        assert_eq!(view1904.sheets[0].rows[0][1], "2026-09-01");
+        assert_eq!(view1904.sheets[0].rows[0][2], "09:30");
+    }
+
+    #[test]
+    fn a_formatted_xlsx_cell_edits_and_saves_as_the_number_it_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = formatted_report_xlsx(tmp.path(), "report.xlsx", false, "46266");
+        let mut view = open_sheet(&p).unwrap();
+        let shown = view.sheets[0].rows[0].clone();
+        let data = &view.sheets[0];
+        // The editor starts from the number, not from what the cell shows.
+        assert_eq!(data.cell(0, 5), "21%");
+        assert_eq!(data.cell_value(0, 5), "0.21");
+        assert_eq!(data.cell_value(0, 1), "46266", "a date's serial");
+        assert_eq!(data.cell_value(0, 3), "46268.73958333334");
+        assert_eq!(data.cell_value(0, 7), "-1234.5");
+        assert_eq!(
+            data.cell_value(0, 0),
+            "1001",
+            "an unformatted cell is as shown"
+        );
+
+        // F2 then Enter on every cell: each is committed as it was.
+        for c in 0..shown.len() {
+            view.sheets[0].cur_row = 0;
+            view.sheets[0].cur_col = c;
+            let value = view.sheets[0].cell_value(0, c).to_string();
+            view.editing = Some(super::CellEdit {
+                cursor: value.len(),
+                value,
+            });
+            assert_eq!(view.commit_edit(), Some((0, c)));
+        }
+        assert_eq!(view.cell_edits.len(), shown.len());
+        assert_eq!(
+            view.sheets[0].rows[0], shown,
+            "the cells still show their formats"
+        );
+        super::save_xlsx_edits(&p, &view.sheets, &view.cell_edits, false).unwrap();
+        let again = open_sheet(&p).unwrap();
+        assert_eq!(
+            again.sheets[0].rows[0], shown,
+            "the saved cells are the same numbers under the same formats"
+        );
+
+        // A new number keeps the cell's format: it shows as typed until the
+        // workbook is read again.
+        let mut view = again;
+        view.sheets[0].set_cell(0, 5, String::from("0.3"));
+        assert_eq!(view.sheets[0].cell(0, 5), "0.3");
+        assert_eq!(view.sheets[0].cell_value(0, 5), "0.3");
+        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 5)], false).unwrap();
+        assert_eq!(open_sheet(&p).unwrap().sheets[0].rows[0][5], "30%");
+    }
+
+    #[test]
+    fn number_formats_that_scale_or_run_too_long_are_left_to_the_default() {
+        // Commas after the last digit placeholder divide by 1,000 each.
+        for code in ["0.0,, \"M\"", "#,##0,", "0.00,", "#,##0.0,,\"M\""] {
+            assert_eq!(parse_xlsx_num_fmt(code), None, "{code}");
+        }
+        assert_eq!(
+            parse_xlsx_num_fmt("#,##0.0"),
+            Some(XlsxNumFmt::Number {
+                prefix: String::new(),
+                suffix: String::new(),
+                thousands: true,
+                min_decimals: 1,
+                max_decimals: 1,
+            }),
+            "a grouping comma still groups"
+        );
+        // A literal no longer than Excel takes is kept; a longer one is not.
+        let fits = format!("0 \"{}\"", "x".repeat(MAX_NUM_FMT_CODE_CHARS - 4));
+        assert!(parse_xlsx_num_fmt(&fits).is_some());
+        let too_long = format!("0 \"{}\"", "x".repeat(MAX_NUM_FMT_CODE_CHARS));
+        assert_eq!(parse_xlsx_num_fmt(&too_long), None);
     }
 
     fn make_minimal_xlsx(

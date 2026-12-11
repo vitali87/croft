@@ -976,7 +976,7 @@ impl App {
             KeyCode::Enter | KeyCode::F(2) => {
                 if editable {
                     if row_count > 0 {
-                        let value = data.cell(data.cur_row, data.cur_col).to_string();
+                        let value = data.cell_value(data.cur_row, data.cur_col).to_string();
                         let cursor = value.len();
                         sheet.editing = Some(crate::sheet::CellEdit { value, cursor });
                     }
