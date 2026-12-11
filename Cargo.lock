@@ -639,7 +639,7 @@ dependencies = [
  "anyhow",
  "assert_cmd",
  "async-lsp",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bzip2",
  "calamine",
  "cc",

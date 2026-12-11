@@ -105,7 +105,7 @@ tui-input = "0.15"
 plist = "1.10"
 notify = "8.2"
 notify-debouncer-full = "0.7"
-base64 = "0.22"
+base64 = "0.23"
 # Integrity for the remote extension index (src/mcp/registry_index.rs): `ring`
 # verifies the ed25519 signature over `index.json` against a baked public key,
 # and `sha2` checks each fetched manifest against the sha256 recorded in the
