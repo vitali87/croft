@@ -2,108 +2,6 @@
 
 use super::*;
 
-/// One consent per extension, read from one place (#485 review): the sidecar
-/// gate consults the same session set the viewer gate does, so allowing an
-/// extension through either gate satisfies the other in the same session,
-/// whatever became of the prefs write. And a prefs write that fails is
-/// reported before the command's own argument prompt takes the screen.
-#[test]
-fn the_sidecar_gate_reads_the_session_consent_set() {
-    use crate::widgets::input_prompt::InputPurpose;
-    const EXT: &str = r#"
-id = "tconsent"
-name = "tconsent"
-api_version = 1
-[[mcp_servers]]
-id = "srv"
-command = "/bin/false"
-[[commands]]
-id = "tconsent.go"
-title = "tconsent: go"
-server = "srv"
-tool = "go"
-arg = "q"
-prompt = "Query"
-"#;
-    let (_scratch, croft) = scratch_config(&[("tconsent", EXT)]);
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.config_dir = croft.clone();
-    app.consented_extensions = consent_on_disk(&croft);
-    // Allowed this session, not (yet) on disk: the gate must not re-prompt,
-    // it must move on to the command's own argument prompt.
-    app.consented_extensions.insert("tconsent".into());
-    app.run_extension_command("tconsent.go");
-    assert!(
-        matches!(
-            app.input_prompt.as_ref().map(|p| &p.purpose),
-            Some(InputPurpose::McpArg { .. })
-        ),
-        "a consented extension goes straight to its argument prompt, not consent: {:?}",
-        app.input_prompt.as_ref().map(|p| p.title.clone())
-    );
-    // Allowing through the sidecar prompt with the prefs file unwritable: the
-    // failure is reported where the user can see it and the grant holds.
-    app.close_input_prompt();
-    app.consented_extensions.remove("tconsent");
-    std::fs::create_dir_all(croft.join("config.json")).unwrap();
-    app.run_extension_command("tconsent.go");
-    assert!(
-        matches!(
-            app.input_prompt.as_ref().map(|p| &p.purpose),
-            Some(InputPurpose::McpConsent { .. })
-        ),
-        "fixture: an unconsented extension is asked first"
-    );
-    app.submit_input_prompt();
-    assert!(
-        app.status.contains("could not be saved"),
-        "a failed prefs write is reported: {:?}",
-        app.status
-    );
-    assert!(
-        matches!(
-            app.input_prompt.as_ref().map(|p| &p.purpose),
-            Some(InputPurpose::McpArg { .. })
-        ),
-        "and the command went on to its argument prompt"
-    );
-    assert!(
-        app.consented_extensions.contains("tconsent"),
-        "the session grant holds"
-    );
-}
-
-/// #2920: a reload follows the consents the settings file lists. One put in
-/// the file applies; one taken out asks again at the next open or command.
-/// A grant whose save failed was never in the file, so a reload leaves it
-/// for the session.
-#[test]
-fn a_reload_follows_the_extension_consents_in_the_settings_file() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.consented_extensions.insert("unsaved".into());
-    let mut file = app.applied_settings.clone();
-    file.mcp_consented.insert("listed".into());
-    app.apply_merged_settings(&file);
-    assert!(
-        app.consented_extensions.contains("listed"),
-        "a consent put in the file applies: {:?}",
-        app.consented_extensions
-    );
-    file.mcp_consented.remove("listed");
-    app.apply_merged_settings(&file);
-    assert!(
-        !app.consented_extensions.contains("listed"),
-        "a consent taken out of the file is gone: {:?}",
-        app.consented_extensions
-    );
-    assert!(
-        app.consented_extensions.contains("unsaved"),
-        "a session grant the file never held stays"
-    );
-}
-
 /// An extension whose command asks for its first-run consent, for the
 /// consent tests below.
 const CONSENT_EXT: &str = r#"
@@ -130,52 +28,73 @@ fn asks_for_consent(app: &App) -> bool {
     )
 }
 
-/// #2920: a consent allowed in croft and then taken out of `config.json`
-/// asks again once the settings reload, with no restart. The settings watch
-/// may skip croft's own write of the consent, so the reload compares with a
-/// snapshot that has to hold it.
+/// First-run MCP consent gate (#485 review) and settings-reload sync (#2920):
+/// a session grant skips re-prompting, an unwritable prefs file still holds the
+/// session grant while reporting the save error, removing a saved consent from
+/// `config.json` re-prompts on reload, a consent granted in croft survives a
+/// reload alongside `config.local.json`, and an unsaved session grant stays
+/// across file reloads.
 #[test]
-fn a_consent_taken_out_of_the_settings_file_asks_again_after_the_reload() {
+fn sidecar_consent_gate_and_settings_reload_sync() {
+    use crate::widgets::input_prompt::InputPurpose;
+
+    // 1) Session gate and unwritable prefs fallback (#485 review).
     let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.config_dir = croft.clone();
-    let asked = asks_for_consent;
-    app.run_extension_command("tconsent.go");
-    assert!(asked(&app), "fixture: a new extension is asked first");
-    app.submit_input_prompt();
-    app.close_input_prompt();
-    assert!(
-        consent_on_disk(&croft).contains("tconsent"),
-        "fixture: allowing saves the consent"
-    );
-    // The user takes the id out of the file; the reload reads it without.
-    let mut file = app.applied_settings.clone();
-    file.mcp_consented.remove("tconsent");
-    app.apply_merged_settings(&file);
+    app.consented_extensions = consent_on_disk(&croft);
+
+    app.consented_extensions.insert("tconsent".into());
     app.run_extension_command("tconsent.go");
     assert!(
-        asked(&app),
-        "the command asks for consent again, not for its argument: {:?}",
+        matches!(
+            app.input_prompt.as_ref().map(|p| &p.purpose),
+            Some(InputPurpose::McpArg { .. })
+        ),
+        "a consented extension goes straight to its argument prompt, not consent: {:?}",
         app.input_prompt.as_ref().map(|p| p.title.clone())
     );
-}
 
-/// #2920 review: a consent allowed in croft survives the next reload when
-/// `config.local.json` lists consents of its own. croft records a consent
-/// in `config.json`, and the local list replaced that list in the merged
-/// settings, so the reload took back the consent just given.
-#[test]
-fn a_consent_allowed_in_croft_survives_a_reload_beside_a_local_list() {
+    app.close_input_prompt();
+    app.consented_extensions.remove("tconsent");
+    std::fs::create_dir_all(croft.join("config.json")).unwrap();
+    app.run_extension_command("tconsent.go");
+    assert!(
+        asks_for_consent(&app),
+        "fixture: an unconsented extension is asked first"
+    );
+    app.submit_input_prompt();
+    assert!(
+        app.status.contains("could not be saved"),
+        "a failed prefs write is reported: {:?}",
+        app.status
+    );
+    assert!(
+        matches!(
+            app.input_prompt.as_ref().map(|p| &p.purpose),
+            Some(InputPurpose::McpArg { .. })
+        ),
+        "and the command went on to its argument prompt"
+    );
+    assert!(
+        app.consented_extensions.contains("tconsent"),
+        "the session grant holds"
+    );
+
+    // 2) Settings reload sync across config layers and session grants (#2920).
     let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
     std::fs::write(
         croft.join("config.local.json"),
         r#"{ "mcp_consented": ["another"] }"#,
     )
     .unwrap();
-    let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.config_dir = croft.clone();
+    app.consented_extensions.insert("unsaved".into());
+
+    // Grant through the prompt, then immediately remove from applied settings
+    // before any disk reload so croft's own snapshot update is exercised.
     app.run_extension_command("tconsent.go");
     assert!(
         asks_for_consent(&app),
@@ -183,93 +102,131 @@ fn a_consent_allowed_in_croft_survives_a_reload_beside_a_local_list() {
     );
     app.submit_input_prompt();
     app.close_input_prompt();
-    let merged = crate::config_layers::load_merged_from(
+    assert!(
+        consent_on_disk(&croft).contains("tconsent"),
+        "fixture: allowing saves the consent"
+    );
+    let mut without = app.applied_settings.clone();
+    without.mcp_consented.remove("tconsent");
+    app.apply_merged_settings(&without);
+    app.run_extension_command("tconsent.go");
+    assert!(
+        asks_for_consent(&app),
+        "a consent taken out of the settings file asks again on reload: {:?}",
+        app.input_prompt.as_ref().map(|p| p.title.clone())
+    );
+    assert!(
+        app.consented_extensions.contains("unsaved"),
+        "a session grant the file never held stays"
+    );
+
+    // Re-grant and reload merged layers beside `config.local.json`: both the
+    // just-granted consent and the local-file consent apply, and removing the
+    // file consent revokes only it while keeping the unsaved session grant.
+    app.submit_input_prompt();
+    app.close_input_prompt();
+    let mut merged = crate::config_layers::load_merged_from(
         &croft,
         None,
         crate::config_layers::current_platform(),
     );
     app.apply_merged_settings(&merged.prefs);
+    assert!(
+        app.consented_extensions.contains("another"),
+        "a consent put in the file applies: {:?}",
+        app.consented_extensions
+    );
     app.run_extension_command("tconsent.go");
     assert!(
         !asks_for_consent(&app),
-        "the consent just given still holds after the reload: {:?}",
+        "a consent granted in croft survives reload beside a local list: {:?}",
         app.input_prompt.as_ref().map(|p| p.title.clone())
     );
-}
+    app.close_input_prompt();
 
-/// Uninstalling an extension forgets its consent, in the session and on
-/// disk: a later re-add is a fresh install of a program the user has not
-/// approved this time, so the first-run gate asks again. The disabled state
-/// it clears lands in the same config file.
-#[test]
-fn uninstalling_an_extension_forgets_its_consent() {
-    let (_scratch, croft) = scratch_config(&[]);
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.config_dir = croft.clone();
-    app.consented_extensions = consent_on_disk(&croft);
-    crate::prefs::save_mcp_consent_in(&croft, "csvlens").unwrap();
-    app.consented_extensions.insert("csvlens".into());
-    app.disabled_extensions.insert("csvlens".into());
-    crate::prefs::save_disabled_extensions_in(&croft, &app.disabled_extensions).unwrap();
-    app.perform_extension_uninstall("csvlens");
-    let disabled_on_disk = crate::prefs::Prefs::load(&croft.join("config.json"))
-        .unwrap_or_default()
-        .disabled_extensions;
+    merged.prefs.mcp_consented.remove("another");
+    app.apply_merged_settings(&merged.prefs);
     assert!(
-        !disabled_on_disk.contains("csvlens"),
-        "the disabled state is cleared in the app's own config file: {disabled_on_disk:?}"
+        !app.consented_extensions.contains("another"),
+        "a consent taken out of the file is gone: {:?}",
+        app.consented_extensions
     );
     assert!(
-        app.status.starts_with("Uninstalled"),
-        "fixture: the catalog entry uninstalls cleanly: {:?}",
-        app.status
-    );
-    assert!(
-        !app.consented_extensions.contains("csvlens"),
-        "the session grant is gone"
-    );
-    let saved = consent_on_disk(&croft);
-    assert!(
-        !saved.contains("csvlens"),
-        "and so is the one on disk: {saved:?}"
+        app.consented_extensions.contains("unsaved"),
+        "an unsaved session grant still survives reload"
     );
 }
 
-/// #2920 review: uninstalling forgets the consent in `config.local.json`
-/// too, whose list adds to `config.json`'s: a consent left there came back
-/// on the next reload, and the extension added back again skipped its
-/// first-run prompt. The local file's other settings and comments stay.
+/// Uninstalling an extension forgets its disabled state, tool fingerprints,
+/// and consent across session, `config.json`, `config.local.json`, platform
+/// blocks, and `extends` files while keeping other settings, comments, and
+/// sibling extensions' records intact (#2920 review).
 #[test]
-fn uninstalling_an_extension_forgets_its_consent_in_the_local_file_too() {
-    let (_scratch, croft) = scratch_config(&[]);
-    std::fs::create_dir_all(&croft).unwrap();
+fn uninstalling_an_extension_forgets_consents_disabled_state_and_fingerprints() {
+    const TIME: &str = include_str!("../../../assets/catalog/mcp-time/extension.toml");
+    const OTH: &str = r#"
+id = "oth"
+name = "oth"
+api_version = 1
+[[mcp_servers]]
+id = "srv"
+command = "/bin/false"
+[[commands]]
+id = "oth.go"
+title = "oth: go"
+server = "srv"
+tool = "go"
+"#;
+
+    // 1) Top-level config.json + config.local.json (preserving comments/keys)
+    // + disabled state + tool fingerprints.
+    let (_scratch, croft) = scratch_config(&[("mcp-time", TIME), ("oth", OTH)]);
     std::fs::write(
         croft.join("config.local.json"),
-        "{\n  // this box only\n  \"theme\": \"nord\",\n  \"mcp_consented\": [\"csvlens\", \"other\"]\n}\n",
+        "{\n  // this box only\n  \"theme\": \"nord\",\n  \"mcp_consented\": [\"mcp-time\", \"other\"]\n}\n",
     )
     .unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.config_dir = croft.clone();
-    crate::prefs::save_mcp_consent_in(&croft, "csvlens").unwrap();
-    app.consented_extensions.insert("csvlens".into());
-    app.disabled_extensions.insert("csvlens".into());
+    app.consented_extensions = consent_on_disk(&croft);
+    crate::prefs::save_mcp_consent_in(&croft, "mcp-time").unwrap();
+    app.consented_extensions.insert("mcp-time".into());
+    app.disabled_extensions.insert("mcp-time".into());
     crate::prefs::save_disabled_extensions_in(&croft, &app.disabled_extensions).unwrap();
-    app.perform_extension_uninstall("csvlens");
+    assert!(crate::prefs::trust_mcp_tool_in(&croft, "time.now", "fp1"));
+    assert!(crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o1"));
+
+    app.perform_extension_uninstall("mcp-time");
     assert!(
         app.status.starts_with("Uninstalled"),
         "fixture: the catalog entry uninstalls cleanly: {:?}",
         app.status
     );
+    let disabled_on_disk = crate::prefs::Prefs::load(&croft.join("config.json"))
+        .unwrap_or_default()
+        .disabled_extensions;
+    assert!(
+        !disabled_on_disk.contains("mcp-time"),
+        "disabled state is cleared in config.json: {disabled_on_disk:?}"
+    );
+    assert!(
+        !app.consented_extensions.contains("mcp-time"),
+        "session consent is gone"
+    );
+    let saved = consent_on_disk(&croft);
+    assert!(
+        !saved.contains("mcp-time"),
+        "config.json consent is gone: {saved:?}"
+    );
     let local = std::fs::read_to_string(croft.join("config.local.json")).unwrap();
     assert!(
-        !local.contains("\"csvlens\""),
-        "the local consent is gone: {local}"
+        !local.contains("\"mcp-time\""),
+        "local consent is gone: {local}"
     );
     assert!(
         local.contains("\"other\"") && local.contains("// this box only") && local.contains("nord"),
-        "and the rest of the file stays: {local}"
+        "rest of config.local.json stays: {local}"
     );
     let merged = crate::config_layers::load_merged_from(
         &croft,
@@ -277,19 +234,20 @@ fn uninstalling_an_extension_forgets_its_consent_in_the_local_file_too() {
         crate::config_layers::current_platform(),
     );
     assert!(
-        !merged.prefs.mcp_consented.contains("csvlens"),
-        "no layer consents to it any more: {:?}",
+        !merged.prefs.mcp_consented.contains("mcp-time"),
+        "no layer consents to mcp-time: {:?}",
         merged.prefs.mcp_consented
     );
-}
+    assert!(
+        crate::prefs::trust_mcp_tool_in(&croft, "time.now", "fp2"),
+        "re-added tool is approved afresh"
+    );
+    assert!(
+        !crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o2"),
+        "another extension's tool fingerprint stays"
+    );
 
-/// #2920 review: a consent is forgotten wherever the user's settings grant
-/// it, not only in the top-level lists: a platform block of `config.json`
-/// or `config.local.json` (merged over the flat keys on that platform) and
-/// a file either of them `extends` each kept the extension consented, so
-/// it came back on the next reload and skipped the prompt when added back.
-#[test]
-fn uninstalling_an_extension_forgets_its_consent_in_platform_blocks_and_extended_files() {
+    // 2) Platform blocks and `extends` files in config.json / config.local.json.
     let (_scratch, croft) = scratch_config(&[]);
     std::fs::create_dir_all(&croft).unwrap();
     let platform = crate::config_layers::current_platform();
@@ -319,22 +277,20 @@ fn uninstalling_an_extension_forgets_its_consent_in_platform_blocks_and_extended
     };
     assert!(
         consented().contains("csvlens"),
-        "fixture: the user layers consent to it"
+        "fixture: the user layers consent to csvlens"
     );
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.config_dir = croft.clone();
     app.consented_extensions.insert("csvlens".into());
     app.perform_extension_uninstall("csvlens");
     assert!(
         app.status.starts_with("Uninstalled"),
-        "the uninstall and its settings writes succeed: {:?}",
+        "uninstall and its settings writes succeed: {:?}",
         app.status
     );
     let after = consented();
     assert!(
         !after.contains("csvlens"),
-        "no user settings file consents to it any more: {after:?}"
+        "no user settings file consents to csvlens any more: {after:?}"
     );
     assert!(
         after.contains("team-tool") && after.contains("other"),
@@ -386,19 +342,23 @@ fn forgetting_a_consent_skips_an_extends_the_settings_loader_refuses() {
     assert!(!config.contains("csvlens"), "{config}");
 }
 
-/// Adding is asking for it: an add from AVAILABLE turns the extension on even
-/// when its id was left disabled (CodeQL, disabled back when it was built in,
-/// #1842). A config file that cannot take that shows in the status instead of
-/// the add's confirmation.
+/// Extensions panel toggling across AVAILABLE, installed, and FROM VS CODE
+/// rows: adding from AVAILABLE clears stale disabled state and reports save
+/// errors (#1842), disabling an installed extension forgets only its tool
+/// fingerprints while re-enabling keeps the new record (#624 review), and
+/// `.vscode/extensions.json` recommendations appear under FROM VS CODE where
+/// toggling a built-in row reports what croft ships without mutating prefs
+/// (#352).
 #[test]
-fn adding_an_extension_clears_a_stale_disabled_state_and_says_when_that_cannot_save() {
-    let (_scratch, croft) = scratch_config(&[]);
+fn extensions_panel_toggle_handles_available_installed_and_vscode_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // 1) Adding from AVAILABLE clears stale disabled state & reports unwritable config (#1842).
+    let (_scratch, croft) = scratch_config(&[]);
     app.config_dir = croft.clone();
     let add_time = |app: &mut App| {
         app.disabled_extensions.insert(String::from("mcp-time"));
-        // The panel lists the real user dir; seat the AVAILABLE row.
         app.extensions
             .set_items(crate::widgets::extensions::items_from_available(
                 crate::lsp::manifest::summaries(crate::lsp::manifest::CATALOG_MANIFESTS)
@@ -423,7 +383,7 @@ fn adding_an_extension_clears_a_stale_disabled_state_and_says_when_that_cannot_s
         .unwrap_or_default()
         .disabled_extensions;
     assert!(!saved.contains("mcp-time"), "{saved:?}");
-    // Again with the config file unwritable: the failed save is what shows.
+
     std::fs::remove_dir_all(croft.join("extensions/mcp-time")).unwrap();
     std::fs::remove_file(croft.join("config.json")).unwrap();
     std::fs::create_dir_all(croft.join("config.json")).unwrap();
@@ -433,13 +393,94 @@ fn adding_an_extension_clears_a_stale_disabled_state_and_says_when_that_cannot_s
         "{}",
         app.status
     );
+
+    // 2) Toggling an installed extension off forgets only its tool fingerprints (#624 review).
+    const EXT: &str = r#"
+id = "tfp"
+name = "tfp"
+api_version = 1
+[[mcp_servers]]
+id = "srv"
+command = "/bin/false"
+[[commands]]
+id = "tfp.go"
+title = "tfp: go"
+server = "srv"
+tool = "go"
+"#;
+    let other = EXT.replace("tfp", "oth");
+    let (_scratch, croft) = scratch_config(&[("tfp", EXT), ("oth", &other)]);
+    app.config_dir = croft.clone();
+    app.disabled_extensions.clear();
+    let toggle_tfp = |app: &mut App| {
+        app.extensions
+            .set_items(crate::widgets::extensions::items_from_summaries(
+                crate::lsp::manifest::summaries(&[EXT]),
+                &app.disabled_extensions,
+            ));
+        let pos = app
+            .extensions
+            .visible_indices()
+            .iter()
+            .position(|&i| app.extensions.items()[i].id == "tfp")
+            .expect("the tfp row is visible");
+        app.extensions.select(pos);
+        app.toggle_selected_extension();
+    };
+    assert!(crate::prefs::trust_mcp_tool_in(&croft, "tfp.go", "fp1"));
+    assert!(crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o1"));
+    toggle_tfp(&mut app);
+    assert!(app.disabled_extensions.contains("tfp"), "{}", app.status);
+    assert!(
+        crate::prefs::trust_mcp_tool_in(&croft, "tfp.go", "fp2"),
+        "the changed tool is approved afresh"
+    );
+    assert!(
+        !crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o2"),
+        "another extension's record stays"
+    );
+    toggle_tfp(&mut app);
+    assert!(!app.disabled_extensions.contains("tfp"), "{}", app.status);
+    assert!(!crate::prefs::trust_mcp_tool_in(&croft, "tfp.go", "fp3"));
+
+    // 3) `.vscode/extensions.json` recommendations appear under FROM VS CODE (#352).
+    std::fs::create_dir(tmp.path().join(".vscode")).unwrap();
+    std::fs::write(
+        tmp.path().join(".vscode").join("extensions.json"),
+        r#"{ "recommendations": ["rust-lang.rust-analyzer", "nobody.nothing"] }"#,
+    )
+    .unwrap();
+    app.refresh_extensions();
+    let ids: Vec<String> = app
+        .extensions
+        .items()
+        .iter()
+        .filter(|i| i.vscode)
+        .map(|i| i.id.clone())
+        .collect();
+    assert_eq!(ids, ["rust-lang.rust-analyzer", "nobody.nothing"]);
+    let pos = app
+        .extensions
+        .visible_indices()
+        .iter()
+        .position(|&i| app.extensions.items()[i].id == "rust-lang.rust-analyzer")
+        .expect("the rust-analyzer row is visible");
+    app.extensions.select(pos);
+    let before = app.disabled_extensions.clone();
+    app.toggle_selected_extension();
+    assert!(
+        app.status
+            .starts_with("rust-lang.rust-analyzer: built in: lsp-rust"),
+        "the status restates the row: {}",
+        app.status
+    );
+    assert_eq!(app.disabled_extensions, before, "nothing was toggled");
 }
 
+/// #1053: cancelling a lossy-save prompt and editing the buffer forces a fresh
+/// prompt naming the newly typed character before S writes.
 #[test]
 fn an_edit_between_refusal_and_consent_forces_a_fresh_prompt() {
-    // The lossy-save prompt names the characters the buffer held when it
-    // asked (#1053). Cancelled, then typed into, the next Cmd+S asks again,
-    // now naming the new character too, and only S there writes.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "a.txt", "plain");
     app.editor
@@ -469,141 +510,5 @@ fn an_edit_between_refusal_and_consent_forces_a_fresh_prompt() {
         std::fs::read(tmp.path().join("a.txt")).unwrap(),
         b"&#35486;&#26085;",
         "consent given after the prompt that named both characters writes"
-    );
-}
-
-/// #352: a workspace's `.vscode/extensions.json` recommendations appear in the
-/// Extensions panel under FROM VS CODE with what croft has for each.
-#[test]
-fn workspace_extension_recommendations_show_under_from_vscode() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir(tmp.path().join(".vscode")).unwrap();
-    std::fs::write(
-        tmp.path().join(".vscode").join("extensions.json"),
-        r#"{ "recommendations": ["rust-lang.rust-analyzer", "nobody.nothing"] }"#,
-    )
-    .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.refresh_extensions();
-    let ids: Vec<String> = app
-        .extensions
-        .items()
-        .iter()
-        .filter(|i| i.vscode)
-        .map(|i| i.id.clone())
-        .collect();
-    assert_eq!(ids, ["rust-lang.rust-analyzer", "nobody.nothing"]);
-
-    // Toggling a built-in row is an answer, not an install: the status names
-    // the extension and what croft has for it, and nothing is disabled.
-    let visible = app.extensions.visible_indices();
-    let pos = visible
-        .iter()
-        .position(|&i| app.extensions.items()[i].id == "rust-lang.rust-analyzer")
-        .expect("the row is visible");
-    app.extensions.select(pos);
-    let before = app.disabled_extensions.clone();
-    app.toggle_selected_extension();
-    assert!(
-        app.status
-            .starts_with("rust-lang.rust-analyzer: built in: lsp-rust"),
-        "the status restates the row: {}",
-        app.status
-    );
-    assert_eq!(app.disabled_extensions, before, "nothing was toggled");
-}
-
-/// #624 review: toggling an extension off and on re-approves its tools, as
-/// the refusal says: turning it off forgets the fingerprints of the
-/// commands it declares, and only those, so the next run trusts afresh.
-#[test]
-fn toggling_an_extension_off_forgets_its_tool_fingerprints() {
-    const EXT: &str = r#"
-id = "tfp"
-name = "tfp"
-api_version = 1
-[[mcp_servers]]
-id = "srv"
-command = "/bin/false"
-[[commands]]
-id = "tfp.go"
-title = "tfp: go"
-server = "srv"
-tool = "go"
-"#;
-    let other = EXT.replace("tfp", "oth");
-    let (_scratch, croft) = scratch_config(&[("tfp", EXT), ("oth", &other)]);
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.config_dir = croft.clone();
-    // The panel lists the real user dir; seat the scratch extension's row.
-    // A toggle refreshes the panel from that dir, so re-seat before each.
-    let toggle_tfp = |app: &mut App| {
-        app.extensions
-            .set_items(crate::widgets::extensions::items_from_summaries(
-                crate::lsp::manifest::summaries(&[EXT]),
-                &app.disabled_extensions,
-            ));
-        let visible = app.extensions.visible_indices();
-        let pos = visible
-            .iter()
-            .position(|&i| app.extensions.items()[i].id == "tfp")
-            .expect("the tfp row is visible");
-        app.extensions.select(pos);
-        app.toggle_selected_extension();
-    };
-    assert!(crate::prefs::trust_mcp_tool_in(&croft, "tfp.go", "fp1"));
-    assert!(crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o1"));
-    toggle_tfp(&mut app);
-    assert!(app.disabled_extensions.contains("tfp"), "{}", app.status);
-    assert!(
-        crate::prefs::trust_mcp_tool_in(&croft, "tfp.go", "fp2"),
-        "the changed tool is approved afresh"
-    );
-    assert!(
-        !crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o2"),
-        "another extension's record stays"
-    );
-    // Turning it back on keeps the new record: a further change is refused.
-    toggle_tfp(&mut app);
-    assert!(!app.disabled_extensions.contains("tfp"), "{}", app.status);
-    assert!(!crate::prefs::trust_mcp_tool_in(&croft, "tfp.go", "fp3"));
-}
-
-/// Uninstalling an extension forgets its tools' fingerprints, so a re-added
-/// newer version approves its tools afresh instead of being refused.
-#[test]
-fn uninstalling_an_extension_forgets_its_tool_fingerprints() {
-    // Only a catalog entry uninstalls, so the fixture is the bundled Time
-    // sidecar beside a hand-added extension whose record must stay.
-    const TIME: &str = include_str!("../../../assets/catalog/mcp-time/extension.toml");
-    const OTH: &str = r#"
-id = "oth"
-name = "oth"
-api_version = 1
-[[mcp_servers]]
-id = "srv"
-command = "/bin/false"
-[[commands]]
-id = "oth.go"
-title = "oth: go"
-server = "srv"
-tool = "go"
-"#;
-    let (_scratch, croft) = scratch_config(&[("mcp-time", TIME), ("oth", OTH)]);
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.config_dir = croft.clone();
-    assert!(crate::prefs::trust_mcp_tool_in(&croft, "time.now", "fp1"));
-    assert!(crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o1"));
-    app.perform_extension_uninstall("mcp-time");
-    assert!(app.status.starts_with("Uninstalled"), "{}", app.status);
-    assert!(
-        crate::prefs::trust_mcp_tool_in(&croft, "time.now", "fp2"),
-        "the re-added tool is approved afresh"
-    );
-    assert!(
-        !crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o2"),
-        "another extension's record stays"
     );
 }

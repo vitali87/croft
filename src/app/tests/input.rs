@@ -58,120 +58,19 @@ fn shift_alt_drag_starts_a_column_selection() {
     }
 }
 
+/// All three At Click commands refuse keyboard invocations (`last_mouse_pos ==
+/// None`) and refuse non-text views (such as a hex view) with their own
+/// command-specific statuses, rather than acting on unseen buffer coordinates.
 #[test]
-fn the_at_click_commands_all_refuse_a_non_text_view() {
-    // All three At Click commands guard on `has_non_text_view`, because
-    // `buffer_pos_at` maps cells from the TEXT layout and still returns a
-    // position on a diff/sheet/hex/log view — so without the guard they would
-    // act on coordinates belonging to a buffer the user is not looking at.
-    //
-    // Short-circuiting all three guards to false leaves the full suite green,
-    // so the guards shipped unpinned. Each arm asserts its OWN status, since
-    // a shared assertion would pass with two of the three guards deleted.
+fn at_click_commands_refuse_keyboard_invocation_and_non_text_views() {
+    use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("a.bin");
     std::fs::write(&bin, [0u8, 1, 2, 3, 4, 5, 6, 7]).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.hex = Some(crate::hex::HexView::open(&bin).unwrap());
 
-    // Positive control: without this the test passes vacuously if the fixture
-    // ever stops producing a non-text view.
-    assert!(
-        app.editor.has_non_text_view(),
-        "precondition: the fixture must actually open a non-text view, or \
-         every assertion below is about the ordinary text path"
-    );
-    // And the commands must have a click to act on, or they take the
-    // keyboard-invocation arm and refuse for an unrelated reason.
-    app.last_mouse_pos = Some((10, 10));
-
-    for (cmd, want) in [
-        (
-            crate::widgets::command_palette::Command::MouseAddCursorAtClick,
-            "No cursors in this view",
-        ),
-        (
-            crate::widgets::command_palette::Command::MouseGoToDefinitionAtClick,
-            "No definitions in this view",
-        ),
-        (
-            crate::widgets::command_palette::Command::MouseOpenLinkAtClick,
-            "No links in this view",
-        ),
-    ] {
-        app.status = String::from("untouched");
-        app.run_command(cmd);
-        assert_eq!(
-            app.status, want,
-            "{cmd:?} must refuse on a non-text view rather than acting on a \
-             buffer position the user cannot see"
-        );
-    }
-}
-
-#[test]
-fn a_modified_double_click_can_fire_at_all() {
-    // The dispatch deliberately refuses to record a MODIFIED click into the
-    // built-in trackers: they are shared with the editor's plain select-word,
-    // so arming them with a ctrl+click would make the user's next ORDINARY
-    // click select a word they never asked for. But `double_click` is only
-    // classified by asking a tracker whether it just saw a click here — so
-    // with nothing recording modified clicks, `ctrl+double_click` could never
-    // become true and the binding was unreachable. A separate tracker keeps
-    // both rules: the built-in one stays unarmed, the modified pair is seen.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    // Bound in `terminal`, not `editor`: with no file open the editor is never
-    // laid out (`last_area` comes back height 0), so no click coordinate can
-    // land in it and the binding's `when` could never match. The terminal is
-    // always present, and this test is about whether a modified double-click
-    // can fire AT ALL — the region it fires in is incidental.
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[{"key": "ctrl+double_click", "command": "toggle_word_wrap", "when": "terminal"}]"#,
-    );
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-
-    let before = app.editor.wrap_enabled();
-    let area = app.terminals[0].last_area;
-    assert!(
-        area.width > 4 && area.height > 2,
-        "the terminal must be laid out, or the click lands nowhere and this \
-         test passes or fails for reasons unrelated to double-click tracking"
-    );
-    let (col, row) = (area.x + 2, area.y + 1);
-
-    // First ctrl+click: arms the modified tracker, fires nothing (no `click`
-    // row is bound), and must NOT arm the plain tracker.
-    let mut first = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    first.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(first);
-    assert_eq!(
-        app.editor.wrap_enabled(),
-        before,
-        "the first click of the pair is not yet a double"
-    );
-
-    // Second ctrl+click at the same cell: now it is a double, so it fires.
-    let mut second = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    second.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(second);
-    assert_ne!(
-        app.editor.wrap_enabled(),
-        before,
-        "ctrl+double_click must be reachable, not permanently dead"
-    );
-}
-
-#[test]
-fn the_at_click_commands_refuse_a_keyboard_invocation() {
-    // Each reads the click through `last_mouse_pos`, which a palette or
-    // chord invocation leaves None. They must say so rather than guess at
-    // the caret and act somewhere the user never pointed.
-    use crate::widgets::command_palette::Command;
-    let (mut app, _tmp) = tree_app_with_keymap("[]");
+    // Keyboard invocation leaves `last_mouse_pos` None; each command refuses
+    // rather than guessing at the caret.
     for (cmd, want) in [
         (
             Command::MouseAddCursorAtClick,
@@ -191,6 +90,97 @@ fn the_at_click_commands_refuse_a_keyboard_invocation() {
         app.run_command(cmd);
         assert_eq!(app.status, want, "{cmd:?} must refuse a keyboard call");
     }
+
+    // With a non-text view open and a real click position, each arm must hit
+    // its own `has_non_text_view` guard instead of mapping coordinates through
+    // the text layout.
+    app.editor.hex = Some(crate::hex::HexView::open(&bin).unwrap());
+    assert!(
+        app.editor.has_non_text_view(),
+        "precondition: fixture must open a non-text view"
+    );
+    app.last_mouse_pos = Some((10, 10));
+
+    for (cmd, want) in [
+        (Command::MouseAddCursorAtClick, "No cursors in this view"),
+        (
+            Command::MouseGoToDefinitionAtClick,
+            "No definitions in this view",
+        ),
+        (Command::MouseOpenLinkAtClick, "No links in this view"),
+    ] {
+        app.status = String::from("untouched");
+        app.run_command(cmd);
+        assert_eq!(
+            app.status, want,
+            "{cmd:?} must refuse on a non-text view rather than acting on a \
+             buffer position the user cannot see"
+        );
+    }
+}
+
+/// Modified double-clicks use `ModifiedClickTracker`: two stationary
+/// `ctrl+click`s fire a bound `ctrl+double_click`, while dragging away between
+/// clicks clears the tracker so returning to the origin does not fire.
+#[test]
+fn modified_double_click_fires_on_pair_and_clears_on_drag() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.keymap = crate::keymap::Keymap::from_json(
+        r#"[{"key": "ctrl+double_click", "command": "toggle_word_wrap", "when": "terminal"}]"#,
+    );
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    let area = app.terminals[0].last_area;
+    assert!(
+        area.width > 4 && area.height > 2,
+        "terminal must be laid out"
+    );
+    let (col, row) = (area.x + 2, area.y + 1);
+    let ctrl_down = |c, r| {
+        let mut ev = mouse(MouseEventKind::Down(MouseButton::Left), c, r);
+        ev.modifiers = KeyModifiers::CONTROL;
+        ev
+    };
+
+    // First ctrl+click arms the modified tracker without firing; second fires
+    // the double and clears the tracker.
+    let before = app.editor.wrap_enabled();
+    app.handle_mouse(ctrl_down(col, row));
+    assert_eq!(
+        app.editor.wrap_enabled(),
+        before,
+        "the first click of the pair is not yet a double"
+    );
+    app.handle_mouse(ctrl_down(col, row));
+    assert_ne!(
+        app.editor.wrap_enabled(),
+        before,
+        "ctrl+double_click must be reachable, not permanently dead"
+    );
+
+    // Dragging well away cancels the pending pair so clicking back at the
+    // origin does not fire.
+    let after_double = app.editor.wrap_enabled();
+    app.handle_mouse(ctrl_down(col, row));
+    let mut drag = mouse(MouseEventKind::Drag(MouseButton::Left), col + 20, row + 3);
+    drag.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse(drag);
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        col + 20,
+        row + 3,
+    ));
+    app.handle_mouse(ctrl_down(col, row));
+    assert_eq!(
+        app.editor.wrap_enabled(),
+        after_double,
+        "a modified click that dragged away must not pair with the click it \
+         returns to, but the double fired"
+    );
 }
 
 #[test]
@@ -221,29 +211,9 @@ fn an_unmatched_modified_click_does_not_arm_the_tracker() {
         "terminal must be laid out"
     );
     // A line of output IN FRONT of the token, so the ordering that used to
-    // break these tests is the one this test always runs (#397), and the cell
-    // is SEARCHED rather than assumed.
-    //
-    // Assuming it made this test conditionally vacuous, which is worse than
-    // plainly vacuous: measured both ways, with `ClickTracker::record`'s
-    // modifier guard deliberately broken, it FAILED with the token on the
-    // assumed row and PASSED with the token one row down. So it discriminated
-    // whenever it was checked by hand and went blind precisely under load,
-    // which is the only condition it exists to cover. The negative assertion
-    // at the end is satisfied by a click that lands on blank and selects
-    // nothing, whether or not the tracker armed.
-    // One call rather than two, which is fewer moving parts and nothing more:
-    // `cell_carrying` searches every cell of every row, so a prompt landing
-    // between two feeds and prefixing the payload row is tolerated either way.
-    // The sibling tests still feed their decoy and payload separately.
-    //
-    // The payload row OPENS with a shell-shaped prefix on purpose. It is what
-    // gives the span predicate a red state: under a row-level `contains` the
-    // search resolves the `b` of `bash-5.2$`, `select_word_at` takes the word
-    // there instead of the token, and the positive control below fails by
-    // name. Every other fixture in this file prints its needle at column 0,
-    // where a row test and a span test pick the same cell and the refinement
-    // cannot go red.
+    // break these tests is the one this test always runs (#397), and the
+    // payload row opens with a shell-shaped prefix so `cell_carrying` must
+    // match the token span rather than the whole row.
     app.terminals[0].feed_bytes_for_test(
         b"a prompt got here first\r\nbash-5.2$ hello_world_token some other text\r\n",
     );
@@ -251,8 +221,8 @@ fn an_unmatched_modified_click_does_not_arm_the_tracker() {
     let (col, row) = cell_carrying(&app.terminals[0], "hello_world_token")
         .expect("the pane must show THIS test's token, or there is no word to mis-select");
 
-    // Precondition: the CTRL click must match nothing, or it returns early
-    // from the matched dispatch and never reaches the built-in.
+    // Precondition: the CTRL click must match nothing and not be a double-click
+    // prefix, so it falls all the way through to the built-in.
     let ctrl_gesture = crate::keymap::Gesture {
         kind: crate::keymap::GestureKind::Click,
         mods: KeyModifiers::CONTROL,
@@ -285,80 +255,15 @@ fn an_unmatched_modified_click_does_not_arm_the_tracker() {
          selection was {selected:?}"
     );
 
-    // The POSITIVE half, over the same cell. Without it, "the tracker stayed
-    // unarmed" and "word selection could never have happened here" are the
-    // same green: a click landing somewhere unselectable satisfies the
-    // negative whatever the tracker did.
-    //
-    // ONE more click, not two. The plain click above DID arm the tracker -
-    // that is the behaviour being contrasted with the ctrl+click, which must
-    // not - so this one pairs with it (`is_double` allows a one-column drift)
-    // and selects the word. A second click would then start a FRESH
-    // single-cell selection and wipe it, which is what the first draft of this
-    // control did and why it failed.
+    // Positive control: one more plain click pairs with the plain click above
+    // (`is_double` allows a one-column drift) and selects the exact word.
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
-    // The WORD, exactly. `select_word_at` brackets the alphanumeric run
-    // around the pivot and `selection_text` extracts that span, so a correct
-    // select yields the token and nothing else; `contains` would also accept
-    // a selection wider than the word, which is the shape a scroll-clock
-    // rebase can produce. This PR tightened two status assertions for the
-    // same reason, so its own new control should not be looser.
     assert_eq!(
         app.terminal().selection_text(),
         "hello_world_token",
         "a PLAIN click pairing with the plain click above must select the \
          word: the tracker arms on plain clicks and refuses only modified \
          ones, and without this the negative above proves nothing"
-    );
-}
-
-#[test]
-fn a_modified_click_that_drags_away_does_not_pair_with_the_click_it_returns_to() {
-    // The built-in trackers get `clear_if_moved` on every drag, so click,
-    // drag away, click back is not a double. `ModifiedClickTracker` has no
-    // such call anywhere, so the modified pair fires where the identical
-    // unmodified sequence correctly does not.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[{"key": "ctrl+double_click", "command": "toggle_word_wrap", "when": "terminal"}]"#,
-    );
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-
-    let area = app.terminals[0].last_area;
-    assert!(
-        area.width > 4 && area.height > 2,
-        "terminal must be laid out"
-    );
-    let (col, row) = (area.x + 2, area.y + 1);
-
-    let before = app.editor.wrap_enabled();
-    let mut ctrl = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    ctrl.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(ctrl);
-
-    // Drag well away, then release, then click the origin again.
-    let mut drag = mouse(MouseEventKind::Drag(MouseButton::Left), col + 20, row + 3);
-    drag.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(drag);
-    app.handle_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        col + 20,
-        row + 3,
-    ));
-
-    let mut back = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    back.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(back);
-
-    assert_eq!(
-        app.editor.wrap_enabled(),
-        before,
-        "a modified click that dragged away must not pair with the click it \
-         returns to, but the double fired"
     );
 }
 
@@ -392,12 +297,6 @@ fn cmd_clicking_a_non_web_hyperlink_refuses_instead_of_opening() {
                 .map(|c| (r, c))
         })
     };
-    // Load-scaled rather than a fresh constant (#307): this budget was raised
-    // 5s -> 8s once already, which is the shape of a number that cannot be
-    // guessed from inside one test. The 1000ms literal that first replaced
-    // it was under-calibrated against its own siblings and still lost on a
-    // loaded box, so it now shares `SHELL_PAINT_BASE` with the other
-    // wait-for-the-shell-to-paint test (#397).
     crate::test_budget::await_spawned(
         crate::test_budget::tests::SHELL_PAINT_BASE,
         "the shell to paint the linked cell",
@@ -426,36 +325,64 @@ fn cmd_clicking_a_non_web_hyperlink_refuses_instead_of_opening() {
     );
 }
 
+/// Terminal input protocol setup requests `DISAMBIGUATE_ESCAPE_CODES` without
+/// `REPORT_ALL_KEYS_AS_ESCAPE_CODES`, and enables focus reporting (mode 1004)
+/// on takeover while turning it off on every restore path.
 #[test]
-fn keyboard_enhancement_flags_request_disambiguate_escape_codes() {
-    let f = keyboard_enhancement_flags();
+fn terminal_input_protocol_flags_and_focus_reports() {
+    use crossterm::event::KeyboardEnhancementFlags;
+    let flags = keyboard_enhancement_flags();
     assert!(
-        f.contains(crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        flags.contains(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
         "Cmd / modifier delivery requires DISAMBIGUATE_ESCAPE_CODES"
     );
-}
-
-#[test]
-fn keyboard_enhancement_flags_do_not_force_all_keys_as_escapes() {
-    // REPORT_ALL_KEYS_AS_ESCAPE_CODES rewrites plain printable input.
-    // We only need the disambiguation bit, not the all-keys bit.
-    let f = keyboard_enhancement_flags();
     assert!(
-        !f.contains(crossterm::event::KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES),
+        !flags.contains(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES),
         "we should not opt into REPORT_ALL_KEYS_AS_ESCAPE_CODES"
+    );
+
+    let takeover = String::from_utf8(takeover_mode_seq()).unwrap();
+    assert!(
+        takeover.contains("\x1b[?1004h"),
+        "takeover must enable focus reports: {takeover:?}"
+    );
+    let restore = String::from_utf8_lossy(TERMINAL_RESTORE_SEQ);
+    assert!(
+        restore.contains("\x1b[?1004l"),
+        "the restore sequence must disable focus reports"
+    );
+    assert!(
+        !restore.contains("\x1b[?1004h"),
+        "restoring must never re-enable them"
     );
 }
 
-/// Screencast Mode: Shift+F8 shows each key pressed, typing as one run, and
-/// the command the palette ran beside its Enter, above the Zen hint, until
-/// the keys have lingered. Shift+F8 again stops it.
+/// Screencast Mode (`Shift+F8`): lights clicked cells until `CLICK_LIT_FOR`,
+/// shows typed keys and the palette command beside Enter above the Zen hint
+/// until `LINGER`, and toggles cleanly off without tripping the F8 perf HUD.
 #[test]
-fn screencast_mode_shows_the_keys_and_names_what_the_palette_ran() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+fn screencast_mode_displays_keys_clicks_and_fades() {
+    use crossterm::event::MouseButton;
+    let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
+    let lit = |app: &mut App| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        term.backend().buffer()[(col, row)].bg == app.theme.accent()
+    };
+
+    press(&mut app, MouseButton::Left, (col, row));
+    assert!(!lit(&mut app), "only while Screencast Mode is on");
+
     app.handle_key(key(KeyCode::F(8), KeyModifiers::SHIFT))
         .unwrap();
     assert!(app.screencast.is_on(), "{}", app.status);
+
+    press(&mut app, MouseButton::Left, (col, row));
+    assert!(lit(&mut app), "a click lights the cell it landed on");
+    let click_now = std::time::Instant::now();
+    assert!(app.screencast.expire(click_now + screencast::CLICK_LIT_FOR));
+    assert!(!lit(&mut app), "the click highlight fades");
+
     assert!(run_palette_row_titled(&mut app, "View: Toggle Zen Mode"));
     let screen = draw_screen(&mut app, 120, 30);
     assert!(
@@ -470,6 +397,7 @@ fn screencast_mode_shows_the_keys_and_names_what_the_palette_ran() {
     assert!(!app.screencast.expire(now));
     assert!(app.screencast.expire(now + screencast::LINGER));
     assert!(!draw_screen(&mut app, 120, 30).contains("Enter  View"));
+
     app.handle_key(key(KeyCode::F(8), KeyModifiers::SHIFT))
         .unwrap();
     assert!(!app.screencast.is_on());
@@ -557,27 +485,6 @@ fn screencast_mode_leaves_out_typing_into_a_password_field_or_the_shell() {
     );
 }
 
-/// Screencast Mode lights the cell a click lands on, for a recording that
-/// has no mouse pointer in it, and lets it fade.
-#[test]
-fn screencast_mode_lights_a_clicked_cell_until_it_fades() {
-    use crossterm::event::MouseButton;
-    let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
-    let lit = |app: &mut App| {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-        term.draw(|f| app.render(f)).unwrap();
-        term.backend().buffer()[(col, row)].bg == app.theme.accent()
-    };
-    press(&mut app, MouseButton::Left, (col, row));
-    assert!(!lit(&mut app), "only while Screencast Mode is on");
-    app.toggle_screencast_mode();
-    press(&mut app, MouseButton::Left, (col, row));
-    assert!(lit(&mut app));
-    let now = std::time::Instant::now();
-    assert!(app.screencast.expire(now + screencast::CLICK_LIT_FOR));
-    assert!(!lit(&mut app));
-}
-
 /// A click on the cell being edited keeps the edit open: nothing commits.
 #[test]
 fn a_click_on_the_cell_being_edited_keeps_editing() {
@@ -591,150 +498,205 @@ fn a_click_on_the_cell_being_edited_keeps_editing() {
     assert!(view.cell_edits.is_empty() && !app.editor.dirty);
 }
 
+/// `parse_dropped_paths` accepts single paths, user-named PNGs under temp dirs,
+/// `file://` URLs, backslash-escaped spaces, quoted paths, newline- and
+/// space-separated multi-file drops (including non-ASCII names), and rejects
+/// plain text or nonexistent paths.
 #[test]
-fn parse_dropped_paths_accepts_a_single_existing_absolute_path() {
+fn parse_dropped_paths_handles_urls_escaping_quotes_multifile_and_rejects_nonpaths() {
     let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("dropped.txt");
-    std::fs::write(&f, "hi").unwrap();
-    let parsed = parse_dropped_paths(&format!("{}\n", f.display()));
-    assert_eq!(parsed, vec![f]);
-}
-
-#[test]
-fn parse_dropped_paths_keeps_user_pngs_that_happen_to_share_a_temp_dir() {
-    // The filter must key on the `iTerm2.<rand>.png` filename
-    // pattern, not just "anything under /tmp". A real user-authored
-    // PNG that happens to live under a temp directory must still be
-    // accepted, otherwise the heuristic over-fires.
-    let tmp = tempfile::tempdir().unwrap();
-    let temp_dir = tmp.path().join("T");
+    let root = tmp.path();
+    let dropped = root.join("dropped.txt");
+    let temp_dir = root.join("T");
     std::fs::create_dir_all(&temp_dir).unwrap();
     let user_png = temp_dir.join("my_screenshot.png");
+    let with_space = root.join("with space.txt");
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    let mp3_a = root.join("02 Аленький цветочек.mp3");
+    let mp3_b = root.join("03 Буратино.mp3");
+    let plain = root.join("plain.txt");
+
+    std::fs::write(&dropped, "hi").unwrap();
     std::fs::write(&user_png, b"\x89PNG\r\n\x1a\n").unwrap();
-    let parsed = parse_dropped_paths(&format!("{}\n", user_png.display()));
-    assert_eq!(
-        parsed,
-        vec![user_png.clone()],
-        "a user-named PNG under a temp dir must still be droppable — only the literal iTerm2.<rand>.png pattern is the artefact"
-    );
-}
-
-#[test]
-fn parse_dropped_paths_strips_file_url_prefix_and_decodes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("with space.txt");
-    std::fs::write(&f, "hi").unwrap();
-    let url = format!("file://{}/with%20space.txt", tmp.path().to_string_lossy());
-    let parsed = parse_dropped_paths(&url);
-    assert_eq!(parsed, vec![f]);
-}
-
-#[test]
-fn parse_dropped_paths_handles_backslash_escaped_spaces() {
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("with space.txt");
-    std::fs::write(&f, "hi").unwrap();
-    let escaped = format!("{}/with\\ space.txt", tmp.path().to_string_lossy());
-    let parsed = parse_dropped_paths(&escaped);
-    assert_eq!(parsed, vec![f]);
-}
-
-#[test]
-fn parse_dropped_paths_supports_multi_file_drop_via_newlines() {
-    let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("a.txt");
-    let b = tmp.path().join("b.txt");
+    std::fs::write(&with_space, "hi").unwrap();
     std::fs::write(&a, "1").unwrap();
     std::fs::write(&b, "2").unwrap();
-    let payload = format!("{}\n{}\n", a.display(), b.display());
-    let parsed = parse_dropped_paths(&payload);
-    assert_eq!(parsed.len(), 2);
-    assert!(parsed.contains(&a));
-    assert!(parsed.contains(&b));
+    std::fs::write(&mp3_a, "x").unwrap();
+    std::fs::write(&mp3_b, "y").unwrap();
+    std::fs::write(&plain, "x").unwrap();
+
+    let base = root.to_string_lossy();
+    let single_cases = [
+        (
+            "single absolute path",
+            format!("{}\n", dropped.display()),
+            dropped.clone(),
+        ),
+        (
+            "user PNG under temp dir (only iTerm2.<rand>.png is filtered)",
+            format!("{}\n", user_png.display()),
+            user_png.clone(),
+        ),
+        (
+            "file:// URL with %20",
+            format!("file://{base}/with%20space.txt"),
+            with_space.clone(),
+        ),
+        (
+            "backslash-escaped space",
+            format!("{base}/with\\ space.txt"),
+            with_space.clone(),
+        ),
+        (
+            "double-quoted path with space",
+            format!("\"{}\"", with_space.display()),
+            with_space.clone(),
+        ),
+    ];
+    for (label, payload, expected) in single_cases {
+        assert_eq!(parse_dropped_paths(&payload), [expected], "{label}");
+    }
+
+    let multi_cases = [
+        (
+            "newline-separated multi-file drop",
+            format!("{}\n{}\n", a.display(), b.display()),
+            [a.clone(), b.clone()],
+        ),
+        (
+            "space-separated iTerm2 Finder drop with backslash-escaped Cyrillic spaces",
+            format!("{base}/02\\ Аленький\\ цветочек.mp3 {base}/03\\ Буратино.mp3"),
+            [mp3_a.clone(), mp3_b.clone()],
+        ),
+        (
+            "mixed unquoted and double-quoted paths",
+            format!("{} \"{}\"", plain.display(), with_space.display()),
+            [plain.clone(), with_space.clone()],
+        ),
+    ];
+    for (label, payload, expected) in multi_cases {
+        let parsed = parse_dropped_paths(&payload);
+        assert_eq!(parsed.len(), expected.len(), "{label}: got {parsed:?}");
+        for want in &expected {
+            assert!(
+                parsed.contains(want),
+                "{label}: missing {want:?} in {parsed:?}"
+            );
+        }
+    }
+
+    for (label, payload) in [
+        (
+            "plain text is not hijacked",
+            "hello world this is some text",
+        ),
+        (
+            "nonexistent path is skipped",
+            "/this/path/definitely/does/not/exist",
+        ),
+    ] {
+        assert!(parse_dropped_paths(payload).is_empty(), "{label}");
+    }
 }
 
+/// #414: `normalise_dropped_token` decodes percent-encoded UTF-8 `file://`
+/// URLs without Latin-1 mojibake, preserves literal `+` and malformed `%`
+/// escapes, drops invalid/truncated UTF-8 escapes, and `is_pure_path_payload`
+/// separates Finder drag-drops from text pastes containing paths.
 #[test]
-fn parse_dropped_paths_supports_multi_file_drop_via_unescaped_spaces() {
-    // iTerm2's Finder-drop format for two files with spaces in their
-    // names is `<path1> <path2>`, where spaces inside a path are
-    // backslash-escaped and the separator between paths is a literal
-    // space. Make sure both paths come through.
-    let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("02 Аленький цветочек.mp3");
-    let b = tmp.path().join("03 Буратино.mp3");
-    std::fs::write(&a, "x").unwrap();
-    std::fs::write(&b, "y").unwrap();
-    let payload = format!(
-        "{}/02\\ Аленький\\ цветочек.mp3 {}/03\\ Буратино.mp3",
-        tmp.path().to_string_lossy(),
-        tmp.path().to_string_lossy(),
-    );
-    let parsed = parse_dropped_paths(&payload);
-    assert_eq!(parsed.len(), 2, "expected two paths, got {parsed:?}");
-    assert!(parsed.contains(&a));
-    assert!(parsed.contains(&b));
+fn dropped_token_normalisation_and_pure_path_payload_detection() {
+    use std::path::PathBuf;
+    for (label, input, expected) in [
+        (
+            "percent-encoded UTF-8",
+            "file:///tmp/caf%C3%A9/%E4%B8%AD%E6%96%87.txt",
+            Some("/tmp/caf\u{e9}/\u{4e2d}\u{6587}.txt"),
+        ),
+        (
+            "literal non-ASCII in URL",
+            "file:///tmp/caf\u{e9}",
+            Some("/tmp/caf\u{e9}"),
+        ),
+        (
+            "percent-encoded space",
+            "file:///tmp/a%20b",
+            Some("/tmp/a b"),
+        ),
+        ("single-quoted path", "'/tmp/x y'", Some("/tmp/x y")),
+        (
+            "plus is literal in file URL",
+            "file:///tmp/a+b",
+            Some("/tmp/a+b"),
+        ),
+        ("non-hex percent", "file:///tmp/a%zzb", Some("/tmp/a%zzb")),
+        (
+            "short trailing percent",
+            "file:///tmp/a%2",
+            Some("/tmp/a%2"),
+        ),
+        ("bare trailing percent", "file:///tmp/a%", Some("/tmp/a%")),
+        ("invalid UTF-8 byte dropped", "file:///tmp/%FF", None),
+        ("truncated UTF-8 lead dropped", "file:///tmp/%C3", None),
+    ] {
+        assert_eq!(
+            super::normalise_dropped_token(input),
+            expected.map(PathBuf::from),
+            "{label}: {input}"
+        );
+    }
+
+    for (payload, expected) in [
+        ("/Users/v/Documents/foo.txt", true),
+        ("/Users/v/a.txt /Users/v/b.txt", true),
+        ("'/Users/v/with space.txt'", true),
+        ("cat /etc/hosts", false),
+        ("see /Users/v/foo.txt please", false),
+        ("relative/path.txt", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            super::is_pure_path_payload(payload),
+            expected,
+            "{payload:?}"
+        );
+    }
 }
 
+/// Finder drag-drops route by focused pane and active sidebar view: moving
+/// into the workspace on Explorer, queueing an scp copy onto Remote Explorer
+/// (or reporting no host), and pasting the path into a focused Terminal or
+/// Editor even when the Remote sidebar is open.
 #[test]
-fn parse_dropped_paths_keeps_quoted_path_with_space_intact() {
-    let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("with space.txt");
-    std::fs::write(&a, "x").unwrap();
-    let payload = format!("\"{}\"", a.display());
-    let parsed = parse_dropped_paths(&payload);
-    assert_eq!(parsed, vec![a]);
-}
-
-#[test]
-fn parse_dropped_paths_handles_mix_of_quoted_and_escaped_paths() {
-    let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("plain.txt");
-    let b = tmp.path().join("with space.txt");
-    std::fs::write(&a, "x").unwrap();
-    std::fs::write(&b, "y").unwrap();
-    let payload = format!("{} \"{}\"", a.display(), b.display(),);
-    let parsed = parse_dropped_paths(&payload);
-    assert_eq!(parsed.len(), 2, "got {parsed:?}");
-    assert!(parsed.contains(&a));
-    assert!(parsed.contains(&b));
-}
-
-#[test]
-fn parse_dropped_paths_returns_empty_for_plain_text() {
-    // Plain typed text must not be hijacked as a drop import.
-    let parsed = parse_dropped_paths("hello world this is some text");
-    assert!(parsed.is_empty());
-}
-
-#[test]
-fn parse_dropped_paths_skips_nonexistent_paths() {
-    let parsed = parse_dropped_paths("/this/path/definitely/does/not/exist");
-    assert!(parsed.is_empty());
-}
-
-#[test]
-fn finder_drop_into_explorer_moves_file_into_workspace() {
+fn finder_drop_routes_by_focused_pane_and_sidebar_view() {
     let workspace = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    let src = outside.path().join("dragged.txt");
-    std::fs::write(&src, "hello").unwrap();
+    let exp_src = outside.path().join("dragged.txt");
+    let term_src = outside.path().join("term_dragged.txt");
+    let edit_src = outside.path().join("e.txt");
+    let scp_src = outside.path().join("scp_dragged.txt");
+    let nohost_src = outside.path().join("nohost.txt");
+    std::fs::write(&exp_src, "hello").unwrap();
+    std::fs::write(&term_src, "hello").unwrap();
+    std::fs::write(&edit_src, "x").unwrap();
+    std::fs::write(&scp_src, "hello").unwrap();
+    std::fs::write(&nohost_src, "hi").unwrap();
+
     let mut app = App::new(workspace.path().to_path_buf()).unwrap();
+
+    // Explorer focused: moves the file into the workspace.
     app.focus_pane(Pane::Tree);
     app.set_sidebar_view(SidebarView::Explorer);
-    app.handle_paste(&format!("{}\n", src.display()));
+    app.handle_paste(&format!("{}\n", exp_src.display()));
     let dest = workspace.path().join("dragged.txt");
     assert!(dest.exists(), "file should land in the workspace");
-    assert!(!src.exists(), "Finder drop must move, not copy");
+    assert!(
+        !exp_src.exists(),
+        "Finder drop into Explorer must move, not copy"
+    );
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hello");
-}
 
-#[test]
-fn finder_drop_into_terminal_pastes_path_instead_of_scp_in_remote_view() {
-    let workspace = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let src = outside.path().join("dragged.txt");
-    std::fs::write(&src, "hello").unwrap();
-    let mut app = App::new(workspace.path().to_path_buf()).unwrap();
+    // Remote sidebar active with a host configured: focus wins.
     app.remote.targets = vec![crate::remote::RemoteTarget {
         alias: String::from("alpha"),
         host_name: Some(String::from("alpha.example.com")),
@@ -742,114 +704,62 @@ fn finder_drop_into_terminal_pastes_path_instead_of_scp_in_remote_view() {
     }];
     app.remote.selected = 0;
     app.set_sidebar_view(SidebarView::Remote);
-    // Focus sits in the embedded terminal (e.g. a Claude Code session)
-    // while the Remote sidebar happens to be the active view. A Finder
-    // drag-drop here must forward the path into the terminal so the
-    // running program receives it, NOT hijack it into an scp upload to
-    // the auto-selected host. Focus wins, mirroring the Explorer branch.
+
+    // Terminal focused: forwards to terminal, no scp, no editor leak.
     app.show_terminal = true;
     app.focus_pane(Pane::Terminal);
     let editor_before = app.editor.lines.clone();
-    app.handle_paste(&format!("{}\n", src.display()));
+    app.handle_paste(&format!("{}\n", term_src.display()));
     assert!(
         app.take_pending_scp_uploads().is_empty(),
-        "terminal-focused drop must not queue an scp upload",
+        "terminal-focused drop must not queue an scp upload"
     );
     assert_eq!(
         app.editor.lines, editor_before,
-        "terminal-focused drop must not leak the path into the editor",
+        "terminal-focused drop must not leak the path into the editor"
     );
-    assert!(src.exists(), "the drop must not move or delete the source");
-}
+    assert!(
+        term_src.exists(),
+        "terminal drop must not move or delete source"
+    );
+    app.pending_terminal_paste = None;
 
-#[test]
-fn finder_drop_into_editor_inserts_path_instead_of_scp_in_remote_view() {
-    let workspace = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let src = outside.path().join("e.txt");
-    std::fs::write(&src, "x").unwrap();
-    let mut app = App::new(workspace.path().to_path_buf()).unwrap();
-    app.remote.targets = vec![crate::remote::RemoteTarget {
-        alias: String::from("beta"),
-        host_name: None,
-        user: None,
-    }];
-    app.remote.selected = 0;
-    app.set_sidebar_view(SidebarView::Remote);
+    // Editor focused: inserts the path into the editor, no scp.
     app.focus_pane(Pane::Editor);
-    app.handle_paste(&format!("{}\n", src.display()));
+    app.handle_paste(&format!("{}\n", edit_src.display()));
     assert!(
         app.take_pending_scp_uploads().is_empty(),
-        "editor-focused drop must not queue an scp upload",
+        "editor-focused drop must not queue an scp upload"
     );
     assert!(
         app.editor.lines.iter().any(|l| l.contains("e.txt")),
         "editor-focused drop should insert the dropped path, was: {:?}",
-        app.editor.lines,
+        app.editor.lines
     );
-}
 
-#[test]
-fn finder_drop_onto_remote_tree_still_queues_scp() {
-    let workspace = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let src = outside.path().join("dragged.txt");
-    std::fs::write(&src, "hello").unwrap();
-    let mut app = App::new(workspace.path().to_path_buf()).unwrap();
-    app.remote.targets = vec![crate::remote::RemoteTarget {
-        alias: String::from("alpha"),
-        host_name: Some(String::from("alpha.example.com")),
-        user: Some(String::from("vitali")),
-    }];
-    app.remote.selected = 0;
-    app.set_sidebar_view(SidebarView::Remote);
-    // Dropping ONTO the Remote sidebar (tree focused) is the deliberate
-    // upload gesture and must still queue an scp copy to the host.
+    // Remote tree focused with target: queues an scp copy and keeps source.
     app.focus_pane(Pane::Tree);
-    app.handle_paste(&format!("{}\n", src.display()));
+    app.handle_paste(&format!("{}\n", scp_src.display()));
     let queued = app.take_pending_scp_uploads();
     assert_eq!(queued.len(), 1, "one scp upload should be queued");
     assert_eq!(queued[0].alias, "alpha");
-    assert_eq!(queued[0].src, src);
-    assert!(src.exists(), "scp must copy, not move");
-}
+    assert_eq!(queued[0].src, scp_src);
+    assert!(scp_src.exists(), "scp must copy, not move");
 
-#[test]
-fn finder_drop_on_remote_view_with_no_target_reports_clear_status() {
-    let workspace = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let src = outside.path().join("dragged.txt");
-    std::fs::write(&src, "hi").unwrap();
-    let mut app = App::new(workspace.path().to_path_buf()).unwrap();
+    // Remote tree focused with no target: reports clear status, keeps source.
     app.remote.targets.clear();
     app.remote.selected = 0;
-    app.set_sidebar_view(SidebarView::Remote);
-    app.focus_pane(Pane::Tree);
-    app.handle_paste(&format!("{}\n", src.display()));
+    app.handle_paste(&format!("{}\n", nohost_src.display()));
     assert!(app.take_pending_scp_uploads().is_empty());
     assert!(
         app.status.contains("no Remote Explorer host"),
         "status must explain the failure, was: {:?}",
-        app.status,
+        app.status
     );
     assert!(
-        src.exists(),
-        "with no host the source file must be left intact",
+        nohost_src.exists(),
+        "with no host the source file must be left intact"
     );
-}
-
-#[test]
-fn pure_path_payload_distinguishes_finder_drag_from_text_paste() {
-    // A genuine Finder drag carries only absolute path tokens.
-    assert!(super::is_pure_path_payload("/Users/v/Documents/foo.txt"));
-    assert!(super::is_pure_path_payload("/Users/v/a.txt /Users/v/b.txt"));
-    assert!(super::is_pure_path_payload("'/Users/v/with space.txt'"));
-    // Text pastes that merely contain a path always carry a non-path token, so
-    // they must NOT be hijacked into a relay pull.
-    assert!(!super::is_pure_path_payload("cat /etc/hosts"));
-    assert!(!super::is_pure_path_payload("see /Users/v/foo.txt please"));
-    assert!(!super::is_pure_path_payload("relative/path.txt"));
-    assert!(!super::is_pure_path_payload(""));
 }
 
 /// #1585, negative: an Esc that clears a selection, a key between the two,
@@ -908,13 +818,8 @@ fn clicking_an_annotated_span_still_clears_the_click_selection() {
     use crossterm::event::{MouseButton, MouseEventKind};
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    // A SILENT pane (#477). `App::new` spawns the user's interactive shell,
-    // whose prompt lands whenever the machine gets round to it; a prompt
-    // arriving between the anchor below and the click scrolled the
-    // annotation off the row the click was aimed at, and the popup
-    // assertion read as "annotation hover broke" on a merely busy host.
-    // A child that prints nothing cannot move the grid, so the only bytes
-    // on it are the ones this test feeds.
+    // A SILENT pane (#477): a child that prints nothing cannot race the grid
+    // and scroll the annotation off the clicked row under load.
     app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
         "/bin/sh",
         &[String::from("-c"), String::from("sleep 30")],
@@ -926,8 +831,6 @@ fn clicking_an_annotated_span_still_clears_the_click_selection() {
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     app.terminals[0].feed_bytes_for_test(b"annotated words here\r\n");
-    // Anchor the note to the grid line the text actually landed on and aim
-    // the click at that same line, rather than assuming both are row 0.
     let line = app.terminals[0]
         .find_captured_line("annotated words here", None)
         .expect("the fed text is on the grid");
@@ -954,121 +857,32 @@ fn clicking_an_annotated_span_still_clears_the_click_selection() {
     );
 }
 
-/// #414: a dropped `file://` URL naming a non-ASCII path must decode to that
-/// path, not to one char per byte.
-///
-/// The decoder pushed each `%xx` byte, and each literal byte, `as char`,
-/// which maps a byte to the Latin-1 code point of the same value, so every
-/// multi-byte UTF-8 sequence came out as mojibake and the drop opened a
-/// path that does not exist. The same defect class as #396, in the drop
-/// path.
+/// Voice transcripts are held for one drain so a mic cancel tap arriving
+/// either before the first drain or after the drain that received the
+/// transcript cancels cleanly without typing, while an uncanceled transcript
+/// types on the following drain.
 #[test]
-fn a_dropped_file_url_with_a_non_ascii_path_decodes_to_utf8() {
-    use std::path::PathBuf;
-    assert_eq!(
-        super::normalise_dropped_token("file:///tmp/caf%C3%A9/%E4%B8%AD%E6%96%87.txt"),
-        Some(PathBuf::from("/tmp/caf\u{e9}/\u{4e2d}\u{6587}.txt")),
-        "percent-encoded UTF-8 reassembles into the characters it encodes"
-    );
-    assert_eq!(
-        super::normalise_dropped_token("file:///tmp/caf\u{e9}"),
-        Some(PathBuf::from("/tmp/caf\u{e9}")),
-        "a literal non-ASCII character in the URL survives too"
-    );
-    // The ASCII cases the decoder always handled are unchanged.
-    assert_eq!(
-        super::normalise_dropped_token("file:///tmp/a%20b"),
-        Some(PathBuf::from("/tmp/a b"))
-    );
-    assert_eq!(
-        super::normalise_dropped_token("'/tmp/x y'"),
-        Some(PathBuf::from("/tmp/x y"))
-    );
-    // `+` is not a space in a file URL (form encoding does not apply), and a
-    // `%` that is not an escape passes through literally, wherever it sits.
-    for (url, want) in [
-        ("file:///tmp/a+b", "/tmp/a+b"),
-        ("file:///tmp/a%zzb", "/tmp/a%zzb"),
-        ("file:///tmp/a%2", "/tmp/a%2"),
-        ("file:///tmp/a%", "/tmp/a%"),
-    ] {
-        assert_eq!(
-            super::normalise_dropped_token(url),
-            Some(PathBuf::from(want)),
-            "{url}"
-        );
-    }
-}
-
-/// A `file://` URL whose escapes do not form valid UTF-8 names no path this
-/// process can open. The decoder used to read each byte as Latin-1 and open
-/// the wrong path; a lossy decode would instead open a path with U+FFFD in
-/// it, which is just as wrong and passes every "is this a path" screen. The
-/// function's contract is to drop what is not a plausible path, so it does.
-#[test]
-fn a_dropped_file_url_with_invalid_utf8_is_dropped() {
-    assert_eq!(super::normalise_dropped_token("file:///tmp/%FF"), None);
-    assert_eq!(
-        super::normalise_dropped_token("file:///tmp/%C3"),
-        None,
-        "a truncated multi-byte lead is not a path either"
-    );
-}
-
-/// The terminal only reports focus in and out once asked to (mode 1004),
-/// so the takeover turns it on and every restore path turns it back off.
-#[test]
-fn focus_reports_are_turned_on_at_startup_and_off_on_exit() {
-    let takeover = String::from_utf8(takeover_mode_seq()).unwrap();
-    assert!(
-        takeover.contains("\x1b[?1004h"),
-        "takeover must enable focus reports: {takeover:?}"
-    );
-    let restore = String::from_utf8_lossy(TERMINAL_RESTORE_SEQ);
-    assert!(
-        restore.contains("\x1b[?1004l"),
-        "the restore sequence must disable focus reports"
-    );
-    assert!(
-        !restore.contains("\x1b[?1004h"),
-        "restoring must never re-enable them"
-    );
-}
-
-/// A voice session's transcript can sit in the queue for a frame: the speech
-/// dialog has finished and sent it, but the frame loop has not drained it yet.
-/// A mic tap in that frame is a cancel, and the cancel must win: the text is
-/// dropped, not typed.
-#[test]
-fn a_transcript_queued_when_the_mic_is_tapped_to_cancel_is_not_typed() {
+fn voice_transcript_cancel_timing_and_delivery() {
     let (mut app, _tmp, _f) = app_with_painted_file("x\n");
     app.focus = Pane::Editor;
+
+    // Cancel before drain: transcript dropped, not typed.
     app.voice_handle = Some(crate::voice::VoiceHandle::finished(
         crate::voice::VoiceMsg::Transcript(String::from("hello")),
     ));
-
     app.toggle_voice_input();
-    assert!(app.drain_voice(), "draining the result must redraw");
-
+    assert!(
+        app.drain_voice(),
+        "draining the canceled result must redraw"
+    );
     assert_eq!(app.editor.lines[0], "x", "a canceled transcript was typed");
     assert_eq!(app.status, "Voice input canceled");
     assert!(app.voice_handle.is_none(), "the session must be over");
-}
 
-/// The frame loop's own order: it drains voice results before it reads the
-/// input that queued up meanwhile. So a tap that reached croft before the
-/// transcript did can be read after the drain that received it. That tap is
-/// still a cancel: the drain holds the transcript until the next one, after
-/// the queued input has been read, so the tap cancels it instead of starting
-/// a new session over typed text.
-#[test]
-fn a_cancel_tap_read_after_the_drain_that_received_the_transcript_still_wins() {
-    let (mut app, _tmp, _f) = app_with_painted_file("x\n");
-    app.focus = Pane::Editor;
+    // Cancel read after the drain that received the transcript still wins.
     app.voice_handle = Some(crate::voice::VoiceHandle::finished(
         crate::voice::VoiceMsg::Transcript(String::from("hello")),
     ));
-
     app.drain_voice();
     assert_eq!(
         app.editor.lines[0], "x",
@@ -1078,31 +892,21 @@ fn a_cancel_tap_read_after_the_drain_that_received_the_transcript_still_wins() {
         app.voice_handle.is_some(),
         "the tap must still find the session"
     );
-
     app.toggle_voice_input();
     assert!(app.drain_voice(), "dropping the result must redraw");
-
     assert_eq!(app.editor.lines[0], "x", "a canceled transcript was typed");
     assert_eq!(app.status, "Voice input canceled");
     assert!(
         app.voice_handle.is_none(),
         "the tap must not start a new session"
     );
-}
 
-/// The control for the tests above: with no cancel tap, the transcript is
-/// typed into the focused editor on the drain after the one that received it.
-#[test]
-fn a_transcript_with_no_cancel_tap_is_typed() {
-    let (mut app, _tmp, _f) = app_with_painted_file("x\n");
-    app.focus = Pane::Editor;
+    // Control: with no cancel tap, the transcript types on the second drain.
     app.voice_handle = Some(crate::voice::VoiceHandle::finished(
         crate::voice::VoiceMsg::Transcript(String::from("hello")),
     ));
-
     app.drain_voice();
     assert!(app.drain_voice(), "typing the transcript must redraw");
-
     assert_eq!(app.editor.lines[0], "hellox");
     assert!(app.voice_handle.is_none());
 }

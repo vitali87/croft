@@ -559,197 +559,17 @@ fn paint_border_note(buf: &mut Buffer, area: Rect, y: u16, arrow: char, count: u
 mod tests {
     use super::*;
 
-    #[test]
-    fn new_splits_text_into_lines() {
-        let p = HoverPopup::new("line one\nline two".into(), (0, 0));
-        assert_eq!(
-            p.lines,
-            vec!["line one".to_string(), "line two".to_string()]
-        );
-    }
+    const VP: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 24,
+    };
 
-    #[test]
-    fn compact_popup_hugs_a_short_label_instead_of_the_wide_minimum() {
-        let vp = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 24,
-        };
-        let wide = HoverPopup::new("Refresh".into(), (10, 12)).area_for(vp);
-        let compact = HoverPopup::new_compact("Refresh".into(), (10, 12)).area_for(vp);
-        assert_eq!(
-            wide.width, MIN_WIDTH,
-            "default hover keeps the 20-cell floor"
-        );
-        assert_eq!(
-            compact.width,
-            "Refresh".len() as u16 + 2,
-            "compact hint hugs the label plus its two border cells"
-        );
-        assert!(
-            compact.width < wide.width,
-            "compact must be narrower than the LSP-sized minimum"
-        );
-    }
-
-    #[test]
-    fn area_for_is_nonempty_and_within_viewport() {
-        let p = HoverPopup::new("fn foo(x: i32) -> i32".into(), (10, 12));
-        let vp = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 24,
-        };
-        let a = p.area_for(vp);
-        assert!(a.width > 0 && a.height > 0, "popup must have a real size");
-        assert!(
-            a.x >= vp.x && a.right() <= vp.right(),
-            "within horizontal bounds"
-        );
-        assert!(
-            a.y >= vp.y && a.bottom() <= vp.bottom(),
-            "within vertical bounds"
-        );
-    }
-
-    #[test]
-    fn area_for_sits_above_the_anchor_when_there_is_room() {
-        let p = HoverPopup::new("sig".into(), (10, 15));
-        let vp = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 40,
-        };
-        let a = p.area_for(vp);
-        assert!(
-            a.bottom() <= 15,
-            "with room above, the popup ends at or above the anchor row, got bottom {}",
-            a.bottom()
-        );
-    }
-
-    #[test]
-    fn area_for_flips_below_when_anchor_is_near_the_top() {
-        let p = HoverPopup::new("a\nb\nc\nd".into(), (10, 0));
-        let vp = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 40,
-        };
-        let a = p.area_for(vp);
-        assert!(
-            a.y >= 1,
-            "no room above row 0, so the popup drops below the anchor, got y {}",
-            a.y
-        );
-    }
-
-    #[test]
-    fn area_for_clamps_to_right_edge() {
-        let p = HoverPopup::new(
-            "a very long signature line that would overflow the viewport".into(),
-            (78, 10),
-        );
-        let vp = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 24,
-        };
-        let a = p.area_for(vp);
-        assert!(
-            a.right() <= vp.right(),
-            "must not spill past the right edge"
-        );
-    }
-
-    /// #1526: the popup renders with word wrap, so a word that does not fit
-    /// moves whole to the next row. Sized by characters (152 / 78 = 2 rows)
-    /// it got one row short of the 3 word wrap needs, and the last words
-    /// were clipped without a sign.
-    #[test]
-    fn area_for_reserves_the_rows_word_wrap_needs() {
-        let line = format!("{} {} {}", "a".repeat(60), "b".repeat(60), "c".repeat(30));
-        let p = HoverPopup::new(line, (10, 30));
-        let vp = Rect::new(0, 0, 120, 40);
-        let a = p.area_for(vp);
-        assert_eq!(a.width, MAX_WIDTH);
-        assert_eq!(a.height, 3 + 2, "three wrapped rows plus the border");
-        let mut buf = Buffer::empty(vp);
-        (&p).render(a, &mut buf);
-        let text: String = (a.y..a.bottom())
-            .map(|y| {
-                (a.x..a.right())
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            text.contains(&"c".repeat(30)),
-            "the last word is shown:\n{text}"
-        );
-    }
-
-    /// #1526: the debug hover's `name = '<long value>': type` puts the
-    /// value on its own rows after `name =`; the type at the end shows.
-    #[test]
-    fn a_long_debug_value_keeps_its_type_in_view() {
-        let value = format!("eyJhbGciOiJIUzI1NiJ9.{}", "a".repeat(117));
-        let p = HoverPopup::new(format!("token = '{value}': str"), (10, 30));
-        let vp = Rect::new(0, 0, 120, 40);
-        let a = p.area_for(vp);
-        let mut buf = Buffer::empty(vp);
-        (&p).render(a, &mut buf);
-        let last_row: String = (a.x..a.right())
-            .map(|x| buf[(x, a.bottom() - 2)].symbol())
-            .collect();
-        assert!(last_row.contains("': str"), "{last_row:?}");
-    }
-
-    /// #1526 negative: text that breaks evenly gets no extra rows. One long
-    /// word splits at the width exactly as before, short lines take one row
-    /// each, and the cap (half the viewport, at least 16 rows, past which
-    /// the popup scrolls) still holds.
-    #[test]
-    fn area_for_adds_no_rows_text_does_not_need() {
-        let vp = Rect::new(0, 0, 120, 60);
-        let word = HoverPopup::new("x".repeat(156), (10, 50)).area_for(vp);
-        assert_eq!(word.height, 2 + 2, "156 chars in 78-wide rows");
-        let short = HoverPopup::new("fn a()\nfn b()\nfn c()".into(), (10, 50)).area_for(vp);
-        assert_eq!(short.height, 3 + 2);
-        let long = HoverPopup::new(vec!["word"; 40].join("\n"), (10, 50)).area_for(vp);
-        assert_eq!(long.height, (vp.height / 2).max(MAX_HEIGHT) + 2);
-    }
-
-    #[test]
-    fn render_clears_editor_text_under_the_popup() {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 6,
-        };
-        let mut buf = Buffer::empty(area);
-        let sentinel = '#';
-        for y in area.top()..area.bottom() {
-            for x in area.left()..area.right() {
-                buf[(x, y)].set_char(sentinel);
-            }
-        }
-        let p = HoverPopup::new("fn foo()".into(), (0, 0));
-        (&p).render(area, &mut buf);
-        for y in area.top()..area.bottom() {
-            for x in area.left()..area.right() {
-                let ch = buf[(x, y)].symbol().chars().next().unwrap_or(' ');
-                assert_ne!(ch, sentinel, "cell ({x},{y}) still shows editor text");
-            }
-        }
-    }
+    /// rust-analyzer's plain-text hover: the crate, a blank line, the
+    /// signature, two blank lines where its Markdown had a `---`, the docs.
+    const RA_HOVER: &str =
+        "wordcount\n\nfn word_counts(text: &str) -> usize\n\n\nCount how often each word appears.";
 
     fn numbered(n: usize) -> String {
         (1..=n)
@@ -760,7 +580,7 @@ mod tests {
 
     fn row_text(buf: &Buffer, area: Rect, y: u16) -> String {
         (area.left()..area.right())
-            .map(|x| buf[(x, y)].symbol().to_string())
+            .map(|x| buf[(x, y)].symbol())
             .collect()
     }
 
@@ -771,110 +591,263 @@ mod tests {
         (area, buf)
     }
 
-    const VP: Rect = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 24,
-    };
-
-    #[test]
-    fn a_hover_taller_than_its_box_says_how_many_lines_are_hidden() {
-        let p = HoverPopup::new(numbered(40), (10, 23));
-        let (area, buf) = painted(&p, VP);
-        let shown = area.height - 2;
-        let bottom = row_text(&buf, area, area.bottom() - 1);
-        assert!(
-            bottom.contains(&format!("↓ {} more lines", 40 - shown)),
-            "the bottom border must count the cut lines, got {bottom:?}"
-        );
-    }
-
-    #[test]
-    fn scrolling_the_hover_shows_later_lines_and_what_is_above() {
-        let mut p = HoverPopup::new(numbered(40), (10, 23));
-        p.last_area = p.area_for(VP);
-        p.scroll_by(5);
-        assert_eq!(p.scroll, 5);
-        let (area, buf) = painted(&p, VP);
-        let first = row_text(&buf, area, area.y + 1);
-        assert!(
-            first.contains("line 6 "),
-            "row one shows line 6, got {first:?}"
-        );
-        let top = row_text(&buf, area, area.y);
-        assert!(top.contains("↑ 5 more lines"), "got {top:?}");
-    }
-
-    #[test]
-    fn scrolling_stops_at_the_last_line() {
-        let mut p = HoverPopup::new(numbered(40), (10, 23));
-        p.last_area = p.area_for(VP);
-        let shown = p.last_area.height - 2;
-        p.scroll_by(1000);
-        assert_eq!(p.scroll, 40 - shown, "the last line sits on the bottom row");
-        let (area, buf) = painted(&p, VP);
-        let last = row_text(&buf, area, area.bottom() - 2);
-        assert!(last.contains("line 40 "), "got {last:?}");
-        assert!(!row_text(&buf, area, area.bottom() - 1).contains("more lines"));
-        p.scroll_by(-1000);
-        assert_eq!(p.scroll, 0);
-    }
-
-    #[test]
-    fn a_tall_screen_gives_long_docs_more_than_sixteen_rows() {
-        let vp = Rect {
-            x: 0,
-            y: 0,
-            width: 160,
-            height: 45,
-        };
-        let p = HoverPopup::new(numbered(40), (10, 44));
-        let area = p.area_for(vp);
-        assert!(
-            area.height - 2 > MAX_HEIGHT,
-            "half of a 45-row screen is more than 16 rows, got {}",
-            area.height - 2
-        );
-        assert!(area.height - 2 <= vp.height / 2);
-    }
-
-    #[test]
-    fn a_hover_that_fits_has_no_marker_and_does_not_scroll() {
-        let mut p = HoverPopup::new(numbered(5), (10, 23));
-        p.last_area = p.area_for(VP);
-        assert_eq!(p.last_area.height, 7, "five lines and two borders");
-        p.scroll_by(3);
-        assert_eq!(p.scroll, 0, "nothing to scroll to");
-        let (area, buf) = painted(&p, VP);
-        for y in area.top()..area.bottom() {
-            assert!(!row_text(&buf, area, y).contains("more lines"));
-        }
-    }
-
-    #[test]
-    fn a_narrow_hover_keeps_the_count_without_the_words() {
-        let narrow = (1..=40)
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let p = HoverPopup::new(narrow, (10, 23));
-        let (area, buf) = painted(&p, VP);
-        assert_eq!(area.width, MIN_WIDTH);
-        let bottom = row_text(&buf, area, area.bottom() - 1);
-        assert!(bottom.contains(" ↓ 24 "), "got {bottom:?}");
-    }
-
     fn loch() -> crate::theme::Theme {
         crate::theme::Theme::from_id("loch")
     }
 
-    /// Croft Loch: a quiet card (rim, no accent lip, since a hover never
-    /// takes the keyboard) on the raised tone; the headline in the strong
-    /// ink, prose quieter, and the diagnostic divider a rule across the
-    /// whole card.
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// `area_for` respects compact vs default width floors, flips above/below
+    /// the anchor, clamps to the right edge, and scales height between
+    /// `MAX_HEIGHT` and half the viewport (#1254).
     #[test]
-    fn croft_loch_hover_is_a_quiet_card_with_a_type_ramp() {
+    fn area_for_placement_sizing_and_clamping() {
+        let wide = HoverPopup::new("Refresh".into(), (10, 12)).area_for(VP);
+        let compact = HoverPopup::new_compact("Refresh".into(), (10, 12)).area_for(VP);
+        assert_eq!(
+            wide.width, MIN_WIDTH,
+            "default hover keeps the 20-cell floor"
+        );
+        assert_eq!(
+            compact.width,
+            "Refresh".len() as u16 + 2,
+            "compact hint hugs the label plus its two border cells"
+        );
+        assert!(compact.width < wide.width);
+
+        // Above anchor when room exists, and always non-empty within viewport.
+        let tall_vp = Rect::new(0, 0, 80, 40);
+        let above = HoverPopup::new("fn foo(x: i32) -> i32".into(), (10, 15)).area_for(tall_vp);
+        assert!(above.width > 0 && above.height > 0);
+        assert!(above.x >= tall_vp.x && above.right() <= tall_vp.right());
+        assert!(above.y >= tall_vp.y && above.bottom() <= 15);
+
+        // Near top edge: flips below anchor; multi-line input splits lines.
+        let multi = HoverPopup::new("a\nb\nc\nd".into(), (10, 0));
+        assert_eq!(multi.lines, ["a", "b", "c", "d"]);
+        let below = multi.area_for(tall_vp);
+        assert!(below.y >= 1, "flips below row 0, got y {}", below.y);
+
+        // Near right edge: clamps inside viewport.
+        let right = HoverPopup::new(
+            "a very long signature line that would overflow the viewport".into(),
+            (78, 10),
+        )
+        .area_for(VP);
+        assert!(
+            right.right() <= VP.right(),
+            "must not spill past the right edge"
+        );
+
+        // Short screen keeps MAX_HEIGHT floor; tall screen grows up to vp.height / 2.
+        let short_screen = HoverPopup::new(numbered(40), (10, 23)).area_for(VP);
+        assert_eq!(short_screen.height - 2, MAX_HEIGHT);
+        let big_vp = Rect::new(0, 0, 160, 45);
+        let tall_screen = HoverPopup::new(numbered(40), (10, 44)).area_for(big_vp);
+        assert!(
+            tall_screen.height - 2 > MAX_HEIGHT && tall_screen.height - 2 <= big_vp.height / 2,
+            "half of a 45-row screen is more than {MAX_HEIGHT} rows, got {}",
+            tall_screen.height - 2
+        );
+    }
+
+    /// #1526: `area_for` reserves the exact rows word-wrap needs (keeping trailing
+    /// words and long debug value types in view) without adding extra rows when
+    /// text breaks evenly or exceeds the viewport height cap.
+    #[test]
+    fn area_for_word_wrap_sizing() {
+        let vp = Rect::new(0, 0, 120, 40);
+        let line = format!("{} {} {}", "a".repeat(60), "b".repeat(60), "c".repeat(30));
+        let p = HoverPopup::new(line, (10, 30));
+        let (a, buf) = painted(&p, vp);
+        assert_eq!(a.width, MAX_WIDTH);
+        assert_eq!(a.height, 3 + 2, "three wrapped rows plus the border");
+        let text: String = (a.y..a.bottom())
+            .map(|y| row_text(&buf, a, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(&"c".repeat(30)),
+            "the last word is shown:\n{text}"
+        );
+
+        let value = format!("eyJhbGciOiJIUzI1NiJ9.{}", "a".repeat(117));
+        let dbg = HoverPopup::new(format!("token = '{value}': str"), (10, 30));
+        let (da, dbuf) = painted(&dbg, vp);
+        let last_row = row_text(&dbuf, da, da.bottom() - 2);
+        assert!(last_row.contains("': str"), "{last_row:?}");
+
+        // Negative: even wrap, short lines, and capped long docs take no extra rows.
+        let tall = Rect::new(0, 0, 120, 60);
+        assert_eq!(
+            HoverPopup::new("x".repeat(156), (10, 50))
+                .area_for(tall)
+                .height,
+            2 + 2,
+            "156 chars in 78-wide rows"
+        );
+        assert_eq!(
+            HoverPopup::new("fn a()\nfn b()\nfn c()".into(), (10, 50))
+                .area_for(tall)
+                .height,
+            3 + 2
+        );
+        assert_eq!(
+            HoverPopup::new(["word"; 40].join("\n"), (10, 50))
+                .area_for(tall)
+                .height,
+            (tall.height / 2).max(MAX_HEIGHT) + 2
+        );
+    }
+
+    /// Boxed hover rendering clears underlying cells, omits scroll markers when
+    /// content fits, clamps scrolling across the full range, and shortens the
+    /// hidden-line count on narrow popups (#1254).
+    #[test]
+    fn boxed_render_clears_underlay_and_handles_scrolling_markers() {
+        // Clears editor cells underneath the popup.
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                buf[(x, y)].set_char('#');
+            }
+        }
+        let simple = HoverPopup::new("fn foo()".into(), (0, 0));
+        simple.render(area, &mut buf);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                assert_ne!(
+                    buf[(x, y)].symbol().chars().next().unwrap_or(' '),
+                    '#',
+                    "cell ({x},{y}) still shows editor text"
+                );
+            }
+        }
+
+        // Hover that fits does not scroll and draws no markers.
+        let mut fits = HoverPopup::new(numbered(5), (10, 23));
+        fits.last_area = fits.area_for(VP);
+        assert_eq!(fits.last_area.height, 7, "five lines and two borders");
+        fits.scroll_by(3);
+        assert_eq!(fits.scroll, 0, "nothing to scroll to");
+        let (fa, fbuf) = painted(&fits, VP);
+        for y in fa.top()..fa.bottom() {
+            assert!(!row_text(&fbuf, fa, y).contains("more lines"));
+        }
+
+        // Overflowing hover shows bottom count, scrolls down/to-end/to-top cleanly.
+        let mut p = HoverPopup::new(numbered(40), (10, 23));
+        p.last_area = p.area_for(VP);
+        let shown = p.last_area.height - 2;
+        let (a0, buf0) = painted(&p, VP);
+        let bottom0 = row_text(&buf0, a0, a0.bottom() - 1);
+        assert!(
+            bottom0.contains(&format!("↓ {} more lines", 40 - shown)),
+            "the bottom border must count the cut lines, got {bottom0:?}"
+        );
+
+        p.scroll_by(5);
+        assert_eq!(p.scroll, 5);
+        let (a5, buf5) = painted(&p, VP);
+        let first = row_text(&buf5, a5, a5.y + 1);
+        assert!(
+            first.contains("line 6 "),
+            "row one shows line 6, got {first:?}"
+        );
+        let top = row_text(&buf5, a5, a5.y);
+        assert!(top.contains("↑ 5 more lines"), "got {top:?}");
+
+        p.scroll_by(1000);
+        assert_eq!(p.scroll, 40 - shown, "the last line sits on the bottom row");
+        let (ae, bufe) = painted(&p, VP);
+        let last = row_text(&bufe, ae, ae.bottom() - 2);
+        assert!(last.contains("line 40 "), "got {last:?}");
+        assert!(!row_text(&bufe, ae, ae.bottom() - 1).contains("more lines"));
+
+        p.scroll_by(-1000);
+        assert_eq!(p.scroll, 0);
+
+        // Narrow overflowing hover keeps the count without the words.
+        let narrow = (1..=40)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let np = HoverPopup::new(narrow, (10, 23));
+        let (na, nbuf) = painted(&np, VP);
+        assert_eq!(na.width, MIN_WIDTH);
+        let nbottom = row_text(&nbuf, na, na.bottom() - 1);
+        assert!(nbottom.contains(" ↓ 24 "), "got {nbottom:?}");
+    }
+
+    /// `read_card` classifies plain-text and fenced Markdown symbol hovers into
+    /// path, highlighted signature, hairline rule, and prose, while keeping
+    /// non-symbol sections (and diagnostics above a divider) on the plain ramp.
+    #[test]
+    fn read_card_classifies_plain_and_fenced_symbol_hovers() {
+        let roles = read_card(&lines(RA_HOVER), true, Some(LangKind::Rust));
+        assert!(matches!(roles[0], CardLine::Path));
+        assert!(matches!(roles[1], CardLine::Prose));
+        assert!(matches!(&roles[2], CardLine::Code(spans) if !spans.is_empty()));
+        assert!(matches!(roles[3], CardLine::Rule("\u{2581}")));
+        assert!(matches!(roles[4], CardLine::Prose));
+        assert!(matches!(roles[5], CardLine::Prose));
+
+        // One blank line between signature and docs: centred rule; first paragraph
+        // has spaces so it is the signature, not a module path.
+        let roles = read_card(
+            &lines("def count(s: str) -> int\n\nCount words."),
+            true,
+            Some(LangKind::Python),
+        );
+        assert!(matches!(&roles[0], CardLine::Code(_)));
+        assert!(matches!(roles[1], CardLine::Rule("\u{2500}")));
+        assert!(matches!(roles[2], CardLine::Prose));
+
+        // Path-like line straight above signature, with no docs and no grammar.
+        let roles = read_card(
+            &lines("core::str\n\npub fn len(&self) -> usize"),
+            true,
+            None,
+        );
+        assert!(matches!(roles[0], CardLine::Path));
+        assert!(
+            matches!(&roles[2], CardLine::Code(spans) if spans.is_empty()),
+            "no grammar: the body ink"
+        );
+
+        // Keyword hover before a double gap is code, not a path.
+        let roles = read_card(&lines("fn\n\n\nA function."), true, Some(LangKind::Rust));
+        assert!(matches!(&roles[0], CardLine::Code(_)), "not a path");
+        assert!(matches!(roles[3], CardLine::Prose));
+
+        // Fenced Markdown symbol hover with a diagnostic above the divider.
+        let fenced = format!(
+            "Error: bad\n{DIVIDER}\n```rust\nwordcount\n```\n\n```rust\nfn f() -> u8\n```\n---\nDocs."
+        );
+        let roles = read_card(&lines(&fenced), true, None);
+        assert!(matches!(roles[0], CardLine::Headline));
+        assert!(matches!(roles[1], CardLine::Divider));
+        assert!(matches!(roles[2], CardLine::Fence));
+        assert!(matches!(roles[3], CardLine::Path));
+        assert!(matches!(&roles[7], CardLine::Code(spans) if !spans.is_empty()));
+        assert!(matches!(roles[9], CardLine::Rule("\u{2500}")));
+        assert!(matches!(roles[10], CardLine::Prose));
+
+        // Without `about_symbol` the same text keeps the plain ramp.
+        let roles = read_card(&lines(&fenced), false, None);
+        assert!(matches!(roles[2], CardLine::Fence));
+        assert!(matches!(&roles[7], CardLine::Code(spans) if spans.is_empty()));
+        assert!(matches!(roles[10], CardLine::Prose));
+    }
+
+    /// Croft Loch: a hover card uses a quiet rim (no accent lip), strong headlines
+    /// with prose ink and a full-width divider into its edges, and keeps its drop
+    /// shadow off the hovered anchor row while still casting a side shadow.
+    #[test]
+    fn croft_loch_card_type_ramp_and_anchor_shadow() {
         let theme = loch();
         let t = crate::theme::tones(theme).unwrap();
         let text = format!("Error: bad\n{DIVIDER}\nfn foo() -> u8\ndocs here");
@@ -895,6 +868,24 @@ mod tests {
             "a new section"
         );
         assert_eq!(buf[(area.x + 1, area.y + 4)].fg, prose_ink(t));
+
+        // Shadow keeps off the hovered line directly beneath the card.
+        let mut anchored = HoverPopup::new("fn foo() -> u8\nDocs.".into(), (10, 12));
+        anchored.theme = theme;
+        let a = anchored.area_for(VP);
+        assert_eq!(a.bottom(), 12, "the card ends right above its line");
+        let mut lit = Buffer::empty(VP);
+        lit.set_style(VP, Style::default().fg(t.text()).bg(t.chrome()));
+        anchored.render(a, &mut lit);
+        for x in VP.left()..VP.right() {
+            assert_eq!(lit[(x, 12)].bg, t.chrome(), "({x}, 12) not shaded");
+            assert_eq!(lit[(x, 12)].fg, t.text());
+        }
+        assert_ne!(
+            lit[(a.right(), a.y + 1)].bg,
+            t.chrome(),
+            "the side shadow still falls"
+        );
     }
 
     /// Croft Loch: a one-line tooltip is a pill on the middle row of the
@@ -919,77 +910,6 @@ mod tests {
         assert_eq!(buf[(area.x + 1, y)].bg, t.raised());
         assert_eq!(buf[(area.x + 1, y)].fg, t.text());
         assert_eq!(row_text(&buf, area, area.y), "#########", "row above kept");
-    }
-
-    fn lines(text: &str) -> Vec<String> {
-        text.lines().map(str::to_string).collect()
-    }
-
-    /// rust-analyzer's plain-text hover: the crate, a blank line, the
-    /// signature, two blank lines where its Markdown had a `---`, the docs.
-    const RA_HOVER: &str =
-        "wordcount\n\nfn word_counts(text: &str) -> usize\n\n\nCount how often each word appears.";
-
-    /// A symbol's plain hover reads as path, signature, hairline, docs; the
-    /// hairline sits on the boundary halfway between the signature and the
-    /// docs (the bottom of the first of the two blank rows).
-    #[test]
-    fn a_plain_symbol_hover_reads_as_path_signature_and_docs() {
-        let roles = read_card(&lines(RA_HOVER), true, Some(LangKind::Rust));
-        assert!(matches!(roles[0], CardLine::Path));
-        assert!(matches!(roles[1], CardLine::Prose));
-        assert!(matches!(&roles[2], CardLine::Code(spans) if !spans.is_empty()));
-        assert!(matches!(roles[3], CardLine::Rule("\u{2581}")));
-        assert!(matches!(roles[4], CardLine::Prose));
-        assert!(matches!(roles[5], CardLine::Prose));
-        // One blank line between them: a centred line on it. No path line
-        // (it has spaces), so the first paragraph is the signature.
-        let roles = read_card(
-            &lines("def count(s: str) -> int\n\nCount words."),
-            true,
-            Some(LangKind::Python),
-        );
-        assert!(matches!(&roles[0], CardLine::Code(_)));
-        assert!(matches!(roles[1], CardLine::Rule("\u{2500}")));
-        assert!(matches!(roles[2], CardLine::Prose));
-        // A path-like line straight above a paragraph, with no docs.
-        let roles = read_card(
-            &lines("core::str\n\npub fn len(&self) -> usize"),
-            true,
-            None,
-        );
-        assert!(matches!(roles[0], CardLine::Path));
-        assert!(
-            matches!(&roles[2], CardLine::Code(spans) if spans.is_empty()),
-            "no grammar: the body ink"
-        );
-        // A keyword's hover: the word, then the docs after the rule.
-        let roles = read_card(&lines("fn\n\n\nA function."), true, Some(LangKind::Rust));
-        assert!(matches!(&roles[0], CardLine::Code(_)), "not a path");
-        assert!(matches!(roles[3], CardLine::Prose));
-    }
-
-    /// A Markdown symbol hover: its fences faint, the code in the fence's
-    /// language, `---` a hairline, a one-line first block the path; a
-    /// problem above the divider keeps the headline ramp.
-    #[test]
-    fn a_fenced_symbol_hover_and_a_problem_above_it() {
-        let text = format!(
-            "Error: bad\n{DIVIDER}\n```rust\nwordcount\n```\n\n```rust\nfn f() -> u8\n```\n---\nDocs."
-        );
-        let roles = read_card(&lines(&text), true, None);
-        assert!(matches!(roles[0], CardLine::Headline));
-        assert!(matches!(roles[1], CardLine::Divider));
-        assert!(matches!(roles[2], CardLine::Fence));
-        assert!(matches!(roles[3], CardLine::Path));
-        assert!(matches!(&roles[7], CardLine::Code(spans) if !spans.is_empty()));
-        assert!(matches!(roles[9], CardLine::Rule("\u{2500}")));
-        assert!(matches!(roles[10], CardLine::Prose));
-        // Without `about_symbol` the same text keeps the plain ramp.
-        let roles = read_card(&lines(&text), false, None);
-        assert!(matches!(roles[2], CardLine::Fence));
-        assert!(matches!(&roles[7], CardLine::Code(spans) if spans.is_empty()));
-        assert!(matches!(roles[10], CardLine::Prose));
     }
 
     /// Croft Loch: a symbol hover's card inks the path muted, colours the
@@ -1025,36 +945,5 @@ mod tests {
             "the edge is whole"
         );
         assert_eq!(buf[(x, y + 5)].fg, prose_ink(t), "docs");
-    }
-
-    /// Croft Loch: a hover placed just above the symbol it describes keeps
-    /// its shadow off that line, so the symbol is not dimmed.
-    #[test]
-    fn croft_loch_hover_never_shadows_the_hovered_line() {
-        let theme = loch();
-        let t = crate::theme::tones(theme).unwrap();
-        let mut p = HoverPopup::new("fn foo() -> u8\nDocs.".into(), (10, 12));
-        p.theme = theme;
-        let area = p.area_for(VP);
-        assert_eq!(area.bottom(), 12, "the card ends right above its line");
-        let mut buf = Buffer::empty(VP);
-        // A lit surface, so a shadow over it shows (black stays black).
-        buf.set_style(VP, Style::default().fg(t.text()).bg(t.chrome()));
-        p.render(area, &mut buf);
-        for x in VP.left()..VP.right() {
-            assert_eq!(buf[(x, 12)].bg, t.chrome(), "({x}, 12) not shaded");
-            assert_eq!(buf[(x, 12)].fg, t.text());
-        }
-        assert_ne!(
-            buf[(area.right(), area.y + 1)].bg,
-            t.chrome(),
-            "the side shadow still falls"
-        );
-    }
-
-    #[test]
-    fn a_short_screen_keeps_the_sixteen_row_floor() {
-        let p = HoverPopup::new(numbered(40), (10, 23));
-        assert_eq!(p.area_for(VP).height - 2, MAX_HEIGHT);
     }
 }

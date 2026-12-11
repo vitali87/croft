@@ -1776,470 +1776,6 @@ mod tests {
     use async_lsp::{AnyNotification, LspService};
     use serde_json::json;
 
-    #[test]
-    fn stderr_level_reads_the_tracing_level_token() {
-        // Issue #37: rust-analyzer writes warnings to stderr in tracing
-        // format; croft showed them all as Info. The level token must map
-        // to the matching OUTPUT level.
-        assert_eq!(
-            stderr_level(
-                "2026-07-02T10:00:00Z WARN rust_analyzer::main_loop: overly long loop turn: 141ms"
-            ),
-            OutputLevel::Warn
-        );
-        assert_eq!(
-            stderr_level("[ERROR rust_analyzer::lsp] request failed"),
-            OutputLevel::Error
-        );
-        assert_eq!(
-            stderr_level("2026-07-02T10:00:00Z INFO ra: loaded workspace"),
-            OutputLevel::Info
-        );
-        assert_eq!(
-            stderr_level("2026-07-02T10:00:00Z DEBUG ra: vfs tick"),
-            OutputLevel::Debug
-        );
-        // A level word deep in the message body is not a level token.
-        assert_eq!(
-            stderr_level("loading config a b c d e ERROR handling disabled"),
-            OutputLevel::Info
-        );
-        // Unstructured stderr chatter stays Info.
-        assert_eq!(stderr_level("starting language server"), OutputLevel::Info);
-    }
-
-    #[test]
-    fn compose_progress_joins_title_message_and_percentage() {
-        // rust-analyzer's $/progress: Begin carries the title ("Indexing"),
-        // Report carries an optional message ("112/340") and percentage. We
-        // surface them as one compact status string.
-        assert_eq!(compose_progress("Indexing", None, None), "Indexing");
-        assert_eq!(
-            compose_progress("Indexing", Some("112/340"), None),
-            "Indexing 112/340"
-        );
-        assert_eq!(
-            compose_progress("Indexing", Some("112/340"), Some(33)),
-            "Indexing 112/340 33%"
-        );
-        assert_eq!(
-            compose_progress("Roots Scanned", None, Some(100)),
-            "Roots Scanned 100%"
-        );
-    }
-
-    #[test]
-    fn semantic_tokens_refresh_request_sets_the_repull_flag() {
-        use async_lsp::AnyRequest;
-        use tower::Service;
-        // rust-analyzer sends `workspace/semanticTokens/refresh` once its
-        // analysis upgrades the token set; the router must acknowledge it AND
-        // raise the shared flag so the app re-pulls (vs the old behaviour of
-        // declining it with METHOD_NOT_FOUND and never updating).
-        let flag = Arc::new(AtomicBool::new(false));
-        let inlay_flag = Arc::new(AtomicBool::new(false));
-        let (diag_tx, _diag_rx) = std_mpsc::channel();
-        let (prog_tx, _prog_rx) = std_mpsc::channel();
-        let mut router = ClientState::router(
-            "rust-analyzer".into(),
-            flag.clone(),
-            inlay_flag,
-            Arc::new(AtomicBool::new(false)),
-            diag_tx,
-            prog_tx,
-            Vec::new(),
-            Default::default(),
-        );
-        let req: AnyRequest = serde_json::from_value(json!({
-            "id": 1,
-            "method": "workspace/semanticTokens/refresh",
-            "params": null
-        }))
-        .expect("AnyRequest deserialization");
-        let _ = futures::executor::block_on(router.call(req));
-        assert!(
-            flag.load(Ordering::Relaxed),
-            "a workspace/semanticTokens/refresh request must set the re-pull flag"
-        );
-    }
-
-    #[test]
-    fn inlay_hint_refresh_request_sets_the_rerequest_flag() {
-        use async_lsp::AnyRequest;
-        use tower::Service;
-        // rust-analyzer sends `workspace/inlayHint/refresh` when its analysis
-        // (or a config reload) changes the hints without an edit; the router
-        // must acknowledge it AND queue a re-request.
-        let sem_flag = Arc::new(AtomicBool::new(false));
-        let flag = Arc::new(AtomicBool::new(false));
-        let (diag_tx, _diag_rx) = std_mpsc::channel();
-        let (prog_tx, _prog_rx) = std_mpsc::channel();
-        let mut router = ClientState::router(
-            "rust-analyzer".into(),
-            sem_flag.clone(),
-            flag.clone(),
-            Arc::new(AtomicBool::new(false)),
-            diag_tx,
-            prog_tx,
-            Vec::new(),
-            Default::default(),
-        );
-        let req: AnyRequest = serde_json::from_value(json!({
-            "id": 1,
-            "method": "workspace/inlayHint/refresh",
-            "params": null
-        }))
-        .expect("AnyRequest deserialization");
-        let _ = futures::executor::block_on(router.call(req));
-        assert!(
-            flag.load(Ordering::Relaxed),
-            "a workspace/inlayHint/refresh request must set the re-request flag"
-        );
-        assert!(
-            !sem_flag.load(Ordering::Relaxed),
-            "the semantic-token flag must stay untouched"
-        );
-    }
-
-    #[test]
-    fn type_hierarchy_is_read_from_the_raw_initialize_result() {
-        let caps = |v: serde_json::Value| serde_json::json!({ "capabilities": v });
-        assert!(advertises_type_hierarchy(&caps(
-            serde_json::json!({"typeHierarchyProvider": true})
-        )));
-        assert!(advertises_type_hierarchy(&caps(
-            serde_json::json!({"typeHierarchyProvider": {}})
-        )));
-        assert!(!advertises_type_hierarchy(&caps(
-            serde_json::json!({"typeHierarchyProvider": false})
-        )));
-        assert!(!advertises_type_hierarchy(&caps(serde_json::json!({}))));
-    }
-
-    #[test]
-    fn initialize_declares_workspace_diagnostics_under_both_names() {
-        // LSP 3.17 names this capability `workspace.diagnostics`, PLURAL -
-        // the one place the spec pluralises one. `lsp-types` 0.95 emits the
-        // singular, so a spec-conformant server never sees croft's
-        // `refreshSupport` and never sends `workspace/diagnostic/refresh`.
-        // Nothing errors when that happens; the pulled set just never
-        // refreshes, which reads as a slow server (#533).
-        let params = serde_json::json!({
-            "capabilities": {
-                "workspace": {
-                    "diagnostic": { "refreshSupport": true },
-                    "workspaceFolders": true
-                }
-            }
-        });
-        let sent = with_spec_workspace_diagnostics(params);
-        assert_eq!(
-            sent["capabilities"]["workspace"]["diagnostics"]["refreshSupport"],
-            serde_json::json!(true),
-            "the spec name is what a conforming server reads"
-        );
-        assert_eq!(
-            sent["capabilities"]["workspace"]["diagnostic"]["refreshSupport"],
-            serde_json::json!(true),
-            "the lsp-types name stays for the Rust servers built on the same crate"
-        );
-        assert_eq!(
-            sent["capabilities"]["workspace"]["workspaceFolders"],
-            serde_json::json!(true),
-            "nothing else in the capabilities may move"
-        );
-    }
-
-    #[test]
-    fn capabilities_without_the_diagnostic_key_are_passed_through_untouched() {
-        // A server config that ends up with no workspace diagnostics block
-        // must not gain an empty one, and params with no capabilities at all
-        // (the shape a future caller could hand in) must not panic.
-        let bare = serde_json::json!({"capabilities": {"workspace": {"applyEdit": true}}});
-        let sent = with_spec_workspace_diagnostics(bare.clone());
-        assert_eq!(sent, bare);
-        assert_eq!(
-            with_spec_workspace_diagnostics(serde_json::json!({})),
-            serde_json::json!({})
-        );
-    }
-
-    #[test]
-    fn workspace_diagnostic_refresh_sets_the_repull_flag() {
-        use async_lsp::AnyRequest;
-        use tower::Service;
-        // LSP 3.17: a server that answers PULL diagnostics sends
-        // `workspace/diagnostic/refresh` when a project-wide change (a config
-        // reload, a dependency resolving) invalidates what it last reported.
-        // Declining it leaves the pulled set frozen until something else
-        // forces a re-pull, which reads as a stale PROBLEMS panel rather than
-        // as a missing handler (#533).
-        let sem_flag = Arc::new(AtomicBool::new(false));
-        let inlay_flag = Arc::new(AtomicBool::new(false));
-        let flag = Arc::new(AtomicBool::new(false));
-        let (diag_tx, _diag_rx) = std_mpsc::channel();
-        let (prog_tx, _prog_rx) = std_mpsc::channel();
-        let mut router = ClientState::router(
-            "taplo".into(),
-            sem_flag.clone(),
-            inlay_flag.clone(),
-            flag.clone(),
-            diag_tx,
-            prog_tx,
-            Vec::new(),
-            Default::default(),
-        );
-        let req: AnyRequest = serde_json::from_value(json!({
-            "id": 1,
-            "method": "workspace/diagnostic/refresh",
-            "params": null
-        }))
-        .expect("AnyRequest deserialization");
-        let _ = futures::executor::block_on(router.call(req));
-        assert!(
-            flag.load(Ordering::Relaxed),
-            "a workspace/diagnostic/refresh request must set the re-pull flag"
-        );
-        assert!(
-            !sem_flag.load(Ordering::Relaxed) && !inlay_flag.load(Ordering::Relaxed),
-            "the token and hint flags must stay untouched"
-        );
-    }
-
-    /// #1030: the converted diagnostic keeps the server that sent it and
-    /// the diagnostic as sent, for a code-action request to hand back.
-    #[test]
-    fn a_converted_diagnostic_keeps_its_server_and_wire_form() {
-        let wire = lsp_types::Diagnostic {
-            message: "unused".into(),
-            data: Some(serde_json::json!({ "edits": [] })),
-            ..Default::default()
-        };
-        let origin = convert_diagnostic("ruff", &wire)
-            .origin
-            .expect("a published diagnostic has an origin");
-        assert_eq!(origin.server, "ruff");
-        assert_eq!(origin.wire, wire);
-    }
-
-    #[test]
-    fn convert_diagnostic_maps_severity_and_utf16_range() {
-        use lsp_types::{Position, Range};
-        let wire = lsp_types::Diagnostic {
-            range: Range {
-                start: Position {
-                    line: 6,
-                    character: 25,
-                },
-                end: Position {
-                    line: 6,
-                    character: 32,
-                },
-            },
-            severity: Some(LspDiagnosticSeverity::WARNING),
-            message: "Property 'capitol' does not exist".into(),
-            ..Default::default()
-        };
-        let d = convert_diagnostic("srv", &wire);
-        assert_eq!(d.start_line, 6);
-        assert_eq!(d.start_char, 25);
-        assert_eq!(d.end_line, 6);
-        assert_eq!(d.end_char, 32);
-        assert_eq!(d.severity, DiagnosticSeverity::Warning);
-        assert_eq!(d.message, "Property 'capitol' does not exist");
-    }
-
-    #[test]
-    fn convert_diagnostic_defaults_missing_severity_to_error() {
-        use lsp_types::{Position, Range};
-        let wire = lsp_types::Diagnostic {
-            range: Range {
-                start: Position::default(),
-                end: Position::default(),
-            },
-            severity: None,
-            message: "unclassified".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            convert_diagnostic("srv", &wire).severity,
-            DiagnosticSeverity::Error,
-            "an unclassified problem is shown as an error, not silently dropped"
-        );
-    }
-
-    #[test]
-    fn convert_diagnostic_keeps_the_unnecessary_and_deprecated_tags() {
-        let wire = |tags: Option<Vec<lsp_types::DiagnosticTag>>| lsp_types::Diagnostic {
-            severity: Some(LspDiagnosticSeverity::HINT),
-            message: "`ctx` is unused".into(),
-            tags,
-            ..Default::default()
-        };
-        let unused = convert_diagnostic(
-            "srv",
-            &wire(Some(vec![lsp_types::DiagnosticTag::UNNECESSARY])),
-        );
-        assert_eq!(unused.severity, DiagnosticSeverity::Hint);
-        assert!(unused.tags.unnecessary && !unused.tags.deprecated);
-        let old = convert_diagnostic(
-            "srv",
-            &wire(Some(vec![lsp_types::DiagnosticTag::DEPRECATED])),
-        );
-        assert!(old.tags.deprecated && !old.tags.unnecessary);
-        let both = convert_diagnostic(
-            "srv",
-            &wire(Some(vec![
-                lsp_types::DiagnosticTag::DEPRECATED,
-                lsp_types::DiagnosticTag::UNNECESSARY,
-            ])),
-        );
-        assert!(both.tags.deprecated && both.tags.unnecessary);
-    }
-
-    #[test]
-    fn convert_diagnostic_without_tags_or_with_unknown_ones_is_untagged() {
-        let wire = |tags: Option<Vec<lsp_types::DiagnosticTag>>| lsp_types::Diagnostic {
-            severity: Some(LspDiagnosticSeverity::ERROR),
-            message: "type error".into(),
-            tags,
-            ..Default::default()
-        };
-        assert!(!convert_diagnostic("srv", &wire(None)).tags.any());
-        assert!(
-            !convert_diagnostic("srv", &wire(Some(Vec::new())))
-                .tags
-                .any()
-        );
-        let unknown: lsp_types::DiagnosticTag =
-            serde_json::from_value(serde_json::json!(7)).unwrap();
-        assert!(
-            !convert_diagnostic("srv", &wire(Some(vec![unknown])))
-                .tags
-                .any()
-        );
-    }
-
-    /// #1540: the rule code survives the conversion, a string (ruff, ty)
-    /// or a number (TypeScript), with the diagnostic's source and its link.
-    #[test]
-    fn convert_diagnostic_keeps_the_rule_code_source_and_link() {
-        let wire: lsp_types::Diagnostic = serde_json::from_value(json!({
-            "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 9 } },
-            "severity": 2,
-            "code": "F401",
-            "codeDescription": { "href": "https://docs.astral.sh/ruff/rules/unused-import" },
-            "source": "Ruff",
-            "message": "`os` imported but unused"
-        }))
-        .unwrap();
-        let code = convert_diagnostic("srv", &wire)
-            .code
-            .expect("the code is kept");
-        assert_eq!(code.value, "F401");
-        assert_eq!(code.source.as_deref(), Some("Ruff"));
-        assert_eq!(
-            code.href.as_deref(),
-            Some("https://docs.astral.sh/ruff/rules/unused-import")
-        );
-        assert_eq!(code.label("ruff"), "Ruff(F401)");
-
-        let ts: lsp_types::Diagnostic = serde_json::from_value(json!({
-            "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 1 } },
-            "code": 2322,
-            "message": "Type 'string' is not assignable to type 'number'."
-        }))
-        .unwrap();
-        let code = convert_diagnostic("srv", &ts).code.unwrap();
-        assert_eq!(
-            (code.value.as_str(), code.source, code.href),
-            ("2322", None, None)
-        );
-        assert_eq!(
-            convert_diagnostic("srv", &ts)
-                .code
-                .unwrap()
-                .label("typescript"),
-            "typescript(2322)"
-        );
-    }
-
-    /// #1540 negative: no code, no label; an empty source is no source.
-    #[test]
-    fn convert_diagnostic_without_a_code_has_none() {
-        let wire = lsp_types::Diagnostic {
-            message: "unclassified".into(),
-            source: Some(String::from("rustc")),
-            ..Default::default()
-        };
-        assert_eq!(convert_diagnostic("srv", &wire).code, None);
-        let blank: lsp_types::Diagnostic = serde_json::from_value(json!({
-            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
-            "code": "E1", "source": "", "message": "m"
-        }))
-        .unwrap();
-        assert_eq!(
-            convert_diagnostic("srv", &blank).code.unwrap().label(""),
-            "E1"
-        );
-    }
-
-    #[test]
-    fn router_continues_past_unhandled_vendor_notification_like_pyright_begin_progress() {
-        let (diag_tx, _diag_rx) = std_mpsc::channel();
-        let (prog_tx, _prog_rx) = std_mpsc::channel();
-        let mut router = ClientState::router(
-            "basedpyright".into(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            diag_tx,
-            prog_tx,
-            Vec::new(),
-            Default::default(),
-        );
-        let notif: AnyNotification = serde_json::from_value(json!({
-            "method": "pyright/beginProgress",
-            "params": {}
-        }))
-        .expect("AnyNotification deserialization");
-        match router.notify(notif) {
-            ControlFlow::Continue(()) => {}
-            ControlFlow::Break(result) => {
-                panic!(
-                    "router must absorb vendor-specific notifications (basedpyright streams pyright/beginProgress / pyright/endProgress / pyright/reportProgress during workspace indexing) instead of breaking the mainloop; got Break({result:?})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn router_continues_past_arbitrary_unhandled_notification_methods() {
-        let (diag_tx, _diag_rx) = std_mpsc::channel();
-        let (prog_tx, _prog_rx) = std_mpsc::channel();
-        let mut router = ClientState::router(
-            "any".into(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            diag_tx,
-            prog_tx,
-            Vec::new(),
-            Default::default(),
-        );
-        for method in ["foo/bar", "experimental/dap", "rust-analyzer/serverStatus"] {
-            let notif: AnyNotification = serde_json::from_value(json!({
-                "method": method,
-                "params": {}
-            }))
-            .expect("AnyNotification deserialization");
-            assert!(
-                matches!(router.notify(notif), ControlFlow::Continue(())),
-                "router must absorb the vendor notification {method} instead of killing the mainloop with an Unhandled-notification routing error"
-            );
-        }
-    }
-
     /// A router for `name` and the receiving end of its update channel.
     fn router_with_updates(name: &str) -> (Router<ClientState>, std_mpsc::Receiver<ServerUpdate>) {
         let (diag_tx, _diag_rx) = std_mpsc::channel();
@@ -2277,32 +1813,331 @@ mod tests {
         router.call(req)
     }
 
-    /// rust-analyzer reports a broken Cargo.toml as a `showMessage` Error,
-    /// three times; it must reach the app, not only OUTPUT (#1599).
+    /// #37: stderr tracing-level tokens map to the matching OUTPUT level, while
+    /// words deeper in the line and unstructured chatter stay Info.
     #[test]
-    fn a_show_message_error_reaches_the_app() {
+    fn stderr_level_reads_the_tracing_level_token() {
+        for (line, expected) in [
+            (
+                "2026-07-02T10:00:00Z WARN rust_analyzer::main_loop: overly long loop turn: 141ms",
+                OutputLevel::Warn,
+            ),
+            (
+                "[ERROR rust_analyzer::lsp] request failed",
+                OutputLevel::Error,
+            ),
+            (
+                "2026-07-02T10:00:00Z INFO ra: loaded workspace",
+                OutputLevel::Info,
+            ),
+            (
+                "2026-07-02T10:00:00Z DEBUG ra: vfs tick",
+                OutputLevel::Debug,
+            ),
+            (
+                "loading config a b c d e ERROR handling disabled",
+                OutputLevel::Info,
+            ),
+            ("starting language server", OutputLevel::Info),
+        ] {
+            assert_eq!(stderr_level(line), expected, "{line}");
+        }
+    }
+
+    /// `compose_progress` joins title with optional message and percentage.
+    #[test]
+    fn compose_progress_joins_title_message_and_percentage() {
+        for (title, msg, pct, expected) in [
+            ("Indexing", None, None, "Indexing"),
+            ("Indexing", Some("112/340"), None, "Indexing 112/340"),
+            (
+                "Indexing",
+                Some("112/340"),
+                Some(33),
+                "Indexing 112/340 33%",
+            ),
+            ("Roots Scanned", None, Some(100), "Roots Scanned 100%"),
+        ] {
+            assert_eq!(compose_progress(title, msg, pct), expected);
+        }
+    }
+
+    /// #533, #613: raw `initialize` duplicates `workspace.diagnostic` under
+    /// the spec's plural `workspace.diagnostics` without disturbing unrelated
+    /// capabilities, and `advertises_type_hierarchy` reads boolean/object forms.
+    #[test]
+    fn initialize_capability_transforms_and_type_hierarchy() {
+        let caps = |v: serde_json::Value| json!({ "capabilities": v });
+        assert!(advertises_type_hierarchy(&caps(
+            json!({"typeHierarchyProvider": true})
+        )));
+        assert!(advertises_type_hierarchy(&caps(
+            json!({"typeHierarchyProvider": {}})
+        )));
+        assert!(!advertises_type_hierarchy(&caps(
+            json!({"typeHierarchyProvider": false})
+        )));
+        assert!(!advertises_type_hierarchy(&caps(json!({}))));
+
+        let params = json!({
+            "capabilities": {
+                "workspace": {
+                    "diagnostic": { "refreshSupport": true },
+                    "workspaceFolders": true
+                }
+            }
+        });
+        let sent = with_spec_workspace_diagnostics(params);
+        assert_eq!(
+            sent["capabilities"]["workspace"]["diagnostics"]["refreshSupport"],
+            json!(true)
+        );
+        assert_eq!(
+            sent["capabilities"]["workspace"]["diagnostic"]["refreshSupport"],
+            json!(true)
+        );
+        assert_eq!(
+            sent["capabilities"]["workspace"]["workspaceFolders"],
+            json!(true)
+        );
+
+        let bare = json!({"capabilities": {"workspace": {"applyEdit": true}}});
+        assert_eq!(with_spec_workspace_diagnostics(bare.clone()), bare);
+        assert_eq!(with_spec_workspace_diagnostics(json!({})), json!({}));
+    }
+
+    /// #1030, #1540: `convert_diagnostic` maps range, severity (defaulting
+    /// missing to Error), tags (ignoring unknown ones), rule code/source/href,
+    /// and preserves the server name and wire diagnostic in `origin`.
+    #[test]
+    fn convert_diagnostic_maps_range_severity_tags_code_and_origin() {
+        // Origin keeps server and exact wire diagnostic (#1030).
+        let wire = lsp_types::Diagnostic {
+            message: "unused".into(),
+            data: Some(json!({ "edits": [] })),
+            ..Default::default()
+        };
+        let origin = convert_diagnostic("ruff", &wire)
+            .origin
+            .expect("a published diagnostic has an origin");
+        assert_eq!(origin.server, "ruff");
+        assert_eq!(origin.wire, wire);
+
+        // UTF-16 range, explicit severity, and missing-severity fallback to Error.
+        let warning = lsp_types::Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 6,
+                    character: 25,
+                },
+                end: Position {
+                    line: 6,
+                    character: 32,
+                },
+            },
+            severity: Some(LspDiagnosticSeverity::WARNING),
+            message: "Property 'capitol' does not exist".into(),
+            ..Default::default()
+        };
+        let d = convert_diagnostic("srv", &warning);
+        assert_eq!(
+            (d.start_line, d.start_char, d.end_line, d.end_char),
+            (6, 25, 6, 32)
+        );
+        assert_eq!(d.severity, DiagnosticSeverity::Warning);
+        assert_eq!(d.message, "Property 'capitol' does not exist");
+
+        let missing_sev = lsp_types::Diagnostic {
+            severity: None,
+            message: "unclassified".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            convert_diagnostic("srv", &missing_sev).severity,
+            DiagnosticSeverity::Error
+        );
+
+        // Diagnostic tags: UNNECESSARY, DEPRECATED, both, none, empty, and unknown.
+        let with_tags = |tags: Option<Vec<lsp_types::DiagnosticTag>>| {
+            convert_diagnostic(
+                "srv",
+                &lsp_types::Diagnostic {
+                    severity: Some(LspDiagnosticSeverity::HINT),
+                    message: "m".into(),
+                    tags,
+                    ..Default::default()
+                },
+            )
+        };
+        let unused = with_tags(Some(vec![lsp_types::DiagnosticTag::UNNECESSARY]));
+        assert_eq!(unused.severity, DiagnosticSeverity::Hint);
+        assert!(unused.tags.unnecessary && !unused.tags.deprecated);
+        let old = with_tags(Some(vec![lsp_types::DiagnosticTag::DEPRECATED]));
+        assert!(old.tags.deprecated && !old.tags.unnecessary);
+        let both = with_tags(Some(vec![
+            lsp_types::DiagnosticTag::DEPRECATED,
+            lsp_types::DiagnosticTag::UNNECESSARY,
+        ]));
+        assert!(both.tags.deprecated && both.tags.unnecessary);
+        assert!(!with_tags(None).tags.any());
+        assert!(!with_tags(Some(Vec::new())).tags.any());
+        let unknown: lsp_types::DiagnosticTag = serde_json::from_value(json!(7)).unwrap();
+        assert!(!with_tags(Some(vec![unknown])).tags.any());
+
+        // Rule code (string or number), source, href, and missing/empty-source handling (#1540).
+        let ruff_wire: lsp_types::Diagnostic = serde_json::from_value(json!({
+            "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 9 } },
+            "severity": 2,
+            "code": "F401",
+            "codeDescription": { "href": "https://docs.astral.sh/ruff/rules/unused-import" },
+            "source": "Ruff",
+            "message": "`os` imported but unused"
+        }))
+        .unwrap();
+        let code = convert_diagnostic("srv", &ruff_wire)
+            .code
+            .expect("the code is kept");
+        assert_eq!(code.value, "F401");
+        assert_eq!(code.source.as_deref(), Some("Ruff"));
+        assert_eq!(
+            code.href.as_deref(),
+            Some("https://docs.astral.sh/ruff/rules/unused-import")
+        );
+        assert_eq!(code.label("ruff"), "Ruff(F401)");
+
+        let ts_wire: lsp_types::Diagnostic = serde_json::from_value(json!({
+            "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 1 } },
+            "code": 2322,
+            "message": "Type 'string' is not assignable to type 'number'."
+        }))
+        .unwrap();
+        let ts_code = convert_diagnostic("srv", &ts_wire).code.unwrap();
+        assert_eq!(
+            (
+                ts_code.value.as_str(),
+                ts_code.source.as_deref(),
+                ts_code.href.as_deref()
+            ),
+            ("2322", None, None)
+        );
+        assert_eq!(ts_code.label("typescript"), "typescript(2322)");
+
+        let no_code = lsp_types::Diagnostic {
+            message: "unclassified".into(),
+            source: Some(String::from("rustc")),
+            ..Default::default()
+        };
+        assert_eq!(convert_diagnostic("srv", &no_code).code, None);
+        let blank_src: lsp_types::Diagnostic = serde_json::from_value(json!({
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+            "code": "E1", "source": "", "message": "m"
+        }))
+        .unwrap();
+        assert_eq!(
+            convert_diagnostic("srv", &blank_src)
+                .code
+                .unwrap()
+                .label(""),
+            "E1"
+        );
+    }
+
+    /// #533: server-initiated semantic-token, inlay-hint, and workspace-diagnostic
+    /// refresh requests acknowledge and set only their own re-pull flag.
+    #[test]
+    fn router_refresh_requests_set_only_their_own_flag() {
+        for (method, expected) in [
+            ("workspace/semanticTokens/refresh", 0),
+            ("workspace/inlayHint/refresh", 1),
+            ("workspace/diagnostic/refresh", 2),
+        ] {
+            let flags = [
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            ];
+            let (diag_tx, _diag_rx) = std_mpsc::channel();
+            let (prog_tx, _prog_rx) = std_mpsc::channel();
+            let mut router = ClientState::router(
+                "srv".into(),
+                flags[0].clone(),
+                flags[1].clone(),
+                flags[2].clone(),
+                diag_tx,
+                prog_tx,
+                Vec::new(),
+                Default::default(),
+            );
+            futures::executor::block_on(request(&mut router, method, serde_json::Value::Null))
+                .unwrap_or_else(|e| panic!("{method} should be acknowledged: {e:?}"));
+            for (idx, flag) in flags.iter().enumerate() {
+                assert_eq!(
+                    flag.load(Ordering::Relaxed),
+                    idx == expected,
+                    "{method}: flag {idx} mismatch"
+                );
+            }
+        }
+    }
+
+    /// Router absorbs arbitrary vendor notifications without breaking the
+    /// mainloop and answers `workspace/workspaceFolders` with the folder list.
+    #[test]
+    fn router_absorbs_unhandled_notifications_and_answers_workspace_folders() {
+        let (diag_tx, _diag_rx) = std_mpsc::channel();
+        let (prog_tx, _prog_rx) = std_mpsc::channel();
+        let mut router = ClientState::router(
+            "basedpyright".into(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            diag_tx,
+            prog_tx,
+            vec![WorkspaceFolder {
+                uri: Url::from_file_path("/tmp/ws").unwrap(),
+                name: "ws".into(),
+            }],
+            Default::default(),
+        );
+        for method in [
+            "pyright/beginProgress",
+            "foo/bar",
+            "experimental/dap",
+            "rust-analyzer/serverStatus",
+        ] {
+            notify(&mut router, method, json!({}));
+        }
+        let value = futures::executor::block_on(request(
+            &mut router,
+            "workspace/workspaceFolders",
+            serde_json::Value::Null,
+        ))
+        .expect("workspace/workspaceFolders must be answered, not declined");
+        assert_eq!(value, json!([{ "uri": "file:///tmp/ws", "name": "ws" }]));
+    }
+
+    /// #1599: `window/*` router handlers forward errors, questions, and
+    /// `showDocument` requests to the app while keeping plain notes/logs in
+    /// OUTPUT, and return the picked action, `null`, or `{ "success": ... }`.
+    #[test]
+    fn router_window_messages_questions_and_show_document() {
         let (mut router, rx) = router_with_updates("rust-analyzer");
         notify(
             &mut router,
             "window/showMessage",
             json!({ "type": 1, "message": "Failed to load workspaces." }),
         );
-        let update = rx.try_recv().expect("the error is forwarded");
+        let update = rx.try_recv().expect("error showMessage is forwarded");
         assert_eq!(update.server, "rust-analyzer");
         match update.event {
             ServerEvent::Message { level, text } => {
                 assert_eq!(level, lsp_types::MessageType::ERROR);
                 assert_eq!(text, "Failed to load workspaces.");
             }
-            other => panic!("expected a message, got {other:?}"),
+            other => panic!("expected Message, got {other:?}"),
         }
-    }
 
-    /// Chatter stays in OUTPUT: an Info without a link, and every
-    /// `logMessage` whatever its level.
-    #[test]
-    fn plain_notes_and_log_messages_stay_in_output() {
-        let (mut router, rx) = router_with_updates("gopls");
+        // Plain Info showMessage and any logMessage stay in OUTPUT.
         notify(
             &mut router,
             "window/showMessage",
@@ -2313,15 +2148,9 @@ mod tests {
             "window/logMessage",
             json!({ "type": 1, "message": "go list failed" }),
         );
-        assert!(rx.try_recv().is_err(), "nothing is forwarded");
-    }
+        assert!(rx.try_recv().is_err(), "chatter must not be forwarded");
 
-    /// `window/showMessageRequest` used to be declined with
-    /// MethodNotFound; now the question reaches the app and the pick is
-    /// the answer.
-    #[test]
-    fn a_question_is_answered_with_the_picked_action() {
-        let (mut router, rx) = router_with_updates("gopls");
+        // `window/showMessageRequest`: picked action vs dismissed (`null`).
         let answer = request(
             &mut router,
             "window/showMessageRequest",
@@ -2336,34 +2165,31 @@ mod tests {
             actions,
             reply,
             ..
-        } = rx.try_recv().expect("the question is forwarded").event
+        } = rx.try_recv().expect("question forwarded").event
         else {
-            panic!("expected a question");
+            panic!("expected Question");
         };
         assert_eq!(text, "go.mod needs updating");
         let titles: Vec<&str> = actions.iter().map(|a| a.title.as_str()).collect();
         assert_eq!(titles, ["Update", "Ignore"]);
         reply.send(Some(actions[0].clone())).unwrap();
-        let answer = futures::executor::block_on(answer).expect("answered");
-        assert_eq!(answer, json!({ "title": "Update" }));
-    }
+        assert_eq!(
+            futures::executor::block_on(answer).expect("answered"),
+            json!({ "title": "Update" })
+        );
 
-    #[test]
-    fn a_dismissed_question_is_answered_with_null() {
-        let (mut router, rx) = router_with_updates("gopls");
-        let answer = request(
+        let dismissed = request(
             &mut router,
             "window/showMessageRequest",
             json!({ "type": 3, "message": "Pick one", "actions": [{ "title": "A" }] }),
         );
-        drop(rx.try_recv().expect("the question is forwarded"));
-        let answer = futures::executor::block_on(answer).expect("answered");
-        assert_eq!(answer, serde_json::Value::Null);
-    }
+        drop(rx.try_recv().expect("question forwarded"));
+        assert_eq!(
+            futures::executor::block_on(dismissed).expect("answered"),
+            serde_json::Value::Null
+        );
 
-    #[test]
-    fn show_document_hands_the_link_or_file_to_the_app() {
-        let (mut router, rx) = router_with_updates("gopls");
+        // `window/showDocument`: external link accepted, local file dropped.
         let reply = request(
             &mut router,
             "window/showDocument",
@@ -2383,12 +2209,13 @@ mod tests {
                 assert!(selection.is_none());
                 shown.send(true).unwrap();
             }
-            other => panic!("expected a document, got {other:?}"),
+            other => panic!("expected ShowDocument, got {other:?}"),
         }
         assert_eq!(
             futures::executor::block_on(reply).expect("answered"),
             json!({ "success": true })
         );
+
         let reply = request(
             &mut router,
             "window/showDocument",
@@ -2409,54 +2236,11 @@ mod tests {
                 assert!(!take_focus, "takeFocus: false is carried");
                 assert_eq!(selection.map(|r| r.start.line), Some(4));
             }
-            other => panic!("expected a document, got {other:?}"),
+            other => panic!("expected ShowDocument, got {other:?}"),
         }
-        // The app dropped the reply without showing it: not a success.
         assert_eq!(
             futures::executor::block_on(reply).expect("answered"),
             json!({ "success": false })
-        );
-    }
-
-    #[test]
-    fn workspace_folders_request_is_answered_not_declined() {
-        use async_lsp::AnyRequest;
-        use tower::Service;
-        // LSP 3.6 `workspace/workspaceFolders` is a SERVER->CLIENT request:
-        // a server that saw the workspaceFolders capability may re-query the
-        // folder list at any time. Declining it with MethodNotFound tells a
-        // folder-aware server the list is unavailable and legally degrades
-        // it to single-root behavior.
-        let sem_flag = Arc::new(AtomicBool::new(false));
-        let inlay_flag = Arc::new(AtomicBool::new(false));
-        let (diag_tx, _diag_rx) = std_mpsc::channel();
-        let (prog_tx, _prog_rx) = std_mpsc::channel();
-        let mut router = ClientState::router(
-            "rust-analyzer".into(),
-            sem_flag,
-            inlay_flag,
-            Arc::new(AtomicBool::new(false)),
-            diag_tx,
-            prog_tx,
-            vec![WorkspaceFolder {
-                uri: Url::from_file_path("/tmp/ws").unwrap(),
-                name: "ws".into(),
-            }],
-            Default::default(),
-        );
-        let req: AnyRequest = serde_json::from_value(json!({
-            "id": 1,
-            "method": "workspace/workspaceFolders",
-            "params": null
-        }))
-        .expect("AnyRequest deserialization");
-        let out = futures::executor::block_on(router.call(req));
-        let value = out
-            .expect("the client must answer workspace/workspaceFolders with its folder list, not decline it");
-        assert_eq!(
-            value,
-            json!([{ "uri": "file:///tmp/ws", "name": "ws" }]),
-            "the reply is the same folder list initialize carried"
         );
     }
 
@@ -2624,12 +2408,10 @@ mod tests {
         })
     }
 
+    /// #545: `server_runs_here` distinguishes a live stdin-reading process from
+    /// one that exits immediately or cannot spawn.
     #[test]
     fn the_probe_separates_a_process_that_stays_alive_from_one_that_exits() {
-        // The probe rests on the child's stdin staying an OPEN PIPE: a
-        // refactor that dropped or closed it would make every server see EOF
-        // and exit, every test would skip, and #545 would be back with
-        // nothing to see. Degenerate fixtures pin it without a server.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut blocks = ServerConfig::ruff();
         blocks.command = "cat".into();
@@ -2658,20 +2440,14 @@ mod tests {
         );
     }
 
+    /// #545: a process that passes the probe but never answers `initialize`
+    /// must fail the test rather than skip.
     #[test]
     #[should_panic(expected = "handshake failed")]
     fn a_server_that_runs_but_never_answers_initialize_fails_the_test() {
-        // The whole point of #545: a process that passes the probe and then
-        // does not speak LSP must FAIL, not skip. On main this passes
-        // silently, which is the bug.
         let mut stub = ServerConfig::ruff();
         stub.name = "stub";
         stub.command = "sh".into();
-        // Derived, not a constant: the stub has to outlive the PROBE to reach
-        // the handshake at all. Hard-coding seconds couples this test to
-        // `spawn_budget`'s scaling factors, and raising either one silently
-        // turns the failure into "did not panic" - a message about the wrong
-        // thing entirely.
         let outlives_the_probe =
             crate::test_budget::spawn_budget(std::time::Duration::from_millis(200)) * 3;
         stub.args = vec![
@@ -2681,31 +2457,29 @@ mod tests {
         run_initialize_shutdown(stub);
     }
 
+    /// #545: live `initialize` and `shutdown` handshake for each installed
+    /// language server on `PATH` (basedpyright/pyright, rust-analyzer, ruff).
     #[test]
-    fn initialize_and_shutdown_python_server() {
-        let Some(config) = first_available_python_server() else {
+    fn initialize_and_shutdown_installed_servers() {
+        let mut servers = Vec::new();
+        if let Some(config) = first_available_python_server() {
+            servers.push(config);
+        } else {
             eprintln!("SKIPPED: no basedpyright/pyright on PATH");
-            return;
-        };
-        run_initialize_shutdown(config);
-    }
-
-    #[test]
-    fn initialize_and_shutdown_rust_analyzer() {
-        if !server_on_path("rust-analyzer") {
+        }
+        if server_on_path("rust-analyzer") {
+            servers.push(ServerConfig::rust_analyzer());
+        } else {
             eprintln!("SKIPPED: rust-analyzer not on PATH");
-            return;
         }
-        run_initialize_shutdown(ServerConfig::rust_analyzer());
-    }
-
-    #[test]
-    fn initialize_and_shutdown_ruff_server() {
-        if !server_on_path("ruff") {
+        if server_on_path("ruff") {
+            servers.push(ServerConfig::ruff());
+        } else {
             eprintln!("SKIPPED: ruff not on PATH");
-            return;
         }
-        run_initialize_shutdown(ServerConfig::ruff());
+        for config in servers {
+            run_initialize_shutdown(config);
+        }
     }
 
     /// #1082: `documentColor` → `colorPresentation` must preserve `f64`

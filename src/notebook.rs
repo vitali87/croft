@@ -1168,77 +1168,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn renders_markdown_code_outputs_and_errors() {
-        let doc = nb(
-            "{\"cell_type\":\"markdown\",\"source\":[\"# Head\\n\",\"body text\"]},\
-             {\"cell_type\":\"code\",\"execution_count\":2,\"source\":[\"print(1)\\n\"],\
-              \"outputs\":[{\"output_type\":\"stream\",\"text\":[\"out line\\n\"]},\
-                           {\"output_type\":\"error\",\"traceback\":[\"\\u001b[31mBoom\\u001b[0m\"]}]}",
-        );
-        let tmp = tempfile::tempdir().unwrap();
-        let mut reg = crate::highlight::LangRegistry::default();
-        let (lines, _, runnables) =
-            render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[]).expect("parses");
-        // The code cell (index 1; the markdown cell is 0) wears the run
-        // glyph on its `In [n]` line; the markdown cell does not run.
-        assert_eq!(runnables.len(), 1);
-        assert_eq!(runnables[0].kernel_cell, Some(1));
-        assert_eq!(runnables[0].code, "print(1)\n");
-        let frame = &lines[runnables[0].first_line];
-        assert_eq!(frame.spans[0].content.as_ref(), crate::markdown::RUN_GLYPH);
-        assert_eq!(frame.spans[1].content.as_ref(), "In [2]:");
-        // Running or queued, the count reads `*`, as in Jupyter.
-        let (lines, _, _) =
-            render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[1]).expect("parses");
-        assert_eq!(
-            lines[runnables[0].first_line].spans[1].content.as_ref(),
-            "In [*]:"
-        );
-        let (lines, images, _) =
-            render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[]).expect("parses");
-        let all: String = lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(all.contains("Head"));
-        assert!(all.contains("body text"));
-        assert!(all.contains("In [2]:"));
-        assert!(all.contains("print"));
-        assert!(all.contains("out line"));
-        assert!(all.contains("Boom"), "traceback text survives: {all}");
-        assert!(!all.contains('\u{1b}'), "ANSI stripped");
-        assert!(images.is_empty());
-    }
-
-    #[test]
-    fn png_outputs_reserve_rows_and_land_in_scratch() {
-        use base64::Engine as _;
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::new(100, 50)
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
-        let doc = nb(&format!(
-            "{{\"cell_type\":\"code\",\"execution_count\":1,\"source\":[\"plot()\"],\
-              \"outputs\":[{{\"output_type\":\"display_data\",\"data\":{{\"image/png\":\"{b64}\"}}}}]}}"
-        ));
-        let tmp = tempfile::tempdir().unwrap();
-        let mut reg = crate::highlight::LangRegistry::default();
-        let (lines, images, _) =
-            render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[]).expect("parses");
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].rows, 18);
-        assert!(images[0].path.is_file(), "decoded png written to scratch");
-        for i in 0..images[0].rows as usize {
-            assert!(lines[images[0].first_line + i].spans.is_empty());
-        }
-        // Rebuild reuses the SAME hash-named file.
-        let (_, again, _) = render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[]).unwrap();
-        assert_eq!(again[0].path, images[0].path);
-    }
-
     fn png_b64(w: u32, h: u32) -> String {
         use base64::Engine as _;
         let mut png = std::io::Cursor::new(Vec::new());
@@ -1261,105 +1190,6 @@ mod tests {
             .join("\n")
     }
 
-    /// #1478: an image pasted into a Markdown cell (stored in its
-    /// `attachments`) is drawn, whether or not the notebook has a folder.
-    #[test]
-    fn a_pasted_image_attachment_is_drawn() {
-        let b64 = png_b64(100, 50);
-        let doc = nb(&format!(
-            "{{\"cell_type\":\"markdown\",\"source\":[\"Pasted:\\n\\n\",\"![shot.png](attachment:shot.png)\\n\\n\",\"![two](attachment:Screen%20Shot.png)\"],\
-              \"attachments\":{{\"shot.png\":{{\"image/png\":\"{b64}\"}},\"Screen Shot.png\":{{\"image/png\":\"{}\"}}}}}}",
-            png_b64(40, 40)
-        ));
-        let scratch = tempfile::tempdir().unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let mut reg = crate::highlight::LangRegistry::default();
-        for base in [None, Some(folder.path())] {
-            let (lines, images, _) =
-                render(&doc, Theme::BLACK, &mut reg, base, scratch.path(), &[]).expect("parses");
-            assert_eq!(images.len(), 2, "{base:?}: {}", all_text(&lines));
-            for img in &images {
-                assert!(img.path.starts_with(scratch.path()), "{:?}", img.path);
-                assert!(img.path.is_file());
-            }
-            assert_ne!(images[0].path, images[1].path);
-            assert!(
-                !all_text(&lines).contains("attachment:"),
-                "{}",
-                all_text(&lines)
-            );
-        }
-    }
-
-    /// #1478: a raw cell shows its text where it sits, between the cells
-    /// around it.
-    #[test]
-    fn a_raw_cell_shows_its_text() {
-        let doc = nb("{\"cell_type\":\"markdown\",\"source\":\"above\"},\
-             {\"cell_type\":\"raw\",\"source\":[\"raw cell text\\n\",\"\\\\section{Intro}\"]},\
-             {\"cell_type\":\"code\",\"execution_count\":null,\"source\":\"x = 1\",\"outputs\":[]}");
-        let tmp = tempfile::tempdir().unwrap();
-        let mut reg = crate::highlight::LangRegistry::default();
-        let (lines, _, runnables) =
-            render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[]).expect("parses");
-        let text = all_text(&lines);
-        let raw = text.find("raw cell text").expect(&text);
-        assert!(text.find("above").unwrap() < raw, "{text}");
-        assert!(text.contains("\\section{Intro}"), "shown as typed: {text}");
-        assert!(raw < text.find("In [ ]:").unwrap(), "{text}");
-        assert_eq!(runnables.len(), 1, "a raw cell does not run");
-    }
-
-    /// #1478 negative: an attachment croft cannot draw, or a name the cell
-    /// does not carry, keeps the placeholder, and a code cell's text is
-    /// never rewritten.
-    #[test]
-    fn an_attachment_that_is_not_a_picture_keeps_its_placeholder() {
-        let doc = nb(&format!(
-            "{{\"cell_type\":\"markdown\",\"source\":\"![n](attachment:notes.txt) ![m](attachment:missing.png)\",\
-              \"attachments\":{{\"notes.txt\":{{\"text/plain\":\"hi\"}},\"bad.png\":{{\"image/png\":\"not base64!\"}}}}}},\
-             {{\"cell_type\":\"code\",\"execution_count\":1,\"source\":\"s = '(attachment:shot.png)'\",\"outputs\":[],\
-              \"attachments\":{{\"shot.png\":{{\"image/png\":\"{}\"}}}}}}",
-            png_b64(10, 10)
-        ));
-        let tmp = tempfile::tempdir().unwrap();
-        let mut reg = crate::highlight::LangRegistry::default();
-        let (lines, images, _) =
-            render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[]).expect("parses");
-        let text = all_text(&lines);
-        assert!(images.is_empty(), "{images:?}");
-        assert!(text.contains("(attachment:notes.txt)"), "{text}");
-        assert!(text.contains("(attachment:missing.png)"), "{text}");
-        assert!(text.contains("(attachment:shot.png)"), "{text}");
-    }
-
-    /// #1478 review: only image destinations are rewritten, so the same
-    /// `attachment:` text in a code span, a fence or a plain link stays as
-    /// written, and an attachment no image names is never written to
-    /// scratch.
-    #[test]
-    fn only_image_destinations_use_attachments() {
-        let source = "![s](attachment:shot.png)\n\n\
-                      Write `![s](attachment:shot.png)` or [see](attachment:shot.png).\n\n\
-                      ```\n![s](attachment:shot.png)\n```\n";
-        let attachments: serde_json::Value = serde_json::from_str(&format!(
-            "{{\"shot.png\":{{\"image/png\":\"{}\"}},\"unused.png\":{{\"image/png\":\"{}\"}}}}",
-            png_b64(20, 10),
-            png_b64(30, 30)
-        ))
-        .unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let out = with_attachments(source, Some(&attachments), tmp.path());
-        assert!(!out.starts_with("![s](attachment:"), "{out}");
-        assert_eq!(
-            out.matches("(attachment:shot.png)").count(),
-            3,
-            "code span, link and fence keep their text: {out}"
-        );
-        let written = std::fs::read_dir(tmp.path()).unwrap().count();
-        assert_eq!(written, 1, "the unused attachment is not written");
-    }
-
     /// One code cell whose single output carries `data`.
     fn rich_output(data: &str) -> (tempfile::TempDir, Vec<Line<'static>>, Vec<MdImage>, String) {
         let doc = nb(&format!(
@@ -1370,81 +1200,8 @@ mod tests {
         let mut reg = crate::highlight::LangRegistry::default();
         let (lines, images, _) =
             render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[]).expect("parses");
-        let text = lines
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = all_text(&lines);
         (tmp, lines, images, text)
-    }
-
-    /// #1188: `display(Markdown(...))` shows its Markdown, not the
-    /// `<IPython.core.display.Markdown object>` fallback.
-    #[test]
-    fn a_markdown_output_renders_as_markdown() {
-        let (_tmp, _, _, text) = rich_output(
-            r###"{"text/markdown":"## Result\n\n| a | b |\n|---|---|\n| 1 | 2 |",
-                "text/plain":"<IPython.core.display.Markdown object>"}"###,
-        );
-        assert!(text.contains("Result"), "{text}");
-        assert!(!text.contains("##"), "the heading is rendered: {text}");
-        assert!(text.contains('│'), "the table is drawn: {text}");
-        assert!(!text.contains("Markdown object"), "{text}");
-    }
-
-    /// #1188: an SVG output is rasterised and placed like a PNG.
-    #[test]
-    fn an_svg_output_is_drawn_as_a_picture() {
-        let svg = r##"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"40\"><rect width=\"80\" height=\"40\" fill=\"red\"/></svg>"##;
-        let (_tmp, _, images, text) = rich_output(&format!(
-            r##"{{"image/svg+xml":"{svg}","text/plain":"<IPython.core.display.SVG object>"}}"##
-        ));
-        assert_eq!(images.len(), 1, "{text}");
-        assert!(images[0].path.is_file());
-        assert_eq!(
-            images[0].path.extension().and_then(|e| e.to_str()),
-            Some("png")
-        );
-        assert!(!text.contains("SVG object"), "{text}");
-    }
-
-    /// #1188: an HTML output shows its text with its emphasis, not raw tags
-    /// or the fallback.
-    #[test]
-    fn an_html_output_renders_its_text() {
-        let (_tmp, lines, _, text) = rich_output(
-            r##"{"text/html":"<b>bold</b> and <i>more</i> &amp; done","text/plain":"<IPython.core.display.HTML object>"}"##,
-        );
-        assert!(text.contains("bold and more & done"), "{text}");
-        assert!(!text.contains("<b>"), "{text}");
-        assert!(!text.contains("HTML object"), "{text}");
-        let bold = lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .find(|s| s.content.contains("bold"))
-            .unwrap();
-        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
-    }
-
-    /// #1188: a pandas DataFrame's HTML is a table, and its `<style>` block
-    /// never shows.
-    #[test]
-    fn an_html_table_renders_as_a_table() {
-        let html = "<div><style scoped>.dataframe tbody tr th { vertical-align: top; }</style>\
-            <table border=\\\"1\\\" class=\\\"dataframe\\\"><thead><tr><th></th><th>name</th><th>n</th></tr></thead>\
-            <tbody><tr><th>0</th><td>apple</td><td>3</td></tr><tr><th>1</th><td>pear &lt;ripe&gt;</td><td>5</td></tr></tbody></table></div>";
-        let (_tmp, _, _, text) = rich_output(&format!(
-            r##"{{"text/html":"{html}","text/plain":"   name  n\n0  apple  3"}}"##
-        ));
-        assert!(!text.contains("vertical-align"), "{text}");
-        let row = text.lines().find(|l| l.contains("apple")).expect(&text);
-        assert!(row.contains('│') && row.contains('3'), "{text}");
-        assert!(text.contains("pear <ripe>"), "{text}");
     }
 
     /// pandas' `groupby("region").agg({"units": ["sum", "mean"], "price":
@@ -1532,11 +1289,265 @@ mod tests {
   </tbody>
 </table>"#;
 
-    /// #1615: a column header spanning two columns labels both of them, and
-    /// pandas' three header rows become one, so every value sits under its
-    /// own column.
+    /// `looks_like_notebook` requires a JSON `cells` array, and `strip_ansi`
+    /// removes CSI and OSC escape sequences while preserving plain text.
     #[test]
-    fn a_colspan_header_labels_every_column_it_spans() {
+    fn notebook_detection_and_ansi_stripping() {
+        for (label, input, expected) in [
+            ("valid notebook", r#"{"cells":[],"nbformat":4}"#, true),
+            ("missing cells", r#"{"nbformat":4}"#, false),
+            ("plain text", "plain text", false),
+            ("non-array cells", r#"{"cells":"nope"}"#, false),
+        ] {
+            assert_eq!(looks_like_notebook(input), expected, "{label}");
+        }
+        for (label, input, expected) in [
+            ("csi sgr", "a\u{1b}[31mred\u{1b}[0mb", "aredb"),
+            ("osc title", "x\u{1b}]0;title\u{7}y", "xy"),
+            ("plain", "plain", "plain"),
+        ] {
+            assert_eq!(strip_ansi(input), expected, "{label}");
+        }
+    }
+
+    /// Markdown, raw, and code cells render in order with `In [n]` / `In [*]` /
+    /// `In [ ]` headers, runnables only for code cells, and ANSI-stripped stream
+    /// and traceback outputs (#1478).
+    #[test]
+    fn renders_markdown_raw_code_cells_and_streams() {
+        let doc = nb(
+            "{\"cell_type\":\"markdown\",\"source\":[\"# Head\\n\",\"body text\"]},\
+             {\"cell_type\":\"raw\",\"source\":[\"raw cell text\\n\",\"\\\\section{Intro}\"]},\
+             {\"cell_type\":\"code\",\"execution_count\":2,\"source\":[\"print(1)\\n\"],\
+              \"outputs\":[{\"output_type\":\"stream\",\"text\":[\"out line\\n\"]},\
+                           {\"output_type\":\"error\",\"traceback\":[\"\\u001b[31mBoom\\u001b[0m\"]}]},\
+             {\"cell_type\":\"code\",\"execution_count\":null,\"source\":\"x = 1\",\"outputs\":[]}",
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let mut reg = crate::highlight::LangRegistry::default();
+        let (lines, images, runnables) =
+            render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[]).expect("parses");
+        // Only code cells (indices 2 and 3) are runnable; markdown and raw cells are not.
+        assert_eq!(runnables.len(), 2);
+        assert_eq!(runnables[0].kernel_cell, Some(2));
+        assert_eq!(runnables[0].code, "print(1)\n");
+        assert_eq!(runnables[1].kernel_cell, Some(3));
+        let frame = &lines[runnables[0].first_line];
+        assert_eq!(frame.spans[0].content.as_ref(), crate::markdown::RUN_GLYPH);
+        assert_eq!(frame.spans[1].content.as_ref(), "In [2]:");
+        assert_eq!(
+            lines[runnables[1].first_line].spans[1].content.as_ref(),
+            "In [ ]:"
+        );
+
+        let text = all_text(&lines);
+        let head = text.find("Head").expect(&text);
+        let raw = text.find("raw cell text").expect(&text);
+        let code = text.find("In [2]:").expect(&text);
+        assert!(head < raw && raw < code, "cell order preserved:\n{text}");
+        assert!(text.contains("body text"));
+        assert!(text.contains("\\section{Intro}"), "shown as typed: {text}");
+        assert!(text.contains("print"));
+        assert!(text.contains("out line"));
+        assert!(text.contains("Boom"), "traceback text survives: {text}");
+        assert!(!text.contains('\u{1b}'), "ANSI stripped");
+        assert!(images.is_empty());
+
+        // Running or queued, the count reads `*`, as in Jupyter.
+        let (running_lines, _, _) =
+            render(&doc, Theme::BLACK, &mut reg, None, tmp.path(), &[2]).expect("parses");
+        assert_eq!(
+            running_lines[runnables[0].first_line].spans[1]
+                .content
+                .as_ref(),
+            "In [*]:"
+        );
+    }
+
+    /// #1478: Markdown cell `attachment:` images decode into scratch with or
+    /// without a notebook folder (including `%20` names), while non-image/missing
+    /// attachments, code cells, code spans, links, fences, and unused attachments
+    /// are left untouched.
+    #[test]
+    fn markdown_attachments_rewrite_only_valid_image_destinations() {
+        let doc = nb(&format!(
+            "{{\"cell_type\":\"markdown\",\"source\":[\"Pasted:\\n\\n\",\"![shot.png](attachment:shot.png)\\n\\n\",\"![two](attachment:Screen%20Shot.png)\"],\
+              \"attachments\":{{\"shot.png\":{{\"image/png\":\"{}\"}},\"Screen Shot.png\":{{\"image/png\":\"{}\"}}}}}}",
+            png_b64(100, 50),
+            png_b64(40, 40)
+        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let mut reg = crate::highlight::LangRegistry::default();
+        for base in [None, Some(folder.path())] {
+            let (lines, images, _) =
+                render(&doc, Theme::BLACK, &mut reg, base, scratch.path(), &[]).expect("parses");
+            assert_eq!(images.len(), 2, "{base:?}: {}", all_text(&lines));
+            for img in &images {
+                assert!(img.path.starts_with(scratch.path()), "{:?}", img.path);
+                assert!(img.path.is_file());
+            }
+            assert_ne!(images[0].path, images[1].path);
+            assert!(
+                !all_text(&lines).contains("attachment:"),
+                "{}",
+                all_text(&lines)
+            );
+        }
+
+        // Negative: non-image, invalid, missing, and code-cell attachments stay literal.
+        let bad_doc = nb(&format!(
+            "{{\"cell_type\":\"markdown\",\"source\":\"![n](attachment:notes.txt) ![m](attachment:missing.png)\",\
+              \"attachments\":{{\"notes.txt\":{{\"text/plain\":\"hi\"}},\"bad.png\":{{\"image/png\":\"not base64!\"}}}}}},\
+             {{\"cell_type\":\"code\",\"execution_count\":1,\"source\":\"s = '(attachment:shot.png)'\",\"outputs\":[],\
+              \"attachments\":{{\"shot.png\":{{\"image/png\":\"{}\"}}}}}}",
+            png_b64(10, 10)
+        ));
+        let bad_tmp = tempfile::tempdir().unwrap();
+        let (lines, images, _) =
+            render(&bad_doc, Theme::BLACK, &mut reg, None, bad_tmp.path(), &[]).expect("parses");
+        let text = all_text(&lines);
+        assert!(images.is_empty(), "{images:?}");
+        for expected in [
+            "(attachment:notes.txt)",
+            "(attachment:missing.png)",
+            "(attachment:shot.png)",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in:\n{text}");
+        }
+
+        // Only parsed image destinations rewrite; unused attachments are never written.
+        let source = "![s](attachment:shot.png)\n\n\
+                      Write `![s](attachment:shot.png)` or [see](attachment:shot.png).\n\n\
+                      ```\n![s](attachment:shot.png)\n```\n";
+        let attachments: serde_json::Value = serde_json::from_str(&format!(
+            "{{\"shot.png\":{{\"image/png\":\"{}\"}},\"unused.png\":{{\"image/png\":\"{}\"}}}}",
+            png_b64(20, 10),
+            png_b64(30, 30)
+        ))
+        .unwrap();
+        let scope_tmp = tempfile::tempdir().unwrap();
+        let out = with_attachments(source, Some(&attachments), scope_tmp.path());
+        assert!(!out.starts_with("![s](attachment:"), "{out}");
+        assert_eq!(
+            out.matches("(attachment:shot.png)").count(),
+            3,
+            "code span, link and fence keep their text: {out}"
+        );
+        assert_eq!(
+            std::fs::read_dir(scope_tmp.path()).unwrap().count(),
+            1,
+            "the unused attachment is not written"
+        );
+    }
+
+    /// #1188: `display_data` picks the richest drawable MIME type (PNG/SVG to
+    /// scratch reusing content hashes, Markdown, inline/table HTML hiding `<style>`)
+    /// and falls back to `text/plain` when plain-only or rich data is unusable.
+    #[test]
+    fn rich_display_outputs_priority_and_fallbacks() {
+        // PNG reserves empty overlay rows in scratch and reuses its hash-named file.
+        let png_doc = nb(&format!(
+            "{{\"cell_type\":\"code\",\"execution_count\":1,\"source\":[\"plot()\"],\
+              \"outputs\":[{{\"output_type\":\"display_data\",\"data\":{{\"image/png\":\"{}\"}}}}]}}",
+            png_b64(100, 50)
+        ));
+        let png_tmp = tempfile::tempdir().unwrap();
+        let mut reg = crate::highlight::LangRegistry::default();
+        let (lines, images, _) =
+            render(&png_doc, Theme::BLACK, &mut reg, None, png_tmp.path(), &[]).expect("parses");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].rows, 18);
+        assert!(images[0].path.is_file(), "decoded png written to scratch");
+        for i in 0..images[0].rows as usize {
+            assert!(lines[images[0].first_line + i].spans.is_empty());
+        }
+        let (_, again, _) =
+            render(&png_doc, Theme::BLACK, &mut reg, None, png_tmp.path(), &[]).unwrap();
+        assert_eq!(again[0].path, images[0].path);
+
+        // SVG rasterizes to PNG in scratch, beating the text/plain fallback.
+        let svg = r##"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"40\"><rect width=\"80\" height=\"40\" fill=\"red\"/></svg>"##;
+        let (_tmp, _, svg_images, svg_text) = rich_output(&format!(
+            r##"{{"image/svg+xml":"{svg}","text/plain":"<IPython.core.display.SVG object>"}}"##
+        ));
+        assert_eq!(svg_images.len(), 1, "{svg_text}");
+        assert!(svg_images[0].path.is_file());
+        assert_eq!(
+            svg_images[0].path.extension().and_then(|e| e.to_str()),
+            Some("png")
+        );
+        assert!(!svg_text.contains("SVG object"), "{svg_text}");
+
+        // Markdown beats text/plain and renders headings + tables.
+        let (_tmp, _, _, md_text) = rich_output(
+            r###"{"text/markdown":"## Result\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+                "text/plain":"<IPython.core.display.Markdown object>"}"###,
+        );
+        assert!(
+            md_text.contains("Result") && !md_text.contains("##"),
+            "heading rendered: {md_text}"
+        );
+        assert!(md_text.contains('│'), "table drawn: {md_text}");
+        assert!(!md_text.contains("Markdown object"), "{md_text}");
+
+        // Inline HTML renders emphasis and decodes entities, beating text/plain.
+        let (_tmp, html_lines, _, html_text) = rich_output(
+            r##"{"text/html":"<b>bold</b> and <i>more</i> &amp; done","text/plain":"<IPython.core.display.HTML object>"}"##,
+        );
+        assert!(html_text.contains("bold and more & done"), "{html_text}");
+        assert!(!html_text.contains("<b>") && !html_text.contains("HTML object"));
+        let bold = html_lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .find(|s| s.content.contains("bold"))
+            .unwrap();
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+
+        // Pandas HTML table hides `<style>` and decodes cell entities.
+        let tbl_html = "<div><style scoped>.dataframe tbody tr th { vertical-align: top; }</style>\
+            <table border=\\\"1\\\" class=\\\"dataframe\\\"><thead><tr><th></th><th>name</th><th>n</th></tr></thead>\
+            <tbody><tr><th>0</th><td>apple</td><td>3</td></tr><tr><th>1</th><td>pear &lt;ripe&gt;</td><td>5</td></tr></tbody></table></div>";
+        let (_tmp, _, _, tbl_text) = rich_output(&format!(
+            r##"{{"text/html":"{tbl_html}","text/plain":"   name  n\n0  apple  3"}}"##
+        ));
+        assert!(!tbl_text.contains("vertical-align"), "{tbl_text}");
+        let row = tbl_text
+            .lines()
+            .find(|l| l.contains("apple"))
+            .expect(&tbl_text);
+        assert!(row.contains('│') && row.contains('3'), "{tbl_text}");
+        assert!(tbl_text.contains("pear <ripe>"), "{tbl_text}");
+
+        // Plain-only and unusable rich outputs fall back to `text/plain`.
+        for (label, data, expected) in [
+            ("plain only", r##"{"text/plain":"42"}"##, "  42"),
+            (
+                "invalid svg",
+                r##"{"image/svg+xml":"<svg nope","text/plain":"fallback one"}"##,
+                "fallback one",
+            ),
+            (
+                "style-only html",
+                r##"{"text/html":"<style>p { color: red }</style>","text/plain":"fallback two"}"##,
+                "fallback two",
+            ),
+        ] {
+            let (_tmp, _, imgs, text) = rich_output(data);
+            assert!(imgs.is_empty(), "{label}: unexpected images {imgs:?}");
+            assert!(
+                text.contains(expected),
+                "{label}: missing {expected:?} in {text}"
+            );
+        }
+    }
+
+    /// #1615: `html_to_markdown` preserves `colspan`/`rowspan` MultiIndex tables
+    /// (both in Markdown and rendered column alignment), keeps plain tables and
+    /// inline HTML intact, caps corrupt spans, parses `span_attr` strictly by
+    /// whole attribute name, and keeps `<pre>` lines, spacing, entities, and `<br>`.
+    #[test]
+    fn html_to_markdown_tables_spans_and_pre() {
         assert_eq!(
             html_to_markdown(GROUPBY_HTML),
             "| region | units sum | units mean | price min | price max |\n\
@@ -1544,12 +1555,6 @@ mod tests {
              | north | 255 | 127 | 9 | 10 |\n\
              | south | 175 | 87 | 10 | 11 |"
         );
-    }
-
-    /// #1615: the rows under a `rowspan` cell keep that column empty instead
-    /// of sliding their values left into it.
-    #[test]
-    fn a_rowspan_cell_keeps_the_rows_below_it_aligned() {
         assert_eq!(
             html_to_markdown(SET_INDEX_HTML),
             "| region | year | units | price |\n\
@@ -1559,12 +1564,8 @@ mod tests {
              | south | 2024 | 80 | 11 |\n\
              |  | 2025 | 95 | 12 |"
         );
-    }
 
-    /// The issue's notebook, rendered: 135 is in the units column of 2025's
-    /// row, not under year.
-    #[test]
-    fn a_multiindex_table_renders_values_under_their_headers() {
+        // End-to-end rendered MultiIndex table puts 135 under units and 2025 under year.
         let html = SET_INDEX_HTML.replace('"', "\\\"").replace('\n', "\\n");
         let (_tmp, _, _, text) =
             rich_output(&format!(r##"{{"text/html":"{html}","text/plain":"x"}}"##));
@@ -1577,49 +1578,28 @@ mod tests {
         let col = |cells: &[String], v: &str| cells.iter().position(|c| c == v);
         assert_eq!(col(&row, "135"), col(&header, "units"), "{text}");
         assert_eq!(col(&row, "2025"), col(&header, "year"), "{text}");
-    }
 
-    /// #1615: `<pre>` output keeps its lines and spacing.
-    #[test]
-    fn preformatted_html_keeps_its_lines() {
-        let md = html_to_markdown("<pre>step  loss\n   1  0.912\n   2  0.640</pre>");
-        assert_eq!(md, "```\nstep  loss\n   1  0.912\n   2  0.640\n```");
-        let (_tmp, _, _, text) = rich_output(
-            r##"{"text/html":"<pre>step  loss\n   1  0.912\n   2  &lt;0.640&gt;</pre>","text/plain":"<HTML>"}"##,
-        );
-        assert!(text.contains("step  loss"), "{text}");
-        assert!(text.contains("   1  0.912"), "{text}");
-        assert!(text.contains("<0.640>"), "entities decoded: {text}");
-        assert!(!text.contains("loss 1"), "not joined onto one line: {text}");
-        // A `<br>` inside it is a line break too.
-        assert_eq!(
-            html_to_markdown("<pre>a<br>b<br/>c<BR class=\"x\">d</pre>"),
-            "```\na\nb\nc\nd\n```"
-        );
-    }
-
-    /// Negative: a table without spans and inline HTML are unchanged, and a
-    /// corrupt span cannot blow up the grid.
-    #[test]
-    fn plain_tables_and_inline_html_are_unchanged() {
-        assert_eq!(
-            html_to_markdown(
+        // Plain tables, inline HTML, and corrupt span cap.
+        for (label, input, expected) in [
+            (
+                "thead plain table",
                 "<table><thead><tr><th></th><th>name</th></tr></thead>\
-                 <tbody><tr><th>0</th><td>apple</td></tr></tbody></table>"
+                 <tbody><tr><th>0</th><td>apple</td></tr></tbody></table>",
+                "|  | name |\n|---|---|\n| 0 | apple |",
             ),
-            "|  | name |\n|---|---|\n| 0 | apple |"
-        );
-        assert_eq!(
-            html_to_markdown(
-                "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>"
+            (
+                "no thead uses first row as header",
+                "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>",
+                "| a | b |\n|---|---|\n| c | d |",
             ),
-            "| a | b |\n|---|---|\n| c | d |",
-            "with no <thead> the first row is still the header"
-        );
-        assert_eq!(
-            html_to_markdown("<b>bold</b> and <code>x</code>"),
-            "**bold** and `x`"
-        );
+            (
+                "inline bold and code",
+                "<b>bold</b> and <code>x</code>",
+                "**bold** and `x`",
+            ),
+        ] {
+            assert_eq!(html_to_markdown(input), expected, "{label}");
+        }
         let huge = html_to_markdown(
             "<table><tr><td colspan=\"99999999\" rowspan=\"99999999\">a</td></tr><tr><td>b</td></tr></table>",
         );
@@ -1628,54 +1608,38 @@ mod tests {
             "a corrupt span is capped: {} bytes",
             huge.len()
         );
-        assert_eq!(span_attr("td colspan=\"0\"", "colspan"), 1);
-        assert_eq!(span_attr("td colspan='3'", "colspan"), 3);
-        // Only the attribute by its whole name is a span.
-        assert_eq!(span_attr("td data-colspan=\"2\"", "colspan"), 1);
-        assert_eq!(span_attr("td aria-colspan=\"2\"", "colspan"), 1);
+
+        for (tag, attr, expected) in [
+            ("td colspan=\"0\"", "colspan", 1),
+            ("td colspan='3'", "colspan", 3),
+            ("td data-colspan=\"2\"", "colspan", 1),
+            ("td aria-colspan=\"2\"", "colspan", 1),
+            ("td data-colspan=\"2\" colspan=\"3\"", "colspan", 3),
+            ("td ROWSPAN=2", "rowspan", 2),
+            ("td", "rowspan", 1),
+        ] {
+            assert_eq!(span_attr(tag, attr), expected, "{tag} ({attr})");
+        }
+
+        // Preformatted HTML keeps lines, spacing, entities, and `<br>` breaks.
         assert_eq!(
-            span_attr("td data-colspan=\"2\" colspan=\"3\"", "colspan"),
-            3
+            html_to_markdown("<pre>step  loss\n   1  0.912\n   2  0.640</pre>"),
+            "```\nstep  loss\n   1  0.912\n   2  0.640\n```"
         );
-        assert_eq!(span_attr("td ROWSPAN=2", "rowspan"), 2);
-        assert_eq!(span_attr("td", "rowspan"), 1);
-    }
-
-    /// #1188 negative: an output with only `text/plain` still shows it.
-    #[test]
-    fn a_plain_text_output_is_unchanged() {
-        let (_tmp, _, images, text) = rich_output(r##"{"text/plain":"42"}"##);
-        assert!(images.is_empty());
-        assert!(text.contains("  42"), "{text}");
-    }
-
-    /// #1188 negative: an SVG that will not parse, or HTML with nothing
-    /// to show, falls back to `text/plain`.
-    #[test]
-    fn unusable_rich_data_falls_back_to_plain_text() {
-        let (_tmp, _, images, text) =
-            rich_output(r##"{"image/svg+xml":"<svg nope","text/plain":"fallback one"}"##);
-        assert!(images.is_empty());
-        assert!(text.contains("fallback one"), "{text}");
-        let (_tmp, _, _, text) = rich_output(
-            r##"{"text/html":"<style>p { color: red }</style>","text/plain":"fallback two"}"##,
+        assert_eq!(
+            html_to_markdown("<pre>a<br>b<br/>c<BR class=\"x\">d</pre>"),
+            "```\na\nb\nc\nd\n```"
         );
-        assert!(text.contains("fallback two"), "{text}");
-    }
-
-    #[test]
-    fn notebook_detection_requires_a_cell_list() {
-        assert!(looks_like_notebook("{\"cells\":[],\"nbformat\":4}"));
-        assert!(!looks_like_notebook("{\"nbformat\":4}"));
-        assert!(!looks_like_notebook("plain text"));
-        assert!(!looks_like_notebook("{\"cells\":\"nope\"}"));
-    }
-
-    #[test]
-    fn ansi_stripping_handles_csi_and_osc() {
-        assert_eq!(strip_ansi("a\u{1b}[31mred\u{1b}[0mb"), "aredb");
-        assert_eq!(strip_ansi("x\u{1b}]0;title\u{7}y"), "xy");
-        assert_eq!(strip_ansi("plain"), "plain");
+        let (_tmp, _, _, pre_text) = rich_output(
+            r##"{"text/html":"<pre>step  loss\n   1  0.912\n   2  &lt;0.640&gt;</pre>","text/plain":"<HTML>"}"##,
+        );
+        assert!(pre_text.contains("step  loss"), "{pre_text}");
+        assert!(pre_text.contains("   1  0.912"), "{pre_text}");
+        assert!(pre_text.contains("<0.640>"), "entities decoded: {pre_text}");
+        assert!(
+            !pre_text.contains("loss 1"),
+            "not joined onto one line: {pre_text}"
+        );
     }
 
     /// #1167: huge stream and text/plain cell outputs are capped at

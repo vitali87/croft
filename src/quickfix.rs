@@ -794,142 +794,102 @@ mod tests {
         parse_search_command(s)
     }
 
+    /// Tool recognition, regex/case/word flag toggles, and non-search rejection.
     #[test]
-    fn plain_rg_is_a_regex_search() {
-        let c = parse("rg foo").unwrap();
-        assert_eq!(c.pattern, "foo");
-        assert!(c.use_regex);
-        assert!(c.case_sensitive, "rg matches case unless told otherwise");
-        assert!(!c.whole_word);
-        assert_eq!(c.include, None);
+    fn parse_tools_flags_and_rejection() {
+        // (cmd, pattern, use_regex, case_sensitive, whole_word)
+        struct Case(&'static str, &'static str, bool, bool, bool);
+        let cases = [
+            Case("rg foo", "foo", true, true, false),
+            Case("rg -iw Bar", "Bar", true, false, true),
+            Case(
+                "rg --ignore-case --word-regexp Foo",
+                "Foo",
+                true,
+                false,
+                true,
+            ),
+            Case(r#"rg -F "a.b()""#, "a.b()", false, true, false),
+            Case("grep -rn hello src/", "hello", false, true, false),
+            Case("grep -E 'a|b' .", "a|b", true, true, false),
+            Case("git grep -w thing", "thing", false, true, true),
+            Case("/usr/bin/rg needle", "needle", true, true, false),
+        ];
+        for Case(cmd, pattern, use_regex, case_sensitive, whole_word) in cases {
+            let c = parse(cmd).unwrap_or_else(|| panic!("expected parse for {cmd}"));
+            assert_eq!(c.pattern, pattern, "pattern for {cmd}");
+            assert_eq!(c.use_regex, use_regex, "use_regex for {cmd}");
+            assert_eq!(c.case_sensitive, case_sensitive, "case_sensitive for {cmd}");
+            assert_eq!(c.whole_word, whole_word, "whole_word for {cmd}");
+            assert_eq!(c.include, None, "include for {cmd}");
+        }
+        for cmd in ["ls -la", "echo hi", "cargo build", "", "rg"] {
+            assert!(parse(cmd).is_none(), "should reject {cmd:?}");
+        }
     }
 
+    /// Value flags, `-e`/`--regexp`, `--` end-of-options, and trailing positional paths.
     #[test]
-    fn short_flags_bundle_and_set_toggles() {
-        let c = parse("rg -iw Bar").unwrap();
-        assert_eq!(c.pattern, "Bar");
-        assert!(c.whole_word);
-        assert!(!c.case_sensitive);
-    }
+    fn parse_value_flags_positionals_and_end_of_options() {
+        for (cmd, pattern) in [
+            ("rg -C 3 needle", "needle"),
+            ("rg -C3 needle", "needle"),
+            ("grep --max-count 5 needle .", "needle"),
+            ("grep -rn -e pat", "pat"),
+            ("rg --regexp=pat", "pat"),
+            ("grep -rn -- --help .", "--help"),
+        ] {
+            assert_eq!(parse(cmd).unwrap().pattern, pattern, "{cmd}");
+        }
 
-    #[test]
-    fn fixed_strings_disables_regex_and_keeps_quoted_pattern() {
-        let c = parse(r#"rg -F "a.b()""#).unwrap();
-        assert_eq!(c.pattern, "a.b()");
-        assert!(!c.use_regex);
-    }
-
-    #[test]
-    fn plain_grep_pattern_is_literal_but_dash_e_upgrades() {
-        assert!(!parse("grep -rn hello src/").unwrap().use_regex);
-        assert!(parse("grep -E 'a|b' .").unwrap().use_regex);
-    }
-
-    #[test]
-    fn grep_pattern_comes_before_the_path() {
-        let c = parse("grep -rn hello src/").unwrap();
-        assert_eq!(c.pattern, "hello");
-    }
-
-    #[test]
-    fn value_flag_is_not_mistaken_for_pattern() {
-        // -C 3 (context) must eat the 3, leaving `needle` as the pattern.
-        assert_eq!(parse("rg -C 3 needle").unwrap().pattern, "needle");
-        assert_eq!(parse("rg -C3 needle").unwrap().pattern, "needle");
-        assert_eq!(
-            parse("grep --max-count 5 needle .").unwrap().pattern,
-            "needle"
-        );
-    }
-
-    #[test]
-    fn dash_e_supplies_the_pattern() {
-        assert_eq!(parse("grep -rn -e pat").unwrap().pattern, "pat");
-        assert_eq!(parse("rg --regexp=pat").unwrap().pattern, "pat");
-    }
-
-    #[test]
-    fn glob_becomes_the_include_filter() {
-        let c = parse("rg -g '*.rs' TODO").unwrap();
-        assert_eq!(c.pattern, "TODO");
+        // `--` stops option parsing so dash-leading patterns stay patterns.
+        let c = parse("rg -g '*.rs' -- -TODO src").unwrap();
+        assert_eq!(c.pattern, "-TODO");
         assert_eq!(c.include.as_deref(), Some("*.rs"));
+        assert_eq!(c.paths, ["src"]);
+
+        // Positionals after the pattern (or all positionals with `-e`) are searched paths.
+        let c = parse("rg -n color src/ docs/a.md").unwrap();
+        assert_eq!(c.pattern, "color");
+        assert_eq!(c.paths, ["src/", "docs/a.md"]);
+        let c = parse("grep -rn -e color src").unwrap();
+        assert_eq!(c.pattern, "color");
+        assert_eq!(c.paths, ["src"]);
     }
 
+    /// #922: tool default case sensitivity, `-s`/`-S` tool-specific semantics,
+    /// and last-flag-wins precedence across `-i`/`-s`/`-S`.
     #[test]
-    fn git_grep_is_recognised() {
-        let c = parse("git grep -w thing").unwrap();
-        assert_eq!(c.pattern, "thing");
-        assert!(c.whole_word);
-    }
-
-    #[test]
-    fn long_flags_map_to_toggles() {
-        let c = parse("rg --ignore-case --word-regexp Foo").unwrap();
-        assert_eq!(c.pattern, "Foo");
-        assert!(c.whole_word);
-        assert!(!c.case_sensitive);
-    }
-
-    #[test]
-    fn non_search_commands_are_rejected() {
-        assert!(parse("ls -la").is_none());
-        assert!(parse("echo hi").is_none());
-        assert!(parse("cargo build").is_none());
-        assert!(parse("").is_none());
-        assert!(parse("rg").is_none()); // no pattern
-    }
-
-    #[test]
-    fn path_prefixed_program_is_recognised() {
-        assert_eq!(parse("/usr/bin/rg needle").unwrap().pattern, "needle");
-    }
-
-    #[test]
-    fn rg_dash_s_forces_case_sensitivity() {
-        // `-s` is rg's explicit case-sensitive flag; dropping it would seed a
-        // case-insensitive search whose Replace All rewrites identifiers the
-        // terminal command never matched.
-        assert!(parse("rg -s Error src/").unwrap().case_sensitive);
-        assert!(parse("rg -sw Error").unwrap().case_sensitive);
-        assert!(parse("rg --case-sensitive Error").unwrap().case_sensitive);
-        // ag spells case-sensitive the same way.
-        assert!(parse("ag -s Error").unwrap().case_sensitive);
-    }
-
-    #[test]
-    fn grep_dash_s_is_not_case_sensitivity() {
-        // In GNU grep (and ack) `-s` suppresses error messages; reading it as
-        // rg's case-sensitive flag after `-i` would seed a search that skips
-        // differently-cased matches the terminal command actually found.
-        assert!(!parse("grep -is Error .").unwrap().case_sensitive);
-        assert!(!parse("grep -ris Error .").unwrap().case_sensitive);
-        assert!(!parse("git grep -i -s Error").unwrap().case_sensitive);
-        assert!(!parse("ack -is Error").unwrap().case_sensitive);
-    }
-
-    /// #922: grep, rg, git grep and ack match case unless told otherwise, so
-    /// a seed that ignored case listed (and Replace All rewrote)
-    /// `COLOR_DEFAULT` after `rg color`. Only ag defaults to smart case.
-    #[test]
-    fn each_tool_seeds_its_own_default_case() {
+    fn case_sensitivity_defaults_and_flag_precedence() {
         for cmd in [
+            // Tool defaults (all sensitive except ag's smart case).
             "rg color",
             "grep -rn color .",
             "egrep -r color .",
             "git grep color",
             "ack color",
             "ag Color",
+            // Explicit case sensitivity in rg/ag (`-s` / `--case-sensitive`).
+            "rg -s Error src/",
+            "rg -sw Error",
+            "rg --case-sensitive Error",
+            "ag -s Error",
+            // Smart case with uppercase, last-flag-wins, and BSD grep `-S` (not smart case).
+            "rg -S Color",
+            "rg -i -s color",
+            "rg -i -S Color",
+            "grep -i --no-ignore-case color .",
+            "grep -rS color .",
         ] {
-            assert!(parse(cmd).unwrap().case_sensitive, "{cmd}");
+            assert!(
+                parse(cmd).unwrap().case_sensitive,
+                "expected case-sensitive for {cmd}"
+            );
         }
-        assert!(!parse("ag color").unwrap().case_sensitive);
-    }
-
-    /// `-i` ignores case and `-S` is smart case (ignore it only for an
-    /// all-lowercase pattern); the last of `-i`/`-s`/`-S` wins, as in rg.
-    #[test]
-    fn case_flags_override_the_default_and_the_last_one_wins() {
         for cmd in [
+            // ag defaults to smart case; lowercase pattern is insensitive.
+            "ag color",
+            // `-i` / `-S` / last-flag-wins.
             "rg -i color",
             "rg --ignore-case Color",
             "grep -rni Color .",
@@ -939,18 +899,16 @@ mod tests {
             "ack -S color",
             "rg -s -i Color",
             "ag -i Color",
+            // In grep/git grep/ack `-s` does not override `-i`.
+            "grep -is Error .",
+            "grep -ris Error .",
+            "git grep -i -s Error",
+            "ack -is Error",
         ] {
-            assert!(!parse(cmd).unwrap().case_sensitive, "{cmd}");
-        }
-        for cmd in [
-            "rg -S Color",
-            "rg -i -s color",
-            "rg -i -S Color",
-            "grep -i --no-ignore-case color .",
-            // Negative: grep has no smart case; BSD grep's -S follows links.
-            "grep -rS color .",
-        ] {
-            assert!(parse(cmd).unwrap().case_sensitive, "{cmd}");
+            assert!(
+                !parse(cmd).unwrap().case_sensitive,
+                "expected case-insensitive for {cmd}"
+            );
         }
     }
 
@@ -980,84 +938,63 @@ mod tests {
         }
     }
 
+    /// Include/exclude globs (`-g`, `!` negation, grep `--exclude`/`--exclude-dir`
+    /// inline or spaced) and rg `-t`/`-T` file types.
     #[test]
-    fn negated_globs_become_the_exclude_filter() {
-        // `rg -g '!node_modules'` is rg's exclude idiom. Copied verbatim into
-        // the include filter it matches nothing (the panel's globs have no
-        // negation), silently emptying the seeded search.
-        let c = parse("rg -g '!node_modules' TODO").unwrap();
-        assert_eq!(c.include, None);
-        assert_eq!(c.exclude.as_deref(), Some("node_modules"));
-    }
+    fn parse_globs_excludes_and_rg_types() {
+        // (cmd, pattern, include, exclude)
+        struct GlobCase(
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let cases = [
+            GlobCase("rg -g '*.rs' TODO", "TODO", Some("*.rs"), None),
+            GlobCase(
+                "rg -g '!node_modules' TODO",
+                "TODO",
+                None,
+                Some("node_modules"),
+            ),
+            GlobCase(
+                "rg -g '*.rs' -g '*.md' -g '!target' TODO",
+                "TODO",
+                Some("*.rs,*.md"),
+                Some("target"),
+            ),
+            GlobCase(
+                "grep -rn --exclude=*.min.js --exclude-dir=dist TODO .",
+                "TODO",
+                None,
+                Some("*.min.js,dist"),
+            ),
+            GlobCase(
+                "grep -r --exclude *.min.js needle .",
+                "needle",
+                None,
+                Some("*.min.js"),
+            ),
+            GlobCase(
+                "grep -r --exclude-dir dist TODO .",
+                "TODO",
+                None,
+                Some("dist"),
+            ),
+        ];
+        for GlobCase(cmd, pattern, include, exclude) in cases {
+            let c = parse(cmd).unwrap();
+            assert_eq!(c.pattern, pattern, "pattern for {cmd}");
+            assert_eq!(c.include.as_deref(), include, "include for {cmd}");
+            assert_eq!(c.exclude.as_deref(), exclude, "exclude for {cmd}");
+        }
 
-    #[test]
-    fn multiple_globs_accumulate_into_the_comma_lists() {
-        let c = parse("rg -g '*.rs' -g '*.md' -g '!target' TODO").unwrap();
-        assert_eq!(c.include.as_deref(), Some("*.rs,*.md"));
-        assert_eq!(c.exclude.as_deref(), Some("target"));
-    }
-
-    #[test]
-    fn grep_exclude_flags_seed_the_exclude_filter() {
-        let c = parse("grep -rn --exclude=*.min.js --exclude-dir=dist TODO .").unwrap();
-        assert_eq!(c.pattern, "TODO");
-        assert_eq!(c.exclude.as_deref(), Some("*.min.js,dist"));
-    }
-
-    #[test]
-    fn end_of_options_marker_lets_a_dash_leading_pattern_through() {
-        // `rg -- -TODO src` searches for the literal `-TODO`; without
-        // honoring `--`, the parser ate `-TODO` as flags and seeded the
-        // search with `src` — running replace against unintended text.
-        let c = parse("rg -g '*.rs' -- -TODO src").unwrap();
-        assert_eq!(c.pattern, "-TODO");
-        assert_eq!(c.include.as_deref(), Some("*.rs"));
-        assert_eq!(parse("grep -rn -- --help .").unwrap().pattern, "--help");
-    }
-
-    #[test]
-    fn spaced_grep_exclusion_values_are_not_the_pattern() {
-        // getopt_long takes required arguments spaced too: `--exclude GLOB`.
-        // Not consuming the value made the glob the seeded search pattern.
-        let c = parse("grep -r --exclude *.min.js needle .").unwrap();
-        assert_eq!(c.pattern, "needle");
-        assert_eq!(c.exclude.as_deref(), Some("*.min.js"));
-        let c = parse("grep -r --exclude-dir dist TODO .").unwrap();
-        assert_eq!(c.pattern, "TODO");
-        assert_eq!(c.exclude.as_deref(), Some("dist"));
-    }
-
-    #[test]
-    fn positionals_after_the_pattern_are_the_searched_paths() {
-        let c = parse("rg -n color src/ docs/a.md").unwrap();
-        assert_eq!(c.pattern, "color");
-        assert_eq!(c.paths, ["src/", "docs/a.md"]);
-        // With -e every positional is a path, the first one included.
-        let c = parse("grep -rn -e color src").unwrap();
-        assert_eq!(c.pattern, "color");
-        assert_eq!(c.paths, ["src"]);
-        let c = parse("rg -- -TODO src").unwrap();
-        assert_eq!(c.paths, ["src"]);
-    }
-
-    #[test]
-    fn rg_types_are_kept_and_other_tools_dash_t_is_not_a_type() {
         let c = parse("rg -tpy --type=rust -T md color").unwrap();
         assert_eq!(c.types, ["py", "rust"]);
         assert_eq!(c.types_not, ["md"]);
         // grep's -T is --initial-tab; it names no type.
         let c = parse("grep -rT color .").unwrap();
         assert!(c.types.is_empty() && c.types_not.is_empty());
-    }
-
-    #[test]
-    fn inverted_listings_are_flagged_but_rg_dash_l_follows_links() {
-        assert!(parse("rg -v color").unwrap().inverted);
-        assert!(parse("grep --invert-match color .").unwrap().inverted);
-        assert!(parse("grep -rL color .").unwrap().inverted);
-        assert!(parse("rg --files-without-match color").unwrap().inverted);
-        assert!(!parse("rg -L color").unwrap().inverted);
-        assert!(!parse("rg -l color").unwrap().inverted);
     }
 
     /// The three greps of #1201's follow-up: `-x` matches whole lines, every
@@ -1085,10 +1022,22 @@ mod tests {
         assert!(!c.use_regex);
     }
 
-    /// Patterns read from a file, NUL-split input and git grep's pattern
-    /// algebra can't be one Search query, so they're refused with a reason.
+    /// Inverted listings (`-v`, non-rg `-L`) and unseedable invocations (`-f`,
+    /// NUL-split `-z`/`--null-data`, git grep `--and`) are flagged while rg/ag
+    /// flags with other meanings (`rg -L`, `rg -z`, `ag -f`) are not.
     #[test]
-    fn patterns_from_a_file_or_nul_split_input_are_unseedable() {
+    fn inverted_and_unseedable_commands_are_flagged() {
+        for cmd in [
+            "rg -v color",
+            "grep --invert-match color .",
+            "grep -rL color .",
+            "rg --files-without-match color",
+        ] {
+            assert!(parse(cmd).unwrap().inverted, "expected inverted for {cmd}");
+        }
+        assert!(!parse("rg -L color").unwrap().inverted);
+        assert!(!parse("rg -l color").unwrap().inverted);
+
         let c = parse("grep -rn -f words.txt src").unwrap();
         assert!(c.unseedable.unwrap().contains("from a file"));
         assert_eq!(c.paths, ["src"]);
@@ -1098,7 +1047,10 @@ mod tests {
             "rg --null-data color",
             "git grep -e a --and -e b",
         ] {
-            assert!(parse(cmd).unwrap().unseedable.is_some(), "{cmd}");
+            assert!(
+                parse(cmd).unwrap().unseedable.is_some(),
+                "expected unseedable for {cmd}"
+            );
         }
         // Negative: ag's -f follows links and rg's -z reads compressed files.
         let c = parse("ag -f color src").unwrap();
@@ -1134,13 +1086,18 @@ mod tests {
         assert!(parse("ls | wc -l").is_none());
     }
 
+    /// #1201: `scope_filters` anchors dirs, files, escaped metacharacters,
+    /// globs, and rg types to the root, and refuses non-recursive grep over
+    /// stdin or directories while allowing named files and recursive tools.
     #[test]
-    fn scope_filters_anchor_dirs_files_and_name_globs_to_the_root() {
+    fn scope_filters_anchor_paths_globs_types_and_recursion() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join("src/a[1]")).unwrap();
         std::fs::write(root.join("main.rs"), "").unwrap();
+        std::fs::write(root.join("src/style.py"), "").unwrap();
         let f = |cmd: &str, cwd: &Path| scope_filters(&parse(cmd).unwrap(), cwd, root);
+
         assert_eq!(f("rg x src", root).unwrap().0, "./src/**");
         assert_eq!(f("rg x main.rs", root).unwrap().0, "./main.rs");
         assert_eq!(f("rg -g '*.rs' x src", root).unwrap().0, "./src/**/*.rs");
@@ -1158,24 +1115,18 @@ mod tests {
         );
         assert!(f("rg -g '*.rs' -t py x", root).is_err());
         assert!(f("rg -g 'src/*.rs' x src", root).is_err());
-    }
 
-    /// grep without `-r` reads stdin when given no path and skips a named
-    /// directory, so neither seeds a scope; a named file still does.
-    #[test]
-    fn a_grep_without_recursion_seeds_only_the_files_it_named() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/style.py"), "").unwrap();
-        let f = |cmd: &str| scope_filters(&parse(cmd).unwrap(), root, root);
-        assert!(f("grep color").unwrap_err().contains("stdin"));
+        // Non-recursive grep refuses stdin and directories, but accepts a named file.
+        assert!(f("grep color", root).unwrap_err().contains("stdin"));
         assert!(
-            f("grep color src")
+            f("grep color src", root)
                 .unwrap_err()
                 .contains("skips the directory src")
         );
-        assert_eq!(f("grep color src/style.py").unwrap().0, "./src/style.py");
+        assert_eq!(
+            f("grep color src/style.py", root).unwrap().0,
+            "./src/style.py"
+        );
         for cmd in [
             "grep -r color src",
             "grep -Rn color src",
@@ -1183,17 +1134,13 @@ mod tests {
             "grep -d recurse color src",
             "grep --directories=recurse color src",
             "egrep -rn color src",
-        ] {
-            assert_eq!(f(cmd).unwrap().0, "./src/**", "{cmd}");
-        }
-        // Negative: the tools that recurse on their own need no flag.
-        for cmd in [
+            // Tools that recurse by default need no flag.
             "rg color src",
             "git grep color src",
             "ag color src",
             "ack color src",
         ] {
-            assert_eq!(f(cmd).unwrap().0, "./src/**", "{cmd}");
+            assert_eq!(f(cmd, root).unwrap().0, "./src/**", "{cmd}");
         }
         assert_eq!(parse("grep -d skip color src").unwrap().pattern, "color");
     }

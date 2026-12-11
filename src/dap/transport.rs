@@ -598,10 +598,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// #1417: a direct attach to a port nobody serves fails at once rather
-    /// than sitting out the spawn-retry window with the UI held.
+    /// #1417: direct attach tries every resolved address (`localhost` reaches an
+    /// IPv4-only listener even where `::1` resolves first) and fails fast when
+    /// nothing listens instead of sitting out the spawn-retry window.
     #[test]
-    fn connect_once_fails_fast_when_nothing_listens() {
+    fn connect_once_reaches_ipv4_localhost_and_fails_fast_when_unserved() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(connect_once("localhost", port).is_ok());
+
         // Port 1 is below the ephemeral range, so no test binding port 0
         // can be handed it, as one was the port `free_port` let go: the
         // connect then landed on that test's listener and succeeded.
@@ -610,21 +615,12 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 
-    /// #1417: every resolved address is tried, so `localhost` reaches an
-    /// IPv4-only listener even where it resolves to `::1` first.
+    /// DAP framing encodes `Content-Length` headers, parses headers case-insensitively,
+    /// and decodes batched, split, and post-malformed frames without stranding messages.
     #[test]
-    fn connect_once_tries_every_resolved_address() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(connect_once("localhost", port).is_ok());
-    }
-
-    #[test]
-    fn encode_prepends_content_length_header() {
+    fn frame_encode_and_decode() {
         let bytes = encode(&json!({"seq": 1, "type": "request"}));
         let text = String::from_utf8(bytes).unwrap();
-        assert!(text.starts_with("Content-Length: "));
-        assert!(text.contains("\r\n\r\n"));
         let (header, body) = text.split_once("\r\n\r\n").unwrap();
         let declared: usize = header
             .strip_prefix("Content-Length: ")
@@ -633,54 +629,39 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(declared, body.len());
-    }
 
-    #[test]
-    fn a_malformed_frame_does_not_strand_the_frames_behind_it() {
-        let mut d = FrameDecoder::new();
-        let mut bytes = b"Content-Length: 5\r\n\r\n{bad}".to_vec();
-        bytes.extend(encode(&json!({"type": "event", "event": "stopped"})));
-        d.feed(&bytes);
-        assert_eq!(d.next_message().unwrap()["event"], "stopped");
-        assert!(d.next_message().is_none());
-    }
+        for (hdr, expected) in [
+            ("content-length: 42", Some(42)),
+            ("Content-Length: 7\r\nX: y", Some(7)),
+            ("X-Other: 1", None),
+        ] {
+            assert_eq!(content_length(hdr), expected, "content_length({hdr:?})");
+        }
 
-    #[test]
-    fn decodes_a_single_message() {
+        // Two messages in one feed.
         let mut d = FrameDecoder::new();
-        d.feed(&encode(&json!({"type": "event", "event": "stopped"})));
-        let msg = d.next_message().unwrap();
-        assert_eq!(msg["event"], "stopped");
-        assert!(d.next_message().is_none());
-    }
-
-    #[test]
-    fn decodes_two_messages_in_one_feed() {
-        let mut d = FrameDecoder::new();
-        let mut bytes = encode(&json!({"seq": 1}));
-        bytes.extend(encode(&json!({"seq": 2})));
-        d.feed(&bytes);
+        let mut batch = encode(&json!({"seq": 1}));
+        batch.extend(encode(&json!({"seq": 2})));
+        d.feed(&batch);
         assert_eq!(d.next_message().unwrap()["seq"], 1);
         assert_eq!(d.next_message().unwrap()["seq"], 2);
         assert!(d.next_message().is_none());
-    }
 
-    #[test]
-    fn reassembles_a_message_split_across_feeds() {
-        let bytes = encode(&json!({"command": "initialize", "type": "request"}));
-        let split = bytes.len() / 2;
-        let mut d = FrameDecoder::new();
-        d.feed(&bytes[..split]);
+        // One message split across two feeds.
+        let split_msg = encode(&json!({"command": "initialize", "type": "request"}));
+        let mid = split_msg.len() / 2;
+        d.feed(&split_msg[..mid]);
         assert!(d.next_message().is_none(), "incomplete: nothing yet");
-        d.feed(&bytes[split..]);
+        d.feed(&split_msg[mid..]);
         assert_eq!(d.next_message().unwrap()["command"], "initialize");
-    }
+        assert!(d.next_message().is_none());
 
-    #[test]
-    fn content_length_header_is_case_insensitive() {
-        assert_eq!(content_length("content-length: 42"), Some(42));
-        assert_eq!(content_length("Content-Length: 7\r\nX: y"), Some(7));
-        assert_eq!(content_length("X-Other: 1"), None);
+        // A malformed frame does not strand valid frames buffered behind it.
+        let mut mixed = b"Content-Length: 5\r\n\r\n{bad}".to_vec();
+        mixed.extend(encode(&json!({"type": "event", "event": "stopped"})));
+        d.feed(&mixed);
+        assert_eq!(d.next_message().unwrap()["event"], "stopped");
+        assert!(d.next_message().is_none());
     }
 
     /// The adapter (and the debuggee it launches) must NOT share croft's
@@ -802,42 +783,6 @@ while True:
                "arguments": {"terminateDebuggee": terminate}})
     }
 
-    /// #1536: Stop Debugging sends `disconnect` and drops the session at
-    /// once. The adapter must get to answer before it is killed, or it
-    /// never ends the debuggee, which runs on under PID 1.
-    #[test]
-    fn a_dropped_session_lets_the_adapter_end_the_debuggee() {
-        let _one = TEARDOWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let (t, pid, _dir) = fake_session("answer");
-        assert!(running(pid));
-        t.send(disconnect(true)).unwrap();
-        let started = std::time::Instant::now();
-        drop(t);
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(50),
-            "dropping must not block the UI thread"
-        );
-        join_teardowns();
-        let ok = ends_soon(pid);
-        end(pid);
-        assert!(ok, "the debuggee outlived Stop Debugging");
-    }
-
-    /// #1536 backstop: an adapter that never answers `disconnect` is
-    /// killed after the grace period, and the debuggee it reported is
-    /// ended too (its own session puts it out of the adapter's group).
-    #[test]
-    fn a_silent_adapter_does_not_leave_its_debuggee_running() {
-        let _one = TEARDOWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let (t, pid, _dir) = fake_session("silent");
-        t.send(disconnect(true)).unwrap();
-        drop(t);
-        join_teardowns();
-        let ok = ends_soon(pid);
-        end(pid);
-        assert!(ok, "the reported debuggee survived the teardown");
-    }
-
     /// #1536: a `process` event for a remote target carries a pid that
     /// names no local process, so the teardown must never signal it.
     #[test]
@@ -856,12 +801,47 @@ while True:
         assert_eq!(seen.debuggee, Some(77), "an unmarked pid is local");
     }
 
-    /// #1536 negative: an attach session disconnects with
-    /// `terminateDebuggee: false`. croft did not start that process, so the
-    /// teardown leaves it running.
+    /// #1536: Stop Debugging sends `disconnect` and drops without blocking the UI;
+    /// an answering adapter gets to end its debuggee, and a silent adapter is killed
+    /// along with its reported debuggee after the grace period.
     #[test]
-    fn an_attached_process_is_left_running() {
+    fn disconnect_teardown_ends_launched_debuggee_with_answering_and_silent_adapters() {
         let _one = TEARDOWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Answering adapter: non-blocking drop, adapter tears down the debuggee.
+        let (t, pid, _dir) = fake_session("answer");
+        assert!(running(pid));
+        t.send(disconnect(true)).unwrap();
+        let started = std::time::Instant::now();
+        drop(t);
+        let drop_elapsed = started.elapsed();
+        join_teardowns();
+        let ok = ends_soon(pid);
+        end(pid);
+        assert!(
+            drop_elapsed < std::time::Duration::from_millis(50),
+            "dropping must not block the UI thread"
+        );
+        assert!(ok, "the debuggee outlived Stop Debugging");
+
+        // Silent adapter backstop: grace expires and croft kills the reported debuggee.
+        let (t, pid, _dir) = fake_session("silent");
+        t.send(disconnect(true)).unwrap();
+        drop(t);
+        join_teardowns();
+        let ok = ends_soon(pid);
+        end(pid);
+        assert!(ok, "the reported debuggee survived the teardown");
+    }
+
+    /// #1536 negative: detaching (`terminateDebuggee: false`) leaves an attached
+    /// process running, and dropping without `disconnect` kills the adapter at once
+    /// without signalling the debuggee.
+    #[test]
+    fn teardown_preserves_debuggee_on_detach_or_drop_without_disconnect() {
+        let _one = TEARDOWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Attach session disconnects with `terminateDebuggee: false`.
         let (t, pid, _dir) = fake_session("silent");
         t.send(disconnect(false)).unwrap();
         drop(t);
@@ -869,14 +849,8 @@ while True:
         let ok = running(pid);
         end(pid);
         assert!(ok, "the attached process was killed");
-    }
 
-    /// #1536 negative: without a `disconnect` there is nothing to wait for,
-    /// so the adapter is killed at once, as before, and no reported pid is
-    /// signalled.
-    #[test]
-    fn a_session_dropped_without_disconnect_is_killed_at_once() {
-        let _one = TEARDOWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop without `disconnect`: adapter killed immediately, debuggee untouched.
         let (t, pid, _dir) = fake_session("silent");
         let adapter = t.child.as_ref().unwrap().id() as i32;
         drop(t);

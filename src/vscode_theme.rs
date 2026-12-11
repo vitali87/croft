@@ -1181,222 +1181,6 @@ mod tests {
         convert(raw, None, "fixture").expect("fixture converts")
     }
 
-    /// The output must be a manifest croft can actually load. Testing the
-    /// generated string against itself would prove only that the builder is
-    /// self-consistent, so it goes through the real parser.
-    #[test]
-    fn the_generated_manifest_parses_as_a_croft_theme() {
-        let converted = convert_str(dark_fixture());
-        let manifest =
-            crate::lsp::manifest::parse(&converted.manifest).expect("croft parses the manifest");
-        assert_eq!(manifest.themes.len(), 1);
-        let t = &manifest.themes[0];
-        assert_eq!(t.id, "fixture-dark");
-        assert_eq!(t.label, "Fixture Dark");
-        assert_eq!(t.background, "#1e2030");
-        assert_eq!(t.accent, "#8aadf4", "the badge colour, not focusBorder");
-        assert_eq!(t.selection, "#3a3f58");
-        assert_eq!(t.search, "#181926");
-        assert_eq!(t.button, "#7dc4e4");
-        // Every slot differs, so the ORDER is observable: with the palette's
-        // real colours six of the eight bright slots duplicated their normal
-        // counterpart, and a conversion that swapped the halves passed this
-        // assertion unchanged.
-        assert_eq!(t.ansi.len(), 16, "a full terminal palette carries over");
-        let expected: Vec<String> = (0..16).map(|i| format!("#0001{i:02x}")).collect();
-        assert_eq!(
-            t.ansi, expected,
-            "the sixteen slots must land in croft's order, black..bright white"
-        );
-        assert_eq!(t.syn_keyword, "#c6a0f6");
-        assert_eq!(t.syn_string, "#a6da95");
-        assert_eq!(t.syn_comment, "#6e738d");
-        assert_eq!(t.syn_constant, "#f5a97f");
-        assert_eq!(t.syn_function, "#8aadf4");
-        assert_eq!(t.syn_type, "#eed49f");
-        assert_eq!(t.syn_tag, "#ed8796");
-        assert_eq!(t.syn_fg, "#cad3f5", "the scope-less rule is the default fg");
-    }
-
-    /// The regression that real themes caught: a rule for a NARROWER scope
-    /// must not fill a general role. One Dark Pro rendered every call yellow
-    /// because `entity.name.function.decorator`-style rules answered a query
-    /// for `entity.name.function`.
-    #[test]
-    fn a_narrower_rule_never_fills_a_general_role() {
-        let src = r##"{
-            "type": "dark",
-            "colors": { "editor.background": "#000000" },
-            "tokenColors": [
-                { "scope": "entity.name.function.decorator", "settings": { "foreground": "#ffff00" } },
-                { "scope": "support.function", "settings": { "foreground": "#0000ff" } },
-                { "scope": "keyword.operator.arithmetic", "settings": { "foreground": "#ff0000" } },
-                { "scope": "keyword", "settings": { "foreground": "#00ff00" } }
-            ]
-        }"##;
-        let converted = convert_str(src);
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(
-            t.syn_function, "#0000ff",
-            "the decorator rule must not colour functions in general"
-        );
-        assert_eq!(
-            t.syn_keyword, "#00ff00",
-            "the arithmetic-operator rule must not colour keywords in general"
-        );
-    }
-
-    /// Among rules that DO cover the role, the most specific one wins, and
-    /// the later of two equals does.
-    #[test]
-    fn the_most_specific_covering_rule_wins() {
-        let src = r##"{
-            "type": "dark",
-            "colors": { "editor.background": "#000000" },
-            "tokenColors": [
-                { "scope": "entity", "settings": { "foreground": "#111111" } },
-                { "scope": "entity.name", "settings": { "foreground": "#222222" } },
-                { "scope": "string", "settings": { "foreground": "#333333" } },
-                { "scope": "string", "settings": { "foreground": "#444444" } }
-            ]
-        }"##;
-        let converted = convert_str(src);
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(t.syn_function, "#222222", "entity.name beats entity");
-        assert_eq!(t.syn_string, "#444444", "the later of two equals wins");
-    }
-
-    /// VS Code colours are routinely translucent. Dropping the alpha would
-    /// hand back a colour far more saturated than the author designed, so it
-    /// composites over the surface it sits on.
-    #[test]
-    fn translucent_colours_composite_over_the_background() {
-        let src = r##"{
-            "type": "dark",
-            "colors": {
-                "editor.background": "#000000",
-                "editor.selectionBackground": "#ffffff80"
-            }
-        }"##;
-        let converted = convert_str(src);
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(
-            t.selection, "#808080",
-            "50% white over black is mid grey, not white"
-        );
-    }
-
-    /// A light theme must not inherit dark fallbacks (the #217 class of bug:
-    /// light chrome derived from a dark assumption is unreadable).
-    #[test]
-    fn a_light_theme_falls_back_to_light_ground() {
-        let src = r##"{ "name": "Pale", "type": "light", "colors": {} }"##;
-        let converted = convert_str(src);
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(t.background, "#ffffff");
-        // Derived chrome must stay on the light side of the ground rather
-        // than lightening further into invisibility.
-        let bg = parse_color(&t.background, (0, 0, 0)).unwrap();
-        let search = parse_color(&t.search, (0, 0, 0)).unwrap();
-        assert!(
-            search.0 < bg.0 && search.1 < bg.1 && search.2 < bg.2,
-            "a light theme's search field must be DARKER than its ground, got {}",
-            t.search
-        );
-        assert!(
-            !converted.notes.is_empty(),
-            "a theme this bare must report what was derived"
-        );
-    }
-
-    /// Short hex and JSONC extras both appear in real theme files.
-    #[test]
-    fn short_hex_and_jsonc_extras_parse() {
-        let src = r##"{
-            // a comment VS Code tolerates
-            "name": "Terse",
-            "type": "dark",
-            "colors": {
-                "editor.background": "#123",
-                "editor.foreground": "#fff",
-            },
-        }"##;
-        let converted = convert_str(src);
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(t.background, "#112233", "#123 expands to #112233");
-        assert_eq!(t.syn_fg, "#ffffff");
-    }
-
-    /// A partial terminal palette is dropped whole rather than half-filled:
-    /// eight themed colours beside eight defaults looks like a rendering bug.
-    #[test]
-    fn a_partial_ansi_palette_is_dropped_and_reported() {
-        let src = r##"{
-            "type": "dark",
-            "colors": {
-                "editor.background": "#000000",
-                "terminal.ansiRed": "#ff0000",
-                "terminal.ansiGreen": "#00ff00"
-            }
-        }"##;
-        let converted = convert_str(src);
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert!(t.ansi.is_empty(), "a half palette must not ship");
-        assert!(
-            converted.notes.iter().any(|n| n.contains("terminal.ansi")),
-            "and the user must be told, got {:?}",
-            converted.notes
-        );
-    }
-
-    /// An `include` chain is how VS Code's own defaults are written
-    /// (`dark_plus` includes `dark_vs`), and the including file wins.
-    #[test]
-    fn an_include_chain_merges_base_first() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let base = dir.path().join("base.json");
-        std::fs::write(
-            &base,
-            r##"{
-                "type": "dark",
-                "colors": { "editor.background": "#101010", "editor.foreground": "#aaaaaa" },
-                "tokenColors": [{ "scope": "comment", "settings": { "foreground": "#555555" } }]
-            }"##,
-        )
-        .unwrap();
-        let top = dir.path().join("top.json");
-        std::fs::write(
-            &top,
-            r##"{
-                "name": "Layered",
-                "include": "./base.json",
-                "type": "dark",
-                "colors": { "editor.foreground": "#ffffff" }
-            }"##,
-        )
-        .unwrap();
-
-        let converted = convert_file(&top, None).expect("the chain converts");
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(t.background, "#101010", "the base fills what the top omits");
-        assert_eq!(t.syn_fg, "#ffffff", "the including file wins");
-        assert_eq!(t.syn_comment, "#555555", "base token rules carry over");
-    }
-
     const TM_THEME: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>settings</key><array>
@@ -1423,203 +1207,6 @@ mod tests {
         top
     }
 
-    /// #1177: `tokenColors` may name a TextMate `.tmTheme` file beside the
-    /// theme. Its rules colour the code, as VS Code reads them.
-    #[test]
-    fn token_colors_from_a_tm_theme_file_are_imported() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("mytheme.tmTheme"), TM_THEME).unwrap();
-        let top = theme_with_token_colors(dir.path(), r#""./mytheme.tmTheme""#);
-        let converted = convert_file(&top, None).expect("the theme converts");
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(t.syn_comment.to_lowercase(), "#6a9955");
-        assert_eq!(t.syn_keyword.to_lowercase(), "#569cd6");
-        assert!(
-            !converted
-                .notes
-                .iter()
-                .any(|n| n.contains("no colour for comment")),
-            "{:?}",
-            converted.notes
-        );
-    }
-
-    /// #1177: a JSON `tokenColors` file is read the same way.
-    #[test]
-    fn token_colors_from_a_json_file_are_imported() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join("tokens.json"),
-            r##"// shared rules
-            { "tokenColors": [{ "scope": "comment", "settings": { "foreground": "#112233" } }] }"##,
-        )
-        .unwrap();
-        let top = theme_with_token_colors(dir.path(), r#""tokens.json""#);
-        let converted = convert_file(&top, None).expect("the theme converts");
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(t.syn_comment, "#112233");
-    }
-
-    /// #1177, negative: a `tokenColors` file that is missing, outside the
-    /// theme's folder, or not a theme fails the import and names the file,
-    /// rather than importing with no code colours and no word about it.
-    #[test]
-    fn a_token_colors_file_that_cannot_be_read_is_named() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("junk.tmTheme"), "not a plist").unwrap();
-        for (field, says) in [
-            (r#""./missing.tmTheme""#, "missing.tmTheme"),
-            (r#""../outside.tmTheme""#, "relative path inside"),
-            (r#""/etc/x.tmTheme""#, "relative path inside"),
-            (r#""junk.tmTheme""#, "junk.tmTheme"),
-        ] {
-            let top = theme_with_token_colors(dir.path(), field);
-            let err = convert_file(&top, None).expect_err(field);
-            assert!(format!("{err:#}").contains(says), "{field}: {err:#}");
-        }
-    }
-
-    /// An absolute include is refused: a theme file naming a path outside its
-    /// own directory has no business being followed.
-    #[test]
-    fn an_absolute_include_is_refused() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let top = dir.path().join("top.json");
-        std::fs::write(
-            &top,
-            r##"{ "include": "/etc/passwd", "type": "dark", "colors": {} }"##,
-        )
-        .unwrap();
-        let err = convert_file(&top, None).expect_err("an absolute include must be refused");
-        assert!(
-            format!("{err:#}").contains("relative"),
-            "the error must say why, got {err:#}"
-        );
-    }
-
-    /// Review finding: the byte-walking `strip_jsonc` that used to live in
-    /// `workspace.rs` turned every non-ASCII character into mojibake, so a
-    /// theme called "Caf\u{e9} Noir" imported under a mangled name. It was
-    /// deleted for the chars-based stripper in `tasks.rs` (#396); this pins
-    /// that the theme path keeps using the right one.
-    #[test]
-    fn a_non_ascii_theme_name_survives_the_jsonc_strip() {
-        let src = r##"{
-            // a comment, so the stripper definitely runs
-            "name": "Caf\u00e9 Noir \u2014 \u3086\u3081",
-            "type": "dark",
-            "colors": { "editor.background": "#101010" }
-        }"##;
-        let converted = convert_str(src);
-        assert_eq!(
-            converted.label, "Caf\u{e9} Noir \u{2014} \u{3086}\u{3081}",
-            "the name must come through intact, not as mojibake"
-        );
-        let manifest = crate::lsp::manifest::parse(&converted.manifest).unwrap();
-        assert_eq!(manifest.themes[0].label, converted.label);
-    }
-
-    /// Review finding: a descendant selector was kept whole and matched
-    /// nothing, so themes that write most of their rules that way (Tokyo
-    /// Night) lost roles. It now matches on the last element, and ranks
-    /// below any rule claiming that scope outright.
-    #[test]
-    fn a_descendant_selector_fills_a_role_but_yields_to_a_direct_rule() {
-        let contextual_only = r##"{
-            "type": "dark",
-            "colors": { "editor.background": "#000000" },
-            "tokenColors": [
-                { "scope": "source.js entity.name.function", "settings": { "foreground": "#112233" } }
-            ]
-        }"##;
-        let t = &crate::lsp::manifest::parse(&convert_str(contextual_only).manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(
-            t.syn_function, "#112233",
-            "a contextual rule is better than leaving the role unset"
-        );
-
-        let both = r##"{
-            "type": "dark",
-            "colors": { "editor.background": "#000000" },
-            "tokenColors": [
-                { "scope": "source.js entity.name.function.member", "settings": { "foreground": "#112233" } },
-                { "scope": "entity.name.function", "settings": { "foreground": "#445566" } }
-            ]
-        }"##;
-        let t = &crate::lsp::manifest::parse(&convert_str(both).manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(
-            t.syn_function, "#445566",
-            "a direct rule outranks a contextual one however deep"
-        );
-    }
-
-    /// `semanticTokenColors` fills a role the TextMate scopes left empty,
-    /// and only that: a theme setting both means the scope colour for
-    /// everything without semantic tokens.
-    #[test]
-    fn semantic_token_colours_are_a_fallback_not_an_override() {
-        let src = r##"{
-            "type": "dark",
-            "colors": { "editor.background": "#000000" },
-            "semanticTokenColors": {
-                "function": "#aabbcc",
-                "keyword": { "foreground": "#ddeeff", "bold": true },
-                "type.defaultLibrary": "#010203"
-            },
-            "tokenColors": [
-                { "scope": "keyword", "settings": { "foreground": "#999999" } }
-            ]
-        }"##;
-        let t = &crate::lsp::manifest::parse(&convert_str(src).manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(
-            t.syn_function, "#aabbcc",
-            "no scope rule, so semantic fills it"
-        );
-        assert_eq!(
-            t.syn_keyword, "#999999",
-            "the scope rule wins where the theme set both"
-        );
-        assert_eq!(
-            t.syn_type, "#010203",
-            "a modifier suffix still matches its token type"
-        );
-    }
-
-    /// Review finding: an id colliding with a bundled theme made the import
-    /// UNREACHABLE, since the picker resolves the id to the built-in. The
-    /// import appeared to succeed and changed nothing.
-    #[test]
-    fn an_id_that_collides_with_an_existing_theme_is_suffixed_and_reported() {
-        let src = r##"{ "name": "Dracula", "type": "dark", "colors": { "editor.background": "#282a36" } }"##;
-        let raw = parse_theme(src).unwrap();
-        let taken = vec![String::from("dracula"), String::from("dracula-2")];
-        let converted = convert_with_ids(raw, None, "dracula", &taken).unwrap();
-        assert_eq!(converted.id, "dracula-3");
-        assert!(
-            converted.notes.iter().any(|n| n.contains("already exists")),
-            "the user must be told the id changed: {:?}",
-            converted.notes
-        );
-
-        // Every bundled theme id is taken, so a real import of one of them
-        // cannot shadow it.
-        let ids = existing_ids();
-        assert!(
-            ids.iter().any(|i| i == "black"),
-            "the bundled ids must be what collision is checked against"
-        );
-    }
-
     /// The bundled theme a picker label belongs to, for the #1628 tests.
     fn bundled_label(id: &str) -> String {
         crate::theme::Theme::all()
@@ -1637,78 +1224,573 @@ mod tests {
             .clone()
     }
 
-    /// #1628: importing upstream Nord used to add a second "Nord" row to the
-    /// picker. The import's label now says it is the import.
+    /// The output must be a manifest croft can actually load: chrome, ordered
+    /// 16-slot ANSI palette, all 8 syntax roles, and tab colours emitted only
+    /// when the source theme named them.
     #[test]
-    fn an_import_named_like_a_bundled_theme_gets_its_own_label() {
-        let nord = bundled_label("nord");
-        let src = format!(
-            r##"{{ "name": "{nord}", "type": "dark", "colors": {{ "editor.background": "#2e3440" }} }}"##
+    fn the_generated_manifest_parses_as_a_croft_theme() {
+        let converted = convert_str(dark_fixture());
+        let manifest =
+            crate::lsp::manifest::parse(&converted.manifest).expect("croft parses the manifest");
+        assert_eq!(manifest.themes.len(), 1);
+        let t = &manifest.themes[0];
+        assert_eq!(t.id, "fixture-dark");
+        assert_eq!(t.label, "Fixture Dark");
+        assert_eq!(t.background, "#1e2030");
+        assert_eq!(t.accent, "#8aadf4", "the badge colour, not focusBorder");
+        assert_eq!(t.selection, "#3a3f58");
+        assert_eq!(t.search, "#181926");
+        assert_eq!(t.button, "#7dc4e4");
+        let expected_ansi: Vec<String> = (0..16).map(|i| format!("#0001{i:02x}")).collect();
+        assert_eq!(t.ansi, expected_ansi, "ANSI slots in croft order");
+        assert_eq!(t.syn_keyword, "#c6a0f6");
+        assert_eq!(t.syn_string, "#a6da95");
+        assert_eq!(t.syn_comment, "#6e738d");
+        assert_eq!(t.syn_constant, "#f5a97f");
+        assert_eq!(t.syn_function, "#8aadf4");
+        assert_eq!(t.syn_type, "#eed49f");
+        assert_eq!(t.syn_tag, "#ed8796");
+        assert_eq!(t.syn_fg, "#cad3f5", "the scope-less rule is the default fg");
+
+        // Tab chrome is emitted only where the source theme named it.
+        let bare =
+            convert_str(r##"{ "type": "dark", "colors": { "editor.background": "#101010" } }"##);
+        assert!(!bare.manifest.contains("tab_strip"), "{}", bare.manifest);
+        let partial = convert_str(
+            r##"{
+                "type": "dark",
+                "colors": { "editor.background": "#101010", "tab.activeBackground": "#202020" }
+            }"##,
         );
-        let converted = convert(parse_theme(&src).unwrap(), None, "nord").unwrap();
-        assert_eq!(converted.id, "nord-2");
-        assert_eq!(converted.label, format!("{nord} (imported)"));
-        assert_eq!(picker_label(&converted), converted.label);
+        assert!(partial.manifest.contains("tab_active = \"#202020\""));
+        assert!(!partial.manifest.contains("tab_hover"));
+    }
+
+    /// `parse_color` refuses non-ASCII inputs without slicing mid-character,
+    /// expands 3-digit hex and composites translucent colours over the ground,
+    /// and `parse_theme` tolerates JSONC comments and trailing commas.
+    #[test]
+    fn parse_color_ascii_alpha_and_non_ascii_guards() {
+        for bad in [
+            "#\u{20ac}",           // 3 bytes -> 3-digit arm
+            "#\u{e9}\u{e9}\u{e9}", // 6 bytes -> 6-digit arm
+            "#\u{4e2d}\u{6587}",   // 6 bytes, 2 chars
+            "#\u{1f600}",          // 4 bytes -> 4-digit arm
+        ] {
+            assert_eq!(parse_color(bad, (0, 0, 0)), None, "{bad:?}");
+        }
+        assert_eq!(parse_color("#fff", (0, 0, 0)), Some((255, 255, 255)));
+        assert_eq!(parse_color("#102030", (0, 0, 0)), Some((16, 32, 48)));
+
+        let alpha_t = &crate::lsp::manifest::parse(
+            &convert_str(
+                r##"{
+                    "type": "dark",
+                    "colors": {
+                        "editor.background": "#000000",
+                        "editor.selectionBackground": "#ffffff80"
+                    }
+                }"##,
+            )
+            .manifest,
+        )
+        .unwrap()
+        .themes[0];
+        assert_eq!(alpha_t.selection, "#808080", "50% white over black");
+
+        let jsonc_t = &crate::lsp::manifest::parse(
+            &convert_str(
+                r##"{
+                    // comment VS Code tolerates
+                    "name": "Terse",
+                    "type": "dark",
+                    "colors": { "editor.background": "#123", "editor.foreground": "#fff", },
+                }"##,
+            )
+            .manifest,
+        )
+        .unwrap()
+        .themes[0];
+        assert_eq!(jsonc_t.background, "#112233");
+        assert_eq!(jsonc_t.syn_fg, "#ffffff");
+    }
+
+    /// Bare light themes derive light-appropriate chrome and report notes;
+    /// partial `terminal.ansi*` palettes are dropped whole and reported.
+    #[test]
+    fn bare_light_theme_and_partial_ansi_fallbacks() {
+        let light = convert_str(r##"{ "name": "Pale", "type": "light", "colors": {} }"##);
+        let lt = &crate::lsp::manifest::parse(&light.manifest).unwrap().themes[0];
+        assert_eq!(lt.background, "#ffffff");
+        let bg = parse_color(&lt.background, (0, 0, 0)).unwrap();
+        let search = parse_color(&lt.search, (0, 0, 0)).unwrap();
         assert!(
-            converted
-                .notes
-                .iter()
-                .any(|n| n.contains("(imported)") && n.contains("already installed")),
-            "the note names the new label: {:?}",
-            converted.notes
+            search.0 < bg.0 && search.1 < bg.1 && search.2 < bg.2,
+            "light search field must be darker than ground, got {}",
+            lt.search
         );
+        assert!(!light.notes.is_empty());
+
+        let partial = convert_str(
+            r##"{
+                "type": "dark",
+                "colors": {
+                    "editor.background": "#000000",
+                    "terminal.ansiRed": "#ff0000",
+                    "terminal.ansiGreen": "#00ff00"
+                }
+            }"##,
+        );
+        let pt = &crate::lsp::manifest::parse(&partial.manifest)
+            .unwrap()
+            .themes[0];
+        assert!(pt.ansi.is_empty(), "half ANSI palette must not ship");
         assert!(
-            converted
-                .manifest
-                .contains(&format!("description = \"{nord} imported from VS Code.\"")),
-            "the description still names the theme"
+            partial.notes.iter().any(|n| n.contains("terminal.ansi")),
+            "{:?}",
+            partial.notes
         );
     }
 
-    /// `--id` moves the id clear of the built-in but not the label, so the
-    /// label is made unique there too.
+    /// TextMate scope matching never matches upward from narrower rules, picks
+    /// the most specific (then last) covering rule, ranks descendant selectors
+    /// below direct rules, and takes the last scope-less rule as default fg.
     #[test]
-    fn an_id_override_still_gets_a_unique_label() {
+    fn textmate_scope_specificity_and_default_fg() {
+        // Narrower rules must not fill general roles.
+        let narrow = &crate::lsp::manifest::parse(
+            &convert_str(
+                r##"{
+                    "type": "dark",
+                    "colors": { "editor.background": "#000000" },
+                    "tokenColors": [
+                        { "scope": "entity.name.function.decorator", "settings": { "foreground": "#ffff00" } },
+                        { "scope": "support.function", "settings": { "foreground": "#0000ff" } },
+                        { "scope": "keyword.operator.arithmetic", "settings": { "foreground": "#ff0000" } },
+                        { "scope": "keyword", "settings": { "foreground": "#00ff00" } }
+                    ]
+                }"##,
+            )
+            .manifest,
+        )
+        .unwrap()
+        .themes[0];
+        assert_eq!(narrow.syn_function, "#0000ff");
+        assert_eq!(narrow.syn_keyword, "#00ff00");
+
+        // Most specific covering rule wins; ties break to the later rule; last scope-less wins fg.
+        let specific = &crate::lsp::manifest::parse(
+            &convert_str(
+                r##"{
+                    "type": "dark",
+                    "colors": { "editor.background": "#000000" },
+                    "tokenColors": [
+                        { "settings": { "foreground": "#111111" } },
+                        { "settings": { "foreground": "#222222" } },
+                        { "scope": "entity", "settings": { "foreground": "#111111" } },
+                        { "scope": "entity.name", "settings": { "foreground": "#222222" } },
+                        { "scope": "string", "settings": { "foreground": "#333333" } },
+                        { "scope": "string", "settings": { "foreground": "#444444" } }
+                    ]
+                }"##,
+            )
+            .manifest,
+        )
+        .unwrap()
+        .themes[0];
+        assert_eq!(specific.syn_fg, "#222222");
+        assert_eq!(specific.syn_function, "#222222");
+        assert_eq!(specific.syn_string, "#444444");
+
+        // Descendant selector fills an otherwise-empty role, but yields to any direct rule.
+        let ctx_only = &crate::lsp::manifest::parse(
+            &convert_str(
+                r##"{
+                    "type": "dark",
+                    "colors": { "editor.background": "#000000" },
+                    "tokenColors": [
+                        { "scope": "source.js entity.name.function", "settings": { "foreground": "#112233" } }
+                    ]
+                }"##,
+            )
+            .manifest,
+        )
+        .unwrap()
+        .themes[0];
+        assert_eq!(ctx_only.syn_function, "#112233");
+
+        let ctx_and_direct = &crate::lsp::manifest::parse(
+            &convert_str(
+                r##"{
+                    "type": "dark",
+                    "colors": { "editor.background": "#000000" },
+                    "tokenColors": [
+                        { "scope": "source.js entity.name.function.member", "settings": { "foreground": "#112233" } },
+                        { "scope": "entity.name.function", "settings": { "foreground": "#445566" } }
+                    ]
+                }"##,
+            )
+            .manifest,
+        )
+        .unwrap()
+        .themes[0];
+        assert_eq!(ctx_and_direct.syn_function, "#445566");
+    }
+
+    /// `SYNTAX_SCOPES` and `SYNTAX_SEMANTIC` stay aligned, `semanticTokenColors`
+    /// fills only unset roles (with a diagnostic note), and unreadable
+    /// `tokenColors` entries are skipped individually without dropping valid rules.
+    #[test]
+    fn semantic_token_fallback_alignment_and_unreadable_rules() {
+        let scope_roles: Vec<&str> = SYNTAX_SCOPES.iter().map(|(r, _)| *r).collect();
+        let semantic_roles: Vec<&str> = SYNTAX_SEMANTIC.iter().map(|(r, _)| *r).collect();
+        assert_eq!(scope_roles, semantic_roles);
+
+        let sem = convert_str(
+            r##"{
+                "type": "dark",
+                "colors": { "editor.background": "#000000" },
+                "semanticTokenColors": {
+                    "function": "#aabbcc",
+                    "keyword": { "foreground": "#ddeeff", "bold": true },
+                    "type.defaultLibrary": "#010203"
+                },
+                "tokenColors": [
+                    { "scope": "keyword", "settings": { "foreground": "#999999" } }
+                ]
+            }"##,
+        );
+        let st = &crate::lsp::manifest::parse(&sem.manifest).unwrap().themes[0];
+        assert_eq!(st.syn_function, "#aabbcc");
+        assert_eq!(st.syn_keyword, "#999999", "scope rule beats semantic");
+        assert_eq!(st.syn_type, "#010203", "modifier suffix matches type");
+        assert!(
+            sem.notes
+                .iter()
+                .any(|n| n.contains("semanticTokenColors") && n.contains("function")),
+            "{:?}",
+            sem.notes
+        );
+
+        let bad_rule = convert_str(
+            r##"{
+                "type": "dark",
+                "colors": { "editor.background": "#000000" },
+                "tokenColors": [
+                    { "scope": "comment", "settings": { "foreground": "#111111" } },
+                    { "scope": null, "settings": { "foreground": "#222222" } },
+                    { "scope": "keyword", "settings": { "foreground": "#333333" } }
+                ]
+            }"##,
+        );
+        let bt = &crate::lsp::manifest::parse(&bad_rule.manifest)
+            .unwrap()
+            .themes[0];
+        assert_eq!(bt.syn_comment, "#111111");
+        assert_eq!(bt.syn_keyword, "#333333");
+        assert!(
+            bad_rule
+                .notes
+                .iter()
+                .any(|n| n.contains("could not be read")),
+            "{:?}",
+            bad_rule.notes
+        );
+    }
+
+    /// `include` chains merge base-first with child overrides winning, while
+    /// absolute and parent-traversal include paths are refused.
+    #[test]
+    fn include_chain_merges_and_refuses_path_traversal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("base.json"),
+            r##"{
+                "type": "dark",
+                "colors": { "editor.background": "#101010", "editor.foreground": "#aaaaaa" },
+                "tokenColors": [{ "scope": "comment", "settings": { "foreground": "#555555" } }]
+            }"##,
+        )
+        .unwrap();
+        let top = dir.path().join("top.json");
+        std::fs::write(
+            &top,
+            r##"{
+                "name": "Layered",
+                "include": "./base.json",
+                "type": "dark",
+                "colors": { "editor.foreground": "#ffffff" }
+            }"##,
+        )
+        .unwrap();
+        let converted = convert_file(&top, None).expect("chain converts");
+        let t = &crate::lsp::manifest::parse(&converted.manifest)
+            .unwrap()
+            .themes[0];
+        assert_eq!(t.background, "#101010");
+        assert_eq!(t.syn_fg, "#ffffff");
+        assert_eq!(t.syn_comment, "#555555");
+
+        let nested = dir.path().join("themes");
+        std::fs::create_dir(&nested).unwrap();
+        for (inc, needle) in [
+            ("/etc/passwd", "relative"),
+            ("../secrets.json", "inside the theme"),
+        ] {
+            let bad = nested.join("bad.json");
+            std::fs::write(
+                &bad,
+                format!(r##"{{ "include": "{inc}", "type": "dark", "colors": {{}} }}"##),
+            )
+            .unwrap();
+            let err = convert_file(&bad, None).expect_err(inc);
+            assert!(format!("{err:#}").contains(needle), "{inc}: {err:#}");
+        }
+    }
+
+    /// #1177: external `tokenColors` files import from `.tmTheme` plists and
+    /// JSONC files, and missing, traversing, absolute, or invalid files fail
+    /// loudly with diagnostic context.
+    #[test]
+    fn external_token_colors_files_and_errors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("mytheme.tmTheme"), TM_THEME).unwrap();
+        let tm_top = theme_with_token_colors(dir.path(), r#""./mytheme.tmTheme""#);
+        let tm_conv = convert_file(&tm_top, None).expect("tmTheme converts");
+        let tm = &crate::lsp::manifest::parse(&tm_conv.manifest)
+            .unwrap()
+            .themes[0];
+        assert_eq!(tm.syn_comment.to_lowercase(), "#6a9955");
+        assert_eq!(tm.syn_keyword.to_lowercase(), "#569cd6");
+        assert!(
+            !tm_conv
+                .notes
+                .iter()
+                .any(|n| n.contains("no colour for comment"))
+        );
+
+        std::fs::write(
+            dir.path().join("tokens.json"),
+            r##"// shared rules
+            { "tokenColors": [{ "scope": "comment", "settings": { "foreground": "#112233" } }] }"##,
+        )
+        .unwrap();
+        let json_top = theme_with_token_colors(dir.path(), r#""tokens.json""#);
+        let jt = &crate::lsp::manifest::parse(&convert_file(&json_top, None).unwrap().manifest)
+            .unwrap()
+            .themes[0];
+        assert_eq!(jt.syn_comment, "#112233");
+
+        std::fs::write(dir.path().join("junk.tmTheme"), "not a plist").unwrap();
+        for (field, says) in [
+            (r#""./missing.tmTheme""#, "missing.tmTheme"),
+            (r#""../outside.tmTheme""#, "relative path inside"),
+            (r#""/etc/x.tmTheme""#, "relative path inside"),
+            (r#""junk.tmTheme""#, "junk.tmTheme"),
+        ] {
+            let top = theme_with_token_colors(dir.path(), field);
+            let err = convert_file(&top, None).expect_err(field);
+            assert!(format!("{err:#}").contains(says), "{field}: {err:#}");
+        }
+    }
+
+    /// #407: `slug` preserves non-Latin scripts and combining marks, normalises
+    /// canonically equivalent NFC/NFD names to identical ids, and refuses names
+    /// with no letters or digits.
+    #[test]
+    fn slug_unicode_normalization_and_empty_name_rejection() {
+        for (name, want) in [
+            (
+                "\u{4e2d}\u{6587}\u{4e3b}\u{9898}",
+                "\u{4e2d}\u{6587}\u{4e3b}\u{9898}",
+            ),
+            ("\u{30c6}\u{30fc}\u{30de}", "\u{30c6}\u{30fc}\u{30de}"),
+            (
+                "\u{422}\u{435}\u{43c}\u{430}",
+                "\u{442}\u{435}\u{43c}\u{430}",
+            ),
+            ("\u{4e2d}\u{6587} Dark", "\u{4e2d}\u{6587}-dark"),
+            (
+                "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}",
+                "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}",
+            ),
+            ("Cafe\u{301}", "caf\u{e9}"),
+            ("U\u{308}ber", "\u{fc}ber"),
+        ] {
+            let src = format!(
+                r##"{{ "name": "{name}", "type": "dark", "colors": {{ "editor.background": "#101010" }} }}"##
+            );
+            let converted =
+                convert_with_ids(parse_theme(&src).unwrap(), None, "fixture", &[]).unwrap();
+            assert_eq!(converted.id, want, "id from {name:?}");
+            let manifest = crate::lsp::manifest::parse(&converted.manifest).unwrap();
+            assert_eq!(manifest.themes[0].label, name);
+        }
+
+        // Canonically equivalent spellings share one NFC id (#407).
+        assert_eq!(slug("Café Dark"), "café-dark");
+        assert_eq!(slug("Cafe\u{301} Dark"), "café-dark");
+        assert_eq!(slug("İstanbul"), slug("i\u{307}stanbul"));
+        assert_eq!(slug("H\u{331}ana"), slug("\u{1e96}ana"));
+        assert_eq!(slug("H\u{331}ana"), "\u{1e96}ana");
+        assert_eq!(slug("One Dark Pro"), "one-dark-pro");
+        assert_eq!(slug("Ñandú"), "ñandú");
+        let nfc =
+            parse_theme(r##"{ "name": "Café Dark", "type": "dark", "colors": {} }"##).unwrap();
+        let nfd = parse_theme(r##"{ "name": "Cafe\u0301 Dark", "type": "dark", "colors": {} }"##)
+            .unwrap();
+        assert_eq!(
+            convert_with_ids(nfc, None, "", &[]).unwrap().id,
+            convert_with_ids(nfd, None, "", &[]).unwrap().id
+        );
+
+        // Names without any letter or digit cannot form an id.
+        for bad in ["\u{301}\u{308}", "\u{1f600}\u{1f680}", "!!!", "..", "   "] {
+            assert_eq!(slug(bad), "", "{bad:?}");
+            let src = format!(r##"{{ "name": "{bad}", "type": "dark", "colors": {{}} }}"##);
+            assert!(
+                convert_with_ids(parse_theme(&src).unwrap(), None, "", &[]).is_err(),
+                "{bad:?} must fail"
+            );
+        }
+    }
+
+    /// #396: non-ASCII theme names survive JSONC stripping intact, and quotes or
+    /// control characters in theme names escape into valid TOML.
+    #[test]
+    fn toml_escaping_and_non_ascii_names() {
+        let non_ascii = convert_str(
+            r##"{
+                // comment so strip_jsonc runs
+                "name": "Caf\u00e9 Noir \u2014 \u3086\u3081",
+                "type": "dark",
+                "colors": { "editor.background": "#101010" }
+            }"##,
+        );
+        assert_eq!(non_ascii.label, "Caf\u{e9} Noir \u{2014} \u{3086}\u{3081}");
+        assert_eq!(picker_label(&non_ascii), non_ascii.label);
+
+        let quoted = convert_str(
+            r##"{
+                "name": "Andromeda \"Bordered\"",
+                "type": "dark",
+                "colors": { "editor.background": "#000000" }
+            }"##,
+        );
+        let qm = crate::lsp::manifest::parse(&quoted.manifest).unwrap();
+        assert_eq!(qm.themes[0].label, "Andromeda \"Bordered\"");
+        assert_eq!(qm.themes[0].id, "andromeda-bordered");
+
+        let ctrl = convert_str(
+            "{ \"name\": \"Odd\\u0007Name\\tTabbed\", \"type\": \"dark\", \"colors\": {} }",
+        );
+        crate::lsp::manifest::parse(&ctrl.manifest).expect("control chars stay parseable");
+    }
+
+    /// Colliding theme ids are suffixed and reported, generated manifests carry
+    /// `GENERATED_HEADER` so free ids keep their natural name, and an exhausted
+    /// id space fails loudly recommending `--id`.
+    #[test]
+    fn id_collisions_reimport_and_exhaustion() {
+        assert!(
+            convert_str(dark_fixture())
+                .manifest
+                .starts_with(GENERATED_HEADER)
+        );
+        assert!(existing_ids().iter().any(|i| i == "black"));
+
+        let drac = r##"{ "name": "Dracula", "type": "dark", "colors": { "editor.background": "#282a36" } }"##;
+        let taken = [String::from("dracula"), String::from("dracula-2")];
+        let collided =
+            convert_with_ids(parse_theme(drac).unwrap(), None, "dracula", &taken).unwrap();
+        assert_eq!(collided.id, "dracula-3");
+        assert!(collided.notes.iter().any(|n| n.contains("already exists")));
+
+        let free =
+            convert_with_ids(parse_theme(dark_fixture()).unwrap(), None, "fixture", &[]).unwrap();
+        assert_eq!(free.id, "fixture-dark");
+        let taken_one = [String::from("fixture-dark")];
+        let suffixed = convert_with_ids(
+            parse_theme(dark_fixture()).unwrap(),
+            None,
+            "fixture",
+            &taken_one,
+        )
+        .unwrap();
+        assert_eq!(suffixed.id, "fixture-dark-2");
+
+        let mut full = vec![String::from("busy")];
+        full.extend((2..1000).map(|n| format!("busy-{n}")));
+        assert_eq!(unique_id(String::from("busy"), &full), None);
+        assert_eq!(
+            unique_id(String::from("free"), &full),
+            Some(String::from("free"))
+        );
+        let raw = parse_theme(r##"{ "name": "Busy", "type": "dark", "colors": {} }"##).unwrap();
+        let err = convert_with_ids(raw, None, "busy", &full).expect_err("exhausted space fails");
+        assert!(format!("{err:#}").contains("--id"), "{err:#}");
+    }
+
+    /// #1628: `unique_label` numbers repeated imports and compares labels across
+    /// ASCII/Unicode case and NFC/NFD composition.
+    #[test]
+    fn unique_label_case_and_unicode_disambiguation() {
+        let taken = [String::from("nord"), String::from("Nord (Imported)")];
+        assert_eq!(unique_label("Nord", &taken), "Nord (imported 2)");
+        assert_eq!(unique_label("Nord", &[]), "Nord");
+
+        let unicode_taken = [String::from("\u{c9}clair"), String::from("Cafe\u{301}")];
+        assert_eq!(
+            unique_label("\u{e9}clair", &unicode_taken),
+            "\u{e9}clair (imported)"
+        );
+        assert_eq!(
+            unique_label("Caf\u{e9}", &unicode_taken),
+            "Caf\u{e9} (imported)"
+        );
+        assert_eq!(unique_label("Cafe", &unicode_taken), "Cafe");
+    }
+
+    /// #1628: importing a theme named like a bundled or sibling theme gets a
+    /// distinct picker label (even under `--id`), while re-importing the same id
+    /// keeps its label and unrelated names stay untouched.
+    #[test]
+    fn import_disambiguates_colliding_picker_labels() {
+        let nord = bundled_label("nord");
+        let nord_src = format!(
+            r##"{{ "name": "{nord}", "type": "dark", "colors": {{ "editor.background": "#2e3440" }} }}"##
+        );
+        let nord_conv = convert(parse_theme(&nord_src).unwrap(), None, "nord").unwrap();
+        assert_eq!(nord_conv.id, "nord-2");
+        assert_eq!(nord_conv.label, format!("{nord} (imported)"));
+        assert_eq!(picker_label(&nord_conv), nord_conv.label);
+        assert!(
+            nord_conv
+                .notes
+                .iter()
+                .any(|n| n.contains("(imported)") && n.contains("already installed")),
+            "{:?}",
+            nord_conv.notes
+        );
+        assert!(
+            nord_conv
+                .manifest
+                .contains(&format!("description = \"{nord} imported from VS Code.\""))
+        );
+
         let dracula = bundled_label("dracula");
-        let src = format!(r##"{{ "name": "{dracula}", "type": "dark", "colors": {{}} }}"##);
-        let converted = convert(
-            parse_theme(&src).unwrap(),
+        let drac_src = format!(r##"{{ "name": "{dracula}", "type": "dark", "colors": {{}} }}"##);
+        let drac_conv = convert(
+            parse_theme(&drac_src).unwrap(),
             Some("dracula-upstream"),
             "dracula",
         )
         .unwrap();
-        assert_eq!(converted.id, "dracula-upstream");
-        assert_eq!(converted.label, format!("{dracula} (imported)"));
-    }
+        assert_eq!(drac_conv.id, "dracula-upstream");
+        assert_eq!(drac_conv.label, format!("{dracula} (imported)"));
 
-    /// A second import under a label already taken by an import is numbered,
-    /// and the comparison ignores case, as a reader does.
-    #[test]
-    fn a_taken_imported_label_is_numbered() {
-        let taken = vec![String::from("nord"), String::from("Nord (Imported)")];
-        assert_eq!(unique_label("Nord", &taken), "Nord (imported 2)");
-        assert_eq!(unique_label("Nord", &[]), "Nord");
-    }
-
-    /// Labels compare as a reader sees them: Unicode case and composition
-    /// do not make two identical-looking rows distinct.
-    #[test]
-    fn labels_clash_across_unicode_case_and_composition() {
-        let taken = vec![String::from("\u{c9}clair"), String::from("Cafe\u{301}")];
-        assert_eq!(
-            unique_label("\u{e9}clair", &taken),
-            "\u{e9}clair (imported)"
-        );
-        assert_eq!(unique_label("Caf\u{e9}", &taken), "Caf\u{e9} (imported)");
-        assert_eq!(unique_label("Cafe", &taken), "Cafe", "a different word");
-    }
-
-    /// Two imports of the same theme under different `--id`s get different
-    /// labels; only the import being overwritten gives up its label.
-    #[test]
-    fn imports_under_other_ids_keep_their_labels_taken() {
-        let src = r##"{ "name": "Midnight Moss", "type": "dark", "colors": {} }"##;
-        let installed = vec![
+        let moss = r##"{ "name": "Midnight Moss", "type": "dark", "colors": {} }"##;
+        let installed = [
             (String::from("midnight-moss"), String::from("Midnight Moss")),
             (
                 String::from("moss-a"),
@@ -1716,7 +1798,7 @@ mod tests {
             ),
         ];
         let b = convert_with_taken(
-            parse_theme(src).unwrap(),
+            parse_theme(moss).unwrap(),
             Some("moss-b"),
             "moss",
             &[],
@@ -1725,7 +1807,7 @@ mod tests {
         .unwrap();
         assert_eq!(b.label, "Midnight Moss (imported 2)");
         let a_again = convert_with_taken(
-            parse_theme(src).unwrap(),
+            parse_theme(moss).unwrap(),
             Some("moss-a"),
             "moss",
             &[],
@@ -1734,121 +1816,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             a_again.label, "Midnight Moss (imported)",
-            "re-import keeps its label"
-        );
-    }
-
-    /// Negative: a theme with a name of its own keeps it, and a re-import
-    /// does not count its own earlier label as taken.
-    #[test]
-    fn an_unrelated_theme_name_is_kept() {
-        let src = r##"{ "name": "Midnight Moss", "type": "dark", "colors": {} }"##;
-        let converted = convert(parse_theme(src).unwrap(), None, "moss").unwrap();
-        assert_eq!(converted.label, "Midnight Moss");
-        assert_eq!(converted.id, "midnight-moss");
-        assert!(
-            !converted
-                .notes
-                .iter()
-                .any(|n| n.contains("already installed")),
-            "{:?}",
-            converted.notes
-        );
-        let raw = parse_theme(src).unwrap();
-        let again = convert_with_taken(raw, None, "moss", &[], &[]).unwrap();
-        assert_eq!(again.label, "Midnight Moss");
-    }
-
-    /// TextMate takes the LAST scope-less rule as the default foreground.
-    #[test]
-    fn the_last_scopeless_rule_is_the_default_foreground() {
-        let src = r##"{
-            "type": "dark",
-            "colors": { "editor.background": "#000000" },
-            "tokenColors": [
-                { "settings": { "foreground": "#111111" } },
-                { "settings": { "foreground": "#222222" } }
-            ]
-        }"##;
-        let t = &crate::lsp::manifest::parse(&convert_str(src).manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(t.syn_fg, "#222222");
-    }
-
-    /// An include may name a sibling, never a path outside the theme's own
-    /// directory.
-    #[test]
-    fn an_include_that_traverses_upwards_is_refused() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let nested = dir.path().join("themes");
-        std::fs::create_dir(&nested).unwrap();
-        let top = nested.join("top.json");
-        std::fs::write(
-            &top,
-            r##"{ "include": "../secrets.json", "type": "dark", "colors": {} }"##,
-        )
-        .unwrap();
-        let err = convert_file(&top, None).expect_err("traversal must be refused");
-        assert!(format!("{err:#}").contains("inside the theme"), "{err:#}");
-    }
-
-    /// Tab chrome is emitted only where the theme named it, so croft's own
-    /// derivation still applies to the rest.
-    #[test]
-    fn tab_colours_are_left_out_when_the_theme_does_not_name_them() {
-        let bare = r##"{ "type": "dark", "colors": { "editor.background": "#101010" } }"##;
-        let converted = convert_str(bare);
-        assert!(
-            !converted.manifest.contains("tab_strip"),
-            "a derived tab colour must not be frozen into the manifest:\n{}",
-            converted.manifest
-        );
-        let named = r##"{
-            "type": "dark",
-            "colors": {
-                "editor.background": "#101010",
-                "tab.activeBackground": "#202020"
-            }
-        }"##;
-        let converted = convert_str(named);
-        assert!(converted.manifest.contains("tab_active = \"#202020\""));
-        assert!(!converted.manifest.contains("tab_hover"));
-    }
-
-    /// A control character in a theme name must not break the manifest.
-    #[test]
-    fn control_characters_in_a_name_stay_parseable() {
-        let src = "{ \"name\": \"Odd\\u0007Name\\tTabbed\", \"type\": \"dark\", \"colors\": {} }";
-        let converted = convert_str(src);
-        crate::lsp::manifest::parse(&converted.manifest)
-            .expect("a control character must not produce an unparseable manifest");
-    }
-
-    /// Re-importing an updated upstream theme must OVERWRITE its own
-    /// manifest, which is what the generated header promises. Counting a
-    /// previously imported theme as a collision minted `-2`, then `-3`, and
-    /// grew the picker by an entry per run.
-    #[test]
-    fn a_reimport_reuses_its_own_id_rather_than_minting_a_new_one() {
-        let manifest = convert_str(dark_fixture()).manifest;
-        assert!(
-            manifest.starts_with(GENERATED_HEADER),
-            "the header is what marks a manifest as ours: {manifest:.80}"
+            "re-import keeps label"
         );
 
-        // A bundled id IS a collision; one of our own manifests is not.
-        let raw = parse_theme(dark_fixture()).unwrap();
-        let taken = vec![String::from("fixture-dark")];
-        let collided = convert_with_ids(raw, None, "fixture", &taken).unwrap();
-        assert_eq!(collided.id, "fixture-dark-2");
-
-        let raw = parse_theme(dark_fixture()).unwrap();
-        let fresh = convert_with_ids(raw, None, "fixture", &[]).unwrap();
-        assert_eq!(
-            fresh.id, "fixture-dark",
-            "with the id free, the import keeps its natural name"
-        );
+        let fresh = convert(parse_theme(moss).unwrap(), None, "moss").unwrap();
+        assert_eq!(fresh.label, "Midnight Moss");
+        assert_eq!(fresh.id, "midnight-moss");
+        assert!(!fresh.notes.iter().any(|n| n.contains("already installed")));
     }
 
     /// `install` writes where the id says and reports whether it replaced a
@@ -1878,255 +1852,6 @@ mod tests {
             "the same id lands in the same file"
         );
         assert!(second.replaced, "the second run must say it overwrote");
-    }
-
-    /// A role filled from `semanticTokenColors` is REPORTED, because such a
-    /// theme renders differently in an editor with semantic highlighting off,
-    /// and the user should know which colours came from that path.
-    #[test]
-    fn a_role_filled_from_semantic_tokens_is_reported() {
-        let src = r##"{
-            "type": "dark",
-            "colors": { "editor.background": "#000000" },
-            "semanticTokenColors": { "function": "#aabbcc" }
-        }"##;
-        let converted = convert_str(src);
-        assert!(
-            converted
-                .notes
-                .iter()
-                .any(|n| n.contains("semanticTokenColors") && n.contains("function")),
-            "the note must name the role: {:?}",
-            converted.notes
-        );
-    }
-
-    /// A const inserted between another const and its doc comment silently
-    /// takes that documentation, and the CI gate only inspects functions, so
-    /// nothing else would catch it. This pins the two tables apart.
-    #[test]
-    fn the_scope_and_semantic_tables_cover_the_same_roles() {
-        let scope_roles: Vec<&str> = SYNTAX_SCOPES.iter().map(|(r, _)| *r).collect();
-        let semantic_roles: Vec<&str> = SYNTAX_SEMANTIC.iter().map(|(r, _)| *r).collect();
-        assert_eq!(
-            scope_roles, semantic_roles,
-            "the two tables are read together by role and must stay aligned"
-        );
-    }
-
-    /// Round-3 review finding: parsing `tokenColors` as one array meant a
-    /// single rule croft could not read dropped EVERY token colour, and
-    /// `unwrap_or_default` turned that into an empty list with no
-    /// diagnostic. `{"scope": null}` appears in real themes, so the theme
-    /// imported looking fine and rendered with croft's own palette.
-    #[test]
-    fn one_unreadable_rule_does_not_discard_the_whole_palette() {
-        let src = r##"{
-            "type": "dark",
-            "colors": { "editor.background": "#000000" },
-            "tokenColors": [
-                { "scope": "comment", "settings": { "foreground": "#111111" } },
-                { "scope": null, "settings": { "foreground": "#222222" } },
-                { "scope": "keyword", "settings": { "foreground": "#333333" } }
-            ]
-        }"##;
-        let converted = convert_str(src);
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
-            .unwrap()
-            .themes[0];
-        assert_eq!(t.syn_comment, "#111111", "rules before the bad one survive");
-        assert_eq!(t.syn_keyword, "#333333", "and rules after it");
-        assert!(
-            converted
-                .notes
-                .iter()
-                .any(|n| n.contains("could not be read")),
-            "and the skipped rule is reported: {:?}",
-            converted.notes
-        );
-    }
-
-    /// Review finding: `slug` kept only ASCII alphanumerics, so a theme
-    /// named in any non-Latin script slugged to nothing and could not be
-    /// imported at all, and a MIXED name silently lost its distinguishing
-    /// half.
-    ///
-    /// The round-1 test asserting the non-ASCII LABEL survives passed
-    /// throughout: it named a property next to the one that mattered.
-    ///
-    /// And the first version of THIS test used four mark-free scripts, so a
-    /// change to `slug` altering Hindi, German and French output left the
-    /// suite green with nothing edited. A fixture that cannot reach the
-    /// dimension under test is the same failure one level down.
-    #[test]
-    fn a_theme_named_in_a_non_latin_script_can_be_imported() {
-        for (name, want) in [
-            (
-                "\u{4e2d}\u{6587}\u{4e3b}\u{9898}",
-                "\u{4e2d}\u{6587}\u{4e3b}\u{9898}",
-            ),
-            ("\u{30c6}\u{30fc}\u{30de}", "\u{30c6}\u{30fc}\u{30de}"),
-            (
-                "\u{422}\u{435}\u{43c}\u{430}",
-                "\u{442}\u{435}\u{43c}\u{430}",
-            ),
-            // A mixed name keeps BOTH halves: dropping the script half made
-            // every "... Dark" theme collide with every other.
-            ("\u{4e2d}\u{6587} Dark", "\u{4e2d}\u{6587}-dark"),
-            // COMBINING MARKS. The four scripts above are all mark-free, so
-            // they could not reach the dimension that actually broke: a mark
-            // is category M, not L or N, so `is_alphanumeric` treated it as a
-            // separator and cut a word in half. Devanagari carries marks in
-            // NFC, so normalising first would not have saved it.
-            (
-                "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}",
-                "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}",
-            ),
-            // Latin in NFD hits the same edge: "Cafe" + combining acute.
-            // Since #407 the id is the NFC form, the same one the precomposed
-            // spelling mints, so the mark is folded rather than kept.
-            ("Cafe\u{301}", "caf\u{e9}"),
-            // And the damage was POSITION-dependent: a leading mark survived
-            // the empty-output guard while an interior one did not.
-            ("U\u{308}ber", "\u{fc}ber"),
-        ] {
-            let src = format!(
-                r##"{{ "name": "{name}", "type": "dark", "colors": {{ "editor.background": "#101010" }} }}"##
-            );
-            let raw = parse_theme(&src).expect("parses");
-            let converted =
-                convert_with_ids(raw, None, "fixture", &[]).expect("a non-Latin name must import");
-            assert_eq!(converted.id, want, "id derived from {name:?}");
-            let manifest = crate::lsp::manifest::parse(&converted.manifest)
-                .expect("and the manifest must parse");
-            assert_eq!(manifest.themes[0].label, name);
-        }
-    }
-
-    /// A colour value that is not ASCII must be refused, not sliced.
-    ///
-    /// `parse_color` indexes by BYTE range, so a multi-byte character makes
-    /// the length arms lie: "#\u{20ac}" is one character and three bytes, hits
-    /// the three-digit arm, and slices mid-character. The bug was a panic, so
-    /// reaching the assertions is the test.
-    #[test]
-    fn a_non_ascii_colour_value_is_refused_rather_than_sliced() {
-        for value in [
-            "#\u{20ac}",           // three bytes, three-digit arm
-            "#\u{e9}\u{e9}\u{e9}", // six bytes, six-digit arm
-            "#\u{4e2d}\u{6587}",   // six bytes, two characters
-            "#\u{1f600}",          // four bytes, four-digit arm
-        ] {
-            assert_eq!(
-                parse_color(value, (0, 0, 0)),
-                None,
-                "{value:?} is not a colour and must not be indexed as one"
-            );
-        }
-
-        // The ASCII forms still parse, so the guard is narrow.
-        assert_eq!(parse_color("#fff", (0, 0, 0)), Some((255, 255, 255)));
-        assert_eq!(parse_color("#102030", (0, 0, 0)), Some((16, 32, 48)));
-    }
-
-    /// A name with no letter or digit cannot become an id.
-    ///
-    /// The regex rewrite dropped the old loop's `!out.is_empty()` position
-    /// guard, which had rejected a mark-only name as a side effect. Without
-    /// it, `"\u{301}\u{308}"` slugged to a string of combining marks and
-    /// installed a directory whose name renders as nothing.
-    #[test]
-    fn a_name_with_no_letter_or_digit_is_refused() {
-        for name in [
-            "\u{301}\u{308}",     // combining marks alone
-            "\u{1f600}\u{1f680}", // emoji
-            "!!!",
-            "..",
-            "   ",
-        ] {
-            assert_eq!(slug(name), "", "{name:?} has nothing to name a theme with");
-            let src = format!(r##"{{ "name": "{name}", "type": "dark", "colors": {{}} }}"##);
-            let raw = parse_theme(&src).expect("parses");
-            assert!(
-                convert_with_ids(raw, None, "", &[]).is_err(),
-                "{name:?} must fail the import rather than install an unnameable theme"
-            );
-        }
-
-        // And a real script still passes: the guard is "no letter or digit",
-        // not "no marks".
-        assert_eq!(
-            slug("\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}"),
-            "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}"
-        );
-        assert_eq!(slug("Cafe\u{301}"), "café");
-    }
-
-    /// Two names that are canonically equivalent (#407) are the same theme
-    /// to a user: they render identically and compare equal under NFC. The
-    /// id must not depend on which encoding the theme file happened to use,
-    /// or importing the same theme from two sources installs it twice.
-    #[test]
-    fn canonically_equivalent_names_share_an_id() {
-        // Precomposed é (NFC) and e + combining acute (NFD).
-        assert_eq!(slug("Café Dark"), "café-dark");
-        assert_eq!(slug("Cafe\u{301} Dark"), "café-dark");
-        // Lowercasing İ (U+0130) yields i + U+0307; a name spelled that way
-        // from the start must land on the same id.
-        assert_eq!(slug("İstanbul"), slug("i\u{307}stanbul"));
-        // The trailing NFC is load-bearing: "H" + U+0331 has no precomposed
-        // uppercase, so the first pass leaves it, and its lowercase
-        // "h" + U+0331 composes to U+1E96. Without the second pass the two
-        // spellings mint two ids, the #407 bug surviving its own fix.
-        assert_eq!(slug("H\u{331}ana"), slug("\u{1e96}ana"));
-        assert_eq!(slug("H\u{331}ana"), "\u{1e96}ana");
-        // A name already in NFC is unchanged by the normalisation, so every
-        // existing single-form id survives.
-        assert_eq!(slug("One Dark Pro"), "one-dark-pro");
-        assert_eq!(slug("Ñandú"), "ñandú");
-
-        // And the two forms resolve to ONE installed theme, not a suffixed pair.
-        let nfc =
-            parse_theme(r##"{ "name": "Café Dark", "type": "dark", "colors": {} }"##).unwrap();
-        let nfd =
-            parse_theme(r##"{ "name": "Café Dark", "type": "dark", "colors": {} }"##).unwrap();
-        let a = convert_with_ids(nfc, None, "", &[]).expect("converts");
-        let b = convert_with_ids(nfd, None, "", &[]).expect("converts");
-        assert_eq!(a.id, b.id);
-        assert_eq!(a.id, "café-dark");
-    }
-
-    /// `unique_id` must never hand back the value it just proved is taken:
-    /// that resurrects the silent no-op the suffixing exists to prevent.
-    #[test]
-    fn an_exhausted_id_space_is_an_error_not_a_collision() {
-        let mut taken = vec![String::from("busy")];
-        taken.extend((2..1000).map(|n| format!("busy-{n}")));
-        assert_eq!(unique_id(String::from("busy"), &taken), None);
-        assert_eq!(
-            unique_id(String::from("free"), &taken),
-            Some(String::from("free"))
-        );
-
-        let raw = parse_theme(r##"{ "name": "Busy", "type": "dark", "colors": {} }"##).unwrap();
-        let err = convert_with_ids(raw, None, "busy", &taken)
-            .expect_err("an exhausted space must fail loudly");
-        assert!(format!("{err:#}").contains("--id"), "{err:#}");
-    }
-
-    /// Theme names carry characters TOML would otherwise take as syntax.
-    #[test]
-    fn a_quoted_theme_name_stays_valid_toml() {
-        let src = r##"{
-            "name": "Andromeda \"Bordered\"",
-            "type": "dark",
-            "colors": { "editor.background": "#000000" }
-        }"##;
-        let converted = convert_str(src);
-        let manifest = crate::lsp::manifest::parse(&converted.manifest)
-            .expect("a quoted name must not break the manifest");
-        assert_eq!(manifest.themes[0].label, "Andromeda \"Bordered\"");
-        assert_eq!(manifest.themes[0].id, "andromeda-bordered");
     }
 
     /// #1034: real VS Code themes (Night Owl, GitHub Dark Default) contain

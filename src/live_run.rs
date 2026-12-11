@@ -530,56 +530,71 @@ mod tests {
         parse_report(json).expect("parses")
     }
 
-    #[test]
-    fn a_single_assignment_reads_name_equals_value() {
-        let r = report(
-            r#"{"lines":[{"line":2,"vals":[{"k":"x","n":1,"seen":["5"],"last":"5"}]}],
-                "error":null,"stmts":[2],"covered":[2],"stdout":"","ms":1.0}"#,
-        );
-        assert_eq!(r.notes[&1], vec![(String::from("x = 5"), Kind::Value)]);
-        assert_eq!(r.coverage[&1], Coverage::Ran);
+    fn has_python3() -> bool {
+        Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
     }
 
+    /// `parse_report` formats single values, loops, return/expression arrows,
+    /// repeated output, trailing errors, timeouts, and statement coverage.
     #[test]
-    fn a_loop_shows_its_first_values_and_last_with_a_count() {
-        let r = report(
-            r#"{"lines":[{"line":1,"vals":[{"k":"i","n":10,"seen":["0","1","2"],"last":"9"}]}],
-                "error":null,"stmts":[1],"covered":[1]}"#,
-        );
-        assert_eq!(r.notes[&0][0].0, "i = 0, 1, 2 \u{2026} 9 \u{00d7}10");
-    }
+    fn parse_report_formats_values_output_errors_and_coverage() {
+        let note_cases: [(&str, &str, usize, &str, Kind); 6] = [
+            (
+                "single assignment",
+                r#"{"lines":[{"line":2,"vals":[{"k":"x","n":1,"seen":["5"],"last":"5"}]}],"error":null,"stmts":[2],"covered":[2],"stdout":"","ms":1.0}"#,
+                1,
+                "x = 5",
+                Kind::Value,
+            ),
+            (
+                "long loop with ellipsis",
+                r#"{"lines":[{"line":1,"vals":[{"k":"i","n":10,"seen":["0","1","2"],"last":"9"}]}],"error":null,"stmts":[1],"covered":[1]}"#,
+                0,
+                "i = 0, 1, 2 \u{2026} 9 \u{00d7}10",
+                Kind::Value,
+            ),
+            (
+                "short loop without ellipsis",
+                r#"{"lines":[{"line":1,"vals":[{"k":"i","n":2,"seen":["0","1"],"last":"1"}]}],"error":null}"#,
+                0,
+                "i = 0, 1 \u{00d7}2",
+                Kind::Value,
+            ),
+            (
+                "return arrow",
+                r#"{"lines":[{"line":3,"vals":[{"k":"↩","n":1,"seen":["55"],"last":"55"}]}],"error":null}"#,
+                2,
+                "\u{21a9} 55",
+                Kind::Value,
+            ),
+            (
+                "expression arrow",
+                r#"{"lines":[{"line":4,"vals":[{"k":"→","n":1,"seen":["5.0"],"last":"5.0"}]}],"error":null}"#,
+                3,
+                "\u{2192} 5.0",
+                Kind::Value,
+            ),
+            (
+                "repeated printed output",
+                r#"{"lines":[{"line":1,"vals":[],"out":"hello","outn":3}],"error":null}"#,
+                0,
+                "\u{25b8} hello \u{00d7}3",
+                Kind::Output,
+            ),
+        ];
+        for (label, json, line_idx, text, kind) in note_cases {
+            let r = report(json);
+            assert_eq!(
+                r.notes[&line_idx],
+                vec![(text.to_string(), kind)],
+                "{label}"
+            );
+        }
 
-    #[test]
-    fn a_short_loop_lists_every_value_without_an_ellipsis() {
-        let r = report(
-            r#"{"lines":[{"line":1,"vals":[{"k":"i","n":2,"seen":["0","1"],"last":"1"}]}],
-                "error":null}"#,
-        );
-        assert_eq!(r.notes[&0][0].0, "i = 0, 1 \u{00d7}2");
-    }
-
-    #[test]
-    fn returns_and_expressions_use_their_arrows_not_a_name() {
-        let r = report(
-            r#"{"lines":[{"line":3,"vals":[{"k":"↩","n":1,"seen":["55"],"last":"55"}]},
-                         {"line":4,"vals":[{"k":"→","n":1,"seen":["5.0"],"last":"5.0"}]}],
-                "error":null}"#,
-        );
-        assert_eq!(r.notes[&2][0].0, "\u{21a9} 55");
-        assert_eq!(r.notes[&3][0].0, "\u{2192} 5.0");
-    }
-
-    #[test]
-    fn printed_output_follows_the_values_on_its_line() {
-        let r = report(r#"{"lines":[{"line":1,"vals":[],"out":"hello","outn":3}],"error":null}"#);
-        assert_eq!(
-            r.notes[&0],
-            vec![(String::from("\u{25b8} hello \u{00d7}3"), Kind::Output)]
-        );
-    }
-
-    #[test]
-    fn the_error_lands_on_its_line_after_that_lines_values() {
+        // An error lands last on its line, after that line's recorded values.
         let r = report(
             r#"{"lines":[{"line":5,"vals":[{"k":"y","n":1,"seen":["1"],"last":"1"}]}],
                 "error":{"line":5,"msg":"ZeroDivisionError: division by zero"},
@@ -595,32 +610,27 @@ mod tests {
             )
         );
         assert!(r.summary.contains("line 5"), "{}", r.summary);
-    }
 
-    #[test]
-    fn a_timeout_is_its_own_kind() {
+        // A timeout gets its own kind.
         let r = report(
             r#"{"lines":[],"error":{"line":3,"msg":"still running after 3s"},"timed_out":true}"#,
         );
         assert_eq!(r.notes[&2][0].1, Kind::Timeout);
-    }
 
-    #[test]
-    fn statements_that_never_ran_are_marked() {
+        // Ran vs never-ran coverage and missing (`null`) coverage.
         let r = report(r#"{"lines":[],"error":null,"stmts":[1,2,3],"covered":[1,3]}"#);
         assert_eq!(r.coverage[&0], Coverage::Ran);
         assert_eq!(r.coverage[&1], Coverage::NeverRan);
         assert!(r.summary.contains("2/3 statements"), "{}", r.summary);
-    }
 
-    #[test]
-    fn missing_coverage_marks_nothing_rather_than_everything_unrun() {
         let r = report(r#"{"lines":[],"error":null,"stmts":[1,2],"covered":null}"#);
         assert!(r.coverage.is_empty());
     }
 
+    /// Edited lines drop stale notes and coverage, long values elide in the
+    /// middle, and only Python file extensions are supported.
     #[test]
-    fn an_edited_line_drops_its_note_until_the_next_run() {
+    fn view_staleness_elide_and_file_support() {
         let view = View {
             lines: vec![String::from("x = 1"), String::from("y = 2")],
             report: report(
@@ -636,31 +646,27 @@ mod tests {
         assert_eq!(view.coverage(1, "y = 2"), Some(Coverage::Ran));
         assert_eq!(view.coverage(1, "y = 3"), None);
         assert_eq!(view.coverage(5, ""), None, "past the end of what ran");
-    }
 
-    #[test]
-    fn long_values_elide_in_the_middle() {
         let long = "a".repeat(30) + &"b".repeat(30);
         let shown = elide(&long);
         assert_eq!(shown.chars().count(), MAX_VALUE_CHARS);
         assert!(shown.starts_with('a') && shown.ends_with('b'));
-    }
 
-    #[test]
-    fn only_python_files_are_supported() {
-        assert!(supports(Path::new("/p/a.py")));
-        assert!(!supports(Path::new("/p/a.rs")));
-        assert!(!supports(Path::new("/p/Makefile")));
+        for (path, expected) in [
+            ("/p/a.py", true),
+            ("/p/a.pyw", true),
+            ("/p/a.rs", false),
+            ("/p/Makefile", false),
+        ] {
+            assert_eq!(supports(Path::new(path)), expected, "{path}");
+        }
     }
 
     /// End to end against a real interpreter, when the machine has one: the
     /// instrumenter and the parser must agree on the report's shape.
     #[test]
     fn runs_a_real_script_when_python3_is_available() {
-        let Ok(out) = Command::new("python3").arg("--version").output() else {
-            return;
-        };
-        if !out.status.success() {
+        if !has_python3() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -678,7 +684,7 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         let job = Job {
-            path: path.clone(),
+            path,
             lines,
             python: PathBuf::from("python3"),
         };
@@ -701,10 +707,7 @@ mod tests {
     /// A script that floods stderr past the pipe's buffer still reports.
     #[test]
     fn a_script_that_floods_stderr_still_reports() {
-        let Ok(out) = Command::new("python3").arg("--version").output() else {
-            return;
-        };
-        if !out.status.success() {
+        if !has_python3() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -724,15 +727,12 @@ mod tests {
     }
 
     /// #1068: Live Run installs the buffer as the real `sys.modules["__main__"]`
-    /// module so `unittest.main(exit=False)` and `doctest.testmod()` discover
-    /// and run the script's tests instead of silently reporting green on the
-    /// instrumenter itself.
+    /// module so `unittest.main(exit=False)`, `doctest.testmod()`, `pickle`,
+    /// `typing.get_type_hints`, absent `__doc__`, and `sys.stdout.reconfigure`/
+    /// `sys.stdout.buffer` behave like a normal `python3 file.py` run.
     #[test]
-    fn unittest_and_doctest_see_the_script_as_main() {
-        let Ok(out) = Command::new("python3").arg("--version").output() else {
-            return;
-        };
-        if !out.status.success() {
+    fn main_module_compat_in_live_run() {
+        if !has_python3() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -793,22 +793,8 @@ mod tests {
             res_note.contains("failed=1") && res_note.contains("attempted=1"),
             "doctest.testmod() must discover and run examples in __main__, got: {res_note:?}"
         );
-    }
 
-    /// #1068: installing a real `__main__` module lets `pickle.dumps`,
-    /// `typing.get_type_hints` (with `from __future__ import annotations`),
-    /// absent `__doc__`, and `sys.stdout.reconfigure`/`sys.stdout.buffer`
-    /// behave like a normal `python3 file.py` run.
-    #[test]
-    fn pickle_type_hints_and_stdout_stream_api_work_in_live_run() {
-        let Ok(out) = Command::new("python3").arg("--version").output() else {
-            return;
-        };
-        if !out.status.success() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let job = Job {
+        let compat_job = Job {
             path: dir.path().join("main_compat.py"),
             lines: [
                 "from __future__ import annotations",
@@ -834,7 +820,7 @@ mod tests {
             .collect(),
             python: PathBuf::from("python3"),
         };
-        let r = run(&job).expect("compat script runs");
+        let r = run(&compat_job).expect("compat script runs");
         assert!(
             !r.notes
                 .values()
@@ -862,10 +848,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn what_a_script_leaves_running_is_killed_when_it_ends() {
-        let Ok(out) = Command::new("python3").arg("--version").output() else {
-            return;
-        };
-        if !out.status.success() {
+        if !has_python3() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
