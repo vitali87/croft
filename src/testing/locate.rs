@@ -194,13 +194,157 @@ fn js_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> {
 /// sits in, for run-at-cursor. Scans upward and returns the first `fn <ident>`
 /// it finds. `None` if the caret is above every function, or the buffer empty.
 pub fn enclosing_fn_name(lines: &[String], cursor_row: usize) -> Option<String> {
+    enclosing_fn_with_row(lines, cursor_row).map(|(name, _)| name)
+}
+
+/// Like [`enclosing_fn_name`], also returning the 0-based line index of the
+/// matched function definition (#1071).
+pub fn enclosing_fn_with_row(lines: &[String], cursor_row: usize) -> Option<(String, usize)> {
     let start = cursor_row.min(lines.len().checked_sub(1)?);
-    for line in lines[..=start].iter().rev() {
-        if let Some(name) = fn_name_in(line) {
-            return Some(name.to_owned());
+    for row in (0..=start).rev() {
+        if let Some(name) = fn_name_in(&lines[row]) {
+            return Some((name.to_owned(), row));
         }
     }
     None
+}
+
+/// Enclosing Python `class` names (outermost first) surrounding `def_row`, by
+/// indentation (#1071). Tracks multiline parenthesized headers (e.g.
+/// `class TestNet(\n    object,\n):`), triple-quoted strings, quoted strings
+/// continued by an escaped newline, and backslash continuations so
+/// unindented continuation lines never prematurely terminate an enclosing
+/// class scope. Returns an empty vec for top-level functions.
+pub fn enclosing_py_classes(lines: &[String], def_row: usize) -> Vec<String> {
+    let indent_width = |line: &str| -> usize {
+        let mut w = 0;
+        for b in line.bytes() {
+            match b {
+                b' ' => w += 1,
+                b'\t' => w += 4 - (w % 4),
+                _ => break,
+            }
+        }
+        w
+    };
+    let Some(def_line) = lines.get(def_row) else {
+        return Vec::new();
+    };
+    let def_indent = indent_width(def_line);
+    if def_indent == 0 {
+        return Vec::new();
+    }
+
+    // Advance multiline Python lexical state across `line`: triple-quoted
+    // strings, single-quoted strings continued by a `\` before the newline,
+    // bracket/paren/brace nesting depth, and trailing `\` line continuations
+    // (ignoring comments and string contents).
+    let scan_line = |line: &str,
+                     paren_depth: &mut usize,
+                     triple_quote: &mut Option<[u8; 3]>,
+                     quote_cont: &mut Option<u8>,
+                     backslash_cont: &mut bool| {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        // A quoted string whose line ended in `\` goes on here: its brackets
+        // and `#` are string text, not code.
+        let mut single_quote: Option<u8> = quote_cont.take();
+        let mut last_code_byte: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(delim) = *triple_quote {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if i + 3 <= bytes.len() && bytes[i..i + 3] == delim {
+                    *triple_quote = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(q) = single_quote {
+                if b == b'\\' {
+                    if i + 1 == bytes.len() {
+                        // An escaped newline: the string goes on next line.
+                        *quote_cont = Some(q);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    single_quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'#' {
+                break;
+            }
+            if !b.is_ascii_whitespace() {
+                last_code_byte = Some(b);
+            }
+            if (b == b'"' || b == b'\'')
+                && i + 3 <= bytes.len()
+                && bytes[i + 1] == b
+                && bytes[i + 2] == b
+            {
+                *triple_quote = Some([b, b, b]);
+                i += 3;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                single_quote = Some(b);
+                i += 1;
+                continue;
+            }
+            match b {
+                b'(' | b'[' | b'{' => *paren_depth += 1,
+                b')' | b']' | b'}' => *paren_depth = paren_depth.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+        *backslash_cont = triple_quote.is_none() && last_code_byte == Some(b'\\');
+    };
+
+    let mut scope_stack: Vec<(usize, String)> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut triple_quote: Option<[u8; 3]> = None;
+    let mut quote_cont: Option<u8> = None;
+    let mut backslash_cont = false;
+
+    for line in &lines[..def_row] {
+        let in_continuation =
+            paren_depth > 0 || triple_quote.is_some() || quote_cont.is_some() || backslash_cont;
+        if !in_continuation {
+            let trimmed = line.trim_start();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                let w = indent_width(line);
+                while scope_stack.last().is_some_and(|(ind, _)| *ind >= w) {
+                    scope_stack.pop();
+                }
+                if let Some(cls) = name_after(line, "class ") {
+                    scope_stack.push((w, cls.to_owned()));
+                }
+            }
+        }
+        scan_line(
+            line,
+            &mut paren_depth,
+            &mut triple_quote,
+            &mut quote_cont,
+            &mut backslash_cont,
+        );
+    }
+
+    scope_stack
+        .into_iter()
+        .filter(|(ind, _)| *ind < def_indent)
+        .map(|(_, name)| name)
+        .collect()
 }
 
 /// The name of the TEST function whose definition starts on `lines[idx]`, or
@@ -637,5 +781,62 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn enclosing_py_classes_handles_multiline_headers_and_docstrings() {
+        let lines: Vec<String> = [
+            "class TestNet(",
+            "    object,",
+            "):",
+            "    \"\"\"",
+            "unindented docstring line",
+            "    \"\"\"",
+            "    @pytest.mark.parametrize(",
+            "        'x',",
+            "        [1, 2],",
+            "    )",
+            "    def test_zero(self, x):",
+            "        assert x > 0",
+            "",
+            "    class TestInner(",
+            "        Base,",
+            "    ):",
+            "        def test_nested(self):",
+            "            pass",
+            "",
+            "def test_top():",
+            "    pass",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(enclosing_py_classes(&lines, 10), vec!["TestNet"]);
+        assert_eq!(
+            enclosing_py_classes(&lines, 16),
+            vec!["TestNet", "TestInner"]
+        );
+        assert!(enclosing_py_classes(&lines, 19).is_empty());
+    }
+
+    /// #1071: a quoted string continued by `\` before the newline goes on
+    /// onto the next line, so a bracket or `#` inside it is string text. The
+    /// class after it still encloses its methods.
+    #[test]
+    fn enclosing_py_classes_keeps_a_quoted_string_across_an_escaped_newline() {
+        let lines: Vec<String> = [
+            "value = \"a\\",
+            "(\"",
+            "other = 'b\\",
+            "# not a comment [\\",
+            "{'",
+            "class TestC:",
+            "    def test_x(self):",
+            "        assert True",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(enclosing_py_classes(&lines, 6), vec!["TestC"]);
     }
 }

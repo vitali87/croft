@@ -298,7 +298,7 @@ impl TestingPanel {
         self.scoped = true;
         self.scope_filter = Some(pattern.to_string());
         for c in &mut self.cases {
-            if c.name.contains(pattern) {
+            if case_matches_filter(&c.name, pattern) {
                 self.prerun.push((c.name.clone(), Some(c.status)));
                 c.status = TestStatus::Running;
             }
@@ -321,7 +321,7 @@ impl TestingPanel {
                 None => self
                     .scope_filter
                     .as_deref()
-                    .is_some_and(|f| case.name.contains(f)),
+                    .is_some_and(|f| case_matches_filter(&case.name, f)),
             };
             if !keep {
                 return;
@@ -825,6 +825,79 @@ impl TestingPanel {
         it.next().is_none().then(|| first.name.clone())
     }
 
+    /// Resolve a pytest test function `leaf` inside `rel_file` (with enclosing
+    /// `classes`, outermost first) against discovered cases (#1071). Matches
+    /// strictly by file identity (`case_file == rel_file`, or verified same
+    /// physical file when `file_identity` is supplied) so a newly added file
+    /// with a suffix-matching name never runs a different discovered file.
+    /// Returns `(node_id, exact)`: `exact` is true for a single unparametrized
+    /// case, false when parametrized cases matched (stripping `[...]` so pytest
+    /// runs every parameter set of that function and nothing else). Returns
+    /// `None` when no discovered case matches so the caller constructs the node
+    /// ID directly from `rel_file` + `classes` + `leaf`.
+    pub fn pytest_node_for_file_test(
+        &self,
+        rel_file: &str,
+        classes: &[String],
+        leaf: &str,
+        file_identity: Option<(&std::path::Path, &std::path::Path)>,
+    ) -> Option<(String, bool)> {
+        let active_canon = file_identity.and_then(|(_, active)| active.canonicalize().ok());
+        let test_root = file_identity.map(|(root, _)| root);
+        let matched: Vec<(&str, &str)> = self
+            .cases
+            .iter()
+            .filter_map(|c| {
+                let (file_prefix, _) = c.name.split_once(".py::")?;
+                let case_file = format!("{file_prefix}.py");
+                let file_ok = case_file == rel_file
+                    || match (test_root, active_canon.as_ref()) {
+                        (Some(root), Some(canon)) => {
+                            root.join(&case_file).canonicalize().ok().as_ref() == Some(canon)
+                        }
+                        _ => false,
+                    };
+                if !file_ok {
+                    return None;
+                }
+                let (suite, case_leaf) = c.suite_and_leaf();
+                let leaf_ok = case_leaf == leaf
+                    || case_leaf
+                        .strip_prefix(leaf)
+                        .is_some_and(|tail| tail.starts_with('['));
+                if !leaf_ok {
+                    return None;
+                }
+                let case_classes: Vec<&str> = suite
+                    .and_then(|s| s.split_once(".py::").map(|(_, cls)| cls))
+                    .map(|cls| cls.split("::").collect())
+                    .unwrap_or_default();
+                let classes_ok = case_classes.len() == classes.len()
+                    && case_classes
+                        .iter()
+                        .zip(classes.iter())
+                        .all(|(a, b)| *a == b.as_str());
+                classes_ok.then_some((c.name.as_str(), case_leaf))
+            })
+            .collect();
+        let &(first_name, first_leaf) = matched.first()?;
+        if matched.len() == 1 && first_leaf == leaf {
+            return Some((first_name.to_string(), true));
+        }
+        // Parametrized (or multiple cases sharing this node): strip `[...]`
+        // off the leaf to obtain the positional pytest node ID.
+        let (suite, _) = crate::testing::model::split_suite_and_leaf(first_name);
+        let node_id = match suite {
+            Some(s) => format!("{s}::{leaf}"),
+            None => first_name
+                .split('[')
+                .next()
+                .unwrap_or(first_name)
+                .to_string(),
+        };
+        Some((node_id, false))
+    }
+
     /// Build the flat render-row list: a header per suite followed by its cases,
     /// in the cases' sorted order.
     fn build_rows(&mut self) {
@@ -839,6 +912,22 @@ impl TestingPanel {
             }
             self.rows.push(RenderRow::Case(i));
         }
+    }
+}
+
+/// Whether a discovered case name matches a filtered run's `pattern`. A
+/// positional pytest node ID (`file.py::test_split`, `file.py::Cls::test_a`)
+/// matches only that exact case, its parametrize variants (`[…]`), or its
+/// nested members (`::`), never a sibling sharing a prefix (`test_split_rounding`,
+/// #1071). Suite prefixes (`file.py::`) and other runners keep substring matching.
+fn case_matches_filter(case_name: &str, pattern: &str) -> bool {
+    if pattern.contains(".py::") && !pattern.ends_with("::") {
+        case_name == pattern
+            || case_name
+                .strip_prefix(pattern)
+                .is_some_and(|rest| rest.starts_with('[') || rest.starts_with("::"))
+    } else {
+        case_name.contains(pattern)
     }
 }
 
