@@ -2,6 +2,10 @@
   <img src="docs/images/logo.png" alt="croft" width="180">
 
   <p>
+    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://repo.tinix.ai/api/badge/ce497cb2-3163-474f-a251-40b8b0880358" alt="TiniX Trending | vitali87/croft"></a>
+  </p>
+
+  <p>
     <a href="https://crates.io/crates/croft-software"><img src="https://img.shields.io/crates/v/croft-software?style=plastic&color=E58545" alt="crates.io"></a>
     <a href="https://github.com/vitali87/croft/releases"><img src="https://img.shields.io/github/downloads/vitali87/croft/total?style=plastic&color=14B8A6" alt="GitHub downloads"></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/vitali87/croft?style=plastic&color=4B5563" alt="MIT license"></a>
