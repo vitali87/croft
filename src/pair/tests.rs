@@ -2359,3 +2359,75 @@ fn a_yield_after_a_reply_still_discards_edits() {
     );
     drop(host);
 }
+#[test]
+fn a_note_inside_an_edited_block_keeps_its_row() {
+    let text = "a\nb\nc\nd\ne";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    {
+        let mut st = state.lock().unwrap();
+        st.begin_turn("demo.txt", text, false);
+        // On "c" (row 2), inside rows 1..=3.
+        let id = st.take_note_id();
+        st.notes.push(Note {
+            id,
+            file: String::from("demo.txt"),
+            offset: 4,
+            body: String::from("remark"),
+        });
+    }
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (1, 0),
+            end: (3, 1),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("B\nC\nD\nX\nY")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    let (row, short) = {
+        let st = state.lock().unwrap();
+        let lines = st.doc_lines("demo.txt").unwrap();
+        let n = &st.notes[0];
+        (position(&lines, n.offset).0, lines.len())
+    };
+    // New text "a B C D X Y e": the note was the block's second row (index 1
+    // of "b c d"), so it sits on "C" (row 2), not past the block on "e".
+    assert_eq!((row, short), (2, 7));
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A note offset left inside a multi-byte character (kept across a rebootstrap)
+/// must not make the edit's note placement slice the text and panic.
+#[test]
+fn a_note_offset_inside_a_multibyte_character_survives_an_edit() {
+    let text = "aéx";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    {
+        let mut st = state.lock().unwrap();
+        st.begin_turn("demo.txt", text, false);
+        let id = st.take_note_id();
+        st.notes.push(Note {
+            id,
+            file: String::from("demo.txt"),
+            offset: 2, // inside "é" (bytes 1..3)
+            body: String::from("remark"),
+        });
+    }
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 0),
+            end: (0, 3),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("new")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    assert!(state.lock().is_ok(), "the state mutex is not poisoned");
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
