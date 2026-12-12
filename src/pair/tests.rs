@@ -26,7 +26,7 @@ fn ollama_live_smoke_drives_seat_local_end_to_end() {
         std::env::var("CROFT_SPIKE_OLLAMA_MODEL").unwrap_or_else(|_| "qwen3-coder:30b".into());
 
     let harness = OwnerHarness::start("def greet(name):\n    return \"hi \" + name\n");
-    let pilot = seat_local(&harness.socket, "pilot", &url, &model, None).unwrap();
+    let pilot = seat_local(&harness.socket, None, "pilot", &url, None, &model, None).unwrap();
     send_turn(
         &pilot.state,
         &pilot.sink,
@@ -502,7 +502,8 @@ fn provider_parsing_and_system_prompt_invariants() {
         assert_eq!(
             Provider::from_record(Some(name), Some("http://h:1")),
             Provider::Local {
-                base_url: "http://h:1".into()
+                base_url: "http://h:1".into(),
+                context: None
             },
             "{name}"
         );
@@ -517,6 +518,7 @@ fn provider_parsing_and_system_prompt_invariants() {
     assert_eq!(system_prompt(&Provider::Claude), PAIR_SYSTEM_PROMPT);
     let local_prompt = system_prompt(&Provider::Local {
         base_url: String::from("http://localhost:11434"),
+        context: None,
     });
     assert!(local_prompt.starts_with(PAIR_SYSTEM_PROMPT));
     assert!(
@@ -1508,7 +1510,16 @@ fn seat_local_drives_a_turn_end_to_end() {
         " edit",
         "\n<<<END>>>\nDone.\n",
     ]);
-    let pilot = seat_local(&harness.socket, "pilot", &base_url, "test-model", None).unwrap();
+    let pilot = seat_local(
+        &harness.socket,
+        None,
+        "pilot",
+        &base_url,
+        None,
+        "test-model",
+        None,
+    )
+    .unwrap();
     assert!(!pilot.reader_finished(), "a local seat never loses a child");
 
     send_turn(&pilot.state, &pilot.sink, "fix demo.txt").unwrap();
@@ -1549,6 +1560,7 @@ fn pair_host_spawns_local_backend_without_a_child() {
         task: None,
         provider: Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     };
     let err = match crate::pair_host::PairHost::spawn(no_model) {
@@ -1571,7 +1583,10 @@ fn pair_host_spawns_local_backend_without_a_child() {
         name: String::from("claude"),
         model: Some(String::from("test-model")),
         task: None,
-        provider: Provider::Local { base_url },
+        provider: Provider::Local {
+            base_url,
+            context: None,
+        },
     })
     .unwrap();
     assert_eq!(host.title(), "claude (test-model)");
@@ -1883,6 +1898,7 @@ fn ui_reads_answer_instantly_while_the_pilot_mutex_is_held() {
         task: None,
         provider: Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     })
     .unwrap();
@@ -2358,4 +2374,124 @@ fn a_yield_after_a_reply_still_discards_edits() {
         "the yield's edit must be suppressed"
     );
     drop(host);
+}
+
+/// `local` and the older `ollama` both seat a local endpoint; anything else
+/// is the claude CLI.
+#[test]
+fn local_and_ollama_both_name_a_local_endpoint() {
+    for name in ["local", "ollama"] {
+        assert_eq!(
+            Provider::from_record(Some(name), Some("http://h:1")),
+            Provider::Local {
+                base_url: "http://h:1".into(),
+                context: None,
+            },
+            "{name}"
+        );
+        assert!(crate::pair::is_local(Some(name)));
+    }
+    assert_eq!(
+        Provider::from_record(Some("claude"), None),
+        Provider::Claude
+    );
+    assert!(!crate::pair::is_local(None));
+}
+
+/// History: trimming keeps the tail starting on a user message; saved local
+/// messages round-trip; the claude flags are `--session-id` first and
+/// `--resume` once the CLI has the transcript.
+#[test]
+fn pair_history_trims_roundtrips_and_picks_claude_flags() {
+    use super::history::*;
+    use serde_json::json;
+    let msgs: Vec<_> = (0..10)
+        .map(|i| json!({ "role": if i % 2 == 0 { "user" } else { "assistant" }, "content": i }))
+        .collect();
+    let t = trim(msgs.clone());
+    assert!(t.len() <= KEEP_MESSAGES);
+    assert_eq!(t[0]["role"], "user");
+    assert_eq!(t.last().unwrap()["content"], 9);
+
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("pair/x.json");
+    history::save_local(&f, &msgs);
+    assert_eq!(load_local(&f), t);
+
+    let sess = dir.path().join("s/x.session");
+    let cfg = dir.path().join("claude");
+    let first = claude_args_in(&sess, &cfg, Mode::On);
+    assert_eq!(first[0], "--session-id");
+    let id = first[1].clone();
+    // The CLI has not written a transcript yet: still a new session, new id.
+    assert_eq!(claude_args_in(&sess, &cfg, Mode::On)[0], "--session-id");
+    let id2 = std::fs::read_to_string(&sess).unwrap();
+    std::fs::create_dir_all(cfg.join("projects/p")).unwrap();
+    std::fs::write(cfg.join(format!("projects/p/{id2}.jsonl")), "{}").unwrap();
+    assert_eq!(
+        claude_args_in(&sess, &cfg, Mode::On),
+        vec!["--resume".to_string(), id2.clone()]
+    );
+    assert_ne!(id, id2);
+    // fresh discards; off adds nothing.
+    assert_eq!(claude_args_in(&sess, &cfg, Mode::Fresh)[0], "--session-id");
+    assert!(claude_args_in(&sess, &cfg, Mode::Off).is_empty());
+}
+
+/// Context accounting: nothing happens under the limit; over it the oldest
+/// exchanges go first, whole, keeping the newest turn; a turn that cannot fit
+/// alone is reported, not sent.
+#[test]
+fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
+    use super::context::*;
+    use serde_json::json;
+    let big = "x".repeat(30_000); // ~10k tokens
+    let mk = |role: &str, text: &str| json!({ "role": role, "content": text });
+    let mut m = vec![
+        mk("user", &big),
+        mk("assistant", "ok"),
+        mk("user", &big),
+        mk("assistant", "ok"),
+        mk("user", "now"),
+    ];
+    assert!(matches!(
+        fit("sys", &mut m.clone(), 100_000),
+        Fit::Ok { .. }
+    ));
+    // 24k window: reserve is a quarter (6k) -> 18k budget: one big turn fits.
+    let r = fit("sys", &mut m, 24_000);
+    assert!(matches!(r, Fit::Trimmed { .. }), "{r:?}");
+    assert_eq!(m.last().unwrap()["content"], "now");
+    assert_eq!(m[0]["role"], "user");
+    assert!(estimate("sys", &m) <= 18_000);
+    // A single turn bigger than the whole window is refused, and kept.
+    let mut one = vec![mk("user", &"y".repeat(300_000))];
+    assert!(matches!(fit("sys", &mut one, 24_000), Fit::TooBig { .. }));
+    assert_eq!(one.len(), 1);
+    assert!(too_big_message(100_000, 24_000).contains("--context"));
+}
+
+/// A window too small for the usual reserve leaves the answer a quarter of
+/// it, and that is what the request may ask for.
+#[test]
+fn a_small_context_window_caps_the_reply_it_asks_for() {
+    assert_eq!(context::reserve(4096), 1024);
+    assert_eq!(context::reserve(131_072), context::RESERVE_TOKENS);
+}
+
+/// History holds whole buffers: nobody else on the machine may read it.
+#[cfg(unix)]
+#[test]
+fn saved_history_is_private_to_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("pair/x.messages.json");
+    let msgs = vec![serde_json::json!({ "role": "user", "content": "secret" })];
+    history::save_local(&f, &msgs);
+    history::save_local(&f, &msgs); // a replacement keeps the mode
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&f), 0o600);
+    assert_eq!(mode(f.parent().unwrap()), 0o700);
+    let leftovers = std::fs::read_dir(f.parent().unwrap()).unwrap().count();
+    assert_eq!(leftovers, 1, "no temp file is left behind");
 }

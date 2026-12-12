@@ -23,7 +23,7 @@ use super::{FenceMachine, PairState, TurnEnd, apply_fence_event};
 
 /// Ceiling for one turn's reply; fenced edits are short, and local servers
 /// reject nothing under their context limit.
-const MAX_TOKENS: u64 = 8192;
+pub(crate) const MAX_TOKENS: u64 = 8192;
 
 /// Which wire a local endpoint speaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,6 +103,7 @@ pub(crate) fn credential_allowed(base_url: &str) -> bool {
 /// reset and a [`TurnEnd`] sent, error or not. A cancel that landed
 /// mid-stream keeps draining the HTTP body (no mid-request abort) but
 /// applies nothing — the shared `cancelled` flag gates the apply path.
+#[cfg(test)]
 pub(crate) fn stream_turn(
     base_url: &str,
     model: &str,
@@ -111,7 +112,24 @@ pub(crate) fn stream_turn(
     state: &Mutex<PairState>,
     turn_tx: &Sender<TurnEnd>,
 ) {
-    stream_turn_until(
+    stream_turn_capped(
+        base_url, model, system, messages, state, turn_tx, MAX_TOKENS,
+    );
+}
+
+/// [`stream_turn`] with the reply cap the caller reserved: a small declared
+/// context window leaves the answer less room than [`MAX_TOKENS`], and the
+/// request must not ask for more than the window can hold.
+pub(crate) fn stream_turn_capped(
+    base_url: &str,
+    model: &str,
+    system: &str,
+    messages: &mut Vec<Value>,
+    state: &Mutex<PairState>,
+    turn_tx: &Sender<TurnEnd>,
+    max_tokens: u64,
+) {
+    stream_turn_with(
         base_url,
         model,
         system,
@@ -119,12 +137,13 @@ pub(crate) fn stream_turn(
         state,
         turn_tx,
         std::time::Instant::now() + TURN_DEADLINE,
+        max_tokens,
     );
 }
 
 /// [`stream_turn`] with an explicit wall-clock deadline, so tests can prove
 /// the ceiling interrupts a trickling stream without waiting ten minutes.
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn stream_turn_until(
     base_url: &str,
     model: &str,
@@ -133,6 +152,22 @@ pub(crate) fn stream_turn_until(
     state: &Mutex<PairState>,
     turn_tx: &Sender<TurnEnd>,
     deadline: std::time::Instant,
+) {
+    stream_turn_with(
+        base_url, model, system, messages, state, turn_tx, deadline, MAX_TOKENS,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_turn_with(
+    base_url: &str,
+    model: &str,
+    system: &str,
+    messages: &mut Vec<Value>,
+    state: &Mutex<PairState>,
+    turn_tx: &Sender<TurnEnd>,
+    deadline: std::time::Instant,
+    max_tokens: u64,
 ) {
     // ureq 3 here, not the tree-wide ureq 2: version 3's phased timeouts
     // check the remaining budget before EVERY socket operation, so the
@@ -163,7 +198,7 @@ pub(crate) fn stream_turn_until(
                 "/v1/messages",
                 json!({
                     "model": model,
-                    "max_tokens": MAX_TOKENS,
+                    "max_tokens": max_tokens,
                     "stream": true,
                     "system": system,
                     "messages": messages,
@@ -176,7 +211,7 @@ pub(crate) fn stream_turn_until(
                     "/v1/chat/completions",
                     json!({
                         "model": model,
-                        "max_tokens": MAX_TOKENS,
+                        "max_tokens": max_tokens,
                         "stream": true,
                         "messages": all,
                     }),
@@ -197,7 +232,7 @@ pub(crate) fn stream_turn_until(
             post = post.header("anthropic-version", "2023-06-01");
         }
         // Some gateways authenticate by this header on either wire, so a
-        // fallen-back OpenAI request carries it too.
+        // pinned or fallen-back OpenAI request carries it too.
         if api == Api::Anthropic || !api_key.is_empty() {
             post = post.header("x-api-key", &api_key);
         }
@@ -501,6 +536,11 @@ fn is_timeout(e: &std::io::Error) -> bool {
                 ureq::Error::Timeout(ureq::Timeout::Global | ureq::Timeout::PerCall)
             )
         })
+}
+
+/// End a turn that was never sent (it cannot fit the context window).
+pub(crate) fn refuse_turn(state: &Mutex<PairState>, turn_tx: &Sender<TurnEnd>, text: String) {
+    end_turn(state, turn_tx, true, text);
 }
 
 /// The local twin of the claude reader's `result` handling: reset the
