@@ -1,6 +1,6 @@
 [package]
 name = "croft-software"
-version = "0.2.241"
+version = "0.2.264"
 edition = "2024"
 description = "VSCode-style TUI written in Rust"
 license = "MIT"
@@ -51,43 +51,15 @@ portable-pty = "0.9"
 # under multi-hour `claude`-style streams; this does not).
 alacritty_terminal = "0.26"
 
-# Tree-sitter core + per-language grammars.  Direct deps, no dynamic loading.
+# Tree-sitter core. Per-language grammar tables are compressed at build time
+# (see `[build-dependencies]` and `src/ts_pack.rs`) and lazily inflated on
+# first use per language so static parse tables don't bloat the binary.
 tree-sitter = "0.26"
 tree-sitter-highlight = "0.26"
+tree-sitter-language = "0.1"
 # Trait for tree-sitter 0.26's `QueryMatches`, which is a streaming (not std)
 # iterator; needed to walk outline-query matches in `outline_syntax`.
 streaming-iterator = "0.1"
-tree-sitter-rust = "0.24"
-tree-sitter-python = "0.25"
-tree-sitter-javascript = "0.25"
-tree-sitter-typescript = "0.23"
-tree-sitter-json = "0.24"
-tree-sitter-toml-ng = "0.7"
-tree-sitter-yaml = "0.7"
-tree-sitter-md = "0.5"
-tree-sitter-go = "0.25"
-tree-sitter-html = "0.23"
-# XML syntax highlighting (#197): dedicated grammar (the HTML grammar
-# chokes on declarations, CDATA, and processing instructions).
-# 0.7.0 verified current on crates.io 2026-08-19.
-tree-sitter-xml = "0.7"
-tree-sitter-css = "0.25"
-tree-sitter-bash = "0.25"
-tree-sitter-lua = "0.5"
-# CodeQL `.ql` / `.qll` highlighting and outline (#578). MIT, same
-# `LanguageFn` shape as the other 0.23+ grammars.
-tree-sitter-ql = "0.23"
-# CodeQL `.dbscheme` highlighting (#578). MIT; ships no highlights query,
-# so croft carries its own.
-tree-sitter-ql-dbscheme = "0.23"
-# Grammars for files most repositories carry even when written in another
-# language (#1226): Java, Ruby, C#, SQL, Makefiles and Dockerfiles.
-tree-sitter-java = "0.23"
-tree-sitter-ruby = "0.23"
-tree-sitter-c-sharp = "0.23"
-tree-sitter-sequel = "0.3"
-tree-sitter-make = "1.1"
-tree-sitter-containerfile = "0.9"
 
 # CommonMark parser behind the rendered Markdown preview (Cmd+Shift+V).
 # rustdoc / mdBook's engine; parser only, no HTML output needed.
@@ -126,7 +98,7 @@ futures = "0.3"
 # and its `waitpid-any` dep fails to compile on android (target_os = "android"
 # is not "linux", so waitpid-any has no backend module). Dropping it lets
 # croft build under Termux while changing nothing on macOS/Linux.
-async-lsp = { version = "0.2", default-features = false, features = ["omni-trait", "stdio", "tracing", "tokio"] }
+async-lsp = { version = "0.2", default-features = false, features = ["stdio", "tracing", "tokio"] }
 lsp-types = { version = "0.95", features = ["proposed"] }
 tower = "0.5"
 tui-input = "0.15"
@@ -174,16 +146,11 @@ resvg = { version = "0.47", default-features = false, features = [
     "gif",
     "image-webp",
 ] }
-ureq = { version = "2", default-features = false, features = ["tls"] }
-# The local-model navigator transport only (src/pair/local.rs). Version 3's
-# phased timeouts check the remaining budget before EVERY socket read, so one
-# per-request global timeout enforces the turn deadline at the socket layer
-# and a deadline cut drops the response and closes the socket. Version 2's
-# only knob is a fixed per-read timeout, which parked a blocked read (plus a
-# helper thread and the socket) long past the deadline on a silent peer.
-# The rest of the tree stays on ureq 2 until those call sites migrate.
-# 3.3.0 verified current on crates.io 2026-07-31.
-ureq3 = { package = "ureq", version = "3", default-features = false, features = ["rustls"] }
+# Single HTTP client across the tree (ureq 3): phased timeouts enforce turn
+# deadlines at the socket layer and drop the duplicate ureq 2 + webpki-roots
+# 0.26 graph. `src/net.rs` layers our combined Mozilla + platform CA store
+# and proxy policy on top.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 # The trust store every download uses (src/net.rs, #872): the OS's CA store
 # (where a TLS-inspecting proxy's CA lives) on top of the Mozilla roots ureq
 # compiles in, which stay as the fallback. webpki-roots is already in the tree
@@ -216,14 +183,9 @@ regex-syntax = "0.8"
 url = "2"
 csv = "1.4"
 calamine = "0.38"
-# xlsx WRITE path for the sheet grid's workbook editing (#178): calamine
-# stays the fast read side; on save the workbook is re-read through umya,
-# the user's cell edits are applied, and umya writes the file back with
-# styles, widths, and untouched formulas preserved. Pure Rust.
-# Pinned to 4.0.0-beta.1: it is the only release on zip 9.0.5+, and every
-# 3.x line pulls zip 8.x with the extraction/parser advisories fixed in
-# 9.0.5 (GHSA-m665-v7pm-7grj and friends). Move to 4.0.0 once it ships.
-umya-spreadsheet = { version = "=4.0.0-beta.1", default-features = false }
+# xlsx WRITE path patches worksheet XML directly through `zip` + `quick-xml`
+# (see `src/sheet.rs`); `umya-spreadsheet` stays in `[dev-dependencies]` as
+# the test fixture / OOXML round-trip oracle.
 # Decompression for the `Provision::Binary` LSP backend (src/lsp/install.rs):
 # release binaries ship as a single gzipped executable (taplo) or a zip with
 # sibling files (clangd). Both crates are already in the tree transitively
@@ -269,13 +231,39 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # metadata`, so Cargo.toml is never hand-parsed.
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 similar = "3.1"
-rayon = "1.12"
 # Process enumeration for the DAP "Attach to Python Process" discovery
 # (lists running interpreters); only the `system` feature is needed.
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+globset = "0.4.18"
+
+[build-dependencies]
+cc = "1"
+zstd = { version = "0.13", default-features = false }
+tree-sitter-language = "0.1"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-json = "0.24"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-yaml = "0.7"
+tree-sitter-md = "0.5"
+tree-sitter-go = "0.25"
+tree-sitter-html = "0.23"
+tree-sitter-xml = "0.7"
+tree-sitter-css = "0.25"
+tree-sitter-bash = "0.25"
+tree-sitter-lua = "0.5"
+tree-sitter-ql = "0.23"
+tree-sitter-ql-dbscheme = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-ruby = "0.23"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-sequel = "0.3"
+tree-sitter-make = "1.1"
+tree-sitter-containerfile = "0.9"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-c = "0.24.2"
-globset = "0.4.18"
 
 # `trash` has no android backend: its freedesktop backend is gated
 # `not(target_os = "android")`, so on android the crate fails to compile
@@ -289,12 +277,86 @@ trash = "5.2"
 tempfile = "3.27"
 pretty_assertions = "1.4"
 assert_cmd = "2.2"
+umya-spreadsheet = { version = "=4.0.0-beta.1", default-features = false }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Optimize cold dependencies for size, while keeping croft (paired with PGO +
+# PGSO) and performance-critical rendering, parsing, decompression, search,
+# SVG, and diff crates at opt-level = 3.
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.tree-sitter]
+opt-level = 3
+[profile.release.package.tree-sitter-highlight]
+opt-level = 3
+[profile.release.package.alacritty_terminal]
+opt-level = 3
+[profile.release.package.ratatui]
+opt-level = 3
+[profile.release.package.ratatui-core]
+opt-level = 3
+[profile.release.package.ratatui-widgets]
+opt-level = 3
+[profile.release.package.ratatui-crossterm]
+opt-level = 3
+[profile.release.package.crossterm]
+opt-level = 3
+[profile.release.package.unicode-width]
+opt-level = 3
+[profile.release.package.unicode-segmentation]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.tar]
+opt-level = 3
+[profile.release.package.rusqlite]
+opt-level = 3
+[profile.release.package.ignore]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.similar]
+opt-level = 3
+[profile.release.package.pulldown-cmark]
+opt-level = 3
+[profile.release.package.csv]
+opt-level = 3
+[profile.release.package.csv-core]
+opt-level = 3
+[profile.release.package.resvg]
+opt-level = 3
+[profile.release.package.usvg]
+opt-level = 3
+[profile.release.package.tiny-skia]
+opt-level = 3
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+[profile.release.package.rustybuzz]
+opt-level = 3
+[profile.release.package.ttf-parser]
+opt-level = 3
+[profile.release.package.fontdb]
+opt-level = 3
+[profile.release.package.ryu]
+opt-level = 3
+[profile.release.package.itoa]
+opt-level = 3
 
 # Profile used by the local cross-build fast path in `croft <host>`. Drops
 # thin-LTO and bumps codegen-units back to 16 so the croft crate's codegen

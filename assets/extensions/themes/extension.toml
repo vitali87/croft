@@ -9,7 +9,7 @@
 # from src/gradient.rs: accent #4fb1a6, selection #264f4a, button #0e7e76).
 id = "themes"
 name = "Color Themes"
-description = "Croft Black, Croft Loch, Croft Dark (Blue), Croft Light, High Contrast and editor-inspired color themes."
+description = "Croft Black, Croft Loch, Croft Present, Croft Dark (Blue), Croft Light, High Contrast and editor-inspired color themes."
 builtin = true
 api_version = 1
 
@@ -88,6 +88,46 @@ tab_close_pill = "#2e3031"
 # A code palette tuned for the black canvas and the teal accent (mirrors
 # SyntaxPalette::LOCH in src/theme.rs).
 syn_comment = "#6a7a78"
+syn_keyword = "#c3a6f2"
+syn_string = "#a9d18e"
+syn_constant = "#f2a072"
+syn_function = "#7cc4e8"
+syn_type = "#e8cc8c"
+syn_tag = "#f08c8c"
+syn_fg = "#d3d9d8"
+
+# --- Croft Present: Croft's presentation look — layered obsidian
+# surfaces bathed in a subtle dual-corner ambient radial glow (cool teal in
+# the top-left, warm amber in the bottom-right) across every pane background,
+# with the teal-to-amber brand gradient marking the focused pane's top edge.
+# Muted chrome and comment inks are lifted a hair over Croft Loch so every
+# token and label clears 4.5:1 even over the brightest corners of the glow.
+[[themes]]
+id = "present"
+label = "Croft Present"
+background = "#000000"
+accent = "#4fb1a6"
+selection = "#264f4a"
+search = "#0b0d0e"
+button = "#0e7e76"
+gradient = true
+surfaces = true
+chrome = "#0e1011"
+raised = "#151819"
+hairline = "#23282a"
+fg_muted = "#8a9695"
+ambient_glow = true
+glow_top_left = "#102826"
+glow_bottom_right = "#24140a"
+osk_key = "#20242b"
+osk_special = "#14161b"
+osk_armed = "#0e7e76"
+tab_strip = "#0e1011"
+tab_inactive = "#0e1011"
+tab_active = "#000000"
+tab_hover = "#1b1d1e"
+tab_close_pill = "#2e3031"
+syn_comment = "#7e908e"
 syn_keyword = "#c3a6f2"
 syn_string = "#a9d18e"
 syn_constant = "#f2a072"

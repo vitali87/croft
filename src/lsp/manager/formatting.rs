@@ -1,6 +1,7 @@
 //! Formatting: a whole document, a range, and as you type.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 #[derive(Debug)]
 pub struct FormatResult {
@@ -134,7 +135,7 @@ impl WorkerState {
             .find(|c| c.supports_formatting)
             .map(|c| (c.name.clone(), c.client.clone()));
         let Some((server_name, client_arc)) = picked else {
-            let _ = tx.send(FormatResult {
+            let _ = tx.send_to_ui(FormatResult {
                 request_id,
                 path,
                 edits: None,
@@ -169,7 +170,7 @@ impl WorkerState {
                 "formatting response id={request_id} server={server_name} edits={}",
                 edits.as_ref().map(Vec::len).unwrap_or(0)
             ));
-            let _ = tx.send(FormatResult {
+            let _ = tx.send_to_ui(FormatResult {
                 request_id,
                 path: path_clone,
                 edits,
@@ -241,7 +242,7 @@ impl WorkerState {
                     None
                 }
             };
-            let _ = tx.send(FormatResult {
+            let _ = tx.send_to_ui(FormatResult {
                 request_id,
                 path: path_clone,
                 edits,
@@ -292,7 +293,7 @@ impl WorkerState {
                     None
                 }
             };
-            let _ = tx.send(FormatResult {
+            let _ = tx.send_to_ui(FormatResult {
                 request_id,
                 path: path_clone,
                 edits,
@@ -312,7 +313,7 @@ pub(super) fn answer_unsupported(
     request_id: u64,
     path: PathBuf,
 ) {
-    let _ = tx.send(FormatResult {
+    let _ = tx.send_to_ui(FormatResult {
         request_id,
         path,
         edits: None,

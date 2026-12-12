@@ -614,6 +614,22 @@ struct PendingRunBlock {
     capture_timeout: Option<std::time::Duration>,
 }
 
+/// A recorded shell command about to be re-run from a decoration menu or
+/// `Cmd+K Shift+R`, parked behind a confirm popup so forged or visually
+/// spoofed OSC 133 marks cannot execute commands without explicit review.
+#[derive(Clone, Debug)]
+struct PendingRerunCommand {
+    pane_uid: u64,
+    pane_name: String,
+    /// The visible, control-stripped command that will be written to the PTY.
+    cmd: String,
+    /// Whether the OSC 133 mark pair that produced this decoration carried
+    /// this pane's shell-integration authentication token.
+    authenticated: bool,
+    /// Turns the popup red when the command looks destructive or unverified.
+    destructive: bool,
+}
+
 /// A block whose output croft is waiting for (#354).
 ///
 /// Armed when the block is typed into its pane and settled by
@@ -1673,12 +1689,24 @@ pub struct App {
     /// every couple of seconds while that card shows.
     nested_repo_scan: Option<(PathBuf, std::time::Instant)>,
     /// Off-thread per-line git blame for the active editor (GitLens-style
-    /// inline annotation). Fetched once per (file, HEAD) like the gutter.
-    blame_rx: std::sync::mpsc::Receiver<(PathBuf, crate::git::Blame)>,
-    blame_tx: std::sync::mpsc::Sender<(PathBuf, crate::git::Blame)>,
+    /// inline annotation). Tagged with a monotonic generation so an older slow
+    /// fetch cannot overwrite a newer one (#1079).
+    blame_rx: std::sync::mpsc::Receiver<(u64, PathBuf, crate::git::Blame)>,
+    blame_tx: std::sync::mpsc::Sender<(u64, PathBuf, crate::git::Blame)>,
+    /// Monotonic generation for in-flight blame fetches.
+    blame_gen: u64,
+    /// Generation of the single currently running blame thread, if any, so
+    /// slow repos never pile up overlapping `git blame` processes (#1079).
+    blame_in_flight: Option<u64>,
+    /// Set when another blame refresh was requested while `blame_in_flight`
+    /// was running; drained into one fresh fetch once the active job finishes.
+    blame_refetch_queued: bool,
     /// The file blame has been fetched (or is in flight) for; reset to `None`
-    /// on HEAD move so the annotation refreshes after a commit / checkout.
+    /// on HEAD move, save, or external reload so line alignment refreshes.
     blame_fetched: Option<PathBuf>,
+    /// The active editor's `edit_seq` when blame was last fetched for
+    /// `blame_fetched`, so edits trigger a debounced `--contents -` refresh.
+    blame_fetched_seq: Option<u64>,
     /// The commit whose card the pointer, resting on the inline blame, asked
     /// for (#1556), and where `git log` sends it. Kept once the card shows,
     /// so the card stays while the pointer moves along the annotation.
@@ -1737,6 +1765,10 @@ pub struct App {
     /// the debuggee runs the text its breakpoints were set against. Off
     /// only by `disable_save_before_debug` (`debug.saveBeforeStart: none`).
     save_before_debug: bool,
+    /// Open Go to File / Quick Open picks in the preview slot (#1010). Off by
+    /// default so Quick Open pins each picked file, matching VS Code's
+    /// `workbench.editor.enablePreviewFromQuickOpen`.
+    quick_open_preview: bool,
     /// Auto-closing pairs (#121), persisted; synced onto the active editor
     /// beside the blame flag.
     auto_close_pairs: bool,
@@ -1936,6 +1968,12 @@ pub struct App {
     /// key, persistent wrapper, update-check flags), resolved once at startup.
     session: HostSession,
     context_menu: Option<ContextMenu>,
+    /// Editor identity `(active_group_dfs, active_tab_index, active_path)`
+    /// captured when an editor-scoped `context_menu` (text/gutter right-click,
+    /// location picker, call hierarchy, breadcrumb, or CodeLens menu) opened
+    /// (#1025). If the active editor moves, the menu is automatically
+    /// dismissed rather than lingering over or acting on a different buffer.
+    context_menu_editor_owner: Option<(usize, usize, Option<PathBuf>)>,
     /// The type-to-filter state of an open breadcrumb picker: the typed text
     /// and the picker's full, unfiltered rows. Reset whenever a picker opens
     /// (`show_crumb_picker`) and read only while `context_menu.crumb` is set.
@@ -2417,9 +2455,19 @@ pub struct App {
     /// Transient click-only notification for a freshly detected browsable port,
     /// offering forward / open. `None` when nothing is pending.
     port_toast: Option<PortToast>,
-    /// Last time the socket poll was kicked off, so it fires on a low cadence
-    /// rather than every tick.
-    last_port_poll: std::time::Instant,
+    /// Adaptive socket scan cadence and the last complete observation.
+    /// Activity resets backoff; quiet background servers remain discoverable.
+    port_poll_cadence: crate::port_detect::PollCadence,
+    /// Last complete socket-poll snapshot, compared against the next one to
+    /// decide whether the cadence can back off.
+    port_poll_previous: Option<PortPoll>,
+    /// Cached shell PIDs across open terminals; changes reset the poll cadence
+    /// without allocating on steady-state idle passes.
+    port_poll_pids: Vec<i32>,
+    /// Last observed wrapping sum of monotonic PTY output bytes across open
+    /// terminals, so redraws draining `pty_pending_bytes` cannot hide activity
+    /// from the adaptive port-poll cadence.
+    port_poll_output_bytes: u64,
     /// The socket poll in flight, if one is: a one-shot background job (one
     /// complete listener set per cycle), so the blocking `lsof`/`ps` never
     /// runs on the event loop (keeps input at 0ms). A full set, not
@@ -3021,6 +3069,9 @@ pub struct App {
     /// A runnable fence waiting on the confirm popup (#353): destructive-
     /// looking blocks and `{confirm}` fences ask before they type.
     pending_run_block: Option<PendingRunBlock>,
+    /// A command re-run waiting on explicit user confirmation before typing
+    /// into the terminal pane.
+    pending_rerun_command: Option<PendingRerunCommand>,
     /// Blocks whose output croft is still waiting for (#354).
     pending_captures: Vec<PendingCapture>,
     /// Captured output per fence, keyed by the pane name (which already
@@ -3158,6 +3209,10 @@ pub struct App {
     pub session_channel: Option<crate::session_host::InnerChannel>,
     /// Roster last read from the session host's presence sidecar.
     pub session_participants: Vec<crate::session_host::Participant>,
+    /// True after all participants have detached from the persistent session
+    /// so the next reattach announces `"Reattached to the session"` instead of
+    /// showing a stale `"A participant detached (0 attached)"` message (#977).
+    session_detached_empty: bool,
     /// Whether the host's stale-image marker (#238) has already been
     /// announced, so the status hint fires once per session, not per poll.
     session_host_stale_seen: bool,
@@ -3175,6 +3230,10 @@ pub struct App {
     session_presence_mtime: Option<std::time::SystemTime>,
     /// Cadence gate for the presence poll (stat every 500ms, not every tick).
     last_session_presence_poll: std::time::Instant,
+    /// Last instance metadata snapshot written to `<socket>.meta.json` (with
+    /// `updated_unix` zeroed for equality checks so steady-state ticks never
+    /// touch disk).
+    session_meta_written: Option<crate::session_host::InstanceMeta>,
     /// The multiplayer session: relay, merge bases, peer carets, AI stream
     /// (see [`agents_collab::CollabState`]).
     collab: agents_collab::CollabState,
@@ -3216,10 +3275,17 @@ pub struct App {
     pub pending_discard_all: bool,
     /// Drop Stash, picked but not yet confirmed (#1128).
     pending_stash_drop: Option<PendingStashDrop>,
+    /// Tabs opened via `croft edit --wait` (`git rebase -i`, `$EDITOR`): maps
+    /// the canonicalized path to the waiting terminal pane's uid (when known),
+    /// so closing the tab returns focus to that terminal pane (#1039).
+    edit_wait_return_pane: std::collections::HashMap<PathBuf, Option<u64>>,
     /// The Replace All confirmation (#123): `(occurrences, files, dirty
     /// files to be skipped)` counted without writing; the modal shows them,
     /// Enter/Y commits, Esc cancels.
     pending_replace_all: Option<(usize, usize, usize)>,
+    /// Exact dirty hit files that the pending Replace All will skip (#1052),
+    /// named in the confirmation modal before writing.
+    pending_replace_all_skipped: Vec<PathBuf>,
     /// Cached workspace file index. Built lazily on first Cmd+P and
     /// shared across reopens so repeated invocations are instant.
     file_finder_index: Option<std::sync::Arc<Vec<crate::file_index::FileEntry>>>,
@@ -3321,6 +3387,10 @@ pub struct MinimapLayout {
     side: MinimapSide,
     /// Theme editor bg; a change here (theme switch) forces a rebake.
     bg: (u8, u8, u8),
+    /// Theme ambient glow + frame size when active; switching between flat
+    /// black (Croft Loch) and glowing black (Croft Present) or resizing
+    /// the window forces a rebake so the raster matches the editor's glow.
+    glow: Option<(crate::theme::AmbientGlow, u16, u16)>,
     /// Active selection `(start_row, end_row)`; a change recomposites the band.
     selection: Option<(usize, usize)>,
     /// Which document and which of its lines the strip draws: a hash of
@@ -3335,7 +3405,9 @@ pub struct MinimapLayout {
 /// One socket-poll result. `hits` is the pane-subtree scan that decides what to
 /// surface; `listening` is every loopback port on the box, the only set that can
 /// say a port has stopped. `None` when neither probe ran.
+#[derive(Clone, PartialEq, Eq)]
 struct PortPoll {
+    scoped_complete: bool,
     hits: Vec<crate::port_detect::PortHit>,
     listening: Option<std::collections::HashSet<u16>>,
 }
@@ -3830,7 +3902,11 @@ impl App {
             nested_repo_scan: None,
             blame_rx,
             blame_tx,
+            blame_gen: 0,
+            blame_in_flight: None,
+            blame_refetch_queued: false,
             blame_fetched: None,
+            blame_fetched_seq: None,
             blame_hover: None,
             git_net_job: None,
             git_view_job: None,
@@ -3852,6 +3928,7 @@ impl App {
             ),
             inline_values_enabled: !built.disable_inline_values,
             save_before_debug: !built.disable_save_before_debug,
+            quick_open_preview: built.quick_open_preview,
             auto_close_pairs: !built.disable_auto_close_pairs,
             paste_reindent: !built.disable_paste_reindent,
             save_cleanup: crate::widgets::editor::SaveCleanup::from_prefs(&built),
@@ -3926,6 +4003,7 @@ impl App {
             drop_to_local: false,
             session,
             context_menu: None,
+            context_menu_editor_owner: None,
             crumb_filter: (String::new(), Vec::new()),
             prompt: None,
             fs_watch,
@@ -4079,7 +4157,10 @@ impl App {
             ports: crate::widgets::ports::PortsPanel::new(),
             captures: crate::widgets::captures::CapturesPanel::new(),
             port_toast: None,
-            last_port_poll: std::time::Instant::now(),
+            port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),
+            port_poll_previous: None,
+            port_poll_pids: Vec::new(),
+            port_poll_output_bytes: 0,
             port_poll: None,
             fleet_run: None,
             fleet_command: String::new(),
@@ -4248,6 +4329,7 @@ impl App {
             pending_terminal_paste_target: None,
             multiline_paste_warning: built.terminal_multiline_paste_warning,
             pending_run_block: None,
+            pending_rerun_command: None,
             pending_captures: Vec::new(),
             block_outputs: std::collections::HashMap::new(),
             show_terminal_timestamps: false,
@@ -4287,12 +4369,14 @@ impl App {
             list_picker: None,
             session_channel: crate::session_host::InnerChannel::from_env(),
             session_participants: Vec::new(),
+            session_detached_empty: false,
             session_host_stale_seen: false,
             session_stale_notice: None,
             session_typist: None,
             session_carets: std::collections::HashMap::new(),
             session_presence_mtime: None,
             last_session_presence_poll: std::time::Instant::now(),
+            session_meta_written: None,
             collab: agents_collab::CollabState::new(),
             pair: agents_collab::PairState::new(&root, !built.disable_proactive_navigator),
             #[cfg(test)]
@@ -4304,7 +4388,9 @@ impl App {
             reset_hard_armed: None,
             pending_discard_all: false,
             pending_stash_drop: None,
+            edit_wait_return_pane: std::collections::HashMap::new(),
             pending_replace_all: None,
+            pending_replace_all_skipped: Vec::new(),
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,
@@ -4680,7 +4766,64 @@ impl App {
         &mut self.terminals[self.active_terminal]
     }
 
+    /// Identity of the currently active editor tab `(group_dfs, tab_index, path)`
+    /// for detecting when an editor-scoped context menu has gone stale (#1025).
+    fn current_editor_identity(&self) -> (usize, usize, Option<PathBuf>) {
+        (
+            self.editor_layout.active_dfs_index(),
+            self.editor.active_index(),
+            self.editor.path.clone(),
+        )
+    }
+
+    /// Dismiss any open context menu or editor location picker (#1025).
+    pub(super) fn dismiss_context_menu(&mut self) {
+        self.context_menu_editor_owner = None;
+        if self.context_menu.take().is_some() {
+            self.overlays.activity.mark_dirty();
+        }
+    }
+
+    /// Tie the currently open context menu to the active editor buffer so
+    /// switching files, tabs, or split groups automatically dismisses it
+    /// (#1025).
+    pub(super) fn bind_context_menu_to_active_editor(&mut self) {
+        self.context_menu_editor_owner = Some(self.current_editor_identity());
+    }
+
+    /// Drop any open context menu that has been superseded by another overlay
+    /// or whose owning editor buffer is no longer active (#1025).
+    pub(super) fn dismiss_stale_context_menu(&mut self) {
+        if self.context_menu.is_none() {
+            self.context_menu_editor_owner = None;
+            return;
+        }
+        let superseded_by_overlay = self.file_finder.is_some()
+            || self.command_palette.is_some()
+            || self.workspace_symbols.is_some()
+            || self.go_to_symbol.is_some()
+            || self.process_picker.is_some()
+            || self.zoxide_jump.is_some()
+            || self.command_history_popup.is_some()
+            || self.branch_picker.is_some()
+            || self.input_prompt.is_some()
+            || self.list_picker.is_some()
+            || self.prompt.is_some();
+        let editor_moved = self
+            .context_menu_editor_owner
+            .as_ref()
+            .is_some_and(|owner| *owner != self.current_editor_identity());
+        if superseded_by_overlay || editor_moved {
+            self.dismiss_context_menu();
+        }
+    }
+
     fn focus_pane(&mut self, p: Pane) {
+        // Moving focus to another pane dismisses any open context menu or
+        // location list so it never keeps swallowing keys elsewhere (#1025).
+        if p != self.focus {
+            self.dismiss_context_menu();
+        }
         // Leaving the terminal closes its find bar so a stale match highlight
         // never lingers on the grid once input goes elsewhere. Quick-select
         // labels are torn down for the same reason.
@@ -4917,17 +5060,33 @@ impl App {
     /// their absolute form.
     fn status_path(&self, path: &Path) -> String {
         // Folder-relative via the OWNING root (#143): identical to a plain
-        // primary-root strip while the set holds one entry, and already the
-        // multi-root label rule once it holds more.
-        let rel = self
-            .roots
-            .owning_root(path)
-            .and_then(|r| path.strip_prefix(r).ok())
-            .unwrap_or(path);
-        if rel.as_os_str().is_empty() {
+        // primary-root strip while the set holds one entry, and prefixed with
+        // the root's display label once it holds more (#1075).
+        let Some(owner) = self.roots.owning_root(path) else {
+            return path.display().to_string();
+        };
+        let rel = path.strip_prefix(owner).unwrap_or(path);
+        let rel_str = if rel.as_os_str().is_empty() {
             String::from(".")
         } else {
             rel.display().to_string()
+        };
+        if self.roots.is_multi()
+            && let Some(idx) = self
+                .roots
+                .as_slice()
+                .iter()
+                .position(|r| r.as_path() == owner)
+        {
+            let label =
+                crate::workspace::root_display_labels(self.roots.as_slice()).swap_remove(idx);
+            if rel_str == "." {
+                label
+            } else {
+                format!("{label}/{rel_str}")
+            }
+        } else {
+            rel_str
         }
     }
 }
@@ -5719,6 +5878,9 @@ fn consume_any_image_clear(app: &mut App) -> bool {
 }
 
 fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
+    use std::os::fd::AsFd;
+
+    crate::idle_wait::init();
     // Force the very first frame to render so the user sees the UI even
     // before the first event arrives or any timer fires.
     let mut needs_redraw = true;
@@ -5760,15 +5922,6 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         .checked_sub(pty_min_interval)
         .unwrap_or_else(std::time::Instant::now);
 
-    // The poll below wakes the loop this often while something is going on
-    // (a key, a terminal, a background result); once the editor has been
-    // quiet for `IDLE_AFTER` it backs off to `IDLE_POLL`, because every wake
-    // runs the whole drain pass and an idle editor was burning ~6% of a core.
-    const ACTIVE_POLL: Duration = Duration::from_millis(8);
-    const IDLE_POLL: Duration = Duration::from_millis(40);
-    const IDLE_AFTER: Duration = Duration::from_millis(1500);
-    let mut last_activity = std::time::Instant::now();
-
     while !app.quit {
         iters_in_window += 1;
         if fps_window_start.elapsed() >= Duration::from_secs(1) {
@@ -5805,11 +5958,6 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         let spinner_changed = spinner_phase != last_spinner_phase;
 
         let non_pty_dirty = needs_redraw || pass.changed || blink_changed || spinner_changed;
-        // The cursor blink and a spinner tick alone are not activity: they
-        // fire while the editor idles and must not hold the fast poll.
-        if pty_pending || needs_redraw || pass.changed {
-            last_activity = std::time::Instant::now();
-        }
         let pty_eligible = pty_pending
             && (app.peek_terminals_pending_bytes() <= PTY_SMALL_UPDATE_BYTES
                 || last_pty_redraw.elapsed() >= pty_min_interval);
@@ -6071,18 +6219,42 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             last_spinner_phase = spinner_phase;
         }
 
-        // 8 ms (~125 Hz) keeps echo lag tight when the embedded pty is the
-        // hot path (remote-launched croft over SSH). Idle cost is still
-        // negligible because the redraw branch above gates on dirty flags;
-        // this poll just decides how often we wake up to *check*.
+        // This ceiling services timers and workers that still rely on a
+        // periodic tick. Input, IPC, and notifying workers wake it sooner.
+        let mut wait = Duration::from_millis(64);
+        if !do_redraw && pty_pending {
+            wait = wait.min(pty_min_interval.saturating_sub(last_pty_redraw.elapsed()));
+        }
+        if !app.screen_reader && app.software_cursor_blink {
+            wait = wait.min(app.cursor_blink.until_next_phase());
+        }
+        if matches!(
+            app.gesture,
+            Some(
+                Gesture::TerminalForwarded {
+                    autoscroll: Some(_),
+                    ..
+                } | Gesture::TerminalSelect {
+                    autoscroll: Some(_)
+                }
+            )
+        ) {
+            wait = wait.min(Duration::from_millis(8));
+        }
+        let sources = [
+            app.collab
+                .session
+                .as_ref()
+                .and_then(crate::collab::CollabSession::read_fd),
+            app.session_channel
+                .as_ref()
+                .and_then(crate::session_host::InnerChannel::read_fd),
+            app.view_listener.as_ref().map(AsFd::as_fd),
+            app.hook_listener.as_ref().map(AsFd::as_fd),
+        ];
         work_max_us = work_max_us.max(iter_start.elapsed().as_micros());
         let poll_start = std::time::Instant::now();
-        let poll_for = if last_activity.elapsed() < IDLE_AFTER {
-            ACTIVE_POLL
-        } else {
-            IDLE_POLL
-        };
-        if event::poll(poll_for)? {
+        if crate::idle_wait::poll(wait, sources)? {
             // Drain every event already queued so a click burst (Down + zero-
             // movement Drag + Up, all delivered in <50ms by the terminal)
             // coalesces into a single redraw. Otherwise each event triggers
@@ -6134,7 +6306,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
         poll_max_us = poll_max_us.max(poll_start.elapsed().as_micros());
         // Drive edge auto-scroll for an in-progress terminal drag-selection
         // even when the pointer is held still (no fresh events): the poll
-        // above wakes us every 8 ms, and this advances the selection while
+        // above wakes us every 8 ms during the drag, advancing the selection while
         // the pointer stays pinned past the pane edge.
         if app.tick_terminal_autoscroll() {
             needs_redraw = true;

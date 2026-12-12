@@ -2249,265 +2249,6 @@ impl CodeqlPanel {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_section_is_listed_with_its_welcome() {
-        let p = CodeqlPanel::new();
-        assert!(p.collapsed.contains(&Section::Language), "starts folded");
-        let lines = p.lines();
-        // The first-run card stands in for Databases, and one Tools row for
-        // the three data views while they are empty.
-        for s in [
-            Section::Language,
-            Section::Queries,
-            Section::VariantAnalysis,
-            Section::QueryHistory,
-            Section::Tools,
-        ] {
-            assert!(lines.contains(&Line::Header(s)), "{s:?}");
-            assert!(p.folded(s), "{s:?} starts folded");
-        }
-        for s in [
-            Section::Databases,
-            Section::Running,
-            Section::AstViewer,
-            Section::EvaluatorLog,
-            Section::MethodModeling,
-        ] {
-            assert!(!lines.contains(&Line::Header(s)), "{s:?}");
-        }
-        assert!(lines.contains(&Line::Button(Action::AddDatabase, ButtonRow::Label)));
-        assert!(lines.contains(&Line::Button(Action::QuickQuery, ButtonRow::Label)));
-        assert!(lines.contains(&Line::Card(Card::Heading(
-            "Query your code for bugs".into()
-        ))));
-        assert!(
-            !lines.iter().any(|l| matches!(l, Line::Text(_))),
-            "no paragraphs on first run"
-        );
-        assert_eq!(p.summary(Section::Queries).as_deref(), Some("none yet"));
-        assert_eq!(
-            p.summary(Section::QueryHistory).as_deref(),
-            Some("none yet")
-        );
-        assert_eq!(
-            p.summary(Section::VariantAnalysis).as_deref(),
-            Some("set up")
-        );
-    }
-
-    #[test]
-    fn selection_skips_text_and_folding_keeps_it_on_the_header() {
-        let mut p = CodeqlPanel::new();
-        // The card's drawn rows are skipped: its button is the first stop.
-        p.move_selection(true);
-        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::AddDatabase)));
-        p.move_selection(true);
-        assert_eq!(
-            p.selected_hit(),
-            Some(Hit::Action(Action::QuickQuery)),
-            "the caption, the card's edge and the button caps are skipped"
-        );
-        p.move_selection(true);
-        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::Language)));
-        p.toggle(Section::Language);
-        p.move_selection(true);
-        assert_eq!(
-            p.selected_hit(),
-            Some(Hit::Action(Action::SelectLanguage(0)))
-        );
-        p.toggle(Section::Language);
-        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::Language)));
-        p.move_selection(true);
-        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::Queries)));
-        p.toggle(Section::Queries);
-        p.move_selection(true);
-        assert_eq!(
-            p.selected_hit(),
-            Some(Hit::Action(Action::CreateQuery)),
-            "the empty section's one text line is skipped"
-        );
-        for _ in 0..12 {
-            p.move_selection(false);
-        }
-        assert_eq!(
-            p.selected_hit(),
-            Some(Hit::Action(Action::AddDatabase)),
-            "clamps at the top selectable row"
-        );
-    }
-
-    #[test]
-    fn a_fresh_selection_settles_on_the_add_database_button() {
-        let mut p = CodeqlPanel::new();
-        let lines = p.lines();
-        assert_eq!(p.selected_hit(), None, "row 0 is the card's margin");
-        p.settle_selection(&lines);
-        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::AddDatabase)));
-    }
-
-    #[test]
-    fn databases_list_with_the_current_one_marked() {
-        let mut p = CodeqlPanel::new();
-        p.databases = vec![
-            crate::codeql_db::DbEntry {
-                name: "a-db".into(),
-                path: "/x/a-db".into(),
-                language: Some("python".into()),
-                added: 0,
-                former_names: Vec::new(),
-            },
-            crate::codeql_db::DbEntry {
-                name: "b-db".into(),
-                path: "/x/b-db".into(),
-                language: Some("go".into()),
-                added: 0,
-                former_names: Vec::new(),
-            },
-        ];
-        p.current_db = Some(1);
-        let lines = p.lines();
-        let dbs: Vec<Line> = lines
-            .iter()
-            .skip_while(|l| **l != Line::Header(Section::Databases))
-            .skip(1)
-            .take_while(|l| !matches!(l, Line::Header(_)))
-            .cloned()
-            .collect();
-        assert_eq!(
-            dbs,
-            [
-                Line::DbCard(DbCard::Top),
-                Line::DbCard(DbCard::Name),
-                Line::DbCard(DbCard::Meta),
-                Line::DbCard(DbCard::Blank),
-                Line::DbCard(DbCard::Chips),
-                Line::DbCard(DbCard::Bottom),
-                Line::Action(Action::AddDatabase, "Add Database".into()),
-                Line::Action(Action::SortDatabases, "Sort by: date added".into()),
-            ],
-            "the card stands in for the list; adding and sorting stay on offer"
-        );
-        assert!(
-            !lines.iter().any(|l| matches!(l, Line::Card(_))),
-            "no first-run card once there is a database"
-        );
-        assert_eq!(p.count(Section::Databases), Some(2));
-        p.select_database_card();
-        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::PickDatabase)));
-        assert_eq!(
-            p.selected_database(),
-            Some(1),
-            "the card acts on the current one"
-        );
-        // One database: no sort row. None current: no meta row.
-        p.databases.pop();
-        p.current_db = None;
-        let lines = p.lines();
-        assert!(
-            !lines
-                .iter()
-                .any(|l| matches!(l, Line::Action(Action::SortDatabases, _)))
-        );
-        assert!(!lines.contains(&Line::DbCard(DbCard::Meta)));
-        assert!(lines.contains(&Line::DbCard(DbCard::Name)));
-        assert_eq!(p.selected_database(), None);
-    }
-
-    #[test]
-    fn databases_follow_the_language_and_keep_their_store_index() {
-        let db = |name: &str, lang: Option<&str>| crate::codeql_db::DbEntry {
-            name: name.into(),
-            path: format!("/x/{name}").into(),
-            language: lang.map(Into::into),
-            added: 0,
-            former_names: Vec::new(),
-        };
-        let mut p = CodeqlPanel::new();
-        p.databases = vec![
-            db("gin", Some("go")),
-            db("web", Some("typescript")),
-            db("odd", None),
-        ];
-        p.current_db = Some(1);
-        assert!(
-            p.lines().contains(&Line::Action(
-                Action::SortDatabases,
-                "Sort by: date added".into()
-            )),
-            "the list offers its order"
-        );
-        p.db_sort = Some(crate::codeql_db::DbSort::Name);
-        assert!(
-            p.lines()
-                .contains(&Line::Action(Action::SortDatabases, "Sort by: name".into()))
-        );
-        assert_eq!(
-            p.database_choices(),
-            [
-                (0, "○ gin · Go".to_string()),
-                (1, "● web · JavaScript / TypeScript".to_string()),
-                (2, "○ odd".to_string()),
-            ],
-            "the picker marks the current one"
-        );
-        // JavaScript / TypeScript (index 5) hides the Go database.
-        p.language = Some(5);
-        let ids: Vec<usize> = p.database_choices().into_iter().map(|(i, _)| i).collect();
-        assert_eq!(
-            ids,
-            [1, 2],
-            "store indices, and the unknown language shows under any"
-        );
-        // Swift: nothing but the one of unknown language.
-        p.databases.pop();
-        p.language = Some(9);
-        assert!(p.database_choices().is_empty());
-    }
-
-    #[test]
-    fn language_selection_marks_one() {
-        let mut p = CodeqlPanel::new();
-        p.toggle(Section::Language);
-        p.language = Some(6);
-        assert!(
-            p.lines()
-                .contains(&Line::Action(Action::SelectLanguage(6), "● Python".into()))
-        );
-    }
-
-    #[test]
-    fn query_history_lists_each_run_to_open_and_keeps_its_welcome_when_empty() {
-        let mut p = CodeqlPanel::new();
-        assert!(p.folded(Section::QueryHistory), "empty, it starts folded");
-        p.toggle(Section::QueryHistory);
-        assert!(
-            p.lines()
-                .contains(&Line::Text("Run a query to see results."))
-        );
-        use crate::codeql_query::RunStatus;
-        p.history = vec![
-            hist("a.ql", RunStatus::Succeeded, Some(2), 3),
-            hist("b.ql", RunStatus::Failed("x".into()), None, 1),
-        ];
-        let lines = p.lines();
-        assert!(!lines.contains(&Line::Text("Run a query to see results.")));
-        assert_eq!(p.count(Section::QueryHistory), Some(2));
-        assert_eq!(p.summary(Section::QueryHistory), None);
-        assert!(lines.contains(&Line::History(0)));
-        assert!(lines.contains(&Line::History(1)));
-        assert!(
-            lines.contains(&Line::Action(Action::SortHistory, "Sort by: date".into())),
-            "the list offers its order"
-        );
-        p.history_sort = crate::codeql_query::HistSort::Name;
-        assert!(
-            p.lines()
-                .contains(&Line::Action(Action::SortHistory, "Sort by: name".into()))
-        );
-        p.select_history(1);
-        assert_eq!(p.selected_history(), Some(1));
-    }
-
     fn hist(
         name: &str,
         status: crate::codeql_query::RunStatus,
@@ -2540,179 +2281,6 @@ mod tests {
                 .map(|q| format!("{dir}/{q}").into())
                 .collect(),
         }
-    }
-
-    #[test]
-    fn queries_list_by_pack_and_follow_the_language() {
-        let mut p = CodeqlPanel::new();
-        p.toggle(Section::Queries);
-        assert!(
-            p.lines()
-                .contains(&Line::Text("No queries in this workspace."))
-        );
-        assert!(
-            p.lines()
-                .contains(&Line::Action(Action::CreateQuery, "Create a query".into()))
-        );
-        p.queries = vec![
-            pack("acme/go", Some("go"), "/w/go", &["a.ql", "sub/b.ql"]),
-            pack("acme/py", Some("python"), "/w/py", &["c.ql"]),
-        ];
-        let lines = p.lines();
-        assert!(!lines.contains(&Line::Text("No queries in this workspace.")));
-        assert_eq!(p.count(Section::Queries), Some(3), "queries, not packs");
-        let open = crate::icons::CHEVRON_OPEN;
-        assert!(lines.contains(&Line::Action(
-            Action::TogglePack(0),
-            format!("{open} acme/go (go)")
-        )));
-        assert!(lines.contains(&Line::Action(Action::RunQuery(0, 1), "  sub/b.ql".into())));
-        assert!(lines.contains(&Line::Action(Action::RunQuery(1, 0), "  c.ql".into())));
-        // Python (index 6) hides the Go pack but keeps the indices stable.
-        p.language = Some(6);
-        let lines = p.lines();
-        assert!(
-            !lines
-                .iter()
-                .any(|l| matches!(l, Line::Action(Action::RunQuery(0, _), _)))
-        );
-        assert!(lines.contains(&Line::Action(Action::RunQuery(1, 0), "  c.ql".into())));
-        // Nothing in Swift: the welcome comes back.
-        p.language = Some(9);
-        assert!(
-            p.lines()
-                .contains(&Line::Text("No queries in this workspace."))
-        );
-        // A pack that does not say its language shows under any.
-        p.queries
-            .push(pack(crate::codeql_query::NO_PACK, None, "/w", &["x.ql"]));
-        assert!(
-            p.lines()
-                .contains(&Line::Action(Action::RunQuery(2, 0), "  x.ql".into()))
-        );
-    }
-
-    #[test]
-    fn a_discovery_in_flight_says_so_and_its_result_keeps_the_selection() {
-        // #840: the queries land after the view has opened.
-        let mut p = CodeqlPanel::new();
-        p.discovering_queries = true;
-        let lines = p.lines();
-        assert!(lines.contains(&Line::Text("Discovering queries\u{2026}")));
-        assert!(!lines.contains(&Line::Text("We didn't find any CodeQL queries in")));
-        p.selected = lines
-            .iter()
-            .position(|l| *l == Line::Header(Section::QueryHistory))
-            .unwrap();
-        p.set_queries(vec![pack(
-            "acme/go",
-            Some("go"),
-            "/w/go",
-            &["a.ql", "b.ql"],
-        )]);
-        assert!(!p.discovering_queries);
-        assert!(
-            p.lines()
-                .contains(&Line::Action(Action::RunQuery(0, 1), "  b.ql".into()))
-        );
-        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::QueryHistory)));
-    }
-
-    #[test]
-    fn a_pack_folds_and_keeps_the_selection_on_its_line() {
-        let mut p = CodeqlPanel::new();
-        p.queries = vec![pack("acme/go", Some("go"), "/w/go", &["a.ql"])];
-        p.toggle_pack(0);
-        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::TogglePack(0))));
-        assert!(
-            !p.lines()
-                .iter()
-                .any(|l| matches!(l, Line::Action(Action::RunQuery(..), _)))
-        );
-        p.toggle_pack(0);
-        assert_eq!(p.selected_pack(), Some(0));
-        p.move_selection(true);
-        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::RunQuery(0, 0))));
-        assert_eq!(p.selected_pack(), Some(0), "a query row is in its pack");
-        p.toggle(Section::Queries);
-        assert_eq!(p.selected_pack(), None);
-    }
-
-    #[test]
-    fn variant_analysis_lists_the_controller_lists_repos_and_owners() {
-        use crate::codeql_variant::Item;
-        let mut p = CodeqlPanel::new();
-        p.variant.lists.push(crate::codeql_variant::RepoList {
-            name: "top".into(),
-            repos: vec!["a/b".into(), "c/d".into()],
-        });
-        p.variant.repos.push("e/f".into());
-        p.variant.owners.push("octo".into());
-        // Without a controller the welcome stays, and there is no adding.
-        let lines = p.lines();
-        assert!(lines.contains(&Line::Action(
-            Action::SetUpControllerRepository,
-            "Set up controller repository".into()
-        )));
-        assert!(!lines.contains(&Line::Action(
-            Action::AddVariantRepo,
-            "Add repository".into()
-        )));
-
-        p.variant.controller_repo = Some("me/ctl".into());
-        p.variant.select(Item::Repo(Some(0), 1)).unwrap();
-        let open = crate::icons::CHEVRON_OPEN;
-        let va: Vec<Line> = p
-            .lines()
-            .into_iter()
-            .skip_while(|l| *l != Line::Header(Section::VariantAnalysis))
-            .skip(1)
-            .take_while(|l| !matches!(l, Line::Header(_)))
-            .collect();
-        assert_eq!(
-            va,
-            [
-                Line::Action(
-                    Action::SetUpControllerRepository,
-                    "Controller: me/ctl".into()
-                ),
-                Line::Action(Action::VariantList(0), format!("{open} ○ top (2)")),
-                Line::Action(Action::VariantRepo(Some(0), 0), "    ○ a/b".into()),
-                Line::Action(Action::VariantRepo(Some(0), 1), "    ● c/d".into()),
-                Line::Action(Action::VariantRepo(None, 0), "○ e/f".into()),
-                Line::Action(Action::VariantOwner(0), "○ octo (owner)".into()),
-                Line::Action(Action::AddVariantRepo, "Add repository".into()),
-                Line::Action(Action::AddVariantList, "Add repository list".into()),
-                Line::Action(Action::AddVariantOwner, "Add owner".into()),
-            ]
-        );
-
-        // A repository row is in its list; folding hides the rows.
-        p.select_variant_item(Item::Repo(Some(0), 1));
-        assert_eq!(p.selected_variant_list(), Some(0));
-        assert_eq!(p.selected_section(), Some(Section::VariantAnalysis));
-        p.toggle_variant_list(0);
-        assert_eq!(p.selected_variant_item(), Some(Item::List(0)));
-        assert!(
-            !p.lines()
-                .iter()
-                .any(|l| matches!(l, Line::Action(Action::VariantRepo(Some(_), _), _)))
-        );
-        p.select_variant_item(Item::Owner(0));
-        assert_eq!(p.selected_variant_list(), None);
-
-        // An unreadable config says so instead of looking empty.
-        p.variant_error = true;
-        let lines = p.lines();
-        assert!(lines.contains(&Line::Action(
-            Action::OpenVariantConfig,
-            "Open config file".into()
-        )));
-        assert!(
-            !lines
-                .iter()
-                .any(|l| matches!(l, Line::Action(Action::VariantOwner(_), _)))
-        );
     }
 
     fn db(name: &str, lang: &str) -> crate::codeql_db::DbEntry {
@@ -2761,9 +2329,51 @@ mod tests {
         })
     }
 
+    /// First-run panel lists folded empty sections, renders the CODEQL frame
+    /// and welcome card, and unfolds/promotes idle Tools data views.
     #[test]
-    fn the_pane_draws_in_a_frame_titled_codeql() {
+    fn first_run_welcome_card_frame_and_tools() {
         let mut p = CodeqlPanel::new();
+        assert!(p.collapsed.contains(&Section::Language), "starts folded");
+        let lines = p.lines();
+        for s in [
+            Section::Language,
+            Section::Queries,
+            Section::VariantAnalysis,
+            Section::QueryHistory,
+            Section::Tools,
+        ] {
+            assert!(lines.contains(&Line::Header(s)), "{s:?}");
+            assert!(p.folded(s), "{s:?} starts folded");
+        }
+        for s in [
+            Section::Databases,
+            Section::Running,
+            Section::AstViewer,
+            Section::EvaluatorLog,
+            Section::MethodModeling,
+        ] {
+            assert!(!lines.contains(&Line::Header(s)), "{s:?}");
+        }
+        assert!(lines.contains(&Line::Button(Action::AddDatabase, ButtonRow::Label)));
+        assert!(lines.contains(&Line::Button(Action::QuickQuery, ButtonRow::Label)));
+        assert!(lines.contains(&Line::Card(Card::Heading(
+            "Query your code for bugs".into()
+        ))));
+        assert!(
+            !lines.iter().any(|l| matches!(l, Line::Text(_))),
+            "no paragraphs on first run"
+        );
+        assert_eq!(p.summary(Section::Queries).as_deref(), Some("none yet"));
+        assert_eq!(
+            p.summary(Section::QueryHistory).as_deref(),
+            Some("none yet")
+        );
+        assert_eq!(
+            p.summary(Section::VariantAnalysis).as_deref(),
+            Some("set up")
+        );
+
         let buf = draw(&mut p);
         let top = row(&buf, 0);
         assert!(top.starts_with("╭ CODEQL ─"), "{top}");
@@ -2773,12 +2383,7 @@ mod tests {
         );
         assert!(row(&buf, 43).starts_with("╰──"), "the bottom border");
         assert_eq!(p.last_inner, Rect::new(1, 1, 30, 42));
-    }
 
-    #[test]
-    fn the_first_run_card_has_its_heading_steps_and_button() {
-        let mut p = CodeqlPanel::new();
-        let buf = draw(&mut p);
         let (x, y) = find(&buf, "Query your code for bugs").expect("the heading");
         assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
         assert!(find(&buf, "QL│").is_some(), "the lens of the line art");
@@ -2814,13 +2419,42 @@ mod tests {
             find(&buf, "DATABASES").is_none(),
             "the card stands in for it"
         );
+
+        // Tools unfolds to offer the three idle views; populating one promotes
+        // it to its own section and leaves the others under Tools.
+        assert!(find(&buf, "TOOLS").is_some());
+        assert!(find(&buf, "View AST").is_none(), "folded");
+        p.toggle(Section::Tools);
+        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::Tools)));
+        let buf = draw(&mut p);
+        let (_, y) = find(&buf, "TOOLS").unwrap();
+        assert!(row(&buf, y + 1).contains("› View AST"));
+        assert!(row(&buf, y + 2).contains("› Evaluator Log"));
+        assert!(row(&buf, y + 3).contains("› Model Editor"));
+        p.move_selection(true);
+        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::ViewAst)));
+        p.move_selection(true);
+        assert_eq!(
+            p.selected_hit(),
+            Some(Hit::Action(Action::ShowEvaluatorLog))
+        );
+        p.move_selection(true);
+        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::OpenModelEditor)));
+
+        p.evallog = Some(crate::codeql_evallog::LogView::default());
+        let lines = p.lines();
+        assert!(lines.contains(&Line::Header(Section::EvaluatorLog)));
+        assert!(!lines.contains(&Line::Action(
+            Action::ShowEvaluatorLog,
+            "Evaluator Log".into()
+        )));
+        assert_eq!(p.summary(Section::Tools).as_deref(), Some("AST · Model"));
     }
 
+    /// #1459: primary button paints a seamless solid fill inside the card
+    /// without resetting surrounding panel cells to default terminal bg.
     #[test]
     fn the_add_database_button_fills_inside_its_card_and_leaves_the_panel_background() {
-        // #1459: the caps reset their corner cells to the terminal's
-        // default background, a grey notch on any theme whose panel is not
-        // that colour, with the label row sticking out between them.
         let panel = Color::Rgb(0x0a, 0x0b, 0x0c);
         let fill = crate::gradient::rgb_color(crate::gradient::PRIMARY_BTN_BG);
         for w in [32, 20, 12] {
@@ -2855,70 +2489,58 @@ mod tests {
         }
     }
 
+    /// Selection settles onto the first selectable row, skips non-action text,
+    /// tracks folded headers and marked languages, and highlights only while focused.
     #[test]
-    fn databases_and_history_show_count_badges_and_no_card() {
+    fn selection_navigation_folding_and_focus_highlight() {
         let mut p = CodeqlPanel::new();
-        use crate::codeql_query::RunStatus;
-        p.databases = vec![db("croft-core", "rust"), db("flask", "python")];
-        p.current_db = Some(0);
-        p.history = vec![
-            hist("a.ql", RunStatus::Succeeded, Some(1), 3),
-            hist("b.ql", RunStatus::Succeeded, Some(1), 4),
-        ];
-        let buf = draw(&mut p);
-        assert!(find(&buf, "Query your code").is_none());
-        let (_, y) = find(&buf, "DATABASES").unwrap();
-        assert!(row(&buf, y).ends_with(" 2  │"), "{}", row(&buf, y));
-        assert_eq!(buf[(28, y)].bg, crate::theme::Theme::BLACK.accent_chip_bg());
-        let (_, y) = find(&buf, "QUERY HISTORY").unwrap();
-        assert!(row(&buf, y).ends_with(" 2  │"), "{}", row(&buf, y));
-        assert!(find(&buf, "◆ croft-core").is_some(), "the current database");
-        assert!(
-            find(&buf, "flask").is_none(),
-            "the others are in the picker"
-        );
-        assert!(find(&buf, "+ Add Database").is_some(), "adding more stays");
-        let (_, y) = find(&buf, "QUERIES").unwrap();
-        assert!(row(&buf, y).contains("none yet"));
-    }
+        let lines = p.lines();
+        assert_eq!(p.selected_hit(), None, "row 0 is the card's margin");
+        p.settle_selection(&lines);
+        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::AddDatabase)));
 
-    #[test]
-    fn the_tools_row_folds_the_idle_data_views() {
-        let mut p = CodeqlPanel::new();
-        let buf = draw(&mut p);
-        assert!(find(&buf, "TOOLS").is_some());
-        assert!(find(&buf, "View AST").is_none(), "folded");
-        p.toggle(Section::Tools);
-        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::Tools)));
-        let buf = draw(&mut p);
-        let (_, y) = find(&buf, "TOOLS").unwrap();
-        assert!(row(&buf, y + 1).contains("› View AST"));
-        assert!(row(&buf, y + 2).contains("› Evaluator Log"));
-        assert!(row(&buf, y + 3).contains("› Model Editor"));
+        p.selected = 0;
         p.move_selection(true);
-        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::ViewAst)));
+        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::AddDatabase)));
         p.move_selection(true);
         assert_eq!(
             p.selected_hit(),
-            Some(Hit::Action(Action::ShowEvaluatorLog))
+            Some(Hit::Action(Action::QuickQuery)),
+            "the caption, the card's edge and the button caps are skipped"
         );
         p.move_selection(true);
-        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::OpenModelEditor)));
+        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::Language)));
+        p.toggle(Section::Language);
+        p.move_selection(true);
+        assert_eq!(
+            p.selected_hit(),
+            Some(Hit::Action(Action::SelectLanguage(0)))
+        );
+        p.language = Some(6);
+        assert!(
+            p.lines()
+                .contains(&Line::Action(Action::SelectLanguage(6), "● Python".into()))
+        );
+        p.toggle(Section::Language);
+        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::Language)));
+        p.move_selection(true);
+        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::Queries)));
+        p.toggle(Section::Queries);
+        p.move_selection(true);
+        assert_eq!(
+            p.selected_hit(),
+            Some(Hit::Action(Action::CreateQuery)),
+            "the empty section's one text line is skipped"
+        );
+        for _ in 0..12 {
+            p.move_selection(false);
+        }
+        assert_eq!(
+            p.selected_hit(),
+            Some(Hit::Action(Action::AddDatabase)),
+            "clamps at the top selectable row"
+        );
 
-        // A view with something to show is its own section again; Tools
-        // keeps the others.
-        p.evallog = Some(crate::codeql_evallog::LogView::default());
-        let lines = p.lines();
-        assert!(lines.contains(&Line::Header(Section::EvaluatorLog)));
-        assert!(!lines.contains(&Line::Action(
-            Action::ShowEvaluatorLog,
-            "Evaluator Log".into()
-        )));
-        assert_eq!(p.summary(Section::Tools).as_deref(), Some("AST · Model"));
-    }
-
-    #[test]
-    fn the_selected_row_gets_the_selection_fill_and_an_accent_bar() {
         let mut p = CodeqlPanel::new();
         p.select_action(Action::QuickQuery);
         p.move_selection(true);
@@ -2946,8 +2568,10 @@ mod tests {
         assert_ne!(term.backend().buffer()[(1, y)].symbol(), "▎");
     }
 
+    /// Click hit-testing resolves three-row buttons, headers, DB-card chips,
+    /// and expanded history chips while ignoring frame borders and card text.
     #[test]
-    fn a_click_on_the_add_database_button_hits_its_action() {
+    fn click_hit_testing_buttons_headers_and_chips() {
         let mut p = CodeqlPanel::new();
         let buf = draw(&mut p);
         let (x, y) = find(&buf, "+  Add Database").unwrap();
@@ -2974,10 +2598,170 @@ mod tests {
             p.hit_at(x, y).map(|(_, h)| h),
             Some(Hit::Action(Action::QuickQuery))
         );
+
+        use crate::codeql_query::RunStatus;
+        let mut p = CodeqlPanel::new();
+        p.databases = vec![db("croft-core", "rust")];
+        p.current_db = Some(0);
+        p.history = vec![hist("UnsafeDeref", RunStatus::Succeeded, Some(17), 4)];
+        let _ = draw(&mut p);
+        p.toggle_history(0);
+        let buf = draw(&mut p);
+        let lines = p.lines();
+        let owner = lines.iter().position(|l| *l == Line::History(0)).unwrap();
+        let (x, y) = find(&buf, "↓ Export").unwrap();
+        assert_eq!(
+            p.hit_at(x, y),
+            Some((owner, Hit::Action(Action::ExportHistory(0)))),
+            "the chip, selecting its history row"
+        );
+        assert_eq!(
+            p.hit_at(x - 1, y).map(|(_, h)| h),
+            Some(Hit::Action(Action::ExportHistory(0))),
+            "the chip's padding"
+        );
+        assert_eq!(p.hit_at(x - 2, y), None, "left of every chip");
+        let (x, _) = find(&buf, "≡ Log").unwrap();
+        assert_eq!(
+            p.hit_at(x, y).map(|(_, h)| h),
+            Some(Hit::Action(Action::HistoryLog(0)))
+        );
+        let (x, y) = find(&buf, "↔ Compare").unwrap();
+        assert_eq!(
+            p.hit_at(x, y).map(|(_, h)| h),
+            Some(Hit::Action(Action::CompareHistory(0)))
+        );
+        let (x, y) = find(&buf, "↗ Open").unwrap();
+        assert_eq!(
+            p.hit_at(x, y).map(|(_, h)| h),
+            Some(Hit::Action(Action::OpenHistory(0)))
+        );
+        let card = lines
+            .iter()
+            .position(|l| *l == Line::DbCard(DbCard::Name))
+            .unwrap();
+        let (x, y) = find(&buf, "AST").unwrap();
+        assert_eq!(p.hit_at(x, y), Some((card, Hit::Action(Action::ViewAst))));
+        let (x, y) = find(&buf, "» Quick").unwrap();
+        assert_eq!(
+            p.hit_at(x, y).map(|(_, h)| h),
+            Some(Hit::Action(Action::QuickQuery))
+        );
+        let (x, y) = find(&buf, "▶ Run").unwrap();
+        assert_eq!(
+            p.hit_at(x, y).map(|(_, h)| h),
+            Some(Hit::Action(Action::RunOpenQuery))
+        );
+        assert_eq!(p.hit_at(2, y), None, "the card's edge");
     }
 
+    /// Databases section models the current-DB card, sort order, picker
+    /// choices with language filtering, and single/unset-database edge cases.
     #[test]
-    fn the_database_card_shows_the_mark_name_meta_and_chips() {
+    fn databases_section_filtering_sorting_and_picker_choices() {
+        let mut p = CodeqlPanel::new();
+        p.databases = vec![db("a-db", "python"), db("b-db", "go")];
+        p.current_db = Some(1);
+        let lines = p.lines();
+        let dbs: Vec<Line> = lines
+            .iter()
+            .skip_while(|l| **l != Line::Header(Section::Databases))
+            .skip(1)
+            .take_while(|l| !matches!(l, Line::Header(_)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            dbs,
+            [
+                Line::DbCard(DbCard::Top),
+                Line::DbCard(DbCard::Name),
+                Line::DbCard(DbCard::Meta),
+                Line::DbCard(DbCard::Blank),
+                Line::DbCard(DbCard::Chips),
+                Line::DbCard(DbCard::Bottom),
+                Line::Action(Action::AddDatabase, "Add Database".into()),
+                Line::Action(Action::SortDatabases, "Sort by: date added".into()),
+            ],
+            "the card stands in for the list; adding and sorting stay on offer"
+        );
+        assert!(
+            !lines.iter().any(|l| matches!(l, Line::Card(_))),
+            "no first-run card once there is a database"
+        );
+        assert_eq!(p.count(Section::Databases), Some(2));
+        p.select_database_card();
+        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::PickDatabase)));
+        assert_eq!(
+            p.selected_database(),
+            Some(1),
+            "the card acts on the current one"
+        );
+        // One database: no sort row. None current: no meta row.
+        p.databases.pop();
+        p.current_db = None;
+        let lines = p.lines();
+        assert!(
+            !lines
+                .iter()
+                .any(|l| matches!(l, Line::Action(Action::SortDatabases, _)))
+        );
+        assert!(!lines.contains(&Line::DbCard(DbCard::Meta)));
+        assert!(lines.contains(&Line::DbCard(DbCard::Name)));
+        assert_eq!(p.selected_database(), None);
+
+        // Picker choices, sort label, and language filtering preserve store indices.
+        let mut p = CodeqlPanel::new();
+        p.databases = vec![
+            db("gin", "go"),
+            db("web", "typescript"),
+            crate::codeql_db::DbEntry {
+                name: "odd".into(),
+                path: "/x/odd".into(),
+                language: None,
+                added: 0,
+                former_names: Vec::new(),
+            },
+        ];
+        p.current_db = Some(1);
+        assert!(
+            p.lines().contains(&Line::Action(
+                Action::SortDatabases,
+                "Sort by: date added".into()
+            )),
+            "the list offers its order"
+        );
+        p.db_sort = Some(crate::codeql_db::DbSort::Name);
+        assert!(
+            p.lines()
+                .contains(&Line::Action(Action::SortDatabases, "Sort by: name".into()))
+        );
+        assert_eq!(
+            p.database_choices(),
+            [
+                (0, "○ gin · Go".to_string()),
+                (1, "● web · JavaScript / TypeScript".to_string()),
+                (2, "○ odd".to_string()),
+            ],
+            "the picker marks the current one"
+        );
+        // JavaScript / TypeScript (index 5) hides the Go database.
+        p.language = Some(5);
+        let ids: Vec<usize> = p.database_choices().into_iter().map(|(i, _)| i).collect();
+        assert_eq!(
+            ids,
+            [1, 2],
+            "store indices, and the unknown language shows under any"
+        );
+        // Swift: nothing once the unknown-language DB is gone.
+        p.databases.pop();
+        p.language = Some(9);
+        assert!(p.database_choices().is_empty());
+    }
+
+    /// Database card renders count badges, language mark, whole-part meta
+    /// truncation, responsive key chips, and the unset-database prompt.
+    #[test]
+    fn database_card_and_section_badges_render() {
         let mut p = CodeqlPanel::new();
         let mut core = db("croft-core", "rust");
         core.added = now() - 2 * 3600 - 30;
@@ -2986,6 +2770,21 @@ mod tests {
         p.db_sizes
             .insert("/x/croft-core".into(), 214 * 1024 * 1024 + 1000);
         let buf = draw(&mut p);
+        assert!(find(&buf, "Query your code").is_none());
+        let (_, dy) = find(&buf, "DATABASES").unwrap();
+        assert!(row(&buf, dy).ends_with(" 2  │"), "{}", row(&buf, dy));
+        assert_eq!(
+            buf[(28, dy)].bg,
+            crate::theme::Theme::BLACK.accent_chip_bg()
+        );
+        assert!(
+            find(&buf, "flask").is_none(),
+            "the others are in the picker"
+        );
+        assert!(find(&buf, "+ Add Database").is_some(), "adding more stays");
+        let (_, qy) = find(&buf, "QUERIES").unwrap();
+        assert!(row(&buf, qy).contains("none yet"));
+
         let (x, y) = find(&buf, " DATABASE ").expect("the card's title");
         assert_eq!(buf[(x - 1, y)].symbol(), "─");
         assert_eq!(buf[(2, y)].symbol(), "╭");
@@ -3020,8 +2819,7 @@ mod tests {
         p.current_db = Some(0);
         let buf = draw(&mut p);
         let (_, y) = find(&buf, "◆ croft-core").expect("the name row");
-        // Too narrow for the keys at 32 columns: the chips keep their
-        // labels; wider, the keys show.
+        // Too narrow for keys at 32 columns; wider, keys show in bold.
         let (cx, cy) = find(&buf, "▶ Run").expect("the Run chip");
         assert_eq!(cy, y + 3, "under a blank row");
         assert_eq!(buf[(cx - 1, cy)].bg, t.accent_chip_bg(), "a chip fill");
@@ -3044,16 +2842,134 @@ mod tests {
         assert!(find(&buf, "214 MB").is_none(), "no meta row");
     }
 
+    /// Queries section handles empty welcome, async discovery (#840),
+    /// language filtering with stable indices, and pack folding.
     #[test]
-    fn history_rows_align_their_glyph_count_and_duration() {
+    fn queries_section_discovery_language_filter_and_pack_folding() {
+        let mut p = CodeqlPanel::new();
+        p.toggle(Section::Queries);
+        assert!(
+            p.lines()
+                .contains(&Line::Text("No queries in this workspace."))
+        );
+        assert!(
+            p.lines()
+                .contains(&Line::Action(Action::CreateQuery, "Create a query".into()))
+        );
+        p.queries = vec![
+            pack("acme/go", Some("go"), "/w/go", &["a.ql", "sub/b.ql"]),
+            pack("acme/py", Some("python"), "/w/py", &["c.ql"]),
+        ];
+        let lines = p.lines();
+        assert!(!lines.contains(&Line::Text("No queries in this workspace.")));
+        assert_eq!(p.count(Section::Queries), Some(3), "queries, not packs");
+        let open = crate::icons::CHEVRON_OPEN;
+        assert!(lines.contains(&Line::Action(
+            Action::TogglePack(0),
+            format!("{open} acme/go (go)")
+        )));
+        assert!(lines.contains(&Line::Action(Action::RunQuery(0, 1), "  sub/b.ql".into())));
+        assert!(lines.contains(&Line::Action(Action::RunQuery(1, 0), "  c.ql".into())));
+        // Python (index 6) hides the Go pack but keeps the indices stable.
+        p.language = Some(6);
+        let lines = p.lines();
+        assert!(
+            !lines
+                .iter()
+                .any(|l| matches!(l, Line::Action(Action::RunQuery(0, _), _)))
+        );
+        assert!(lines.contains(&Line::Action(Action::RunQuery(1, 0), "  c.ql".into())));
+        // Nothing in Swift: the welcome comes back.
+        p.language = Some(9);
+        assert!(
+            p.lines()
+                .contains(&Line::Text("No queries in this workspace."))
+        );
+        // A pack that does not say its language shows under any.
+        p.queries
+            .push(pack(crate::codeql_query::NO_PACK, None, "/w", &["x.ql"]));
+        assert!(
+            p.lines()
+                .contains(&Line::Action(Action::RunQuery(2, 0), "  x.ql".into()))
+        );
+
+        // #840: discovery in flight shows progress and preserves selection when it lands.
+        let mut p = CodeqlPanel::new();
+        p.discovering_queries = true;
+        let lines = p.lines();
+        assert!(lines.contains(&Line::Text("Discovering queries\u{2026}")));
+        assert!(!lines.contains(&Line::Text("We didn't find any CodeQL queries in")));
+        p.selected = lines
+            .iter()
+            .position(|l| *l == Line::Header(Section::QueryHistory))
+            .unwrap();
+        p.set_queries(vec![pack(
+            "acme/go",
+            Some("go"),
+            "/w/go",
+            &["a.ql", "b.ql"],
+        )]);
+        assert!(!p.discovering_queries);
+        assert!(
+            p.lines()
+                .contains(&Line::Action(Action::RunQuery(0, 1), "  b.ql".into()))
+        );
+        assert_eq!(p.selected_hit(), Some(Hit::Header(Section::QueryHistory)));
+
+        // Folding a pack hides its queries and keeps selection on its line.
+        p.toggle_pack(0);
+        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::TogglePack(0))));
+        assert!(
+            !p.lines()
+                .iter()
+                .any(|l| matches!(l, Line::Action(Action::RunQuery(..), _)))
+        );
+        p.toggle_pack(0);
+        assert_eq!(p.selected_pack(), Some(0));
+        p.move_selection(true);
+        assert_eq!(p.selected_hit(), Some(Hit::Action(Action::RunQuery(0, 0))));
+        assert_eq!(p.selected_pack(), Some(0), "a query row is in its pack");
+        p.toggle(Section::Queries);
+        assert_eq!(p.selected_pack(), None);
+    }
+
+    /// Query history shows welcome when empty, sorts and counts populated runs,
+    /// aligns status glyphs/counts/durations, and ellipsizes long names.
+    #[test]
+    fn query_history_section_sorting_alignment_and_badges() {
         use crate::codeql_query::RunStatus;
         let mut p = CodeqlPanel::new();
+        assert!(p.folded(Section::QueryHistory), "empty, it starts folded");
+        p.toggle(Section::QueryHistory);
+        assert!(
+            p.lines()
+                .contains(&Line::Text("Run a query to see results."))
+        );
+
         p.history = vec![
             hist("UnsafeDeref", RunStatus::Succeeded, Some(17), 4),
             hist("Broken.ql", RunStatus::Failed("x".into()), None, 68),
             hist("SlowJoin.ql", RunStatus::Cancelled, None, 160),
         ];
+        let lines = p.lines();
+        assert!(!lines.contains(&Line::Text("Run a query to see results.")));
+        assert_eq!(p.count(Section::QueryHistory), Some(3));
+        assert_eq!(p.summary(Section::QueryHistory), None);
+        assert!(lines.contains(&Line::History(0)));
+        assert!(lines.contains(&Line::History(1)));
+        assert!(
+            lines.contains(&Line::Action(Action::SortHistory, "Sort by: date".into())),
+            "the list offers its order"
+        );
+        p.history_sort = crate::codeql_query::HistSort::Name;
+        assert!(
+            p.lines()
+                .contains(&Line::Action(Action::SortHistory, "Sort by: name".into()))
+        );
+
         let buf = draw(&mut p);
+        let (_, hy) = find(&buf, "QUERY HISTORY").unwrap();
+        assert!(row(&buf, hy).ends_with(" 3  │"), "{}", row(&buf, hy));
         let pal = p.palette(&black_cx());
         let (_, y0) = find(&buf, "✓ UnsafeDeref").expect("the succeeded row");
         let rows: Vec<String> = (y0..y0 + 3).map(|y| row(&buf, y)).collect();
@@ -3066,8 +2982,6 @@ mod tests {
         for (dy, fg) in glyphs.into_iter().enumerate() {
             assert_eq!(buf[(3, y0 + dy as u16)].fg, fg, "glyph {dy}");
         }
-        // The count column in bold white, `err` in red, the dash faint;
-        // the durations dim, a cancelled one fainter.
         assert_eq!(buf[(23, y0)].fg, pal.bright);
         assert!(buf[(23, y0)].modifier.contains(Modifier::BOLD));
         assert_eq!(buf[(23, y0 + 1)].fg, pal.deleted);
@@ -3075,105 +2989,21 @@ mod tests {
         assert_eq!(buf[(29, y0)].fg, pal.dim);
         assert_eq!(buf[(29, y0 + 2)].fg, pal.faint);
 
-        // A long name is cut with an ellipsis clear of the count column.
+        // Long names truncate with an ellipsis clear of the count column.
         p.history[0].name = "AVeryLongQueryNameThatDoesNotFit.ql".into();
         let buf = draw(&mut p);
         let text = row(&buf, y0);
         assert!(text.contains("AVeryLongQuery…"), "{text}");
         assert!(text.contains("AVeryLongQuery…  17    4s │"), "{text}");
-    }
 
-    #[test]
-    fn the_running_section_sweeps_the_gradient_with_the_elapsed_time() {
-        use crate::codeql_query::RunStatus;
-        let mut p = CodeqlPanel::new();
-        p.history = vec![
-            hist("TaintedPath.ql", RunStatus::Running, None, 0),
-            hist("a.ql", RunStatus::Succeeded, Some(1), 3),
-        ];
-        p.running = Some(("TaintedPath.ql".into(), 77));
-        let buf = draw(&mut p);
-        // The history leaves the run in flight to the section.
-        assert!(!p.lines().contains(&Line::History(0)));
-        assert_eq!(p.count(Section::QueryHistory), Some(1));
-        let pal = p.palette(&black_cx());
-        let (_, y) = find(&buf, "RUNNING").expect("the section");
-        assert!(row(&buf, y).ends_with("esc │"), "the key that cancels");
-        let (_, hy) = find(&buf, "QUERY HISTORY").unwrap();
-        assert!(hy > y + 2, "above the history");
-        let (x, ny) = find(&buf, "◌ TaintedPath.ql").expect("what runs");
-        assert_eq!((x, ny), (3, y + 1));
-        assert_eq!(
-            buf[(x, ny)].fg,
-            crate::gradient::rgb_color(crate::gradient::GRAD_TR)
-        );
-        assert!(buf[(x + 2, ny)].modifier.contains(Modifier::BOLD));
-        let by = ny + 1;
-        assert!(row(&buf, by).ends_with("1:17 │"), "{}", row(&buf, by));
-        assert_eq!(buf[(26, by)].fg, pal.ember);
-        // The bar runs from column 5 to two short of the timer.
-        let n = 26 - 2 - 5;
-        let lit = sweep(n, 77);
-        assert_eq!(lit, 10..16, "a third of the bar, mid-sweep");
-        for c in 0..n {
-            let cell = &buf[(5 + c, by)];
-            if lit.contains(&c) {
-                assert_eq!(cell.symbol(), "━", "cell {c}");
-                let t = f32::from(c) / f32::from(n - 1);
-                assert_eq!(
-                    cell.fg,
-                    crate::gradient::rgb_color(crate::gradient::lerp_rgb(
-                        crate::gradient::GRAD_TL,
-                        crate::gradient::GRAD_TR,
-                        t
-                    ))
-                );
-            } else {
-                assert_eq!(cell.symbol(), "─", "cell {c}");
-                assert_eq!(cell.fg, pal.faint);
-            }
-        }
-        assert_eq!(buf[(5 + n, by)].symbol(), " ");
-        // The sweep moves with the time, the same at the same second.
-        assert_eq!(sweep(19, 0), 0..6);
-        assert_eq!(sweep(19, 3), 6..12);
-        assert_eq!(sweep(19, 9), 18..19, "leaving at the right");
-        assert_eq!(sweep(19, 12), sweep(19, 0), "and starting over");
-        assert_ne!(sweep(19, 77), sweep(19, 78));
-        assert!((0..40).all(|t| !sweep(19, t).is_empty()), "never dark");
-
-        // The section goes with the run, and the selection keeps its row.
         p.select_history(1);
-        p.set_running(None);
-        assert!(!p.lines().contains(&Line::Header(Section::Running)));
-        assert!(p.lines().contains(&Line::History(0)), "back in the history");
-        assert_eq!(p.selected_history(), Some(1));
-        p.set_running(Some(("b.ql".into(), 1)));
         assert_eq!(p.selected_history(), Some(1));
     }
 
+    /// Expanding a history entry shows SARIF/CSV details and wrapped chip rows,
+    /// collapses cleanly, and never emits empty chip lines at narrow widths.
     #[test]
-    fn a_narrow_row_never_lists_a_chip_line_it_cannot_paint() {
-        use crate::codeql_query::RunStatus;
-        let mut p = CodeqlPanel::new();
-        p.history = vec![hist("UnsafeDeref", RunStatus::Succeeded, Some(17), 4)];
-        for w in [12, 14, 16, 18, 22, 36] {
-            let _ = draw_w(&mut p, w);
-            p.select_history(0);
-            if !p.is_expanded(0) {
-                p.toggle_history(0);
-            }
-            let _ = draw_w(&mut p, w);
-            for line in p.lines() {
-                if matches!(line, Line::HistoryDetail(_, Detail::Chips(_))) {
-                    assert!(!p.chips_on(&line).is_empty(), "an empty chip row at {w}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_history_row_expands_into_details_and_chips_and_collapses() {
+    fn query_history_expansion_details_and_narrow_chips() {
         use crate::codeql_query::RunStatus;
         let mut p = CodeqlPanel::new();
         p.history = vec![
@@ -3224,79 +3054,182 @@ mod tests {
                 .iter()
                 .any(|l| matches!(l, Line::HistoryDetail(..)))
         );
+
+        // Narrow widths never list a chip row that cannot fit any chip.
+        for w in [12, 14, 16, 18, 22, 36] {
+            let _ = draw_w(&mut p, w);
+            p.select_history(0);
+            if !p.is_expanded(0) {
+                p.toggle_history(0);
+            }
+            let _ = draw_w(&mut p, w);
+            for line in p.lines() {
+                if matches!(line, Line::HistoryDetail(_, Detail::Chips(_))) {
+                    assert!(!p.chips_on(&line).is_empty(), "an empty chip row at {w}");
+                }
+            }
+        }
     }
 
+    /// Running section claims the in-flight run from history, paints the
+    /// gradient sweep and timer, and preserves selection when starting/stopping.
     #[test]
-    fn a_click_on_a_chip_hits_the_chip_under_the_column() {
+    fn the_running_section_sweeps_the_gradient_with_the_elapsed_time() {
         use crate::codeql_query::RunStatus;
         let mut p = CodeqlPanel::new();
-        p.databases = vec![db("croft-core", "rust")];
-        p.current_db = Some(0);
-        p.history = vec![hist("UnsafeDeref", RunStatus::Succeeded, Some(17), 4)];
-        let _ = draw(&mut p);
-        p.toggle_history(0);
+        p.history = vec![
+            hist("TaintedPath.ql", RunStatus::Running, None, 0),
+            hist("a.ql", RunStatus::Succeeded, Some(1), 3),
+        ];
+        p.running = Some(("TaintedPath.ql".into(), 77));
         let buf = draw(&mut p);
-        let lines = p.lines();
-        let owner = lines.iter().position(|l| *l == Line::History(0)).unwrap();
-        let (x, y) = find(&buf, "↓ Export").unwrap();
+        assert!(!p.lines().contains(&Line::History(0)));
+        assert_eq!(p.count(Section::QueryHistory), Some(1));
+        let pal = p.palette(&black_cx());
+        let (_, y) = find(&buf, "RUNNING").expect("the section");
+        assert!(row(&buf, y).ends_with("esc │"), "the key that cancels");
+        let (_, hy) = find(&buf, "QUERY HISTORY").unwrap();
+        assert!(hy > y + 2, "above the history");
+        let (x, ny) = find(&buf, "◌ TaintedPath.ql").expect("what runs");
+        assert_eq!((x, ny), (3, y + 1));
         assert_eq!(
-            p.hit_at(x, y),
-            Some((owner, Hit::Action(Action::ExportHistory(0)))),
-            "the chip, selecting its history row"
+            buf[(x, ny)].fg,
+            crate::gradient::rgb_color(crate::gradient::GRAD_TR)
         );
-        assert_eq!(
-            p.hit_at(x - 1, y).map(|(_, h)| h),
-            Some(Hit::Action(Action::ExportHistory(0))),
-            "the chip's padding"
-        );
-        assert_eq!(p.hit_at(x - 2, y), None, "left of every chip");
-        let (x, _) = find(&buf, "≡ Log").unwrap();
-        assert_eq!(
-            p.hit_at(x, y).map(|(_, h)| h),
-            Some(Hit::Action(Action::HistoryLog(0)))
-        );
-        let (x, y) = find(&buf, "↔ Compare").unwrap();
-        assert_eq!(
-            p.hit_at(x, y).map(|(_, h)| h),
-            Some(Hit::Action(Action::CompareHistory(0)))
-        );
-        let (x, y) = find(&buf, "↗ Open").unwrap();
-        assert_eq!(
-            p.hit_at(x, y).map(|(_, h)| h),
-            Some(Hit::Action(Action::OpenHistory(0)))
-        );
-        // The card's chips select its name row.
-        let card = lines
-            .iter()
-            .position(|l| *l == Line::DbCard(DbCard::Name))
-            .unwrap();
-        let (x, y) = find(&buf, "AST").unwrap();
-        assert_eq!(p.hit_at(x, y), Some((card, Hit::Action(Action::ViewAst))));
-        let (x, y) = find(&buf, "» Quick").unwrap();
-        assert_eq!(
-            p.hit_at(x, y).map(|(_, h)| h),
-            Some(Hit::Action(Action::QuickQuery))
-        );
-        let (x, y) = find(&buf, "▶ Run").unwrap();
-        assert_eq!(
-            p.hit_at(x, y).map(|(_, h)| h),
-            Some(Hit::Action(Action::RunOpenQuery))
-        );
-        assert_eq!(p.hit_at(2, y), None, "the card's edge");
+        assert!(buf[(x + 2, ny)].modifier.contains(Modifier::BOLD));
+        let by = ny + 1;
+        assert!(row(&buf, by).ends_with("1:17 │"), "{}", row(&buf, by));
+        assert_eq!(buf[(26, by)].fg, pal.ember);
+        let n = 26 - 2 - 5;
+        let lit = sweep(n, 77);
+        assert_eq!(lit, 10..16, "a third of the bar, mid-sweep");
+        for c in 0..n {
+            let cell = &buf[(5 + c, by)];
+            if lit.contains(&c) {
+                assert_eq!(cell.symbol(), "━", "cell {c}");
+                let t = f32::from(c) / f32::from(n - 1);
+                assert_eq!(
+                    cell.fg,
+                    crate::gradient::rgb_color(crate::gradient::lerp_rgb(
+                        crate::gradient::GRAD_TL,
+                        crate::gradient::GRAD_TR,
+                        t
+                    ))
+                );
+            } else {
+                assert_eq!(cell.symbol(), "─", "cell {c}");
+                assert_eq!(cell.fg, pal.faint);
+            }
+        }
+        assert_eq!(buf[(5 + n, by)].symbol(), " ");
+        assert_eq!(sweep(19, 0), 0..6);
+        assert_eq!(sweep(19, 3), 6..12);
+        assert_eq!(sweep(19, 9), 18..19, "leaving at the right");
+        assert_eq!(sweep(19, 12), sweep(19, 0), "and starting over");
+        assert_ne!(sweep(19, 77), sweep(19, 78));
+        assert!((0..40).all(|t| !sweep(19, t).is_empty()), "never dark");
+
+        p.select_history(1);
+        p.set_running(None);
+        assert!(!p.lines().contains(&Line::Header(Section::Running)));
+        assert!(p.lines().contains(&Line::History(0)), "back in the history");
+        assert_eq!(p.selected_history(), Some(1));
+        p.set_running(Some(("b.ql".into(), 1)));
+        assert_eq!(p.selected_history(), Some(1));
     }
 
+    /// Variant Analysis lists controller setup, lists/repos/owners with
+    /// selection and folding, and surfaces unreadable config errors.
+    #[test]
+    fn variant_analysis_lists_the_controller_lists_repos_and_owners() {
+        use crate::codeql_variant::Item;
+        let mut p = CodeqlPanel::new();
+        p.variant.lists.push(crate::codeql_variant::RepoList {
+            name: "top".into(),
+            repos: vec!["a/b".into(), "c/d".into()],
+        });
+        p.variant.repos.push("e/f".into());
+        p.variant.owners.push("octo".into());
+        let lines = p.lines();
+        assert!(lines.contains(&Line::Action(
+            Action::SetUpControllerRepository,
+            "Set up controller repository".into()
+        )));
+        assert!(!lines.contains(&Line::Action(
+            Action::AddVariantRepo,
+            "Add repository".into()
+        )));
+
+        p.variant.controller_repo = Some("me/ctl".into());
+        p.variant.select(Item::Repo(Some(0), 1)).unwrap();
+        let open = crate::icons::CHEVRON_OPEN;
+        let va: Vec<Line> = p
+            .lines()
+            .into_iter()
+            .skip_while(|l| *l != Line::Header(Section::VariantAnalysis))
+            .skip(1)
+            .take_while(|l| !matches!(l, Line::Header(_)))
+            .collect();
+        assert_eq!(
+            va,
+            [
+                Line::Action(
+                    Action::SetUpControllerRepository,
+                    "Controller: me/ctl".into()
+                ),
+                Line::Action(Action::VariantList(0), format!("{open} ○ top (2)")),
+                Line::Action(Action::VariantRepo(Some(0), 0), "    ○ a/b".into()),
+                Line::Action(Action::VariantRepo(Some(0), 1), "    ● c/d".into()),
+                Line::Action(Action::VariantRepo(None, 0), "○ e/f".into()),
+                Line::Action(Action::VariantOwner(0), "○ octo (owner)".into()),
+                Line::Action(Action::AddVariantRepo, "Add repository".into()),
+                Line::Action(Action::AddVariantList, "Add repository list".into()),
+                Line::Action(Action::AddVariantOwner, "Add owner".into()),
+            ]
+        );
+
+        p.select_variant_item(Item::Repo(Some(0), 1));
+        assert_eq!(p.selected_variant_list(), Some(0));
+        assert_eq!(p.selected_section(), Some(Section::VariantAnalysis));
+        p.toggle_variant_list(0);
+        assert_eq!(p.selected_variant_item(), Some(Item::List(0)));
+        assert!(
+            !p.lines()
+                .iter()
+                .any(|l| matches!(l, Line::Action(Action::VariantRepo(Some(_), _), _)))
+        );
+        p.select_variant_item(Item::Owner(0));
+        assert_eq!(p.selected_variant_list(), None);
+
+        p.variant_error = true;
+        let lines = p.lines();
+        assert!(lines.contains(&Line::Action(
+            Action::OpenVariantConfig,
+            "Open config file".into()
+        )));
+        assert!(
+            !lines
+                .iter()
+                .any(|l| matches!(l, Line::Action(Action::VariantOwner(_), _)))
+        );
+    }
+
+    /// Formats short durations, ages, sizes, and day-old clock timestamps.
     #[test]
     fn short_forms_of_durations_ages_and_sizes() {
-        assert_eq!(duration(4), "4s");
-        assert_eq!(duration(68), "1m08");
-        assert_eq!(duration(160), "2m40");
-        assert_eq!(duration(3900), "1h05");
-        assert_eq!(short_age(30), "just now");
-        assert_eq!(short_age(7230), "2h ago");
-        assert_eq!(short_age(3 * 86_400), "3d ago");
-        assert_eq!(short_size(512), "512 B");
-        assert_eq!(short_size(214 * 1024 * 1024), "214 MB");
-        assert_eq!(short_size(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
+        for (secs, expected) in [(4, "4s"), (68, "1m08"), (160, "2m40"), (3900, "1h05")] {
+            assert_eq!(duration(secs), expected, "{secs}s");
+        }
+        for (secs, expected) in [(30, "just now"), (7230, "2h ago"), (3 * 86_400, "3d ago")] {
+            assert_eq!(short_age(secs), expected, "{secs}s");
+        }
+        for (bytes, expected) in [
+            (512, "512 B"),
+            (214 * 1024 * 1024, "214 MB"),
+            (3 * 1024 * 1024 * 1024 / 2, "1.5 GB"),
+        ] {
+            assert_eq!(short_size(bytes), expected, "{bytes}B");
+        }
         assert_eq!(clock(0, 5 * 86_400), "5d ago");
     }
 }

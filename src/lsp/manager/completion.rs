@@ -2,6 +2,7 @@
 //! signature help, and inline (ghost text) completion.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 #[derive(Debug, Clone, Default)]
 pub struct CompletionItem {
@@ -257,7 +258,7 @@ impl WorkerState {
             log_file::log(&format!(
                 "completion request id={request_id} dropped: no client advertises completion_provider for {lang:?}"
             ));
-            let _ = tx.send(CompletionResult {
+            let _ = tx.send_to_ui(CompletionResult {
                 request_id,
                 path,
                 items: Vec::new(),
@@ -319,7 +320,7 @@ impl WorkerState {
                     "completion response id={request_id} server={server_name} sample={sample:?}"
                 ));
             }
-            let _ = tx.send(CompletionResult {
+            let _ = tx.send_to_ui(CompletionResult {
                 request_id,
                 path: path_clone,
                 items,
@@ -355,7 +356,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(CompletionResult {
+            let _ = tx.send_to_ui(CompletionResult {
                 request_id,
                 path,
                 items,
@@ -394,7 +395,7 @@ impl WorkerState {
             log_file::log(&format!(
                 "signatureHelp request id={request_id} dropped: no client advertises signature_help_provider for {lang:?}"
             ));
-            let _ = tx.send(SignatureHelpResult {
+            let _ = tx.send_to_ui(SignatureHelpResult {
                 request_id,
                 path,
                 signatures: Vec::new(),
@@ -439,7 +440,7 @@ impl WorkerState {
                     break;
                 }
             }
-            let _ = tx.send(SignatureHelpResult {
+            let _ = tx.send_to_ui(SignatureHelpResult {
                 request_id,
                 path: path_clone,
                 signatures,
@@ -481,7 +482,7 @@ impl WorkerState {
                     None
                 }
             };
-            let _ = tx.send(InlineCompletionResult { request_id, item });
+            let _ = tx.send_to_ui(InlineCompletionResult { request_id, item });
         });
     }
 }

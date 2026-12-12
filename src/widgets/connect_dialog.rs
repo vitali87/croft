@@ -801,37 +801,62 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    /// Dialog phases gate input accumulation, secret masking, host-key/fallback submit defaults,
+    /// and terminal state transitions.
     #[test]
-    fn new_dialog_starts_in_connecting_phase_with_no_input() {
-        let d = ConnectDialog::new("genesis-cloud".to_string());
+    fn prompt_phases_control_input_secret_flag_and_terminal_transitions() {
+        let mut d = ConnectDialog::new("genesis-cloud".to_string());
         assert_eq!(d.phase, DialogPhase::Connecting);
         assert!(d.input.is_empty());
         assert!(!d.show_logs);
-    }
+        d.push_input_char('x');
+        assert!(d.input.is_empty(), "no input in Connecting phase");
 
-    #[test]
-    fn set_prompt_switches_phase_per_prompt_kind() {
-        let mut d = ConnectDialog::new("h".to_string());
-        d.set_prompt(PromptKind::Password, "user@host's password: ".into());
-        assert_eq!(d.phase, DialogPhase::AwaitingPassword);
-        d.set_prompt(PromptKind::Passphrase, "Enter passphrase: ".into());
-        assert_eq!(d.phase, DialogPhase::AwaitingPassphrase);
-        d.set_prompt(PromptKind::VerificationCode, "Verification code: ".into());
-        assert_eq!(d.phase, DialogPhase::AwaitingVerificationCode);
-        d.set_prompt(
-            PromptKind::HostKeyConfirmation,
-            "Are you sure you want to continue connecting (yes/no/[fingerprint])? ".into(),
+        for (kind, text, expected_phase, secret) in [
+            (
+                PromptKind::Password,
+                "user@host's password: ",
+                DialogPhase::AwaitingPassword,
+                true,
+            ),
+            (
+                PromptKind::Passphrase,
+                "Enter passphrase: ",
+                DialogPhase::AwaitingPassphrase,
+                true,
+            ),
+            (
+                PromptKind::VerificationCode,
+                "Verification code: ",
+                DialogPhase::AwaitingVerificationCode,
+                false,
+            ),
+            (
+                PromptKind::HostKeyConfirmation,
+                "Are you sure you want to continue connecting (yes/no/[fingerprint])? ",
+                DialogPhase::AwaitingHostKeyConfirmation,
+                false,
+            ),
+        ] {
+            d.set_prompt(kind, text.into());
+            assert_eq!(d.phase, expected_phase);
+            assert_eq!(d.input_is_secret(), secret, "{expected_phase:?}");
+        }
+        assert_eq!(
+            d.input_for_submit(),
+            "yes",
+            "host-key confirmation defaults empty Enter to yes"
         );
-        assert_eq!(d.phase, DialogPhase::AwaitingHostKeyConfirmation);
-    }
 
-    // The 2026-08-09 gitcgr report: the installer slid into the slow
-    // compile-on-remote fallback without asking, so a missing
-    // `croft setup-cross` surfaced only as a stale remote version. The
-    // fallback now needs an explicit yes; an empty submit must decline.
-    #[test]
-    fn set_fallback_prompt_awaits_an_explicit_yes() {
-        let mut d = ConnectDialog::new("gitcgr".to_string());
+        // Input editing during an awaiting phase.
+        d.set_prompt(PromptKind::Password, "p".into());
+        d.push_input_char('x');
+        d.push_input_char('y');
+        assert_eq!(d.input, "xy");
+        d.pop_input_char();
+        assert_eq!(d.input, "x");
+
+        // Fallback compile prompt requires an explicit yes (empty submit declines).
         d.set_fallback_prompt("`cargo-zigbuild` not found", &[]);
         assert_eq!(d.phase, DialogPhase::AwaitingFallbackConfirmation);
         assert!(d.phase.awaits_input());
@@ -842,117 +867,32 @@ mod tests {
         );
         assert!(!d.input_is_secret());
         assert!(d.show_logs, "the skip reason lives in the log panel");
-    }
 
-    /// #950 review: what a yes to the slow compile installs is drawn in the
-    /// dialog above the answer box, whole, even on a terminal too short to
-    /// show the log panel.
-    #[test]
-    fn fallback_notes_are_drawn_above_the_answer_box_on_a_short_terminal() {
-        let notes = [
-            "If Rust is missing there, rustup installs it into ~/.rustup and ~/.cargo (about 1 GB); shell startup files are left alone.",
-            "If a C compiler, pkg-config or dtach is missing, or curl and ca-certificates to fetch Rust, the system package manager installs them, through `sudo -n` when not root.",
-        ];
-        for (w, h) in [(80u16, 18u16), (48, 22), (200, 50)] {
-            let mut d = ConnectDialog::new("devbox".to_string());
-            d.set_fallback_prompt("`cargo-zigbuild` not found", &notes);
-            let area = Rect::new(0, 0, w, h);
-            let mut buf = Buffer::empty(area);
-            Widget::render(&mut d, area, &mut buf);
-            let field = d.field_rect;
-            let inner = d.last_inner;
-            assert!(field.height > 0, "{w}x{h}: the answer box is drawn");
-            assert!(d.notes_shown, "{w}x{h}");
-            let above: String = (inner.y..field.y)
-                .map(|y| {
-                    (inner.x..inner.right())
-                        .map(|x| buf[(x, y)].symbol().to_string())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            let shown: Vec<&str> = above.split_whitespace().collect();
-            for word in notes.iter().flat_map(|n| n.split_whitespace()) {
-                assert!(
-                    shown.contains(&word),
-                    "{w}x{h}: {word:?} is shown above the box"
-                );
-            }
-        }
-    }
-
-    /// #950 review: a window too short for the notes and the answer box
-    /// says so, so the app can hold a yes until they have been seen.
-    #[test]
-    fn a_window_too_short_for_the_fallback_notes_reports_them_unseen() {
-        let mut d = ConnectDialog::new("devbox".to_string());
-        d.set_fallback_prompt("no cross toolchain", &["one note", "another note"]);
-        for (h, seen) in [(12u16, false), (24, true)] {
-            let area = Rect::new(0, 0, 80, h);
-            let mut buf = Buffer::empty(area);
-            Widget::render(&mut d, area, &mut buf);
-            assert_eq!(d.notes_shown, seen, "80x{h}");
-            let screen: String = (0..h)
-                .map(|y| {
-                    (0..80)
-                        .map(|x| buf[(x, y)].symbol().to_string())
-                        .collect::<String>()
-                })
-                .collect();
-            assert_eq!(
-                screen.contains(TOO_SHORT_FOR_FALLBACK),
-                !seen,
-                "80x{h}: the window says when it is too short"
-            );
-        }
-    }
-
-    #[test]
-    fn input_is_secret_only_for_password_and_passphrase_phases() {
-        let mut d = ConnectDialog::new("h".to_string());
-        d.set_prompt(PromptKind::Password, "p".into());
-        assert!(d.input_is_secret());
-        d.set_prompt(PromptKind::Passphrase, "p".into());
-        assert!(d.input_is_secret());
-        d.set_prompt(PromptKind::VerificationCode, "c".into());
-        assert!(!d.input_is_secret(), "2FA codes are not secret to the user");
-        d.set_prompt(PromptKind::HostKeyConfirmation, "yes/no".into());
-        assert!(!d.input_is_secret());
-    }
-
-    #[test]
-    fn host_key_confirmation_defaults_submit_to_yes_when_user_just_hits_enter() {
-        let mut d = ConnectDialog::new("h".to_string());
-        d.set_prompt(PromptKind::HostKeyConfirmation, "yes/no".into());
-        assert_eq!(d.input_for_submit(), "yes");
-    }
-
-    #[test]
-    fn push_input_only_accumulates_during_awaiting_phases() {
-        let mut d = ConnectDialog::new("h".to_string());
-        d.push_input_char('x');
-        assert!(d.input.is_empty(), "no input in Connecting phase");
+        // Terminal transitions clear input and record errors.
         d.set_prompt(PromptKind::Password, "p".into());
         d.push_input_char('x');
-        d.push_input_char('y');
-        assert_eq!(d.input, "xy");
-        d.pop_input_char();
-        assert_eq!(d.input, "x");
+        d.set_authenticated();
+        assert_eq!(d.phase, DialogPhase::Authenticated);
+        assert!(d.phase.is_terminal());
+        assert!(d.input.is_empty());
+
+        d.set_failed("ssh exited 255".to_string());
+        assert_eq!(d.phase, DialogPhase::Failed);
+        assert!(d.phase.is_terminal());
+        assert_eq!(d.error.as_deref(), Some("ssh exited 255"));
     }
 
+    /// Log visibility toggles cleanly and `push_log` splits on newlines while capping at
+    /// `MAX_LOG_LINES`.
     #[test]
-    fn toggle_logs_is_idempotent_pair() {
+    fn logs_toggle_split_newlines_and_cap_buffer() {
         let mut d = ConnectDialog::new("h".to_string());
         assert!(!d.show_logs);
         d.toggle_logs();
         assert!(d.show_logs);
         d.toggle_logs();
         assert!(!d.show_logs);
-    }
 
-    #[test]
-    fn push_log_splits_on_newlines_and_caps_buffer() {
-        let mut d = ConnectDialog::new("h".to_string());
         for _ in 0..(MAX_LOG_LINES + 50) {
             d.push_log("line\n");
         }
@@ -965,21 +905,46 @@ mod tests {
         assert!(d.logs.last().unwrap().contains("second"));
     }
 
+    /// Rendering registers footer hit rects, paints a live caret + placeholder on empty password
+    /// fields, advances the caret on typing, and masks password text as bullets.
     #[test]
-    fn dialog_renders_password_field_as_bullets_not_plaintext() {
+    fn password_dialog_renders_placeholder_advancing_caret_bullets_and_button_rects() {
         let mut d = ConnectDialog::new("h".to_string());
+        let area = Rect::new(0, 0, 60, 18);
+        let mut buf = Buffer::empty(area);
+
+        // Connecting phase registers clickable footer buttons.
+        (&mut d).render(area, &mut buf);
+        assert!(d.toggle_logs_btn.width > 0);
+        assert!(d.cancel_btn.width > 0);
+
+        // Empty password field publishes an in-bounds caret with glyph and placeholder.
         d.set_prompt(PromptKind::Password, "p".into());
+        (&mut d).render(area, &mut buf);
+        let initial = d
+            .cursor_screen_pos()
+            .expect("password phase must publish caret position");
+        assert!(initial.0 >= d.field_rect.x && initial.0 < d.field_rect.x + d.field_rect.width);
+        assert_eq!(initial.1, d.field_rect.y);
+        let field_row: String = (d.field_rect.x..(d.field_rect.x + d.field_rect.width))
+            .map(|x| buf[(x, d.field_rect.y)].symbol())
+            .collect();
+        assert!(field_row.contains('▌'), "empty field shows caret glyph");
+        assert!(
+            field_row.contains("type your password"),
+            "empty field shows placeholder: {field_row:?}"
+        );
+
+        // Typed password advances caret and renders as bullets, never verbatim.
         for c in "hunter2".chars() {
             d.push_input_char(c);
         }
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 60,
-            height: 18,
-        };
-        let mut buf = Buffer::empty(area);
         (&mut d).render(area, &mut buf);
+        let after = d.cursor_screen_pos().unwrap();
+        assert!(
+            after.0 > initial.0,
+            "caret column must advance: initial={initial:?}, after={after:?}"
+        );
         let mut joined = String::new();
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
@@ -997,110 +962,56 @@ mod tests {
         );
     }
 
+    /// #950 review: fallback install notes render completely above the answer box across window
+    /// sizes, and a window too short to fit them sets `notes_shown = false` with a resize notice.
     #[test]
-    fn awaiting_phase_publishes_caret_position_inside_the_field() {
-        let mut d = ConnectDialog::new("h".to_string());
-        d.set_prompt(PromptKind::Password, "p".into());
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 60,
-            height: 18,
-        };
-        let mut buf = Buffer::empty(area);
-        (&mut d).render(area, &mut buf);
-        let (cx, cy) =
-            d.cursor_screen_pos().expect("password phase must publish the caret position so the host terminal blinks the OS caret where the user types");
-        assert!(cx >= d.field_rect.x);
-        assert!(cx < d.field_rect.x + d.field_rect.width);
-        assert_eq!(cy, d.field_rect.y);
-    }
-
-    #[test]
-    fn empty_field_still_shows_a_caret_and_a_placeholder_so_the_user_can_tell_typing_is_alive() {
-        let mut d = ConnectDialog::new("h".to_string());
-        d.set_prompt(PromptKind::Password, "p".into());
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 60,
-            height: 18,
-        };
-        let mut buf = Buffer::empty(area);
-        (&mut d).render(area, &mut buf);
-        let mut field_row = String::new();
-        for x in d.field_rect.x..(d.field_rect.x + d.field_rect.width) {
-            field_row.push_str(buf[(x, d.field_rect.y)].symbol());
+    fn fallback_notes_render_above_field_and_flag_too_short_windows() {
+        let notes = [
+            "If Rust is missing there, rustup installs it into ~/.rustup and ~/.cargo (about 1 GB); shell startup files are left alone.",
+            "If a C compiler, pkg-config or dtach is missing, or curl and ca-certificates to fetch Rust, the system package manager installs them, through `sudo -n` when not root.",
+        ];
+        for (w, h) in [(80u16, 18u16), (48, 22), (200, 50)] {
+            let mut d = ConnectDialog::new("devbox".to_string());
+            d.set_fallback_prompt("`cargo-zigbuild` not found", &notes);
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            Widget::render(&mut d, area, &mut buf);
+            let field = d.field_rect;
+            let inner = d.last_inner;
+            assert!(field.height > 0, "{w}x{h}: the answer box is drawn");
+            assert!(d.notes_shown, "{w}x{h}");
+            let above: String = (inner.y..field.y)
+                .map(|y| {
+                    (inner.x..inner.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let shown: Vec<&str> = above.split_whitespace().collect();
+            for word in notes.iter().flat_map(|n| n.split_whitespace()) {
+                assert!(
+                    shown.contains(&word),
+                    "{w}x{h}: {word:?} is shown above the box"
+                );
+            }
         }
-        assert!(
-            field_row.contains('▌'),
-            "an empty password field must still paint a caret glyph (▌) so the user knows the field is live (regression: blank field looked dead, user could not tell typing was registering)"
-        );
-        assert!(
-            field_row.contains("type your password"),
-            "an empty password field must show placeholder text so the user knows what to type (got row: {field_row:?})"
-        );
-    }
 
-    #[test]
-    fn caret_position_advances_as_the_user_types_into_the_field() {
-        let mut d = ConnectDialog::new("h".to_string());
-        d.set_prompt(PromptKind::Password, "p".into());
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 60,
-            height: 18,
-        };
-        let mut buf = Buffer::empty(area);
-        (&mut d).render(area, &mut buf);
-        let initial = d.cursor_screen_pos().unwrap();
-        for c in "abcd".chars() {
-            d.push_input_char(c);
+        let mut short = ConnectDialog::new("devbox".to_string());
+        short.set_fallback_prompt("no cross toolchain", &["one note", "another note"]);
+        for (h, seen) in [(12u16, false), (24, true)] {
+            let area = Rect::new(0, 0, 80, h);
+            let mut buf = Buffer::empty(area);
+            Widget::render(&mut short, area, &mut buf);
+            assert_eq!(short.notes_shown, seen, "80x{h}");
+            let screen: String = (0..h)
+                .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect();
+            assert_eq!(
+                screen.contains(TOO_SHORT_FOR_FALLBACK),
+                !seen,
+                "80x{h}: window reports when it is too short"
+            );
         }
-        (&mut d).render(area, &mut buf);
-        let after = d.cursor_screen_pos().unwrap();
-        assert!(
-            after.0 > initial.0,
-            "caret column must advance after typing — initial={initial:?}, after={after:?}"
-        );
-    }
-
-    #[test]
-    fn toggle_logs_button_registers_hit_rect_so_mouse_can_click_it() {
-        let mut d = ConnectDialog::new("h".to_string());
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 60,
-            height: 18,
-        };
-        let mut buf = Buffer::empty(area);
-        (&mut d).render(area, &mut buf);
-        assert!(
-            d.toggle_logs_btn.width > 0,
-            "toggle-logs button must register a hit rect so clicking it flips show_logs"
-        );
-        assert!(d.cancel_btn.width > 0);
-    }
-
-    #[test]
-    fn set_authenticated_moves_to_terminal_phase_and_clears_input() {
-        let mut d = ConnectDialog::new("h".to_string());
-        d.set_prompt(PromptKind::Password, "p".into());
-        d.push_input_char('x');
-        d.set_authenticated();
-        assert_eq!(d.phase, DialogPhase::Authenticated);
-        assert!(d.phase.is_terminal());
-        assert!(d.input.is_empty());
-    }
-
-    #[test]
-    fn set_failed_records_the_error_and_moves_to_terminal_phase() {
-        let mut d = ConnectDialog::new("h".to_string());
-        d.set_failed("ssh exited 255".to_string());
-        assert_eq!(d.phase, DialogPhase::Failed);
-        assert!(d.phase.is_terminal());
-        assert_eq!(d.error.as_deref(), Some("ssh exited 255"));
     }
 }

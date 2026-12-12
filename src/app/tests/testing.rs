@@ -2,8 +2,11 @@
 
 use super::*;
 
+/// Clicking a test's gutter play glyph runs that test by name, while
+/// Alt+clicking the same glyph routes to the debugger instead of Go to
+/// Definition.
 #[test]
-fn alt_clicking_the_gutter_play_glyph_debugs_that_test() {
+fn gutter_play_glyph_click_runs_and_alt_click_debugs_test() {
     use crossterm::event::{MouseButton, MouseEventKind};
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -15,56 +18,28 @@ fn alt_clicking_the_gutter_play_glyph_debugs_that_test() {
     std::fs::write(&f, "#[test]\nfn my_case() { assert!(true); }\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open_pinned(&f).unwrap();
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
     term.draw(|frame| app.render(frame)).unwrap();
-    // Occupy the build slot so the debug route reports it instead of detaching
-    // a real `cargo test --no-run` into a TempDir this test is about to delete.
-    let (_tx, rx) = std::sync::mpsc::channel();
-    app.pending_test_debug = Some((rx, String::from("other"), tmp.path().to_path_buf()));
 
     let col = app.editor.last_inner.x;
     let row = app.editor.last_inner.y + 1;
-    let mut ev = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    ev.modifiers = KeyModifiers::ALT;
-    app.handle_mouse(ev);
-    // The ALT guard at the top of the Down(Left) arm returns ~1000 lines before
-    // the gutter's own hit-test, so without an explicit glyph check there the
-    // documented gesture reaches Go to Definition instead of the debugger.
-    // Either debug status proves the click routed to the debugger; which one
-    // depends on whether the host has an lldb-dap installed, and a machine
-    // without one must not fail a test about a mouse gesture.
+
+    // Alt+click routes to the debugger (occupy build slot so no real cargo build spawns).
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.pending_test_debug = Some((rx, String::from("other"), tmp.path().to_path_buf()));
+    let mut alt_click = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
+    alt_click.modifiers = KeyModifiers::ALT;
+    app.handle_mouse(alt_click);
     assert!(
         app.status == "A test binary is already building"
             || app.status.starts_with("lldb-dap not found"),
         "Alt+click on the gutter play glyph must debug that test, got {:?}",
         app.status
     );
-}
 
-#[test]
-fn clicking_the_gutter_play_glyph_runs_that_test() {
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let tmp = tempfile::tempdir().unwrap();
-    // A real Cargo marker: the run gestures refuse a workspace no enabled
-    // runner claims, and this test pins the click-to-run wiring, not that.
-    std::fs::write(
-        tmp.path().join("Cargo.toml"),
-        "[package]\nname = \"t\"\nversion = \"0.0.0\"\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("t.rs");
-    std::fs::write(&f, "#[test]\nfn my_case() { assert!(true); }\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&f).unwrap();
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|frame| app.render(frame)).unwrap();
-    // The play glyph sits in the sign margin on `fn my_case`'s row (buffer
-    // line 1 -> second content row). Drive the REAL mouse dispatch so a
-    // splitter grab zone or click-ordering regression fails this test.
-    let col = app.editor.last_inner.x;
-    let row = app.editor.last_inner.y + 1;
+    // Plain click on the same glyph runs that test by name.
+    app.pending_test_debug = None;
+    app.status.clear();
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     assert_eq!(
         app.status, "Running test my_case",
@@ -72,76 +47,13 @@ fn clicking_the_gutter_play_glyph_runs_that_test() {
     );
 }
 
+/// #856, #1535, #2900: switching workspace roots cancels any pending test debug
+/// build, rebinds `test_worker` and `active_test_root`, clears stale panel
+/// results, `last_test_run`, and `test_run_status`, discards foreign debug
+/// binaries finishing late, and direct `rebind_test_root` forgets `last_test_run`.
 #[test]
-fn a_workspace_change_cancels_the_pending_test_debug_build() {
-    // The drain already refuses to launch a binary whose build root no
-    // longer matches, but the occupied slot also kept refusing NEW builds
-    // ("A test binary is already building") until the stale compile
-    // finished. Re-rooting must free the slot immediately.
-    let tmp = tempfile::tempdir().unwrap();
-    let inner = tmp.path().join("inner");
-    std::fs::create_dir(&inner).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let (_tx, rx) = std::sync::mpsc::channel();
-    app.pending_test_debug = Some((rx, String::from("my_case"), tmp.path().to_path_buf()));
-    app.change_workspace_root(inner);
-    assert!(
-        app.pending_test_debug.is_none(),
-        "re-rooting drops the in-flight build so a new one can start"
-    );
-}
-
-#[test]
-fn changing_workspace_root_rebinds_the_test_worker_to_the_new_root() {
-    let tmp = tempfile::tempdir().unwrap();
-    let inner = tmp.path().join("inner");
-    std::fs::create_dir_all(&inner).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert_eq!(app.test_worker.root(), tmp.path());
-
-    app.change_workspace_root(inner.clone());
-
-    assert_eq!(
-        app.test_worker.root(),
-        inner,
-        "the test runner must follow the Explorer root; left at the launch dir (e.g. ~/Documents, no Cargo.toml) `cargo test -- --list` errors and the Testing view stays empty"
-    );
-}
-
-#[test]
-fn changing_workspace_root_resets_the_testing_panel() {
-    let tmp = tempfile::tempdir().unwrap();
-    let inner = tmp.path().join("inner");
-    std::fs::create_dir_all(&inner).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    // The old project's tree (e.g. pytest cases from a Python repo).
-    app.testing.apply_case(crate::testing::model::TestCase {
-        name: String::from("tests/test_x.py::test_a"),
-        status: crate::testing::model::TestStatus::Failed,
-    });
-    assert!(!app.testing.is_empty());
-
-    app.change_workspace_root(inner.clone());
-
-    assert!(
-        app.testing.is_empty(),
-        "a workspace re-root must drop the old project's tests; a stale tree also blocks open_testing_view's discover-on-empty, so the new project is never discovered"
-    );
-    assert_eq!(
-        app.testing.failed_count(),
-        0,
-        "the beaker badge must not keep counting the old project's failures"
-    );
-}
-
-/// #2900: Rerun Last Run after a workspace switch reruns nothing of the
-/// workspace before. The last run's names belong to the old project
-/// (#1535), and the "Running …" status of a run the switch abandons waits
-/// for an end that never comes (#856), as when Testing follows a newly
-/// focused package. Each project has a runner at its root, so the rerun's
-/// own follow lands on the new root and rebinds nothing.
-#[test]
-fn rerun_last_run_after_a_workspace_switch_runs_nothing_of_the_old_one() {
+fn workspace_root_change_resets_testing_worker_panel_runs_and_debug_builds() {
+    use crate::testing::model::{TestCase, TestStatus};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let (a, b) = (root.join("a"), root.join("b"));
@@ -150,19 +62,64 @@ fn rerun_last_run_after_a_workspace_switch_runs_nothing_of_the_old_one() {
         std::fs::write(dir.join("jest.config.js"), "export default {};\n").unwrap();
         std::fs::write(dir.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
     }
+
     let mut app = App::new(a.clone()).unwrap();
+    assert_eq!(app.test_worker.root(), a);
+    app.testing.apply_case(TestCase {
+        name: String::from("tests/test_x.py::test_a"),
+        status: TestStatus::Failed,
+    });
+    assert!(!app.testing.is_empty());
     app.last_test_run = Some(LastTestRun::One(String::from("adds")));
     app.await_test_run_outcome(String::from("adds"));
     assert!(app.test_run_status.is_some());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.pending_test_debug = Some((rx, String::from("my_case"), a));
 
     app.change_workspace_root(b.clone());
+    assert!(app.pending_test_debug.is_none(), "pending build cancelled");
+    assert_eq!(app.test_worker.root(), b);
     assert_eq!(app.active_test_root, b);
-    assert_eq!(app.last_test_run, None, "the old project's last run");
-    assert!(app.test_run_status.is_none(), "the abandoned run's status");
+    assert!(app.testing.is_empty(), "old project's tests dropped");
+    assert_eq!(app.testing.failed_count(), 0);
+    assert_eq!(app.last_test_run, None, "old project's last run cleared");
+    assert!(
+        app.test_run_status.is_none(),
+        "abandoned run status cleared"
+    );
 
     app.rerun_last_test_run();
     assert_eq!(app.active_test_root, b);
     assert_eq!(app.status, "Rerun Last Run: no test has run yet");
+
+    // A test binary finishing for a foreign workspace root is discarded, never launched.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.pending_test_debug = Some((
+        rx,
+        String::from("my_case"),
+        std::path::PathBuf::from("/somewhere/else"),
+    ));
+    tx.send(Ok(std::path::PathBuf::from(
+        "/somewhere/else/target/debug/deps/x-abc123",
+    )))
+    .unwrap();
+    assert!(app.drain_pending_test_debug());
+    assert!(app.debug.sessions.is_empty());
+    assert!(app.status.contains("workspace changed"), "{}", app.status);
+    assert!(app.pending_test_debug.is_none());
+
+    // Direct `rebind_test_root` also clears `last_test_run` (#1535).
+    let (_cargo_tmp, mut cargo_app) = testing_app(&[("parse::a", TestStatus::NotRun)]);
+    cargo_app.run_suite(String::from("parse"));
+    assert_eq!(
+        cargo_app.last_test_run,
+        Some(LastTestRun::Suite("parse".into()))
+    );
+    let other = tempfile::tempdir().unwrap();
+    cargo_app.rebind_test_root(other.path().to_path_buf());
+    assert_eq!(cargo_app.last_test_run, None);
+    cargo_app.run_command(crate::widgets::command_palette::Command::TestingRerunLast);
+    assert_eq!(cargo_app.status, "Rerun Last Run: no test has run yet");
 }
 
 /// #843 on the path the issue took: on desktop Linux, `Ctrl`+`K` `B` with the
@@ -185,10 +142,29 @@ fn ctrl_k_b_opens_testing_and_leaves_the_line_off_macos() {
     assert_eq!(app.sidebar_view, SidebarView::Testing);
 }
 
-/// #1639: a Testing run writes unsaved tabs first: the runner compiles or
-/// imports the files on disk.
+/// #1639: `Cmd+K Enter` reaches Run Test at Cursor (leaving a preview tab as a
+/// preview), test runs save unsaved buffers first, and a unique leaf name
+/// resolves to its exact full test name without touching prefix siblings.
 #[test]
-fn a_test_run_saves_the_unsaved_buffer_first() {
+fn run_test_at_cursor_chord_unique_leaf_and_save_before_run() {
+    use crate::testing::model::{TestCase, TestStatus};
+
+    // Cmd+K Enter lands in the Testing handler rather than Keep Open.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let f = tmp.path().join("a.rs");
+    std::fs::write(&f, "x").unwrap();
+    app.editor.open_preview(&f).unwrap();
+    assert!(app.editor.is_preview(app.editor.active_index()));
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_some());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.status, "Run Test at Cursor: no function at the caret");
+    assert!(app.editor.is_preview(app.editor.active_index()));
+
+    // Unsaved edits are written before running all tests or a uniquely resolved leaf.
     let (tmp, mut app, file) = app_with_unsaved_pinned_file("lib.rs");
     std::fs::write(
         tmp.path().join("Cargo.toml"),
@@ -198,87 +174,32 @@ fn a_test_run_saves_the_unsaved_buffer_first() {
     app.run_all_tests();
     assert_ne!(app.status, crate::testing::NO_RUNNER_STATUS);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nold\n");
+
     app.editor.insert_str("newer\n");
-    app.testing.apply_case(crate::testing::model::TestCase {
-        name: "parse::run".into(),
-        status: crate::testing::model::TestStatus::NotRun,
-    });
+    for n in ["parse::run", "other::run_fast"] {
+        app.testing.apply_case(TestCase {
+            name: n.into(),
+            status: TestStatus::NotRun,
+        });
+    }
     app.run_named_test(String::from("run"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nnewer\nold\n");
-    assert_eq!(app.status, "Running test parse::run");
-}
-
-#[test]
-fn cmd_k_enter_reaches_run_test_at_cursor_not_keep_open() {
-    // Cmd+K Enter is DOCUMENTED as run-test-at-cursor, but an undocumented
-    // earlier Keep Open arm shadowed it from the day it shipped. The chord
-    // must reach the Testing handler; Keep Open lives on the tab menu only.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let f = tmp.path().join("a.rs");
-    std::fs::write(&f, "x").unwrap();
-    app.editor.open_preview(&f).unwrap();
-    let idx = app.editor.active_index();
-    assert!(app.editor.is_preview(idx), "opened as a preview tab");
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
-        .unwrap();
-    assert!(app.cmd_k_leader.is_some(), "Cmd+K arms the chord leader");
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
     assert_eq!(
-        app.status, "Run Test at Cursor: no function at the caret",
-        "the chord must land in the Testing handler"
+        app.status, "Running test parse::run",
+        "a unique leaf resolves to its full name for an exact run"
     );
-    assert!(
-        app.editor.is_preview(app.editor.active_index()),
-        "Keep Open no longer owns the chord, so the preview stays a preview"
-    );
-}
-
-#[test]
-fn a_test_binary_that_finishes_after_a_workspace_change_is_discarded() {
-    // Re-rooting the Explorer while `cargo test --no-run` runs used to make
-    // the drain launch the OLD workspace's binary with the NEW workspace's
-    // cwd and breakpoint context. A finished build whose originating root no
-    // longer matches the current workspace must be dropped, not launched.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    app.pending_test_debug = Some((
-        rx,
-        String::from("my_case"),
-        std::path::PathBuf::from("/somewhere/else"),
-    ));
-    tx.send(Ok(std::path::PathBuf::from(
-        "/somewhere/else/target/debug/deps/x-abc123",
-    )))
-    .unwrap();
-    assert!(
-        app.drain_pending_test_debug(),
-        "the drain consumed the result"
-    );
-    assert!(
-        app.debug.sessions.is_empty(),
-        "no debugger may launch for a foreign workspace's binary"
-    );
-    assert!(
-        app.status.contains("workspace changed"),
-        "status explains the discarded build, got: {}",
-        app.status
-    );
-    assert!(
-        app.pending_test_debug.is_none(),
-        "the pending slot frees for the next request"
+    assert_eq!(
+        app.testing.status_of("other::run_fast"),
+        Some(TestStatus::NotRun),
+        "a test merely containing the leaf must stay untouched"
     );
 }
 
-/// With no enabled runner claiming the workspace (`runner_for` is `None` —
-/// no recognised project, or its runner extension disabled), every Testing
-/// run gesture must refuse with a status instead of shelling `cargo test`
-/// in a directory cargo knows nothing about. Only discovery was guarded;
-/// the four run entry points started a spurious run.
+/// #1841: a workspace with no enabled test runner refuses every run gesture,
+/// while opening the Testing view defers discovery to the worker without
+/// duplicating in-flight requests or showing a refusal status.
 #[test]
-fn a_workspace_with_no_test_runner_refuses_every_run_gesture() {
+fn no_runner_refuses_runs_and_defers_discovery_to_worker() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("notes.txt"), "no project here\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -300,23 +221,11 @@ fn a_workspace_with_no_test_runner_refuses_every_run_gesture() {
     assert_refused(&mut app, "suite run");
     app.run_named_test(String::from("named"));
     assert_refused(&mut app, "named run");
-}
 
-/// #1841: switching to the Testing view never waits on finding a runner.
-/// The worker finds it, so a workspace with none opens the view silently;
-/// and reopening the view before the worker answers queues nothing more.
-#[test]
-fn opening_testing_leaves_finding_the_runner_to_the_worker() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("notes.txt"), "no project here\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let sent = app.test_worker.requests_sent();
     app.open_testing_view();
     assert_eq!(app.sidebar_view, SidebarView::Testing);
-    assert!(
-        app.test_worker.discover_queued(),
-        "the discovery goes to the worker without a runner check first"
-    );
+    assert!(app.test_worker.discover_queued());
     app.open_testing_view();
     app.set_sidebar_view(SidebarView::Explorer);
     app.open_testing_view();
@@ -338,11 +247,12 @@ fn opening_testing_leaves_finding_the_runner_to_the_worker() {
     assert!(!app.status.contains("No test runner"), "{:?}", app.status);
 }
 
-/// #1520: opened at a monorepo root whose packages each declare their own
-/// vitest, the Testing view runs in the focused file's package instead of
-/// reporting no runner, and follows the focus to another package.
+/// #1520, #1973: monorepo Testing follow works out the folder off the UI
+/// thread (never re-running on the UI thread when Testing is shown), tracks the
+/// focused package, keeps root when no runner exists, and detects a runner
+/// marker added under the already-open file on refresh.
 #[test]
-fn the_testing_view_follows_the_focused_package_in_a_monorepo() {
+fn monorepo_testing_follow_runs_off_ui_thread_tracks_focus_and_detects_new_marker() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     std::fs::write(
@@ -356,120 +266,65 @@ fn the_testing_view_follows_the_focused_package_in_a_monorepo() {
         std::fs::write(pkg.join(marker), "export default {};\n").unwrap();
         std::fs::write(pkg.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
     }
-    let mut app = App::new(root.clone()).unwrap();
-    settle_test_root(&mut app);
-    assert_eq!(app.active_test_root, root.join("packages/math"));
-    assert!(app.testing_runner_available(), "{}", app.status);
-
-    app.editor
-        .open_pinned(&root.join("packages/web/src/a.test.ts"))
-        .unwrap();
-    settle_test_root(&mut app);
-    assert_eq!(app.active_test_root, root.join("packages/web"));
-    assert_eq!(app.test_worker.root(), root.join("packages/web"));
-}
-
-/// #1973: the tick that follows the focus never works the Testing folder
-/// out itself. With the CodeQL runner added that walks the folder four
-/// deep for test packs, and in a home folder on macOS it held the first
-/// frame for 1.3 to 4.4 seconds. The tick hands it to a thread and returns
-/// still bound to the folder; the answer is applied on a later tick.
-#[test]
-fn the_testing_folder_is_worked_out_off_the_ui_thread() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::write(
-        root.join("package.json"),
-        r#"{"name":"vmono","private":true,"workspaces":["packages/*"]}"#,
-    )
-    .unwrap();
-    let pkg = root.join("packages/math");
-    std::fs::create_dir_all(&pkg).unwrap();
-    std::fs::write(pkg.join("vitest.config.ts"), "export default {};\n").unwrap();
-    let mut app = App::new(root.clone()).unwrap();
-
-    app.drain_git_responses();
-    assert!(
-        app.test_root_pending.is_some(),
-        "the tick asks a thread for the folder"
-    );
-    assert_eq!(
-        app.active_test_root, root,
-        "and stays bound until it answers"
-    );
-
-    settle_test_root(&mut app);
-    assert_eq!(app.active_test_root, pkg);
-    assert_eq!(app.test_worker.root(), pkg);
-}
-
-/// #1973 review: with the Testing view showing, a folder the per-tick follow
-/// worked out on a thread is discovered as it came. The rebind used to go
-/// through `discover_tests`, which works the folder out again on the UI
-/// thread: the very walk the thread was there to take off it.
-#[test]
-fn a_followed_folder_landing_with_testing_shown_is_not_worked_out_again() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::write(
-        root.join("package.json"),
-        r#"{"name":"vmono","private":true,"workspaces":["packages/*"]}"#,
-    )
-    .unwrap();
-    let pkg = root.join("packages/math");
-    std::fs::create_dir_all(&pkg).unwrap();
-    std::fs::write(pkg.join("vitest.config.ts"), "export default {};\n").unwrap();
     let mut app = App::new(root.clone()).unwrap();
     app.sidebar_view = SidebarView::Testing;
     let worked_out_here = TEST_ROOTS_WORKED_OUT_HERE.with(|n| n.get());
 
+    // First tick schedules off-thread resolution and stays bound until it lands.
+    app.drain_git_responses();
+    assert!(app.test_root_pending.is_some());
+    assert_eq!(app.active_test_root, root);
+
     settle_test_root(&mut app);
-    assert_eq!(app.active_test_root, pkg);
-    assert!(
-        app.test_worker.discover_queued(),
-        "the rebind discovers the new folder"
-    );
+    let math = root.join("packages/math");
+    assert_eq!(app.active_test_root, math);
+    assert_eq!(app.test_worker.root(), math);
+    assert!(app.test_worker.discover_queued());
     assert_eq!(
         TEST_ROOTS_WORKED_OUT_HERE.with(|n| n.get()),
         worked_out_here,
-        "and never works the folder out again on this thread"
+        "landing with Testing shown must not work the folder out again on the UI thread"
     );
-}
+    assert!(app.testing_runner_available(), "{}", app.status);
 
-/// #1973 review: a run asked for while the follow for a newly focused file
-/// is still being worked out must run in that file's package, not in the
-/// one the stack is still bound to from the file focused before.
-#[test]
-fn a_run_before_the_follow_answers_goes_to_the_focused_package() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::write(
-        root.join("package.json"),
-        r#"{"name":"vmono","private":true,"workspaces":["packages/*"]}"#,
-    )
-    .unwrap();
-    for (name, marker) in [("math", "vitest.config.ts"), ("web", "jest.config.js")] {
-        let pkg = root.join("packages").join(name);
-        std::fs::create_dir_all(pkg.join("src")).unwrap();
-        std::fs::write(pkg.join(marker), "export default {};\n").unwrap();
-        std::fs::write(pkg.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
-    }
-    let mut app = App::new(root.clone()).unwrap();
-    settle_test_root(&mut app);
-    assert_eq!(app.active_test_root, root.join("packages/math"));
-
+    // Focusing another package's file follows it.
     app.editor
         .open_pinned(&root.join("packages/web/src/a.test.ts"))
         .unwrap();
-    app.drain_git_responses();
-    assert_eq!(
-        app.active_test_root,
-        root.join("packages/math"),
-        "the tick only asked; the stack is still on the package before"
-    );
-    assert!(app.testing_runner_available(), "{}", app.status);
+    settle_test_root(&mut app);
     assert_eq!(app.active_test_root, root.join("packages/web"));
     assert_eq!(app.test_worker.root(), root.join("packages/web"));
+
+    // No runner anywhere keeps root and reports NO_RUNNER_STATUS; adding a
+    // runner marker under the open file is picked up on refresh.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let root2 = tmp2.path().canonicalize().unwrap();
+    std::fs::write(
+        root2.join("package.json"),
+        r#"{"name":"vmono","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root2.join("packages/docs")).unwrap();
+    std::fs::write(
+        root2.join("packages/docs/package.json"),
+        r#"{"name":"docs"}"#,
+    )
+    .unwrap();
+    let pkg = root2.join("packages/math");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
+    let mut app = App::new(root2.clone()).unwrap();
+    app.editor.open_pinned(&pkg.join("src/a.test.ts")).unwrap();
+    settle_test_root(&mut app);
+    assert_eq!(app.active_test_root, root2);
+    assert!(!app.testing_runner_available());
+    assert_eq!(app.status, crate::testing::NO_RUNNER_STATUS);
+
+    std::fs::write(pkg.join("vitest.config.ts"), "export default {};\n").unwrap();
+    app.drain_git_responses();
+    assert!(app.testing_runner_available(), "{}", app.status);
+    assert_eq!(app.active_test_root, pkg);
+    assert_eq!(app.test_worker.root(), pkg);
 }
 
 /// A monorepo whose `math` package runs vitest and `web` package runs
@@ -501,31 +356,31 @@ fn focused_web_while_bound_to_math() -> (App, PathBuf, tempfile::TempDir) {
     (app, web, tmp)
 }
 
-/// #1973 review: Rerun Last Run while the follow for a newly focused
-/// package is still being worked out reruns nothing of the package before.
-/// The rebind to the new package clears the last run, so it is settled
-/// before the last run is read, not after a copy of it was taken.
+/// #1973: while an off-thread package follow is still pending, requesting a
+/// run settles onto the newly focused package, `Rerun Last Run` clears and
+/// refuses to run the old package's test, and clicking a stale Testing row
+/// refuses to run it in the new package.
 #[test]
-fn rerun_last_run_never_runs_the_package_befores_tests_in_the_new_one() {
+fn testing_actions_while_follow_pending_settle_before_running() {
+    use crate::testing::model::{TestCase, TestStatus};
+    use crate::widgets::testing::RowHit;
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    // 1. Run check settles onto the newly focused package.
+    let (mut app, web, _tmp) = focused_web_while_bound_to_math();
+    assert!(app.testing_runner_available(), "{}", app.status);
+    assert_eq!(app.active_test_root, web);
+    assert_eq!(app.test_worker.root(), web);
+
+    // 2. Rerun Last Run settles first and forgets the old package's last run.
     let (mut app, web, _tmp) = focused_web_while_bound_to_math();
     app.last_test_run = Some(LastTestRun::One(String::from("adds")));
-
     app.rerun_last_test_run();
     assert_eq!(app.active_test_root, web);
     assert_eq!(app.last_test_run, None, "{}", app.status);
     assert_eq!(app.status, "Rerun Last Run: no test has run yet");
-}
 
-/// #1973 review: a run glyph on a row the Testing panel still shows from
-/// the package before the focus moved runs nothing. The panel lags the
-/// focus while the follow is worked out off the UI thread; the click
-/// settles it, which clears the panel, and the row's test is not the new
-/// package's.
-#[test]
-fn a_row_left_from_the_package_before_runs_nothing_in_the_new_one() {
-    use crate::testing::model::{TestCase, TestStatus};
-    use crate::widgets::testing::RowHit;
-    use crossterm::event::{MouseButton, MouseEventKind};
+    // 3. Clicking a stale row from the previous package settles and runs nothing.
     let (mut app, web, _tmp) = focused_web_while_bound_to_math();
     app.testing.apply_case(TestCase {
         name: String::from("adds"),
@@ -539,7 +394,6 @@ fn a_row_left_from_the_package_before_runs_nothing_in_the_new_one() {
         .flat_map(|y| (area.x..area.x + area.width).map(move |x| (x, y)))
         .find(|&(x, y)| app.testing.hit_at(x, y) == Some(RowHit::RunCase("adds".into())))
         .expect("the row's run glyph");
-
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: x,
@@ -552,87 +406,6 @@ fn a_row_left_from_the_package_before_runs_nothing_in_the_new_one() {
         "Testing moved to the focused file's folder; that test was not run"
     );
     assert_eq!(app.last_test_run, None);
-}
-
-/// #1520 review: the followed package is cached per focused file, so a
-/// runner marker added while the same file stays open must still be picked
-/// up by the next Testing refresh or run gesture, not only by a focus change.
-#[test]
-fn a_runner_added_under_the_open_file_is_followed_on_refresh() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::write(
-        root.join("package.json"),
-        r#"{"name":"vmono","private":true,"workspaces":["packages/*"]}"#,
-    )
-    .unwrap();
-    let pkg = root.join("packages/math");
-    std::fs::create_dir_all(pkg.join("src")).unwrap();
-    std::fs::write(pkg.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
-    let mut app = App::new(root.clone()).unwrap();
-    app.editor.open_pinned(&pkg.join("src/a.test.ts")).unwrap();
-    settle_test_root(&mut app);
-    assert_eq!(app.active_test_root, root);
-    assert!(!app.testing_runner_available());
-
-    std::fs::write(pkg.join("vitest.config.ts"), "export default {};\n").unwrap();
-    app.drain_git_responses();
-    assert!(app.testing_runner_available(), "{}", app.status);
-    assert_eq!(app.active_test_root, pkg);
-    assert_eq!(app.test_worker.root(), pkg);
-}
-
-/// #1520, negative: a folder with no runner anywhere keeps its own root and
-/// still says no runner was detected.
-#[test]
-fn a_folder_with_no_runner_keeps_its_root_and_says_so() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::create_dir_all(root.join("packages/docs")).unwrap();
-    std::fs::write(
-        root.join("packages/docs/package.json"),
-        r#"{"name":"docs"}"#,
-    )
-    .unwrap();
-    let mut app = App::new(root.clone()).unwrap();
-    settle_test_root(&mut app);
-    assert_eq!(app.active_test_root, root);
-    assert!(!app.testing_runner_available());
-    assert_eq!(app.status, crate::testing::NO_RUNNER_STATUS);
-}
-
-/// cargo's positional filter is a substring match, so running suite `parse`
-/// with a bare pattern also sweeps `parse_utils::b` and every other
-/// prefix-sharing sibling. The suite gesture must anchor on `parse::`.
-#[test]
-fn running_a_suite_never_sweeps_prefix_sharing_siblings() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join("Cargo.toml"),
-        "[package]\nname = \"t\"\nversion = \"0.0.0\"\n",
-    )
-    .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    for n in ["parse::a", "parse_utils::b"] {
-        app.testing.apply_case(crate::testing::model::TestCase {
-            name: n.into(),
-            status: crate::testing::model::TestStatus::NotRun,
-        });
-    }
-
-    app.run_suite(String::from("parse"));
-
-    use crate::testing::model::TestStatus;
-    assert_eq!(
-        app.testing.status_of("parse::a"),
-        Some(TestStatus::Running),
-        "the suite's own case runs"
-    );
-    assert_eq!(
-        app.testing.status_of("parse_utils::b"),
-        Some(TestStatus::NotRun),
-        "a prefix-sharing sibling suite must stay untouched"
-    );
 }
 
 /// A cargo workspace whose Testing tree holds `cases`, each with its status.
@@ -653,101 +426,125 @@ fn testing_app(cases: &[(&str, crate::testing::model::TestStatus)]) -> (tempfile
     (tmp, app)
 }
 
-/// #1535: Testing: Rerun Failed Tests runs exactly the failed cases, by
-/// their full names, and leaves the passing ones alone.
+/// #1535: palette exposes the four everyday Testing commands; Rerun Failed
+/// targets only failed cases (refusing when none failed); Rerun Last repeats
+/// the previous suite (refusing before any run); suite and file runs anchor to
+/// their module without sweeping prefix-sharing siblings and refuse crate roots.
 #[test]
-fn rerun_failed_tests_runs_only_the_failed_cases() {
-    use crate::testing::model::TestStatus;
+fn testing_run_suite_file_rerun_failed_and_rerun_last_commands() {
+    use crate::testing::model::{TestCase, TestStatus};
+    use crate::widgets::command_palette::Command;
+
+    let titles: Vec<&str> = crate::widgets::command_palette::ALL_COMMANDS
+        .iter()
+        .map(|c| c.title())
+        .collect();
+    for t in [
+        "Testing: Run All Tests",
+        "Testing: Run Tests in Current File",
+        "Testing: Rerun Failed Tests",
+        "Testing: Rerun Last Run",
+    ] {
+        assert!(titles.contains(&t), "{t} missing");
+    }
+
+    // Rerun Last before any run, and Rerun Failed with nothing failed.
+    let (_tmp, mut app) = testing_app(&[("parse::a", TestStatus::Passed)]);
+    app.run_command(Command::TestingRerunLast);
+    assert_eq!(app.status, "Rerun Last Run: no test has run yet");
+    assert!(!app.testing.is_busy());
+    app.run_command(Command::TestingRerunFailed);
+    assert_eq!(app.status, "Rerun Failed Tests: no test has failed");
+    assert!(!app.testing.is_busy());
+    assert_eq!(app.testing.status_of("parse::a"), Some(TestStatus::Passed));
+    assert_eq!(app.last_test_run, None);
+
+    // Rerun Failed runs only the failed cases in tree order.
     let (_tmp, mut app) = testing_app(&[
         ("parse::a", TestStatus::Failed),
         ("parse::b", TestStatus::Passed),
         ("lex::c", TestStatus::Failed),
     ]);
-
-    app.run_command(crate::widgets::command_palette::Command::TestingRerunFailed);
-
+    app.run_command(Command::TestingRerunFailed);
     assert_eq!(app.testing.status_of("parse::a"), Some(TestStatus::Running));
     assert_eq!(app.testing.status_of("lex::c"), Some(TestStatus::Running));
-    assert_eq!(
-        app.testing.status_of("parse::b"),
-        Some(TestStatus::Passed),
-        "a passing test is not rerun"
-    );
+    assert_eq!(app.testing.status_of("parse::b"), Some(TestStatus::Passed));
     assert_eq!(app.status, "Running 2 tests");
     assert_eq!(
         app.last_test_run,
-        Some(LastTestRun::Many(vec!["lex::c".into(), "parse::a".into()])),
-        "both failed tests, in the tree's order"
+        Some(LastTestRun::Many(vec!["lex::c".into(), "parse::a".into()]))
     );
-}
 
-/// #1535 negative: with nothing failed, Rerun Failed Tests says so and
-/// starts no run at all (not a run of everything).
-#[test]
-fn rerun_failed_tests_with_no_failure_says_so_and_runs_nothing() {
-    use crate::testing::model::TestStatus;
-    let (_tmp, mut app) = testing_app(&[("parse::a", TestStatus::Passed)]);
-
-    app.run_command(crate::widgets::command_palette::Command::TestingRerunFailed);
-
-    assert_eq!(app.status, "Rerun Failed Tests: no test has failed");
-    assert!(!app.testing.is_busy());
-    assert_eq!(app.testing.status_of("parse::a"), Some(TestStatus::Passed));
-    assert_eq!(app.last_test_run, None);
-}
-
-/// #1535 negative: before any run, Rerun Last Run says so.
-#[test]
-fn rerun_last_run_before_any_run_says_so() {
-    use crate::testing::model::TestStatus;
-    let (_tmp, mut app) = testing_app(&[("parse::a", TestStatus::NotRun)]);
-
-    app.run_command(crate::widgets::command_palette::Command::TestingRerunLast);
-
-    assert_eq!(app.status, "Rerun Last Run: no test has run yet");
-    assert!(!app.testing.is_busy());
-}
-
-/// #1535: Rerun Last Run repeats the last run as it was asked: a suite
-/// reruns that suite, not every test.
-#[test]
-fn rerun_last_run_repeats_the_last_suite() {
-    use crate::testing::model::TestStatus;
-    let (_tmp, mut app) = testing_app(&[
+    // Suite run anchors on `parse::`, Rerun Last repeats that suite, and Run File
+    // targets the open module while refusing crate roots.
+    let (tmp, mut app) = testing_app(&[
         ("parse::a", TestStatus::NotRun),
+        ("parse_utils::b", TestStatus::NotRun),
         ("lex::b", TestStatus::NotRun),
     ]);
     app.run_suite(String::from("parse"));
-    app.testing.apply_case(crate::testing::model::TestCase {
+    assert_eq!(app.testing.status_of("parse::a"), Some(TestStatus::Running));
+    assert_eq!(
+        app.testing.status_of("parse_utils::b"),
+        Some(TestStatus::NotRun),
+        "a prefix-sharing sibling suite must stay untouched"
+    );
+    app.testing.apply_case(TestCase {
         name: "parse::a".into(),
         status: TestStatus::Passed,
     });
     app.testing.on_finished(Some(true));
-    assert_eq!(app.testing.status_of("parse::a"), Some(TestStatus::Passed));
 
-    app.run_command(crate::widgets::command_palette::Command::TestingRerunLast);
+    app.run_command(Command::TestingRerunLast);
+    assert_eq!(app.testing.status_of("parse::a"), Some(TestStatus::Running));
+    assert_eq!(app.testing.status_of("lex::b"), Some(TestStatus::NotRun));
+    app.testing.on_finished(Some(true));
 
+    app.testing.apply_case(TestCase {
+        name: "parse::a".into(),
+        status: TestStatus::NotRun,
+    });
+    let parse_rs = tmp.path().join("src/parse.rs");
+    std::fs::create_dir_all(parse_rs.parent().unwrap()).unwrap();
+    std::fs::write(&parse_rs, "#[test]\nfn a() {}\n").unwrap();
+    app.open_file_at_launch(&parse_rs);
+    app.run_command(Command::TestingRunFile);
+    assert_eq!(app.status, "Running tests in parse");
     assert_eq!(app.testing.status_of("parse::a"), Some(TestStatus::Running));
     assert_eq!(
-        app.testing.status_of("lex::b"),
-        Some(TestStatus::NotRun),
-        "a test outside the last run stays untouched"
+        app.testing.status_of("parse_utils::b"),
+        Some(TestStatus::NotRun)
     );
+    app.testing.on_finished(Some(true));
+
+    let main_rs = tmp.path().join("src/main.rs");
+    std::fs::write(&main_rs, "fn main() {}\n").unwrap();
+    app.open_file_at_launch(&main_rs);
+    app.run_command(Command::TestingRunFile);
+    assert_eq!(
+        app.status,
+        "Run Tests in Current File: the runner cannot pick out this file's tests; use Run All Tests"
+    );
+    assert!(!app.testing.is_busy());
 }
 
-/// #1535 negative: while a run is going, each new command says so instead
-/// of starting a second run over it.
+/// #1534, #1535: cancelling when idle says so; while a run is busy, palette
+/// commands and direct run methods refuse with clear messages without starting
+/// a second run, and `s` in Testing cancels it.
 #[test]
-fn testing_commands_while_a_run_is_going_say_so() {
+fn testing_busy_guards_and_cancel_test_run() {
     use crate::testing::model::TestStatus;
     use crate::widgets::command_palette::Command;
     let (_tmp, mut app) = testing_app(&[
         ("parse::a", TestStatus::Failed),
         ("lex::b", TestStatus::NotRun),
     ]);
+
+    app.cancel_test_run();
+    assert_eq!(app.status, "No test run in progress");
+
     app.run_suite(String::from("parse"));
     assert!(app.testing.is_busy());
-
     for cmd in [
         Command::TestingRunAll,
         Command::TestingRunFile,
@@ -758,62 +555,25 @@ fn testing_commands_while_a_run_is_going_say_so() {
         app.run_command(cmd);
         assert_eq!(app.status, "Tests are already running", "{cmd:?}");
     }
-    assert_eq!(
-        app.testing.status_of("lex::b"),
-        Some(TestStatus::NotRun),
-        "no second run started"
-    );
+    assert_eq!(app.testing.status_of("lex::b"), Some(TestStatus::NotRun));
     assert_eq!(app.last_test_run, Some(LastTestRun::Suite("parse".into())));
+
+    app.status.clear();
+    app.run_all_tests();
+    assert_eq!(app.status, TEST_RUN_IN_PROGRESS);
+    app.status.clear();
+    app.run_test(String::from("m::a"));
+    assert_eq!(app.status, TEST_RUN_IN_PROGRESS);
+
+    app.handle_testing_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert_eq!(app.status, "Cancelling test run");
 }
 
-/// #1535: Run Tests in Current File runs the file's own module.
+/// #1535: `file_test_suite` maps file paths to runner-specific suite names
+/// across single crates, multi-crate Cargo workspaces, Pytest, Go, Jest/Vitest,
+/// and files outside the workspace.
 #[test]
-fn run_tests_in_current_file_runs_that_module() {
-    use crate::testing::model::TestStatus;
-    let (tmp, mut app) = testing_app(&[
-        ("parse::a", TestStatus::NotRun),
-        ("parse_utils::b", TestStatus::NotRun),
-    ]);
-    let file = tmp.path().join("src/parse.rs");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "#[test]\nfn a() {}\n").unwrap();
-    app.open_file_at_launch(&file);
-
-    app.run_command(crate::widgets::command_palette::Command::TestingRunFile);
-
-    assert_eq!(app.status, "Running tests in parse");
-    assert_eq!(app.testing.status_of("parse::a"), Some(TestStatus::Running));
-    assert_eq!(
-        app.testing.status_of("parse_utils::b"),
-        Some(TestStatus::NotRun),
-        "another file's tests do not run"
-    );
-}
-
-/// #1535 negative: a crate root has no module to filter on, so the command
-/// says so rather than running a filter that sweeps other files' tests.
-#[test]
-fn run_tests_in_current_file_refuses_a_crate_root() {
-    use crate::testing::model::TestStatus;
-    let (tmp, mut app) = testing_app(&[("parse::tests::a", TestStatus::NotRun)]);
-    let file = tmp.path().join("src/main.rs");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "fn main() {}\n").unwrap();
-    app.open_file_at_launch(&file);
-
-    app.run_command(crate::widgets::command_palette::Command::TestingRunFile);
-
-    assert_eq!(
-        app.status,
-        "Run Tests in Current File: the runner cannot pick out this file's tests; use Run All Tests"
-    );
-    assert!(!app.testing.is_busy());
-}
-
-/// #1535: each runner's name for a file's own tests, and `None` where the
-/// runner cannot select a file alone.
-#[test]
-fn file_test_suite_names_a_file_s_tests_per_runner() {
+fn file_test_suite_maps_paths_across_runners_and_workspace_members() {
     use crate::testing::worker::Runner;
     let root = Path::new("/w");
     let at = |r, p: &str| super::file_test_suite(r, root, &root.join(p));
@@ -841,34 +601,25 @@ fn file_test_suite_names_a_file_s_tests_per_runner() {
         None,
         "a file outside the workspace"
     );
-}
 
-/// #1535: in a Cargo workspace a member's module is named from its own
-/// package, not the workspace root.
-#[test]
-fn file_test_suite_names_a_workspace_member_s_module() {
-    use crate::testing::worker::Runner;
+    // Cargo workspace member resolves modules relative to its own package.
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let member = root.join("crates/foo");
+    let ws = tmp.path();
+    let member = ws.join("crates/foo");
     std::fs::create_dir_all(member.join("src/a")).unwrap();
     std::fs::write(member.join("Cargo.toml"), "[package]\nname = \"foo\"\n").unwrap();
-    let at = |p: &str| super::file_test_suite(Runner::Cargo, root, &root.join(p));
-    assert_eq!(at("crates/foo/src/parser.rs").as_deref(), Some("parser"));
-    assert_eq!(at("crates/foo/src/a/b.rs").as_deref(), Some("a::b"));
-    assert_eq!(at("crates/foo/src/lib.rs"), None, "a member's crate root");
-    assert_eq!(
-        at("crates/bar/src/x.rs"),
-        None,
-        "no package holds it, so it is not under the root's src/"
-    );
+    let ws_at = |p: &str| super::file_test_suite(Runner::Cargo, ws, &ws.join(p));
+    assert_eq!(ws_at("crates/foo/src/parser.rs").as_deref(), Some("parser"));
+    assert_eq!(ws_at("crates/foo/src/a/b.rs").as_deref(), Some("a::b"));
+    assert_eq!(ws_at("crates/foo/src/lib.rs"), None);
+    assert_eq!(ws_at("crates/bar/src/x.rs"), None);
 }
 
-/// #1408: in a maturin crate (Cargo.toml and pyproject.toml), Debug Test
-/// at Cursor in a pytest file debugs under pytest, and in a Rust file as a
-/// cargo test; it used to build a cargo test binary for the `.py` file.
+/// #1408: in a polyglot (maturin) crate, `test_runner_for_file` picks Pytest
+/// for `.py` and Cargo for `.rs`, while a single-runner folder keeps its runner
+/// regardless of the focused file's extension.
 #[test]
-fn debug_test_in_a_maturin_crate_follows_the_files_language() {
+fn test_runner_for_file_picks_language_in_polyglot_and_falls_back_in_single_runner() {
     use crate::testing::worker::Runner;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -903,89 +654,17 @@ fn debug_test_in_a_maturin_crate_follows_the_files_language() {
         app.test_runner_for_file(&root, app.editor.path.as_deref()),
         Some(Runner::Cargo)
     );
-}
 
-/// #1408, negative: a one-language folder keeps its one runner whatever
-/// file is focused.
-#[test]
-fn a_one_language_folder_keeps_its_runner_for_any_file() {
-    use crate::testing::worker::Runner;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
-    std::fs::write(root.join("notes.rs"), "fn main() {}\n").unwrap();
-    let mut app = App::new(root.clone()).unwrap();
-    app.editor.open_pinned(&root.join("notes.rs")).unwrap();
+    // One-language folder keeps its runner for any focused file.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let root2 = tmp2.path().canonicalize().unwrap();
+    std::fs::write(root2.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+    std::fs::write(root2.join("notes.rs"), "fn main() {}\n").unwrap();
+    let mut app = App::new(root2.clone()).unwrap();
+    app.editor.open_pinned(&root2.join("notes.rs")).unwrap();
     assert_eq!(
-        app.test_runner_for_file(&root, app.editor.path.as_deref()),
+        app.test_runner_for_file(&root2, app.editor.path.as_deref()),
         Some(Runner::Pytest)
-    );
-}
-
-/// #1535 negative: switching the workspace folder forgets the last run,
-/// whose names belong to the old project.
-#[test]
-fn rebinding_the_test_root_forgets_the_last_run() {
-    use crate::testing::model::TestStatus;
-    let (_tmp, mut app) = testing_app(&[("parse::a", TestStatus::NotRun)]);
-    app.run_suite(String::from("parse"));
-    assert_eq!(app.last_test_run, Some(LastTestRun::Suite("parse".into())));
-    let other = tempfile::tempdir().unwrap();
-
-    app.rebind_test_root(other.path().to_path_buf());
-
-    assert_eq!(app.last_test_run, None);
-    app.run_command(crate::widgets::command_palette::Command::TestingRerunLast);
-    assert_eq!(app.status, "Rerun Last Run: no test has run yet");
-}
-
-/// #1535: the four everyday Testing commands are in the palette.
-#[test]
-fn the_everyday_testing_commands_are_in_the_palette() {
-    let titles: Vec<&str> = crate::widgets::command_palette::ALL_COMMANDS
-        .iter()
-        .map(|c| c.title())
-        .collect();
-    for t in [
-        "Testing: Run All Tests",
-        "Testing: Run Tests in Current File",
-        "Testing: Rerun Failed Tests",
-        "Testing: Rerun Last Run",
-    ] {
-        assert!(titles.contains(&t), "{t} missing");
-    }
-}
-
-/// Run-at-cursor knows only the fn's leaf name. When the discovered tree
-/// holds exactly one case with that leaf, the run must target it exactly
-/// instead of handing cargo a bare substring that also matches `run_fast`.
-#[test]
-fn run_at_cursor_with_a_unique_leaf_runs_exactly_that_test() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join("Cargo.toml"),
-        "[package]\nname = \"t\"\nversion = \"0.0.0\"\n",
-    )
-    .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    for n in ["parse::run", "other::run_fast"] {
-        app.testing.apply_case(crate::testing::model::TestCase {
-            name: n.into(),
-            status: crate::testing::model::TestStatus::NotRun,
-        });
-    }
-
-    app.run_named_test(String::from("run"));
-
-    use crate::testing::model::TestStatus;
-    assert_eq!(
-        app.status, "Running test parse::run",
-        "a unique leaf resolves to its full name for an exact run"
-    );
-    assert_eq!(
-        app.testing.status_of("other::run_fast"),
-        Some(TestStatus::NotRun),
-        "a test merely containing the leaf must stay untouched"
     );
 }
 
@@ -1153,24 +832,28 @@ fn a_test_built_app_reads_no_user_settings_layer() {
     }
 }
 
-/// Coverage (#263) through the App, from a report arriving the way the
-/// worker's drain delivers it: the active file's lines are marked in the
-/// gutter lane, the status readout carries its percentage, an edit dims
-/// the marks, a missing tool offers its install, and Clear hands the lane
-/// back.
+/// #263: coverage reports mark the gutter lane and status readout, dim on
+/// external file reload or buffer edit, offer tool install when missing, clear
+/// on `CoverageClear`, and open the report tab (or say when no coverage exists).
 #[test]
-fn a_coverage_report_marks_the_gutter_and_dims_after_an_edit() {
+fn coverage_marks_gutter_dims_on_edit_or_reload_opens_report_and_clears() {
     use crate::testing::coverage::{Coverage, LineCov};
+    use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let file = root.join("f.rs");
     std::fs::write(&file, "fn a() {}\nfn b() {}\n").unwrap();
     let mut app = App::new(root.clone()).unwrap();
-    app.editor.open(&file).unwrap();
-    app.testing.on_coverage(Ok(Coverage::from_lcov(
-        "SF:f.rs\nDA:1,3\nDA:2,0\nend_of_record\n",
-        &root,
-    )));
+    app.editor.open_pinned(&file).unwrap();
+
+    // Showing the report before any coverage exists explains how to get one.
+    app.run_command(Command::TestingShowCoverageReport);
+    assert!(app.status.contains("No coverage yet"), "{}", app.status);
+
+    // Delivering LCOV marks covered/uncovered gutter bars and 50% status readout.
+    let lcov = "SF:f.rs\nDA:1,3\nDA:2,0\nend_of_record\n";
+    app.testing
+        .on_coverage(Ok(Coverage::from_lcov(lcov, &root)));
     assert!(app.sync_coverage());
     let lens = app
         .editor
@@ -1195,6 +878,21 @@ fn a_coverage_report_marks_the_gutter_and_dims_after_an_edit() {
     let status_row: String = (0..120).map(|x| buf[(x, 29)].symbol()).collect();
     assert!(status_row.contains("50% covered"), "{status_row}");
 
+    // An external rewrite of the clean file dims its marks.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&file, "fn b() {}\n\nfn a() {}\n").unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    app.sync_coverage();
+    assert!(
+        app.editor.coverage.as_ref().unwrap().stale,
+        "the reloaded file's marks are stale"
+    );
+
+    // Fresh coverage dims on an in-buffer edit, missing tool offers install, Clear removes all.
+    app.testing
+        .on_coverage(Ok(Coverage::from_lcov(lcov, &root)));
+    assert!(app.sync_coverage());
+    assert!(!app.editor.coverage.as_ref().unwrap().stale);
     app.editor.insert_char('x');
     app.sync_coverage();
     assert!(
@@ -1214,8 +912,26 @@ fn a_coverage_report_marks_the_gutter_and_dims_after_an_edit() {
         Some("cargo install cargo-llvm-cov")
     );
 
-    app.run_command(crate::widgets::command_palette::Command::CoverageClear);
+    app.run_command(Command::CoverageClear);
     assert!(app.editor.coverage.is_none() && app.testing.coverage.is_none());
+
+    // Show Coverage Report opens the last run as a tab, least covered file first.
+    let active_root = app.active_test_root.clone();
+    app.testing.coverage = Some(Coverage::from_lcov(
+        "SF:a.rs\nDA:1,1\nDA:2,0\nend_of_record\n",
+        &active_root,
+    ));
+    app.run_command(Command::TestingShowCoverageReport);
+    assert_eq!(
+        app.editor.path.as_deref(),
+        Some(Path::new("Coverage Report"))
+    );
+    assert_eq!(app.editor.lines[0], "Coverage: 50.0% of 2 lines");
+    assert!(
+        app.editor.lines[2].ends_with(" a.rs"),
+        "{:?}",
+        app.editor.lines
+    );
 }
 
 /// Acceptance for #263 against real pytest-cov: "Run All Tests with
@@ -1337,23 +1053,26 @@ fn a_rows_coverage_glyph_runs_that_scope_with_coverage() {
     assert_eq!(app.status, "Running tests with coverage");
 }
 
-/// Watch mode (#263) end to end through the App: the eye on a test's row
-/// watches it, a save anywhere under the runner's root reruns exactly that
-/// test once the debounce passes, without moving the sidebar, and a rerun
-/// that turns red says which test failed.
+/// #263: watch mode toggles via the row eye glyph, reruns after debounce on
+/// source saves without moving the sidebar, reports newly red tests, and
+/// ignores saves to gitignored files.
 #[test]
-fn watching_a_test_reruns_it_after_a_save_and_reports_it_turning_red() {
+fn watch_mode_reruns_on_save_ignores_gitignored_and_reports_red() {
     use crate::testing::model::{TestCase, TestStatus};
     use crate::testing::watch::WatchScope;
     let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    git_init(&root);
+    std::fs::write(root.join(".gitignore"), "*.log\nout/\n").unwrap();
+    std::fs::create_dir_all(root.join("out")).unwrap();
     std::fs::write(
-        tmp.path().join("Cargo.toml"),
+        root.join("Cargo.toml"),
         "[package]\nname = \"t\"\nversion = \"0.0.0\"\n",
     )
     .unwrap();
-    let src = tmp.path().join("lib.rs");
+    let src = root.join("lib.rs");
     std::fs::write(&src, "fn a() {}\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
     for n in ["parse::a", "parse::b"] {
         app.testing.apply_case(TestCase {
             name: n.into(),
@@ -1388,7 +1107,18 @@ fn watching_a_test_reruns_it_after_a_save_and_reports_it_turning_red() {
             .is_watching(&WatchScope::Test("parse::a".into()))
     );
 
-    // The user goes back to the files and saves one.
+    // Gitignored saves do not schedule a watched rerun.
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    for ignored in ["run.log", "out/gen.rs"] {
+        app.record_history_snapshot_of(&root.join(ignored), Default::default(), None);
+        assert_eq!(
+            app.testing.watch.take_due(later, false),
+            None,
+            "{ignored} is ignored"
+        );
+    }
+
+    // Saving a real source file reruns parse::a after debounce without moving the sidebar.
     app.set_sidebar_view(SidebarView::Explorer);
     app.editor.open(&src).unwrap();
     app.editor.insert_char('x');
@@ -1398,13 +1128,9 @@ fn watching_a_test_reruns_it_after_a_save_and_reports_it_turning_red() {
     assert!(app.tick_test_watch());
     assert_eq!(app.testing.status_of("parse::a"), Some(TestStatus::Running));
     assert_eq!(app.testing.status_of("parse::b"), Some(TestStatus::Passed));
-    assert_eq!(
-        app.sidebar_view,
-        SidebarView::Explorer,
-        "a rerun never moves the sidebar"
-    );
+    assert_eq!(app.sidebar_view, SidebarView::Explorer);
 
-    // The rerun ends red: the status says which test, once.
+    // The rerun ends red: status names the failed test.
     app.testing.apply_case(TestCase {
         name: "parse::a".into(),
         status: TestStatus::Failed,
@@ -1418,13 +1144,11 @@ fn watching_a_test_reruns_it_after_a_save_and_reports_it_turning_red() {
     );
 }
 
-/// #845: a discovery that failed without listing anything showed an empty
-/// tree and no reason; the reason was in OUTPUT, unannounced. The Testing
-/// view now points there, and both a click on the pointer and `o` open the
-/// bottom panel on OUTPUT with the Test Runner channel selected, whichever
-/// channel it was showing.
+/// #845: after a failed discovery, clicking the output hint or pressing `o`
+/// inside the Testing view opens OUTPUT on the Test Runner channel, whereas
+/// pressing `o` while the editor has focus still types `'o'` into the buffer.
 #[test]
-fn a_failed_discovery_opens_the_test_runner_output_on_click_or_o() {
+fn failed_discovery_output_hint_and_o_key_routing() {
     use crate::output::{CHANNEL_TESTS, OutputLevel};
     crate::output::push(
         CHANNEL_TESTS,
@@ -1433,8 +1157,7 @@ fn a_failed_discovery_opens_the_test_runner_output_on_click_or_o() {
     );
     let other = "app-test-runner-output-other";
     crate::output::push(other, OutputLevel::Info, "unrelated");
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut app = editor_app_with_lines(&["ab"]);
     app.set_sidebar_view(SidebarView::Testing);
     app.testing
         .on_busy_started(crate::testing::model::Activity::Discovering);
@@ -1443,6 +1166,16 @@ fn a_failed_discovery_opens_the_test_runner_output_on_click_or_o() {
     let hint = app.testing.last_output_hint;
     assert!(hint.width > 0, "the failed discovery points at its output");
     assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+
+    // With Editor focused, `o` types a character and leaves the bottom panel alone.
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_col = 2;
+    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines, vec!["abo"]);
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+
+    // Clicking the hint or pressing `o` in Testing opens OUTPUT > Test Runner.
     left_click(&mut app, hint.x, hint.y);
     assert_eq!(app.bottom_panel_tab, BottomPanelTab::Output);
     assert_eq!(app.output.selected_name().as_deref(), Some(CHANNEL_TESTS));
@@ -1457,108 +1190,68 @@ fn a_failed_discovery_opens_the_test_runner_output_on_click_or_o() {
     assert_eq!(app.output.selected_name().as_deref(), Some(CHANNEL_TESTS));
 }
 
-/// #856: "Running test …" stayed in the status bar long after the run it
-/// announced had finished, because only the Testing tree heard the end.
-/// End to end against a stand-in test runner (a `codeql` script), the
-/// outcome now replaces it: a pass, a failure, and a run that errored
-/// before reporting any test. A message something else put there while
-/// the run was going is left alone.
+/// #856, #1639: against a stand-in CodeQL runner, test runs settle their
+/// `"Running …"` status to pass/fail/fatal outcomes without clobbering newer
+/// statuses, preserve the outcome even after an unsaved-file warning, keep
+/// unavailable-coverage reasons intact, and avoid scheduling watched reruns
+/// from the pre-run save.
 #[cfg(unix)]
 #[test]
-fn a_finished_test_run_replaces_its_running_status_with_the_outcome() {
-    use crate::testing::model::{TestCase, TestStatus};
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::create_dir_all(root.join("test/Find")).unwrap();
-    std::fs::write(root.join("test/qlpack.yml"), "name: acme/tests\ntests: .\n").unwrap();
-    std::fs::write(root.join("test/Find/Find.qlref"), "Find.ql\n").unwrap();
-    std::fs::write(root.join("test/Find/Find.expected"), "").unwrap();
-    // The stand-in prints `out` and exits with `code`. Each run rewrites
-    // those two, never the program, which may still be starting up.
-    let bin = tempfile::tempdir().unwrap();
-    let (out, code) = (bin.path().join("out"), bin.path().join("code"));
-    let program = bin.path().join("codeql");
-    std::fs::write(
-        &program,
-        format!(
-            "#!/bin/sh\ncat '{}'\nexit \"$(cat '{}')\"\n",
-            out.display(),
-            code.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut app = App::new(root.clone()).unwrap();
-    let _config = add_codeql(&mut app);
-    app.set_codeql_program(program);
-    app.testing.apply_case(TestCase {
-        name: "test/Find::Find.qlref".into(),
-        status: TestStatus::NotRun,
-    });
-    let root_s = root.display().to_string();
-    let start = |app: &mut App, stdout: &str, exit: i32| {
-        std::fs::write(&out, stdout.replace("@ROOT@", &root_s)).unwrap();
-        std::fs::write(&code, exit.to_string()).unwrap();
-        app.run_named_test(String::from("Find.qlref"));
-        assert_eq!(app.status, "Running test test/Find::Find.qlref");
-    };
-    let finish = |app: &mut App| {
-        crate::test_budget::await_spawned(
-            std::time::Duration::from_millis(500),
-            "the stand-in test run to finish",
-            || {
-                let _ = app.test_worker.drain(&mut app.testing);
-                app.tick_test_watch();
-                !app.testing.is_busy()
-            },
-        );
-    };
-    let pass = "[1/1 comp 1s eval 9ms] PASSED @ROOT@/test/Find/Find.qlref\n";
+fn stand_in_test_run_outcomes_unsaved_warning_watch_save_and_coverage_refusal() {
+    let mut s = CodeqlStandIn::new();
 
-    start(&mut app, pass, 0);
-    finish(&mut app);
-    assert!(
-        app.status.starts_with("Find.qlref passed ("),
-        "{}",
-        app.status
+    // Unavailable coverage run keeps its refusal reason and restores the row.
+    s.app
+        .run_scope_with_coverage(String::from("test/Find::Find.qlref"), false);
+    assert_eq!(
+        s.app.status,
+        "Running test test/Find::Find.qlref with coverage"
+    );
+    s.finish();
+    assert_eq!(s.app.status, "Coverage is not available for CodeQL tests");
+    assert_eq!(
+        s.app.testing.status_of("test/Find::Find.qlref"),
+        Some(crate::testing::model::TestStatus::NotRun)
     );
 
-    start(
-        &mut app,
+    // Pass, failure, fatal runner error, and non-clobbering of newer status.
+    s.will(STAND_IN_PASS, 0);
+    s.app.run_named_test(String::from("Find.qlref"));
+    assert_eq!(s.app.status, "Running test test/Find::Find.qlref");
+    s.finish();
+    assert!(
+        s.app.status.starts_with("Find.qlref passed ("),
+        "{}",
+        s.app.status
+    );
+
+    s.will(
         "[1/1 comp 1s eval 9ms] FAILED(RESULT) @ROOT@/test/Find/Find.qlref\n\
          --- expected\n+++ actual\n+| 1 |\n",
         1,
     );
-    finish(&mut app);
+    s.app.run_named_test(String::from("Find.qlref"));
+    s.finish();
     assert!(
-        app.status.starts_with("Find.qlref failed ("),
+        s.app.status.starts_with("Find.qlref failed ("),
         "{}",
-        app.status
+        s.app.status
     );
 
-    start(&mut app, "A fatal error occurred: no pack here\n", 2);
-    finish(&mut app);
-    assert_eq!(app.status, "Run failed — see OUTPUT › Test Runner");
+    s.will("A fatal error occurred: no pack here\n", 2);
+    s.app.run_named_test(String::from("Find.qlref"));
+    s.finish();
+    assert_eq!(s.app.status, "Run failed — see OUTPUT › Test Runner");
 
-    start(&mut app, pass, 0);
-    app.status = String::from("Saved Find.ql");
-    finish(&mut app);
-    assert_eq!(
-        app.status, "Saved Find.ql",
-        "a newer message is not clobbered"
-    );
-}
-
-/// #1639: a test run started with saving turned off shows the unsaved
-/// file's warning in front of its "Running …" status, and its outcome
-/// still replaces that status when it ends.
-#[cfg(unix)]
-#[test]
-fn a_test_run_started_with_the_unsaved_warning_still_reports_its_outcome() {
-    let mut s = CodeqlStandIn::new();
     s.will(STAND_IN_PASS, 0);
+    s.app.run_named_test(String::from("Find.qlref"));
+    s.app.status = String::from("Saved Find.ql");
+    s.finish();
+    assert_eq!(s.app.status, "Saved Find.ql");
+
+    // Unsaved warning prefix still settles to the test outcome when finished.
     let file = PathBuf::from(&s.root).join("test/Find/Find.ql");
+    assert!(file.starts_with(&s.app.active_test_root));
     std::fs::write(&file, "old\n").unwrap();
     s.app.editor.open_pinned(&file).unwrap();
     s.app.editor.insert_str("new\n");
@@ -1574,100 +1267,19 @@ fn a_test_run_started_with_the_unsaved_warning_still_reports_its_outcome() {
         "{}",
         s.app.status
     );
-}
 
-/// #1639: with a watched scope, the save a test run makes before it
-/// starts schedules no second, watched run after it.
-#[cfg(unix)]
-#[test]
-fn the_save_before_a_test_run_schedules_no_watched_rerun() {
-    let mut s = CodeqlStandIn::new();
-    s.will(STAND_IN_PASS, 0);
+    // Pre-run save under watch mode writes the file without scheduling a watched rerun.
+    s.app.save_before_debug = true;
     s.app
         .testing
         .watch
         .toggle(crate::testing::watch::WatchScope::All);
-    let file = PathBuf::from(&s.root).join("test/Find/Find.ql");
-    assert!(file.starts_with(&s.app.active_test_root));
-    std::fs::write(&file, "old\n").unwrap();
-    s.app.editor.open_pinned(&file).unwrap();
-    s.app.editor.insert_str("new\n");
     s.app.run_named_test(String::from("Find.qlref"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nold\n");
     assert_eq!(s.app.testing.watch.due_at(), None);
     s.finish();
     assert!(!s.app.testing.is_busy());
     assert_eq!(s.app.testing.watch.due_at(), None);
-}
-
-/// #856 guard: a coverage run that never ran (CodeQL tests have no source
-/// lines to cover) ends with no verdict. Its reason stays in the status
-/// bar rather than a made-up outcome, and the test's row goes back to
-/// how it was.
-#[cfg(unix)]
-#[test]
-fn a_coverage_run_that_never_ran_keeps_its_reason_in_the_status() {
-    let mut s = CodeqlStandIn::new();
-    s.app
-        .run_scope_with_coverage(String::from("test/Find::Find.qlref"), false);
-    assert_eq!(
-        s.app.status,
-        "Running test test/Find::Find.qlref with coverage"
-    );
-    s.finish();
-    assert_eq!(s.app.status, "Coverage is not available for CodeQL tests");
-    assert_eq!(
-        s.app.testing.status_of("test/Find::Find.qlref"),
-        Some(crate::testing::model::TestStatus::NotRun)
-    );
-}
-
-/// #845 guard: `o` opens the runner's output only from the Testing view
-/// itself. With that view showing a failed discovery but the editor
-/// focused, `o` is a character typed into the buffer, and the bottom
-/// panel stays where it was.
-#[test]
-fn o_typed_in_the_editor_beside_a_failed_discovery_stays_a_character() {
-    let mut app = editor_app_with_lines(&["ab"]);
-    app.set_sidebar_view(SidebarView::Testing);
-    app.testing
-        .on_busy_started(crate::testing::model::Activity::Discovering);
-    app.testing.on_finished(Some(false));
-    draw(&mut app, 100, 30);
-    assert!(app.testing.last_output_hint.width > 0);
-    app.focus_pane(Pane::Editor);
-    app.editor.cursor_col = 2;
-    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(app.editor.lines, vec!["abo"]);
-    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
-}
-
-/// #263: the coverage report opens as a tab, least covered file first,
-/// and without a run it says how to get one.
-#[test]
-fn show_coverage_report_opens_the_last_run_as_a_tab() {
-    use crate::widgets::command_palette::Command;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.run_command(Command::TestingShowCoverageReport);
-    assert!(app.status.contains("No coverage yet"), "{}", app.status);
-    let root = app.active_test_root.clone();
-    app.testing.coverage = Some(crate::testing::coverage::Coverage::from_lcov(
-        "SF:a.rs\nDA:1,1\nDA:2,0\nend_of_record\n",
-        &root,
-    ));
-    app.run_command(Command::TestingShowCoverageReport);
-    assert_eq!(
-        app.editor.path.as_deref(),
-        Some(Path::new("Coverage Report"))
-    );
-    assert_eq!(app.editor.lines[0], "Coverage: 50.0% of 2 lines");
-    assert!(
-        app.editor.lines[2].ends_with(" a.rs"),
-        "{:?}",
-        app.editor.lines
-    );
 }
 
 /// #263 against real pytest-cov: "Run Test at Cursor with Coverage" runs
@@ -1725,64 +1337,6 @@ fn a_real_scoped_coverage_run_covers_only_the_test_at_the_cursor() {
     );
 }
 
-/// #263: the open file rewritten on disk under a clean buffer dims its
-/// coverage marks, as an edit in the buffer does: they describe old text.
-#[test]
-fn an_external_rewrite_of_the_open_file_dims_its_coverage() {
-    use crate::testing::coverage::Coverage;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let file = root.join("f.rs");
-    std::fs::write(&file, "fn a() {}\nfn b() {}\n").unwrap();
-    let mut app = App::new(root.clone()).unwrap();
-    app.editor.open_pinned(&file).unwrap();
-    app.testing.on_coverage(Ok(Coverage::from_lcov(
-        "SF:f.rs\nDA:1,3\nDA:2,0\nend_of_record\n",
-        &root,
-    )));
-    assert!(app.sync_coverage());
-    assert!(!app.editor.coverage.as_ref().unwrap().stale);
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    std::fs::write(&file, "fn b() {}\n\nfn a() {}\n").unwrap();
-    assert!(app.reload_open_file_after_external_change());
-    app.sync_coverage();
-    assert!(
-        app.editor.coverage.as_ref().unwrap().stale,
-        "the reloaded file's marks are stale"
-    );
-}
-
-/// #263: a watched scope reruns on a source save, but not on a save of a
-/// file git ignores (build output, a `.env`).
-#[test]
-fn a_save_of_an_ignored_file_does_not_rerun_watched_tests() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    git_init(&root);
-    std::fs::write(root.join(".gitignore"), "*.log\nout/\n").unwrap();
-    std::fs::create_dir_all(root.join("out")).unwrap();
-    let mut app = App::new(root.clone()).unwrap();
-    app.active_test_root = root.clone();
-    app.testing
-        .watch
-        .toggle(crate::testing::watch::WatchScope::All);
-    let later = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    for ignored in ["run.log", "out/gen.rs"] {
-        app.record_history_snapshot_of(&root.join(ignored), Default::default(), None);
-        assert_eq!(
-            app.testing.watch.take_due(later, false),
-            None,
-            "{ignored} is ignored"
-        );
-    }
-    app.record_history_snapshot_of(&root.join("lib.rs"), Default::default(), None);
-    assert_eq!(
-        app.testing.watch.take_due(later, false),
-        Some(crate::testing::watch::WatchScope::All),
-        "a source save reruns"
-    );
-}
-
 /// #263 against a real cargo-llvm-cov: "Run All Tests with Coverage" on a
 /// crate marks the lines its test ran green and a function no test calls
 /// red, with a percentage between. Needs `cargo llvm-cov` (and the
@@ -1833,36 +1387,6 @@ fn a_real_cargo_llvm_cov_run_marks_the_covered_file() {
         "{:?}",
         lens.percent
     );
-}
-
-/// #1534: a run asked for while another is in flight says why nothing
-/// happened and how to stop the one running, instead of doing nothing.
-#[test]
-fn a_test_run_while_one_is_in_flight_says_how_to_stop_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"t\"\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.testing
-        .on_busy_started(crate::testing::model::Activity::Running);
-    app.run_all_tests();
-    assert_eq!(app.status, TEST_RUN_IN_PROGRESS);
-    app.status.clear();
-    app.run_test(String::from("m::a"));
-    assert_eq!(app.status, TEST_RUN_IN_PROGRESS);
-}
-
-/// #1534: `s` in the Testing view cancels a run in flight; with nothing
-/// running, Testing: Cancel Test Run says so.
-#[test]
-fn cancel_test_run_stops_a_run_and_says_so_when_idle() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.cancel_test_run();
-    assert_eq!(app.status, "No test run in progress");
-    app.testing
-        .on_busy_started(crate::testing::model::Activity::Running);
-    app.handle_testing_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
-    assert_eq!(app.status, "Cancelling test run");
 }
 
 /// #2592: a test run whose runner crashed ends and the status line says
@@ -1937,4 +1461,97 @@ fn testing_view_follows_the_theme_and_shows_focus() {
             );
         }
     }
+}
+
+/// #1073: when a watched test turns red while an unrelated test earlier in the
+/// tree is already red, the watch notice and Go to First Failure must name the
+/// watched failure that just ran rather than the stale failure.
+#[test]
+fn watch_mode_newly_red_names_watched_failure_over_stale_tree_failure() {
+    use crate::testing::model::{TestCase, TestStatus};
+    use crate::testing::watch::WatchScope;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Initial full run: `a_stale` fails, `z_watched` passes.
+    app.testing.apply_case(TestCase {
+        name: String::from("tests/test_pricing.py::test_a_stale"),
+        status: TestStatus::Failed,
+    });
+    app.testing.apply_case(TestCase {
+        name: String::from("tests/test_pricing.py::test_z_watched"),
+        status: TestStatus::Passed,
+    });
+    app.testing.on_finished(Some(false));
+    app.testing.take_finished();
+
+    // Watch `test_z_watched`, trigger its rerun, and let it fail.
+    let watched = String::from("tests/test_pricing.py::test_z_watched");
+    app.testing.watch.toggle(WatchScope::Test(watched.clone()));
+    let now = std::time::Instant::now();
+    app.testing
+        .watch
+        .on_saved(&tmp.path().join("x.py"), tmp.path(), now);
+    assert_eq!(
+        app.testing
+            .watch
+            .take_due(now + crate::testing::watch::DEBOUNCE, false),
+        Some(WatchScope::Test(watched.clone()))
+    );
+    app.testing.start_single(&watched);
+    app.testing.apply_case(TestCase {
+        name: watched.clone(),
+        status: TestStatus::Failed,
+    });
+    app.testing.on_finished(Some(false));
+
+    assert!(app.tick_test_watch());
+    assert_eq!(
+        app.status,
+        format!("Watched tests failed: {watched} (Testing: Go to First Failure)")
+    );
+    assert_eq!(app.testing.first_failed(), Some(watched.clone()));
+
+    // Once the watched test passes again, Go to First Failure falls back to
+    // the remaining red test in the tree.
+    let now_pass = std::time::Instant::now();
+    app.testing
+        .watch
+        .on_saved(&tmp.path().join("x.py"), tmp.path(), now_pass);
+    app.testing
+        .watch
+        .take_due(now_pass + crate::testing::watch::DEBOUNCE, false);
+    app.testing.start_single(&watched);
+    app.testing.apply_case(TestCase {
+        name: watched.clone(),
+        status: TestStatus::Passed,
+    });
+    app.testing.on_finished(Some(true));
+    app.tick_test_watch();
+    assert_eq!(
+        app.testing.first_failed(),
+        Some(String::from("tests/test_pricing.py::test_a_stale"))
+    );
+
+    // If a watched single-test rerun fails without producing a case result
+    // (e.g. syntax/import error), it must NOT blame the unrelated stale test.
+    let now2 = std::time::Instant::now();
+    app.testing
+        .watch
+        .on_saved(&tmp.path().join("x.py"), tmp.path(), now2);
+    app.testing
+        .watch
+        .take_due(now2 + crate::testing::watch::DEBOUNCE, false);
+    app.testing.start_single(&watched);
+    app.testing.on_finished(Some(false));
+    assert!(app.tick_test_watch());
+    // Mirror the production tick (`tick_debugger_and_tests`), which consumes
+    // the one-shot `failed_run` notification latch right after `tick_test_watch`.
+    assert!(app.testing.take_failed_run());
+    assert_eq!(app.status, "Watched tests failed");
+    assert_eq!(
+        app.testing.first_failed(),
+        None,
+        "Go to First Failure must not open an unrelated stale failure when the watched run failed without case results"
+    );
 }

@@ -325,9 +325,12 @@ impl ServerConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::lsp::install::{ArchiveKind, Provision};
+    use crate::prefs::LspServerPrefs;
+
     #[test]
     fn user_args_follow_a_servers_own() {
-        use crate::prefs::LspServerPrefs;
         let mut cfg = ServerConfig::ty();
         cfg.name = "zz-user-args-test";
         let plain = cfg.clone();
@@ -347,26 +350,6 @@ mod tests {
         assert_eq!(other.with_user_args().args, ["server"]);
         set_user_args(&Default::default());
         assert_eq!(cfg.with_user_args().args, ["server"]);
-    }
-
-    use super::*;
-
-    #[test]
-    fn from_extension_known() {
-        assert_eq!(Language::from_extension("py"), Some(Language::PYTHON));
-        assert_eq!(Language::from_extension("PY"), Some(Language::PYTHON));
-        assert_eq!(Language::from_extension("pyi"), Some(Language::PYTHON));
-        assert_eq!(Language::from_extension("ts"), Some(Language::TYPESCRIPT));
-        assert_eq!(Language::from_extension("mts"), Some(Language::TYPESCRIPT));
-        assert_eq!(Language::from_extension("cts"), Some(Language::TYPESCRIPT));
-        assert_eq!(Language::from_extension("tsx"), Some(Language::TSX));
-        assert_eq!(Language::from_extension("js"), Some(Language::JAVASCRIPT));
-        assert_eq!(Language::from_extension("mjs"), Some(Language::JAVASCRIPT));
-        assert_eq!(Language::from_extension("jsx"), Some(Language::JSX));
-        assert_eq!(Language::from_extension("rs"), Some(Language::RUST));
-        assert_eq!(Language::from_extension("go"), Some(Language::GO));
-        assert_eq!(Language::from_extension("yml"), Some(Language::YAML));
-        assert_eq!(Language::from_extension("lua"), Some(Language::LUA));
     }
 
     /// #1084: croft's own settings, keybindings and snippets files, under
@@ -391,22 +374,33 @@ mod tests {
         assert_eq!(Language::from_path(&dir.join("profile")), None);
     }
 
+    /// Extension lookup handles known/case-insensitive/unknown extensions and
+    /// `from_lsp_id` round-trips every first-party wire `languageId`.
     #[test]
-    fn from_extension_unknown() {
-        assert_eq!(Language::from_extension("xyz"), None);
-        assert_eq!(Language::from_extension(""), None);
-    }
+    fn language_extension_and_lsp_id_lookups() {
+        for (ext, expected) in [
+            ("py", Some(Language::PYTHON)),
+            ("PY", Some(Language::PYTHON)),
+            ("pyi", Some(Language::PYTHON)),
+            ("ts", Some(Language::TYPESCRIPT)),
+            ("mts", Some(Language::TYPESCRIPT)),
+            ("cts", Some(Language::TYPESCRIPT)),
+            ("tsx", Some(Language::TSX)),
+            ("js", Some(Language::JAVASCRIPT)),
+            ("mjs", Some(Language::JAVASCRIPT)),
+            ("jsx", Some(Language::JSX)),
+            ("rs", Some(Language::RUST)),
+            ("go", Some(Language::GO)),
+            ("yml", Some(Language::YAML)),
+            ("lua", Some(Language::LUA)),
+            ("xyz", None),
+            ("", None),
+        ] {
+            assert_eq!(Language::from_extension(ext), expected, "ext={ext:?}");
+        }
 
-    #[test]
-    fn lsp_id_react_variants() {
         assert_eq!(Language::TSX.lsp_id(), "typescriptreact");
         assert_eq!(Language::JSX.lsp_id(), "javascriptreact");
-    }
-
-    #[test]
-    fn from_lsp_id_round_trips_every_language() {
-        // `from_lsp_id` is the inverse of `lsp_id`; an extension manifest names
-        // languages by their wire id, so the two must never drift.
         for lang in [
             Language::PYTHON,
             Language::TYPESCRIPT,
@@ -423,78 +417,94 @@ mod tests {
             Language::HTML,
             Language::CSS,
         ] {
-            assert_eq!(Language::from_lsp_id(lang.lsp_id()), Some(lang));
+            assert_eq!(Language::from_lsp_id(lang.lsp_id()), Some(lang), "{lang:?}");
         }
         assert_eq!(Language::from_lsp_id("nonesuch"), None);
     }
 
+    /// Executable spec invariants for first-party server configs (#927, #930):
+    /// commands/args/languages, provisioning backends, Termux fallback without
+    /// Android glibc target, and no isolated `cargo.targetDir` init options.
     #[test]
-    fn ty_config() {
-        let c = ServerConfig::ty();
-        assert_eq!(c.name, "ty");
-        assert_eq!(c.command, "ty");
-        assert_eq!(c.args, vec!["server"]);
-        assert_eq!(c.language, Language::PYTHON);
-        // Python servers are provisioned via uv (PyPI), so a fresh box gets
-        // them with no manual install and no node dependency.
+    fn server_config_spec_invariants() {
+        let ty = ServerConfig::ty();
+        let basedpyright = ServerConfig::basedpyright();
+        let ruff = ServerConfig::ruff();
+        let vtsls = ServerConfig::vtsls();
+        let ra = ServerConfig::rust_analyzer();
+        let gopls = ServerConfig::gopls();
+
+        for (cfg, name, command, args, lang) in [
+            (&ty, "ty", "ty", &["server"][..], Language::PYTHON),
+            (
+                &basedpyright,
+                "basedpyright",
+                "basedpyright-langserver",
+                &["--stdio"][..],
+                Language::PYTHON,
+            ),
+            (&ruff, "ruff", "ruff", &["server"][..], Language::PYTHON),
+            (
+                &vtsls,
+                "vtsls",
+                "vtsls",
+                &["--stdio"][..],
+                Language::TYPESCRIPT,
+            ),
+            (
+                &ra,
+                "rust-analyzer",
+                "rust-analyzer",
+                &[][..],
+                Language::RUST,
+            ),
+            (&gopls, "gopls", "gopls", &["serve"][..], Language::GO),
+        ] {
+            assert_eq!(cfg.name, name);
+            assert_eq!(cfg.command, command, "{name}");
+            assert_eq!(cfg.args, args, "{name}");
+            assert_eq!(cfg.language, lang, "{name}");
+        }
+
+        // rust-analyzer must share the default `target/` (no `cargo.targetDir`
+        // isolation), and default servers send no initializationOptions.
+        assert!(
+            ra.initialization_options.is_none(),
+            "rust-analyzer must not send cargo.targetDir (the isolated dir never primes on a big crate)"
+        );
+        assert!(ty.initialization_options.is_none());
+        assert!(gopls.initialization_options.is_none());
+
         assert_eq!(
-            c.provision,
-            Some(crate::lsp::install::Provision::Uv {
+            ty.provision,
+            Some(Provision::Uv {
                 package: "ty",
                 version: None,
                 bin: "ty",
                 termux_pkg: Some("ty"),
             })
         );
-    }
-
-    #[test]
-    fn basedpyright_config() {
-        let c = ServerConfig::basedpyright();
-        assert_eq!(c.command, "basedpyright-langserver");
-        assert_eq!(c.args, vec!["--stdio"]);
-    }
-
-    #[test]
-    fn ruff_config() {
-        let c = ServerConfig::ruff();
-        assert_eq!(c.command, "ruff");
-        assert_eq!(c.args, vec!["server"]);
-        assert_eq!(c.language, Language::PYTHON);
-    }
-
-    #[test]
-    fn vtsls_config() {
-        let c = ServerConfig::vtsls();
-        assert_eq!(c.command, "vtsls");
-        assert_eq!(c.args, vec!["--stdio"]);
-        assert_eq!(c.language, Language::TYPESCRIPT);
-        // vtsls is npm-provisioned and version-pinned for local/remote parity.
+        assert!(basedpyright.provision.is_none());
         assert_eq!(
-            c.provision,
-            Some(crate::lsp::install::Provision::Npm {
+            vtsls.provision,
+            Some(Provision::Npm {
                 package: "@vtsls/language-server",
                 version: Some("0.3.0"),
                 bin: "vtsls",
             })
         );
-    }
+        // #930: without a gopls on PATH, croft builds a pinned one with `go`.
+        assert_eq!(
+            gopls.provision,
+            Some(Provision::Go {
+                package: "golang.org/x/tools/gopls",
+                version: Some("v0.23.0"),
+                bin: "gopls",
+            })
+        );
 
-    #[test]
-    fn path_only_servers_have_no_provision() {
-        // basedpyright is expected on the user's toolchain PATH; croft doesn't
-        // install it. (rust-analyzer and gopls USED to be here too, but now
-        // carry a Binary and a Go provision.)
-        assert!(ServerConfig::basedpyright().provision.is_none());
-    }
-
-    #[test]
-    fn rust_analyzer_provisions_as_binary_with_termux_fallback() {
-        // rust-analyzer is PATH-first (resolve_config probes PATH + ~/.cargo/bin
-        // before downloading), but no longer PATH-ONLY: when absent croft
-        // downloads the official release `.gz`, and on Termux reroutes to
-        // `pkg install rust-analyzer` since the glibc build can't run on bionic.
-        use crate::lsp::install::{ArchiveKind, Provision};
+        // #927: rust-analyzer downloads the release `.gz`, with Termux pkg
+        // fallback and no glibc `android` target.
         let Some(Provision::Binary {
             bin,
             archive,
@@ -502,7 +512,7 @@ mod tests {
             termux_pkg,
             targets,
             ..
-        }) = ServerConfig::rust_analyzer().provision
+        }) = ra.provision
         else {
             panic!("rust-analyzer must carry a Binary provision");
         };
@@ -510,54 +520,7 @@ mod tests {
         assert_eq!(archive, ArchiveKind::Gz);
         assert_eq!(bin_path, None);
         assert_eq!(termux_pkg, Some("rust-analyzer"));
-        // No `android` key: Android is served by the Termux pkg fallback.
         assert!(!targets.iter().any(|(k, _)| k.starts_with("android")));
         assert!(targets.iter().any(|(k, _)| *k == "linux-x86_64"));
-    }
-
-    #[test]
-    fn rust_analyzer_config() {
-        let c = ServerConfig::rust_analyzer();
-        assert_eq!(c.command, "rust-analyzer");
-        assert!(c.args.is_empty());
-        assert_eq!(c.language, Language::RUST);
-    }
-
-    #[test]
-    fn rust_analyzer_shares_the_default_target_dir() {
-        // rust-analyzer must NOT isolate its `cargo check` into
-        // `target/rust-analyzer/`. On a large crate that isolated dir is always
-        // cold, so the initial crate-graph prime effectively never finishes and
-        // hover / completion / semantic tokens come back empty. Sharing the
-        // default `target/` lets RA reuse the warm artifacts the user's
-        // `cargo build` already produced, so it primes in seconds.
-        let c = ServerConfig::rust_analyzer();
-        assert!(
-            c.initialization_options.is_none(),
-            "rust-analyzer must not send cargo.targetDir (the isolated dir never primes on a big crate)"
-        );
-    }
-
-    #[test]
-    fn most_servers_send_no_initialization_options() {
-        assert!(ServerConfig::ty().initialization_options.is_none());
-        assert!(ServerConfig::gopls().initialization_options.is_none());
-    }
-
-    #[test]
-    fn gopls_config() {
-        let c = ServerConfig::gopls();
-        assert_eq!(c.command, "gopls");
-        assert_eq!(c.args, vec!["serve"]);
-        assert_eq!(c.language, Language::GO);
-        // #930: without a gopls on PATH, croft builds a pinned one with `go`.
-        assert_eq!(
-            c.provision,
-            Some(crate::lsp::install::Provision::Go {
-                package: "golang.org/x/tools/gopls",
-                version: Some("v0.23.0"),
-                bin: "gopls",
-            })
-        );
     }
 }

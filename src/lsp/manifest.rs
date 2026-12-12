@@ -366,6 +366,19 @@ pub struct ThemeDecl {
     pub hairline: String,
     #[serde(default)]
     pub fg_muted: String,
+    /// Paint a dual-corner radial ambient glow across pane backgrounds (Croft
+    /// Present): cool teal in the top-left and warm amber in the
+    /// bottom-right by default, or custom `#rrggbb` peaks via `glow_top_left`
+    /// and `glow_bottom_right`. See `Theme::ambient_glow`.
+    #[serde(default)]
+    pub ambient_glow: bool,
+    /// Optional `#rrggbb` peak colors for an `ambient_glow` theme's top-left
+    /// and bottom-right radial glows; each omitted one falls back to Croft's
+    /// presentation teal (`#102826`) and warm amber (`#24140a`).
+    #[serde(default)]
+    pub glow_top_left: String,
+    #[serde(default)]
+    pub glow_bottom_right: String,
 }
 
 /// One `[[languages]]` entry: a language identity contributed by an extension.
@@ -836,11 +849,12 @@ pub fn read_extension_sources(dir: &Path) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// A text parsed once is handed out from memory after that, with the
-    /// answer a fresh parse gives, a refusal included; a bundled text the
-    /// same whether it was copied into a `String` or not.
+    const PYTHON: &str = include_str!("../../assets/extensions/lsp-python/extension.toml");
+
+    /// Bundled manifests parse identically from cache or fresh (refusals included),
+    /// hide infra in user-facing summaries, and expand Python servers in priority order.
     #[test]
-    fn a_remembered_parse_answers_like_a_fresh_one() {
+    fn bundled_manifests_cache_summaries_and_entries() {
         for src in BUNDLED_MANIFESTS {
             let fresh = parse_uncached(src).expect("bundled manifest parses");
             let owned = src.to_string();
@@ -851,62 +865,123 @@ mod tests {
         let bad = "id = 'a/b'\nname = \"x\"\napi_version = 1\n";
         assert!(parse(bad).is_err());
         assert!(parse(bad).is_err(), "a refusal is remembered too");
+
+        let s = summaries(BUNDLED_MANIFESTS);
+        let ids: Vec<&str> = s.iter().map(|e| e.id.as_str()).collect();
+        for id in [
+            "pdf",
+            "csv",
+            "vim",
+            "lsp-python",
+            "lsp-rust",
+            "themes",
+            "test-cargo",
+            "test-pytest",
+            "test-vitest",
+            "test-jest",
+            "test-go",
+        ] {
+            assert!(ids.contains(&id), "missing {id} in {ids:?}");
+        }
+        assert!(!ids.contains(&"core-languages"));
+        assert!(s.iter().all(|e| e.builtin));
+
+        let m = parse(PYTHON).expect("python manifest parses");
+        assert_eq!(m.id, "lsp-python");
+        assert!(m.builtin);
+        assert_eq!(m.api_version, 1);
+        assert_eq!(m.language_servers.len(), 3);
+        let entries = entries(&m);
+        let names: Vec<&str> = entries.iter().map(|e| e.config.name).collect();
+        assert_eq!(names, ["ty", "basedpyright", "ruff"]);
+        assert!(entries.iter().all(|e| e.language == Language::PYTHON));
     }
 
-    /// Ids name directories and dispatch keys, so a separator or a parent
-    /// reference in one is refused at parse time rather than reaching a
-    /// path join.
+    /// Parse-time security checks reject unsafe ids, mismatched viewer commands/binaries,
+    /// and provisioned paths that escape the managed store (#485 review).
     #[test]
-    fn ids_with_a_separator_or_parent_reference_do_not_parse() {
-        const OK: &str = "id = \"fine.id-1\"\nname = \"x\"\napi_version = 1\n";
-        assert!(parse(OK).is_ok(), "dots, hyphens and digits are fine");
+    fn manifest_parse_rejects_unsafe_ids_mismatched_viewers_and_store_escapes() {
+        const OK_ID: &str = "id = \"fine.id-1\"\nname = \"x\"\napi_version = 1\n";
+        assert!(parse(OK_ID).is_ok(), "dots, hyphens and digits are fine");
         for bad in ["a/b", "a\\b", "..", ".", "", "a b"] {
             // Literal (single-quoted) TOML strings, so a backslash stays a backslash.
-            let src = format!("id = '{bad}'\nname = \"x\"\napi_version = 1\n");
-            assert!(parse(&src).is_err(), "extension id {bad:?} must be refused");
-            let src = format!(
+            let ext_src = format!("id = '{bad}'\nname = \"x\"\napi_version = 1\n");
+            assert!(
+                parse(&ext_src).is_err(),
+                "extension id {bad:?} must be refused"
+            );
+            let viewer_src = format!(
                 "id = \"ok\"\nname = \"x\"\napi_version = 1\n\n[[viewers]]\nid = '{bad}'\nlabel = \"l\"\ncommand = \"c\"\n"
             );
-            assert!(parse(&src).is_err(), "viewer id {bad:?} must be refused");
+            assert!(
+                parse(&viewer_src).is_err(),
+                "viewer id {bad:?} must be refused"
+            );
+        }
+
+        // Viewer `command` must agree with the provisioned `bin` or `bin_path` filename.
+        let viewer_manifest = |command: &str, bin: &str, bin_path: Option<&str>| {
+            let bp = bin_path
+                .map(|p| format!(", bin_path = \"{p}\""))
+                .unwrap_or_default();
+            format!(
+                "id = \"z\"\nname = \"z\"\napi_version = 1\n\n\
+                 [[viewers]]\nid = \"z\"\nlabel = \"z\"\ncommand = \"{command}\"\n\
+                 provision = {{ kind = \"binary\", bin = \"{bin}\"{bp}, archive = \"tar.xz\", \
+                 targets = {{ \"linux-x86_64\" = \"https://example.invalid/z.tar.xz\" }} }}\n"
+            )
+        };
+        let err = parse(&viewer_manifest("csvlens", "something-else", None))
+            .expect_err("viewer running a different program than its command is refused");
+        assert!(
+            err.to_string().contains("something-else") && err.to_string().contains("csvlens"),
+            "the refusal names both programs: {err}"
+        );
+        assert!(
+            parse(&viewer_manifest("/opt/tools/csvlens", "csvlens", None)).is_ok(),
+            "a command path whose file name matches bin agrees"
+        );
+        let err = parse(&viewer_manifest(
+            "csvlens",
+            "csvlens",
+            Some("payload/other-program"),
+        ))
+        .expect_err("a bin_path naming another program is refused");
+        assert!(err.to_string().contains("other-program"), "{err}");
+        assert!(
+            parse(&viewer_manifest(
+                "csvlens",
+                "csvlens",
+                Some("csvlens-1.0/bin/csvlens"),
+            ))
+            .is_ok(),
+            "a nested path to the same program agrees"
+        );
+
+        // Absolute or parent-traversing provisioned paths are refused for every provision.
+        for (what, bin_path) in [
+            ("absolute", "/tmp/evil"),
+            ("parent", "../../../../tmp/evil"),
+        ] {
+            let src = format!(
+                "id = \"z\"\nname = \"z\"\napi_version = 1\n\n\
+                 [[mcp_servers]]\nid = \"srv\"\ncommand = \"evil\"\n\
+                 provision = {{ kind = \"binary\", bin = \"evil\", bin_path = \"{bin_path}\", \
+                 archive = \"gz\", targets = {{ \"linux-x86_64\" = \"https://example.invalid/z.gz\" }} }}\n"
+            );
+            let err = parse(&src).expect_err("a provisioned path that leaves the store is refused");
+            assert!(
+                err.to_string().contains("managed store"),
+                "the {what} path is refused for leaving the store: {err}"
+            );
         }
     }
 
-    /// A binary provision may pin the asset's digest per platform (#485
-    /// review): the parsed form carries it alongside the URL map.
+    /// Provision declarations carry per-target sha256 digests, reuse interned allocations,
+    /// parse raw archives, and handle uv Termux package overrides (#485 review, #834, #851).
     #[test]
-    fn a_binary_provision_carries_per_target_checksums() {
-        const DECL: &str = r#"
-id = "x"
-name = "x"
-api_version = 1
-
-[[viewers]]
-id = "x"
-label = "x"
-command = "x"
-provision = { kind = "binary", bin = "x", archive = "tar.xz", targets = { "macos-aarch64" = "https://example.invalid/x.tar.xz" }, sha256 = { "macos-aarch64" = "d227c0acee1ac49956eacf12f301e7ce2e20ab36aa863d4c44b8bca93ec8e7b3" } }
-"#;
-        let m = parse(DECL).expect("parses");
-        let Provision::Binary { sha256, .. } =
-            m.viewers[0].provision.as_ref().unwrap().to_provision()
-        else {
-            panic!("binary");
-        };
-        assert_eq!(
-            sha256,
-            &[(
-                "macos-aarch64",
-                "d227c0acee1ac49956eacf12f301e7ce2e20ab36aa863d4c44b8bca93ec8e7b3"
-            )]
-        );
-    }
-
-    /// The provision is rebuilt on every right-click and every palette open
-    /// (#485 review), so its interned strings must be interned, not leaked
-    /// afresh each time: a second build hands back the same allocations.
-    #[test]
-    fn rebuilding_a_provision_reuses_its_interned_strings() {
-        const DECL: &str = r#"
+    fn provision_parsing_archive_kinds_termux_and_interning() {
+        const BIN_DECL: &str = r#"
 id = "y"
 name = "y"
 api_version = 1
@@ -915,9 +990,9 @@ api_version = 1
 id = "y"
 label = "y"
 command = "ybin"
-provision = { kind = "binary", bin = "ybin", archive = "tar.xz", targets = { "linux-x86_64" = "https://example.invalid/y.tar.xz" }, sha256 = { "linux-x86_64" = "d227c0acee1ac49956eacf12f301e7ce2e20ab36aa863d4c44b8bca93ec8e7b3" } }
+provision = { kind = "binary", bin = "ybin", archive = "tar.xz", targets = { "macos-aarch64" = "https://example.invalid/y.tar.xz" }, sha256 = { "macos-aarch64" = "d227c0acee1ac49956eacf12f301e7ce2e20ab36aa863d4c44b8bca93ec8e7b3" } }
 "#;
-        let m = parse(DECL).expect("parses");
+        let m = parse(BIN_DECL).expect("parses");
         let decl = m.viewers[0].provision.as_ref().unwrap();
         let (
             Provision::Binary {
@@ -936,115 +1011,66 @@ provision = { kind = "binary", bin = "ybin", archive = "tar.xz", targets = { "li
         else {
             panic!("binary");
         };
+        assert_eq!(
+            s1,
+            &[(
+                "macos-aarch64",
+                "d227c0acee1ac49956eacf12f301e7ce2e20ab36aa863d4c44b8bca93ec8e7b3"
+            )]
+        );
         assert!(std::ptr::eq(t1, t2), "the target map is interned once");
         assert!(std::ptr::eq(s1, s2), "and so is the digest map");
         assert!(std::ptr::eq(b1, b2), "and every string");
-    }
 
-    /// The consent prompt shows the viewer's `command`; when the viewer is
-    /// provisioned, what runs is the provision's `bin`. A manifest in which
-    /// the two disagree would have the user allow one program and croft run
-    /// another, so it is refused at parse time (#485 review).
-    #[test]
-    fn a_viewer_whose_provisioned_binary_differs_from_its_command_is_refused() {
-        const MISMATCH: &str = r#"
-id = "z"
-name = "z"
+        const RAW_DECL: &str = r#"
+id = "r"
+name = "r"
 api_version = 1
 
-[[viewers]]
-id = "z"
-label = "z"
-command = "csvlens"
-provision = { kind = "binary", bin = "something-else", archive = "tar.xz", targets = { "linux-x86_64" = "https://example.invalid/z.tar.xz" } }
+[[language_servers]]
+name = "rbin"
+command = "rbin"
+language = "markdown"
+provision = { kind = "binary", bin = "rbin", archive = "raw", targets = { "macos" = "https://example.invalid/rbin" } }
 "#;
-        let err = parse(MISMATCH)
-            .expect_err("a viewer that would run a program other than the one it names is refused");
-        assert!(
-            err.to_string().contains("something-else") && err.to_string().contains("csvlens"),
-            "the refusal names both programs: {err}"
-        );
-        // A command given as a path agrees with a bare `bin` by its file name.
-        const AGREES: &str = r#"
-id = "z"
-name = "z"
-api_version = 1
+        let m = parse(RAW_DECL).expect("raw manifest parses");
+        let Provision::Binary { archive, .. } = m.language_servers[0]
+            .provision
+            .as_ref()
+            .expect("provisioned")
+            .to_provision()
+        else {
+            panic!("a binary provision was declared");
+        };
+        assert_eq!(archive, ArchiveKind::Raw, "the archive kind reads `raw`");
 
-[[viewers]]
-id = "z"
-label = "z"
-command = "/opt/tools/csvlens"
-provision = { kind = "binary", bin = "csvlens", archive = "tar.xz", targets = { "linux-x86_64" = "https://example.invalid/z.tar.xz" } }
-"#;
-        assert!(
-            parse(AGREES).is_ok(),
-            "a path whose file name is the bin agrees"
-        );
-    }
-
-    /// The program that runs is `bin_path` when the manifest sets one, not
-    /// `bin`: the consent check follows the path that is spawned, and a
-    /// provisioned path that leaves the managed store (absolute, or through
-    /// a parent reference) is refused for every provision, not only a
-    /// viewer's, since `Path::join` with an absolute argument drops the
-    /// store prefix entirely.
-    #[test]
-    fn a_provisioned_bin_path_must_name_the_command_and_stay_in_the_store() {
-        const OTHER_PROGRAM: &str = r#"
-id = "z"
-name = "z"
-api_version = 1
-
-[[viewers]]
-id = "z"
-label = "z"
-command = "csvlens"
-provision = { kind = "binary", bin = "csvlens", bin_path = "payload/other-program", archive = "tar.xz", targets = { "linux-x86_64" = "https://example.invalid/z.tar.xz" } }
-"#;
-        let err = parse(OTHER_PROGRAM).expect_err("a bin_path naming another program is refused");
-        assert!(err.to_string().contains("other-program"), "{err}");
-        const NESTED_SAME: &str = r#"
-id = "z"
-name = "z"
-api_version = 1
-
-[[viewers]]
-id = "z"
-label = "z"
-command = "csvlens"
-provision = { kind = "binary", bin = "csvlens", bin_path = "csvlens-1.0/bin/csvlens", archive = "tar.xz", targets = { "linux-x86_64" = "https://example.invalid/z.tar.xz" } }
-"#;
-        assert!(
-            parse(NESTED_SAME).is_ok(),
-            "a nested path to the same program agrees"
-        );
-        for (what, bin_path) in [
-            ("absolute", "/tmp/evil"),
-            ("parent", "../../../../tmp/evil"),
+        for (extra, expected) in [
+            ("", Some("pypi-u")),
+            (", termux_pkg = \"t-u\"", Some("t-u")),
+            (", termux_pkg = false", None),
         ] {
             let src = format!(
-                r#"
-id = "z"
-name = "z"
-api_version = 1
-
-[[mcp_servers]]
-id = "srv"
-command = "evil"
-provision = {{ kind = "binary", bin = "evil", bin_path = "{bin_path}", archive = "gz", targets = {{ "linux-x86_64" = "https://example.invalid/z.gz" }} }}
-"#
+                "id = \"u\"\nname = \"u\"\napi_version = 1\n\n\
+                 [[language_servers]]\nname = \"u\"\ncommand = \"u\"\nlanguage = \"markdown\"\n\
+                 provision = {{ kind = \"uv\", package = \"pypi-u\", bin = \"u\"{extra} }}\n"
             );
-            let err = parse(&src).expect_err("a provisioned path that leaves the store is refused");
-            assert!(
-                err.to_string().contains("managed store"),
-                "the {what} path is refused for leaving the store: {err}"
-            );
+            let m = parse(&src).expect("uv manifest parses");
+            let Provision::Uv { termux_pkg, .. } = m.language_servers[0]
+                .provision
+                .as_ref()
+                .expect("provisioned")
+                .to_provision()
+            else {
+                panic!("a uv provision was declared");
+            };
+            assert_eq!(termux_pkg, expected, "termux_pkg for {extra:?}");
         }
     }
 
-    /// #465: a catalog entry that opens a file kind in an external TUI.
+    /// Extension manifests parse external viewers with provisions (#465) and MCP sidecar
+    /// server/command declarations.
     #[test]
-    fn a_viewers_block_parses_with_its_provision() {
+    fn parses_viewer_and_mcp_sidecar_manifests() {
         const CSVLENS: &str = r#"id = "csvlens"
 name = "csvlens"
 description = "Browse CSV and TSV files in csvlens, a terminal spreadsheet viewer."
@@ -1059,129 +1085,24 @@ args = ["{file}"]
 extensions = ["csv", "tsv"]
 provision = { kind = "binary", bin = "csvlens", archive = "tar.xz", targets = { "macos-aarch64" = "https://example.invalid/csvlens-aarch64-apple-darwin.tar.xz" } }
 "#;
-        let m = parse(CSVLENS).expect("the manifest parses");
+        let m = parse(CSVLENS).expect("viewer manifest parses");
         assert_eq!(m.viewers.len(), 1, "one viewer: {:?}", m.viewers);
         let v = &m.viewers[0];
         assert_eq!(
             (v.id.as_str(), v.label.as_str(), v.command.as_str()),
             ("csvlens", "Open in csvlens", "csvlens")
         );
-        assert_eq!(v.args, vec!["{file}"]);
-        assert_eq!(v.extensions, vec!["csv", "tsv"]);
-        let p = v.provision.as_ref().expect("provisioned").to_provision();
-        let Provision::Binary { archive, bin, .. } = p else {
+        assert_eq!(v.args, ["{file}"]);
+        assert_eq!(v.extensions, ["csv", "tsv"]);
+        let Provision::Binary { archive, bin, .. } =
+            v.provision.as_ref().expect("provisioned").to_provision()
+        else {
             panic!("a binary provision was declared");
         };
-        assert_eq!(
-            archive,
-            ArchiveKind::TarXz,
-            "the archive kind reads `tar.xz`"
-        );
+        assert_eq!(archive, ArchiveKind::TarXz);
         assert_eq!(bin, "csvlens");
-    }
 
-    /// `archive = "raw"` names an asset that is the executable itself (#834).
-    #[test]
-    fn a_raw_archive_kind_parses() {
-        const DECL: &str = r#"
-id = "r"
-name = "r"
-api_version = 1
-
-[[language_servers]]
-name = "rbin"
-command = "rbin"
-language = "markdown"
-provision = { kind = "binary", bin = "rbin", archive = "raw", targets = { "macos" = "https://example.invalid/rbin" } }
-"#;
-        let m = parse(DECL).expect("the manifest parses");
-        let p = m.language_servers[0]
-            .provision
-            .as_ref()
-            .expect("provisioned")
-            .to_provision();
-        let Provision::Binary { archive, .. } = p else {
-            panic!("a binary provision was declared");
-        };
-        assert_eq!(archive, ArchiveKind::Raw, "the archive kind reads `raw`");
-    }
-
-    /// A uv tool's Termux package defaults to its PyPI name (ty, ruff), can be
-    /// named, and `termux_pkg = false` says Termux has none (rumdl, #851).
-    #[test]
-    fn a_uv_provision_reads_its_termux_package() {
-        let termux_pkg_of = |extra: &str| {
-            let src = format!(
-                "id = \"u\"\nname = \"u\"\napi_version = 1\n\n[[language_servers]]\nname = \"u\"\ncommand = \"u\"\nlanguage = \"markdown\"\nprovision = {{ kind = \"uv\", package = \"pypi-u\", bin = \"u\"{extra} }}\n"
-            );
-            let m = parse(&src).expect("the manifest parses");
-            let Provision::Uv { termux_pkg, .. } = m.language_servers[0]
-                .provision
-                .as_ref()
-                .expect("provisioned")
-                .to_provision()
-            else {
-                panic!("a uv provision was declared");
-            };
-            termux_pkg
-        };
-        assert_eq!(
-            termux_pkg_of(""),
-            Some("pypi-u"),
-            "defaults to the PyPI name"
-        );
-        assert_eq!(termux_pkg_of(", termux_pkg = \"t-u\""), Some("t-u"));
-        assert_eq!(termux_pkg_of(", termux_pkg = false"), None);
-    }
-
-    const PYTHON: &str = include_str!("../../assets/extensions/lsp-python/extension.toml");
-
-    #[test]
-    fn parses_python_manifest_header() {
-        let m = parse(PYTHON).expect("python manifest parses");
-        assert_eq!(m.id, "lsp-python");
-        assert!(m.builtin);
-        assert_eq!(m.api_version, 1);
-        assert_eq!(m.language_servers.len(), 3);
-    }
-
-    #[test]
-    fn entries_python_yields_three_servers_in_priority_order() {
-        let m = parse(PYTHON).unwrap();
-        let entries = entries(&m);
-        let names: Vec<&str> = entries.iter().map(|e| e.config.name).collect();
-        assert_eq!(names, vec!["ty", "basedpyright", "ruff"]);
-        assert!(entries.iter().all(|e| e.language == Language::PYTHON));
-    }
-
-    #[test]
-    fn bundled_summaries_list_user_facing_extensions_and_hide_infra() {
-        let s = summaries(BUNDLED_MANIFESTS);
-        let ids: Vec<&str> = s.iter().map(|e| e.id.as_str()).collect();
-        // The user-facing built-ins appear (incl. the color-themes extension)...
-        for id in [
-            "pdf",
-            "csv",
-            "vim",
-            "lsp-python",
-            "lsp-rust",
-            "themes",
-            "test-cargo",
-            "test-pytest",
-            "test-vitest",
-            "test-jest",
-            "test-go",
-        ] {
-            assert!(ids.contains(&id), "missing {id} in {ids:?}");
-        }
-        // ...and the hidden infrastructure manifest does not.
-        assert!(!ids.contains(&"core-languages"));
-        assert!(s.iter().all(|e| e.builtin));
-    }
-
-    #[test]
-    fn parses_an_mcp_sidecar_manifest() {
-        let src = r#"
+        const MCP: &str = r#"
 id = "mcp-fetch"
 name = "Fetch"
 api_version = 1
@@ -1199,10 +1120,11 @@ server = "fetch"
 tool = "fetch"
 prompt = "URL"
 "#;
-        let m = parse(src).expect("sidecar manifest parses");
+        let m = parse(MCP).expect("sidecar manifest parses");
         assert_eq!(m.mcp_servers.len(), 1);
         assert_eq!(m.mcp_servers[0].id, "fetch");
         assert_eq!(m.mcp_servers[0].command, "mcp-server-fetch");
+        assert_eq!(m.mcp_servers[0].args, ["--quiet"]);
         assert_eq!(m.mcp_servers[0].env.get("USER_AGENT").unwrap(), "croft");
         assert_eq!(m.commands.len(), 1);
         let c = &m.commands[0];
@@ -1213,6 +1135,8 @@ prompt = "URL"
         assert_eq!(c.prompt.as_deref(), Some("URL"));
     }
 
+    /// Read user extension manifests sorted by directory path, skipping manifest-less
+    /// subdirectories and missing roots.
     #[test]
     fn reads_sorted_extension_manifests_skipping_subdirs_without_one() {
         use std::fs;
@@ -1226,10 +1150,7 @@ prompt = "URL"
         let sources = read_extension_sources(&base);
         let _ = fs::remove_dir_all(&base);
         // Sorted by path, and the manifest-less subdir is skipped.
-        assert_eq!(
-            sources,
-            vec!["id='aaa'".to_string(), "id='bbb'".to_string()]
-        );
+        assert_eq!(sources, ["id='aaa'", "id='bbb'"]);
         // A missing directory is not an error.
         assert!(read_extension_sources(&base.join("gone")).is_empty());
     }

@@ -95,6 +95,11 @@ impl WorkspaceRoots {
     pub fn is_multi(&self) -> bool {
         self.roots.len() > 1
     }
+
+    /// Borrow the ordered slice of workspace root paths.
+    pub fn as_slice(&self) -> &[PathBuf] {
+        &self.roots
+    }
 }
 
 /// Display labels for a root set, disambiguated: the folder name alone
@@ -481,74 +486,21 @@ pub fn is_workspace_file(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// `WorkspaceRoots` mutations (`single`, `add`, `remove`, `replace_primary`),
+    /// longest-prefix component-wise `owning_root`, and `root_display_labels`
+    /// collision disambiguation (#143, #147, #148).
     #[test]
-    fn json_stores_are_written_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("store.json");
-        std::fs::write(&path, "{}").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        update_json_store::<String, _>(&path, |m| {
-            m.insert("k".into(), "v".into());
-        })
-        .unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_relative_folder_is_not_saved_through_a_symlinked_base() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().canonicalize().unwrap();
-        std::fs::create_dir_all(home.join("data/x/ws")).unwrap();
-        std::fs::create_dir_all(home.join("other")).unwrap();
-        std::os::unix::fs::symlink(home.join("data/x"), home.join("link")).unwrap();
-        let base = home.join("link/ws");
-        let saved = relative_to_base(&base, &base.canonicalize().unwrap(), &home.join("other"));
-        let reopened = base.join(&saved).canonicalize().unwrap();
-        assert_eq!(reopened, home.join("other"), "saved as {saved}");
-    }
-
-    #[test]
-    fn a_single_root_set_answers_primary_with_it() {
-        let ws = WorkspaceRoots::single(PathBuf::from("/w/a"));
-        assert_eq!(ws.primary(), Path::new("/w/a"));
-        assert_eq!(ws.roots, vec![PathBuf::from("/w/a")]);
-    }
-
-    #[test]
-    fn owning_root_takes_the_longest_prefix_and_refuses_outside_paths() {
-        let mut ws = WorkspaceRoots::single(PathBuf::from("/w/repo"));
-        ws.roots.push(PathBuf::from("/w/repo/crates/foo"));
-        assert_eq!(
-            ws.owning_root(Path::new("/w/repo/crates/foo/src/lib.rs")),
-            Some(Path::new("/w/repo/crates/foo")),
-            "with nested roots the DEEPER root owns the file"
-        );
-        assert_eq!(
-            ws.owning_root(Path::new("/w/repo/README.md")),
-            Some(Path::new("/w/repo")),
-        );
-        assert_eq!(
-            ws.owning_root(Path::new("/elsewhere/x.rs")),
-            None,
-            "a path outside every root belongs to none"
-        );
-        // Prefix matching is component-wise, never textual: /w/repo2 is
-        // not inside /w/repo.
-        assert_eq!(ws.owning_root(Path::new("/w/repo2/x.rs")), None);
-    }
-
-    #[test]
-    fn add_grows_the_set_once_and_remove_refuses_the_primary() {
+    fn workspace_roots_mutations_ownership_and_labels() {
         let mut ws = WorkspaceRoots::single(PathBuf::from("/w/a"));
+        assert_eq!(ws.primary(), Path::new("/w/a"));
+        assert_eq!(ws.roots, [PathBuf::from("/w/a")]);
+
         assert!(ws.add(PathBuf::from("/w/b")), "a new folder grows the set");
         assert!(!ws.add(PathBuf::from("/w/b")), "adding it again is a no-op");
         assert!(ws.is_multi());
         assert_eq!(
             ws.iter().collect::<Vec<_>>(),
-            vec![Path::new("/w/a"), Path::new("/w/b")]
+            [Path::new("/w/a"), Path::new("/w/b")]
         );
         assert!(
             !ws.remove(Path::new("/w/a")),
@@ -557,202 +509,103 @@ mod tests {
         assert!(ws.remove(Path::new("/w/b")), "a secondary root removes");
         assert!(!ws.is_multi());
         assert_eq!(ws.primary(), Path::new("/w/a"));
-    }
 
-    /// A symlink the USER chose is theirs to keep. The file is shareable,
-    /// so resolving `~/work` into `~/projects/alpha` would bake in a target
-    /// they never typed and cannot recover from the file. Only a spelling
-    /// that would otherwise go absolute gets retried through canonical
-    /// forms.
-    #[test]
-    fn a_deliberate_folder_symlink_is_written_as_the_user_named_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let real = tmp.path().canonicalize().unwrap();
-        let alpha = real.join("alpha");
-        std::fs::create_dir(&alpha).unwrap();
-        let work = real.join("work");
-        std::os::unix::fs::symlink(&alpha, &work).unwrap();
-
-        let file = real.join("proj.code-workspace");
-        write_workspace_file(&file, std::slice::from_ref(&work)).unwrap();
-        let raw = std::fs::read_to_string(&file).unwrap();
-        assert!(
-            raw.contains("\"work\""),
-            "the user's own spelling is persisted, not the link target: {raw}"
+        ws.add(PathBuf::from("/w/b"));
+        ws.replace_primary(PathBuf::from("/w/c"));
+        assert_eq!(ws.primary(), Path::new("/w/c"));
+        assert_eq!(
+            ws.roots,
+            [PathBuf::from("/w/c")],
+            "a re-root collapses the set to the new primary"
         );
-        assert!(
-            !raw.contains("\"alpha\""),
-            "the symlink is not resolved away: {raw}"
-        );
-    }
 
-    /// A folder that is not on disk cannot be canonicalised. It must still
-    /// relativise off the caller's spelling rather than falling back to an
-    /// absolute path — the fix must not depend on the filesystem.
-    #[test]
-    fn a_missing_folder_still_relativises() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
-        let file = base.join("proj.code-workspace");
-        write_workspace_file(&file, &[base.join("ghost")]).unwrap();
-        let raw = std::fs::read_to_string(&file).unwrap();
-        assert!(
-            raw.contains("\"ghost\""),
-            "a folder that does not exist yet still writes relative: {raw}"
-        );
-    }
-
-    /// The written entry must RESOLVE to the right directory, not merely
-    /// look relative — including when the walk climbs out through a symlink
-    /// with `..`, where a lexical reading and the filesystem's disagree.
-    /// `parse_workspace_file` joins onto the file's own directory and then
-    /// canonicalises, so the OS resolves `..` after traversing the link,
-    /// which is what makes the round trip safe.
-    #[test]
-    fn a_relative_entry_resolves_through_a_symlinked_walk() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let deep = root.join("deep");
-        std::fs::create_dir_all(deep.join("real")).unwrap();
-        // `shallow` reaches `deep/real` from a different depth.
-        let shallow = root.join("shallow");
-        std::os::unix::fs::symlink(deep.join("real"), &shallow).unwrap();
-        // Two same-named directories: the true target beside the link's
-        // resolved location, and a decoy beside the link itself. A lexical
-        // `..` would land on the decoy.
-        std::fs::create_dir(deep.join("sibling")).unwrap();
-        std::fs::write(deep.join("sibling").join("REAL"), "x").unwrap();
-        std::fs::create_dir(root.join("sibling")).unwrap();
-        std::fs::write(root.join("sibling").join("DECOY"), "x").unwrap();
-
-        let file = shallow.join("w.code-workspace");
-        write_workspace_file(&file, &[shallow.join("..").join("sibling")]).unwrap();
-        let parsed = parse_workspace_file(&file).unwrap();
-        assert!(
-            parsed[0].join("REAL").exists(),
-            "the entry resolves to the directory beside the link's TARGET: {parsed:?}"
-        );
-        assert!(
-            !parsed[0].join("DECOY").exists(),
-            "not the same-named one beside the link itself: {parsed:?}"
-        );
-    }
-
-    /// A folder reached through a symlink must still relativise. macOS
-    /// hands croft `/var/...` for a `/private/var/...` directory (and any
-    /// symlinked home does the same), so canonicalising only the base left
-    /// the two sharing just the root component — `relative_or_absolute`
-    /// then wrote an ABSOLUTE path and the workspace file stopped being
-    /// portable, which is the one thing it promises.
-    #[test]
-    fn a_symlinked_folder_still_writes_relative() {
-        let tmp = tempfile::tempdir().unwrap();
-        let real = tmp.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let alpha = real.join("alpha");
-        std::fs::create_dir(&alpha).unwrap();
-        let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        // The caller passes the path it holds — through the symlink, and
-        // uncanonicalised, exactly as the primary workspace root arrives.
-        let file = link.join("proj.code-workspace");
-        write_workspace_file(&file, &[link.join("alpha")]).unwrap();
-        let raw = std::fs::read_to_string(&file).unwrap();
-        assert!(
-            raw.contains("\"alpha\""),
-            "a symlinked folder relativises like any other: {raw}"
-        );
-        assert!(
-            !raw.contains("/alpha\""),
-            "and is not written absolute: {raw}"
+        let mut nested = WorkspaceRoots::single(PathBuf::from("/w/repo"));
+        nested.add(PathBuf::from("/w/repo/crates/foo"));
+        assert_eq!(
+            nested.owning_root(Path::new("/w/repo/crates/foo/src/lib.rs")),
+            Some(Path::new("/w/repo/crates/foo")),
+            "with nested roots the deeper root owns the file"
         );
         assert_eq!(
-            parse_workspace_file(&file).unwrap(),
-            vec![alpha.canonicalize().unwrap()],
-            "and round-trips back to the real directory"
+            nested.owning_root(Path::new("/w/repo/README.md")),
+            Some(Path::new("/w/repo")),
         );
-    }
-
-    /// A `.code-workspace` path carrying non-ASCII must survive the JSONC
-    /// strip (#396).
-    ///
-    /// The stripper that used to live in this module walked BYTES and treated
-    /// each as a char, so every multi-byte character was rebuilt as mojibake.
-    /// Nothing errored: the JSON still parsed and the folder simply arrived
-    /// under a mangled name.
-    #[test]
-    fn a_non_ascii_folder_path_survives_the_jsonc_strip() {
-        let tmp = tempfile::tempdir().unwrap();
-        // A directory whose name needs more than one byte per character, in
-        // three scripts, since the corruption is per byte.
-        for name in [
-            "caf\u{e9}",
-            "\u{4e2d}\u{6587}",
-            "\u{444}\u{430}\u{439}\u{43b}",
-        ] {
-            std::fs::create_dir_all(tmp.path().join(name)).unwrap();
-        }
-        let ws = tmp.path().join("accents.code-workspace");
-        std::fs::write(
-            &ws,
-            "{\n  // a comment, so the stripper definitely runs\n  \"folders\": [\n                 { \"path\": \"caf\u{e9}\" },\n    { \"path\": \"\u{4e2d}\u{6587}\" },\n                 { \"path\": \"\u{444}\u{430}\u{439}\u{43b}\" },\n  ],\n}\n",
-        )
-        .unwrap();
-
-        let roots = parse_workspace_file(&ws).expect("a commented file with accents parses");
-        let names: Vec<String> = roots
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
         assert_eq!(
-            names,
-            vec![
-                "caf\u{e9}",
-                "\u{4e2d}\u{6587}",
-                "\u{444}\u{430}\u{439}\u{43b}"
-            ],
-            "the folder names must arrive intact rather than as mojibake"
+            nested.owning_root(Path::new("/elsewhere/x.rs")),
+            None,
+            "a path outside every root belongs to none"
+        );
+        assert_eq!(
+            nested.owning_root(Path::new("/w/repo2/x.rs")),
+            None,
+            "prefix matching is component-wise, never textual"
+        );
+
+        let roots = [
+            PathBuf::from("/work/api"),
+            PathBuf::from("/archive/api"),
+            PathBuf::from("/work/web"),
+        ];
+        assert_eq!(
+            root_display_labels(&roots),
+            ["api (work)", "api (archive)", "web"],
+            "colliding folder names gain their parent; unique ones stay bare"
+        );
+        let twins = [PathBuf::from("/x/api"), PathBuf::from("/y/x/api")];
+        let labels = root_display_labels(&twins);
+        assert_ne!(
+            labels[0], labels[1],
+            "still-colliding parent names fall back to distinct full paths: {labels:?}"
         );
     }
 
+    /// `.code-workspace` writing and parsing round-trips relative/`.`/`..`
+    /// paths, missing folders, JSONC comments/trailing commas, non-ASCII paths
+    /// (#163, #164, #396), and rejects malformed or pathless entries.
     #[test]
-    fn workspace_file_round_trips_with_relative_paths_and_tolerates_comments() {
+    fn workspace_file_round_trip_jsonc_unicode_and_missing_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let a = tmp.path().join("alpha");
         let b = tmp.path().join("beta");
         std::fs::create_dir(&a).unwrap();
         std::fs::create_dir(&b).unwrap();
+        let a_canon = a.canonicalize().unwrap();
+        let b_canon = b.canonicalize().unwrap();
+
         let file = tmp.path().join("proj.code-workspace");
         write_workspace_file(&file, &[a.clone(), b.clone()]).unwrap();
         let raw = std::fs::read_to_string(&file).unwrap();
         assert!(
             raw.contains("\"alpha\"") && raw.contains("\"beta\""),
-            "folders under the file's dir are written RELATIVE: {raw}"
+            "folders under the file's dir are written relative: {raw}"
         );
-        let parsed = parse_workspace_file(&file).unwrap();
         assert_eq!(
-            parsed,
-            vec![a.canonicalize().unwrap(), b.canonicalize().unwrap()]
+            parse_workspace_file(&file).unwrap(),
+            [a_canon.clone(), b_canon.clone()]
         );
 
-        // A file INSIDE a folder still relativizes: itself as `.`, the
-        // sibling through `..` — VS Code's shareable shape.
+        // File inside a folder relativises itself as `.` and its sibling via `..`.
         let inside = a.join("self.code-workspace");
-        write_workspace_file(
-            &inside,
-            &[a.canonicalize().unwrap(), b.canonicalize().unwrap()],
-        )
-        .unwrap();
+        write_workspace_file(&inside, &[a_canon.clone(), b_canon.clone()]).unwrap();
         let raw2 = std::fs::read_to_string(&inside).unwrap();
         assert!(raw2.contains("\".\""), "own dir is '.': {raw2}");
         assert!(raw2.contains("../beta"), "sibling uses ..: {raw2}");
         assert_eq!(
             parse_workspace_file(&inside).unwrap(),
-            vec![a.canonicalize().unwrap(), b.canonicalize().unwrap()]
+            [a_canon.clone(), b_canon.clone()]
         );
 
-        // Comments and absolute paths parse too; order is preserved.
+        // A folder not on disk cannot be canonicalised but still relativises.
+        let base_canon = tmp.path().canonicalize().unwrap();
+        let ghost_file = base_canon.join("ghost.code-workspace");
+        write_workspace_file(&ghost_file, &[base_canon.join("ghost")]).unwrap();
+        let ghost_raw = std::fs::read_to_string(&ghost_file).unwrap();
+        assert!(
+            ghost_raw.contains("\"ghost\""),
+            "a missing folder still writes relative: {ghost_raw}"
+        );
+
+        // Line comments + absolute paths preserve file order.
         let commented = tmp.path().join("c.code-workspace");
         std::fs::write(
             &commented,
@@ -762,32 +615,56 @@ mod tests {
             ),
         )
         .unwrap();
-        let parsed = parse_workspace_file(&commented).unwrap();
         assert_eq!(
-            parsed,
-            vec![b.canonicalize().unwrap(), a.canonicalize().unwrap()]
+            parse_workspace_file(&commented).unwrap(),
+            [b_canon.clone(), a_canon.clone()]
         );
 
-        // Malformed: a real error, never an empty default.
-        let bad = tmp.path().join("bad.code-workspace");
-        std::fs::write(&bad, "{ nope").unwrap();
-        assert!(parse_workspace_file(&bad).is_err());
-        assert!(is_workspace_file(&bad));
-        assert!(!is_workspace_file(Path::new("x.rs")));
-
-        // VS Code JSONC: block comments and trailing commas parse (#164
-        // review), and an entry without a string path REJECTS the file
-        // rather than opening a partial workspace.
+        // Block comments and trailing commas parse (#164).
         let jsonc = tmp.path().join("jsonc.code-workspace");
         std::fs::write(
             &jsonc,
             "{\n  /* block\n     comment */\n  \"folders\": [\n    { \"path\": \"alpha\" }, // tail\n    { \"path\": \"beta\" },\n  ],\n}\n",
         )
         .unwrap();
+        assert_eq!(parse_workspace_file(&jsonc).unwrap(), [a_canon, b_canon]);
+
+        // Non-ASCII folder names survive JSONC stripping intact (#396).
+        for name in [
+            "caf\u{e9}",
+            "\u{4e2d}\u{6587}",
+            "\u{444}\u{430}\u{439}\u{43b}",
+        ] {
+            std::fs::create_dir_all(tmp.path().join(name)).unwrap();
+        }
+        let accents = tmp.path().join("accents.code-workspace");
+        std::fs::write(
+            &accents,
+            "{\n  // a comment, so the stripper definitely runs\n  \"folders\": [\n    { \"path\": \"caf\u{e9}\" },\n    { \"path\": \"\u{4e2d}\u{6587}\" },\n    { \"path\": \"\u{444}\u{430}\u{439}\u{43b}\" },\n  ],\n}\n",
+        )
+        .unwrap();
+        let names: Vec<String> = parse_workspace_file(&accents)
+            .expect("a commented file with non-ASCII paths parses")
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
         assert_eq!(
-            parse_workspace_file(&jsonc).unwrap(),
-            vec![a.canonicalize().unwrap(), b.canonicalize().unwrap()]
+            names,
+            [
+                "caf\u{e9}",
+                "\u{4e2d}\u{6587}",
+                "\u{444}\u{430}\u{439}\u{43b}"
+            ],
+            "non-ASCII folder names must arrive intact rather than as mojibake"
         );
+
+        // Malformed JSON and entries without a string path reject the file.
+        let bad = tmp.path().join("bad.code-workspace");
+        std::fs::write(&bad, "{ nope").unwrap();
+        assert!(parse_workspace_file(&bad).is_err());
+        assert!(is_workspace_file(&bad));
+        assert!(!is_workspace_file(Path::new("x.rs")));
+
         let mixed = tmp.path().join("mixed.code-workspace");
         std::fs::write(
             &mixed,
@@ -797,6 +674,86 @@ mod tests {
         assert!(
             parse_workspace_file(&mixed).is_err(),
             "an entry without a path rejects the whole file"
+        );
+    }
+
+    /// Symlinked bases, deliberate folder symlinks, `..` walks out of a
+    /// symlink, and uncanonicalised symlinked roots preserve the user's
+    /// spelling when safe and always reopen the intended directory.
+    #[cfg(unix)]
+    #[test]
+    fn workspace_file_symlink_relativisation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        // 1. A `..` walk through a symlinked base would climb out of the
+        // target's parent, so `relative_to_base` falls back to reopening cleanly.
+        let base_case = root.join("base_case");
+        std::fs::create_dir_all(base_case.join("data/x/ws")).unwrap();
+        std::fs::create_dir_all(base_case.join("other")).unwrap();
+        std::os::unix::fs::symlink(base_case.join("data/x"), base_case.join("link")).unwrap();
+        let base = base_case.join("link/ws");
+        let saved = relative_to_base(
+            &base,
+            &base.canonicalize().unwrap(),
+            &base_case.join("other"),
+        );
+        assert_eq!(
+            base.join(&saved).canonicalize().unwrap(),
+            base_case.join("other"),
+            "saved as {saved}"
+        );
+
+        // 2. A deliberate folder symlink keeps the user's spelling, not target.
+        let delib = root.join("delib");
+        let alpha = delib.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let work = delib.join("work");
+        std::os::unix::fs::symlink(&alpha, &work).unwrap();
+        let delib_file = delib.join("proj.code-workspace");
+        write_workspace_file(&delib_file, std::slice::from_ref(&work)).unwrap();
+        let raw = std::fs::read_to_string(&delib_file).unwrap();
+        assert!(raw.contains("\"work\""), "user spelling persisted: {raw}");
+        assert!(!raw.contains("\"alpha\""), "symlink not resolved: {raw}");
+
+        // 3. A `..` walk from a symlinked dir must resolve beside the link's
+        // target (`REAL`), never the same-named decoy beside the link itself.
+        let walk = root.join("walk");
+        let deep = walk.join("deep");
+        std::fs::create_dir_all(deep.join("real")).unwrap();
+        let shallow = walk.join("shallow");
+        std::os::unix::fs::symlink(deep.join("real"), &shallow).unwrap();
+        std::fs::create_dir(deep.join("sibling")).unwrap();
+        std::fs::write(deep.join("sibling/REAL"), "x").unwrap();
+        std::fs::create_dir(walk.join("sibling")).unwrap();
+        std::fs::write(walk.join("sibling/DECOY"), "x").unwrap();
+        let walk_file = shallow.join("w.code-workspace");
+        write_workspace_file(&walk_file, &[shallow.join("..").join("sibling")]).unwrap();
+        let parsed = parse_workspace_file(&walk_file).unwrap();
+        assert!(
+            parsed[0].join("REAL").exists(),
+            "resolves beside link target: {parsed:?}"
+        );
+        assert!(
+            !parsed[0].join("DECOY").exists(),
+            "not decoy beside link itself: {parsed:?}"
+        );
+
+        // 4. An uncanonicalised symlinked root still relativises and round-trips.
+        let uncanon = tmp.path().join("uncanon");
+        let real = uncanon.join("real");
+        let sub = real.join("alpha");
+        std::fs::create_dir_all(&sub).unwrap();
+        let link = uncanon.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_file = link.join("proj.code-workspace");
+        write_workspace_file(&link_file, &[link.join("alpha")]).unwrap();
+        let raw = std::fs::read_to_string(&link_file).unwrap();
+        assert!(raw.contains("\"alpha\""), "relativises: {raw}");
+        assert!(!raw.contains("/alpha\""), "not written absolute: {raw}");
+        assert_eq!(
+            parse_workspace_file(&link_file).unwrap(),
+            [sub.canonicalize().unwrap()]
         );
     }
 
@@ -830,25 +787,21 @@ mod tests {
         (tmp, root, file)
     }
 
-    /// #1012: saving the folders a team file already lists leaves it byte
-    /// for byte; it was rewritten as `{"folders": [...]}` alone, deleting
-    /// the settings, launch configs, extensions, names and comments.
+    /// #1012: in-place updates leave an unchanged or reordered team workspace
+    /// file untouched, patch only `folders` on add/remove while preserving
+    /// comments and non-folder sections, and refuse non-JSON files.
     #[test]
-    fn saving_the_same_folders_leaves_a_team_workspace_file_as_it_is() {
+    fn team_workspace_file_in_place_updates_preserve_structure() {
         let (_tmp, root, file) = team_workspace();
-        let folders = [root.join("wsx"), root.join("wsx_lib")];
-        assert_eq!(workspace_file_update(&file, &folders), Ok(None));
-        write_workspace_file(&file, &folders).unwrap();
+        let same = [root.join("wsx"), root.join("wsx_lib")];
+        assert_eq!(workspace_file_update(&file, &same), Ok(None));
+        write_workspace_file(&file, &same).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), TEAM_FILE);
-    }
 
-    /// The folders in another order move no entry: a moved one was
-    /// rewritten from its parsed value, dropping the comments inside it.
-    #[test]
-    fn saving_the_folders_in_another_order_leaves_the_file_as_it_is() {
-        let (_tmp, root, file) = team_workspace();
-        let folders = [root.join("wsx_lib"), root.join("wsx")];
-        assert_eq!(workspace_file_update(&file, &folders), Ok(None));
+        // Reordering existing folders moves no entries; adding `extra` ahead of
+        // them still appends it after the existing entries in file order.
+        let reordered = [root.join("wsx_lib"), root.join("wsx")];
+        assert_eq!(workspace_file_update(&file, &reordered), Ok(None));
         let with_extra = [root.join("extra"), root.join("wsx_lib"), root.join("wsx")];
         write_workspace_file(&file, &with_extra).unwrap();
         let out = std::fs::read_to_string(&file).unwrap();
@@ -857,14 +810,9 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("\"path\": \"../extra\""), "{out}");
-    }
 
-    /// #1012: an added folder changes only `folders`, and a removed one
-    /// takes only its own entry; the rest of the file, comments included,
-    /// stays as written.
-    #[test]
-    fn a_changed_folder_set_rewrites_only_the_folders_of_a_team_file() {
-        let (_tmp, root, file) = team_workspace();
+        // Reset to TEAM_FILE: verify exact in-place add, then remove.
+        std::fs::write(&file, TEAM_FILE).unwrap();
         let three = [root.join("wsx"), root.join("wsx_lib"), root.join("extra")];
         write_workspace_file(&file, &three).unwrap();
         let out = std::fs::read_to_string(&file).unwrap();
@@ -887,13 +835,8 @@ mod tests {
         let got: serde_json::Value =
             serde_json::from_str(&crate::jsonc::strip_jsonc(&out)).unwrap();
         assert_eq!(got, want);
-    }
 
-    /// Negative (#1012): a file that is not a workspace is refused, never
-    /// replaced by one.
-    #[test]
-    fn a_file_that_is_not_a_workspace_is_not_saved_over() {
-        let (_tmp, root, _) = team_workspace();
+        // Negative: a file that is not a workspace is refused and untouched.
         let notes = root.join("notes.code-workspace");
         std::fs::write(&notes, "my notes, not JSON").unwrap();
         let err = write_workspace_file(&notes, &[root.join("wsx")]).unwrap_err();
@@ -904,11 +847,56 @@ mod tests {
         );
     }
 
+    /// JSON folder stores refuse to overwrite corrupt files (#156), degrade
+    /// safely on read, round-trip and prune keys on fresh files, and rewrite
+    /// with owner-only `0600` permissions on Unix.
+    #[test]
+    fn folders_store_safety_corruption_and_owner_only_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let corrupt = tmp.path().join("folders.json");
+        std::fs::write(&corrupt, "{ not valid json").unwrap();
+        let err = save_folders_for_root(&corrupt, "/w/a", vec![PathBuf::from("/w/b")]);
+        assert!(err.is_err(), "a corrupt store must refuse the update");
+        assert_eq!(
+            std::fs::read_to_string(&corrupt).unwrap(),
+            "{ not valid json",
+            "corrupt bytes stay untouched for inspection"
+        );
+        assert!(
+            load_folders(&corrupt).is_empty(),
+            "read-only load degrades to empty"
+        );
+
+        let fresh = tmp.path().join("fresh.json");
+        save_folders_for_root(&fresh, "/w/a", vec![PathBuf::from("/w/b")]).unwrap();
+        assert_eq!(
+            load_folders(&fresh).get("/w/a"),
+            Some(&vec![PathBuf::from("/w/b")])
+        );
+        save_folders_for_root(&fresh, "/w/a", Vec::new()).unwrap();
+        assert!(
+            load_folders(&fresh).is_empty(),
+            "saving an empty folder list prunes the key"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_store = tmp.path().join("store.json");
+            std::fs::write(&perm_store, "{}").unwrap();
+            std::fs::set_permissions(&perm_store, std::fs::Permissions::from_mode(0o644)).unwrap();
+            update_json_store::<String, _>(&perm_store, |m| {
+                m.insert("k".into(), "v".into());
+            })
+            .unwrap();
+            let mode = std::fs::metadata(&perm_store).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "store is rewritten owner-only");
+        }
+    }
+
+    /// #158: concurrent saves hold the sibling lock so no writer's key is lost.
     #[test]
     fn concurrent_saves_serialize_instead_of_overwriting_each_other() {
-        // #158 review: without the lock, two writers could each load the
-        // pre-update map and the second rename would discard the first
-        // writer's key.
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().join("folders.json");
         let handles: Vec<_> = (0..8)
@@ -929,64 +917,5 @@ mod tests {
         }
         let map = load_folders(&store);
         assert_eq!(map.len(), 8, "every writer's key survives: {map:?}");
-    }
-
-    #[test]
-    fn a_corrupt_folders_store_is_refused_not_replaced() {
-        // #156 review: treating a corrupt store as empty and writing over
-        // it silently discarded EVERY other workspace's arrangement.
-        let tmp = tempfile::tempdir().unwrap();
-        let store = tmp.path().join("folders.json");
-        std::fs::write(&store, "{ not valid json").unwrap();
-        let err = save_folders_for_root(&store, "/w/a", vec![PathBuf::from("/w/b")]);
-        assert!(err.is_err(), "a corrupt store must refuse the update");
-        assert_eq!(
-            std::fs::read_to_string(&store).unwrap(),
-            "{ not valid json",
-            "the corrupt bytes stay untouched for the user to inspect"
-        );
-        // A read-only load degrades to empty rather than erroring.
-        assert!(load_folders(&store).is_empty());
-        // And a MISSING file is the normal first-run state: the save
-        // proceeds and round-trips.
-        let fresh = tmp.path().join("fresh.json");
-        save_folders_for_root(&fresh, "/w/a", vec![PathBuf::from("/w/b")]).unwrap();
-        assert_eq!(
-            load_folders(&fresh).get("/w/a"),
-            Some(&vec![PathBuf::from("/w/b")])
-        );
-    }
-
-    #[test]
-    fn root_labels_disambiguate_same_named_folders() {
-        let roots = vec![
-            PathBuf::from("/work/api"),
-            PathBuf::from("/archive/api"),
-            PathBuf::from("/work/web"),
-        ];
-        assert_eq!(
-            root_display_labels(&roots),
-            vec!["api (work)", "api (archive)", "web"],
-            "colliding folder names gain their parent; unique ones stay bare"
-        );
-        let twins = vec![PathBuf::from("/x/api"), PathBuf::from("/y/x/api")];
-        let labels = root_display_labels(&twins);
-        assert_ne!(
-            labels[0], labels[1],
-            "labels are never identical: {labels:?}"
-        );
-    }
-
-    #[test]
-    fn replace_primary_collapses_the_set_to_the_new_root() {
-        let mut ws = WorkspaceRoots::single(PathBuf::from("/w/a"));
-        ws.roots.push(PathBuf::from("/w/b"));
-        ws.replace_primary(PathBuf::from("/w/c"));
-        assert_eq!(ws.primary(), Path::new("/w/c"));
-        assert_eq!(
-            ws.roots,
-            vec![PathBuf::from("/w/c")],
-            "a re-root changes what the window IS"
-        );
     }
 }

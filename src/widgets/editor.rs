@@ -613,6 +613,10 @@ pub struct Editor {
     /// Cursor position at the last undo-push, i.e. where the last edit
     /// began (pre-edit coordinates) — the mirror's edit locator.
     pub last_edit_origin: (usize, usize),
+    /// Normalised non-empty selection at the last undo-push (#1077), so
+    /// [`Self::mirror_linked_edit`] can reject selection replacements that
+    /// crossed outside a linked range.
+    last_edit_selection: Option<((usize, usize), (usize, usize))>,
     /// Expand/Shrink Selection stacks (#254): one per cursor (primary
     /// first, then `carets` in order), each recording the selections the
     /// gesture stepped through so shrink retraces exactly. Valid only
@@ -1044,6 +1048,10 @@ pub struct Editor {
     /// The PDF preview's work running off the UI thread (#2824): a page
     /// being rendered, the page count, a page's links for a waiting click.
     pub pdf_jobs: PdfJobs,
+    /// Deferred media header probe spawned after the first frame when launch
+    /// opened a file whose audio metadata sits past the initial 512 KiB head
+    /// window (#1111).
+    pub(super) media_probe: Option<crate::jobs::Job<(PathBuf, Option<crate::media::MediaInfo>)>>,
     /// Read-only spreadsheet preview for `.csv` / `.tsv` / `.xlsx` / etc.
     /// Mutually exclusive with `image` and the text path; none of the
     /// editor's text fields are populated when this is `Some`.
@@ -1239,6 +1247,7 @@ impl Editor {
             linked_rows: Vec::new(),
             linked_seq: 0,
             last_edit_origin: (0, 0),
+            last_edit_selection: None,
             select_expand: None,
             last_typed: None,
             auto_indent: None,
@@ -1341,6 +1350,7 @@ impl Editor {
             image: None,
             pdf_restore_page: None,
             pdf_jobs: PdfJobs::default(),
+            media_probe: None,
             sheet: None,
             diff: None,
             hex: None,

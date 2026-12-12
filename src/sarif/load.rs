@@ -141,52 +141,61 @@ fn check_version(version: Option<&str>, schema: Option<&str>) -> Result<(), Load
 mod tests {
     use super::*;
 
+    /// Parse valid SARIF 2.1.0 logs via version or schema (including BOM, rtm schemas,
+    /// and ignored unknown properties).
     #[test]
-    fn parses_a_minimal_210_log() {
+    fn parses_valid_210_logs_with_schema_bom_and_unknown_fields() {
         let log = parse_log(
             r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"lint"}},"results":[]}]}"#,
         )
         .unwrap();
         assert_eq!(log.runs.len(), 1);
         assert_eq!(log.runs[0].tool.driver.name, "lint");
-    }
 
-    #[test]
-    fn unknown_properties_are_ignored() {
-        let log = parse_log(
+        let unknown = parse_log(
             r#"{"version":"2.1.0","x-custom":1,"runs":[{"tool":{"driver":{"name":"t","weird":[]}},"zzz":{}}]}"#,
         )
         .unwrap();
-        assert_eq!(log.runs[0].tool.driver.name, "t");
+        assert_eq!(unknown.runs[0].tool.driver.name, "t");
+
+        for (label, src) in [
+            (
+                "schema only",
+                r#"{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","runs":[]}"#,
+            ),
+            (
+                "rtm schema only",
+                r#"{"$schema":"https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.5.json","runs":[]}"#,
+            ),
+            ("utf8 bom", "\u{feff}{\"version\":\"2.1.0\",\"runs\":[]}"),
+        ] {
+            let log = parse_log(src).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(log.runs.is_empty(), "{label}");
+        }
     }
 
+    /// Detect rtm candidate numbers across schema URL forms and upgrade rtm.1-4 suppression
+    /// `state` fields to `status` while leaving final/rtm.5 logs untouched.
     #[test]
-    fn schema_alone_identifies_210() {
-        let log =
-            parse_log(r#"{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","runs":[]}"#)
-                .unwrap();
-        assert!(log.runs.is_empty());
-    }
+    fn rtm_candidate_detection_and_suppression_state_upgrade() {
+        for (url, expected) in [
+            (
+                "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.3.json",
+                Some(3),
+            ),
+            ("http://json.schemastore.org/sarif-2.1.0-rtm.2", Some(2)),
+            ("https://json.schemastore.org/sarif-2.1.0.json", None),
+            ("http://x/sarif-2.1.0-rtm.2-other.json", None),
+        ] {
+            assert_eq!(rtm_candidate(url), expected, "{url}");
+        }
 
-    #[test]
-    fn rtm_schema_identifies_210() {
-        let log = parse_log(
-            r#"{"$schema":"https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.5.json","runs":[]}"#,
-        )
-        .unwrap();
-        assert!(log.runs.is_empty());
-    }
-
-    #[test]
-    fn rtm_1_to_4_suppression_state_is_read_as_status() {
-        let log_for = |schema: &str| {
-            parse_log(&format!(
+        let status_for = |schema: &str| {
+            let log = parse_log(&format!(
                 r#"{{"version":"2.1.0","$schema":"{schema}","runs":[{{"tool":{{"driver":{{"name":"t"}}}},
                 "results":[{{"message":{{"text":"m"}},"suppressions":[{{"kind":"inSource","state":"underReview"}}]}}]}}]}}"#
             ))
-            .unwrap()
-        };
-        let status = |log: &SarifLog| {
+            .unwrap();
             log.runs[0].results.as_ref().unwrap()[0]
                 .suppressions
                 .as_ref()
@@ -194,87 +203,54 @@ mod tests {
                 .status
                 .clone()
         };
-        for schema in [
-            "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.1.json",
-            "http://json.schemastore.org/sarif-2.1.0-rtm.4",
-        ] {
-            assert_eq!(
-                status(&log_for(schema)).as_deref(),
+        for (schema, expected) in [
+            (
+                "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.1.json",
                 Some("underReview"),
-                "{schema}"
-            );
-        }
-        // The final format has no `state`; it is not read as `status`.
-        let final_log =
-            log_for("https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.5.json");
-        assert_eq!(status(&final_log), None);
-    }
-
-    #[test]
-    fn rtm_candidate_reads_the_number_from_either_schema_url_form() {
-        assert_eq!(
-            rtm_candidate(
-                "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.3.json"
             ),
-            Some(3)
-        );
-        assert_eq!(
-            rtm_candidate("http://json.schemastore.org/sarif-2.1.0-rtm.2"),
-            Some(2)
-        );
-        assert_eq!(
-            rtm_candidate("https://json.schemastore.org/sarif-2.1.0.json"),
-            None
-        );
-        assert_eq!(rtm_candidate("http://x/sarif-2.1.0-rtm.2-other.json"), None);
+            (
+                "http://json.schemastore.org/sarif-2.1.0-rtm.4",
+                Some("underReview"),
+            ),
+            // The final format has no `state`; it is not read as `status`.
+            (
+                "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.5.json",
+                None,
+            ),
+        ] {
+            assert_eq!(status_for(schema).as_deref(), expected, "{schema}");
+        }
     }
 
+    /// Refuse unsupported versions, missing version/schema, non-object JSON, and syntax errors
+    /// with line numbers.
     #[test]
-    fn older_version_is_refused_by_name() {
-        let err = parse_log(r#"{"version":"1.0.0","runs":[]}"#).unwrap_err();
-        assert_eq!(err, LoadError::UnsupportedVersion("1.0.0".into()));
-        assert!(err.to_string().contains("1.0.0"));
-    }
+    fn rejects_invalid_json_non_sarif_and_unsupported_versions() {
+        let older = parse_log(r#"{"version":"1.0.0","runs":[]}"#).unwrap_err();
+        assert_eq!(older, LoadError::UnsupportedVersion("1.0.0".into()));
+        assert!(older.to_string().contains("1.0.0"));
 
-    #[test]
-    fn missing_version_and_schema_is_refused() {
-        let err = parse_log(r#"{"runs":[]}"#).unwrap_err();
-        assert_eq!(err, LoadError::UnsupportedVersion("(none)".into()));
-    }
+        let missing = parse_log(r#"{"runs":[]}"#).unwrap_err();
+        assert_eq!(missing, LoadError::UnsupportedVersion("(none)".into()));
 
-    #[test]
-    fn invalid_json_reports_position() {
-        let err = parse_log("{\n  \"version\": \"2.1.0\",\n  oops\n}").unwrap_err();
-        match err {
+        let bad_json = parse_log("{\n  \"version\": \"2.1.0\",\n  oops\n}").unwrap_err();
+        match bad_json {
             LoadError::Json { line, .. } => assert_eq!(line, 3),
             other => panic!("expected Json error, got {other:?}"),
         }
+
+        let array = parse_log("[1,2]").unwrap_err();
+        assert!(matches!(array, LoadError::NotSarif(_)), "{array:?}");
     }
 
+    /// Treat explicit `null` SARIF fields (including `"runs": null`) as absent everywhere while
+    /// preserving `null` values inside producer property bags.
     #[test]
-    fn top_level_array_is_not_sarif() {
-        let err = parse_log("[1,2]").unwrap_err();
-        assert!(matches!(err, LoadError::NotSarif(_)), "{err:?}");
-    }
+    fn handles_null_fields_and_preserves_property_bag_nulls() {
+        // `"runs": null` is legal-ish in the wild ("the tool failed to start").
+        let null_runs = parse_log(r#"{"version":"2.1.0","runs":null}"#).unwrap();
+        assert!(null_runs.runs.is_empty());
 
-    #[test]
-    fn runs_null_reads_as_empty() {
-        // `"runs": null` is legal-ish in the wild (the spec allows null to
-        // mean "the tool failed to start"); it must not refuse the log.
-        let log = parse_log(r#"{"version":"2.1.0","runs":null}"#).unwrap();
-        assert!(log.runs.is_empty());
-    }
-
-    #[test]
-    fn a_utf8_bom_is_tolerated() {
-        let log = parse_log("\u{feff}{\"version\":\"2.1.0\",\"runs\":[]}").unwrap();
-        assert!(log.runs.is_empty());
-    }
-
-    #[test]
-    fn an_explicit_null_reads_as_absent_anywhere_in_the_log() {
-        // A null property means the same as a missing one; one null in one
-        // result must not refuse the whole log.
         let log = parse_log(
             r#"{"version":"2.1.0","properties":null,"runs":[{"tool":{"driver":{"name":"t","rules":null,"version":null}},
                 "results":[{"ruleId":"R","message":{"text":"m","arguments":null},"properties":null,
@@ -285,17 +261,14 @@ mod tests {
         assert_eq!(r.rule_id.as_deref(), Some("R"));
         assert!(r.related_locations.is_empty());
         assert!(log.runs[0].tool.driver.rules.is_empty());
-    }
 
-    #[test]
-    fn a_null_inside_a_property_bag_is_kept_as_a_value() {
         // Property bags hold the producer's own data, where null is a value.
-        let log = parse_log(
+        let bag_log = parse_log(
             r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"t"}},
                 "results":[{"message":{"text":"m"},"properties":{"note":null,"deep":{"x":null}}}]}]}"#,
         )
         .unwrap();
-        let props = &log.runs[0].results.as_ref().unwrap()[0].properties;
+        let props = &bag_log.runs[0].results.as_ref().unwrap()[0].properties;
         assert_eq!(props.get("note"), Some(&serde_json::Value::Null));
         assert_eq!(props.get("deep"), Some(&serde_json::json!({"x": null})));
     }

@@ -866,216 +866,109 @@ mod tests {
         p
     }
 
-    #[test]
-    fn header_uses_cod_refresh_glyph_not_gear() {
-        assert_eq!(
-            REFRESH_GLYPH, '\u{eb37}',
-            "header refresh button must use cod-refresh (the circular-arrow glyph VS Code uses on the Remote Explorer refresh affordance)"
-        );
-        assert_ne!(
-            REFRESH_GLYPH, '\u{2699}',
-            "U+2699 is the gear symbol; this is the bug the user reported — the header was painting a settings gear next to the + icon"
-        );
-    }
-
-    #[test]
-    fn header_paints_refresh_glyph_in_buffer_when_panel_renders() {
-        let mut p = populated_panel(&["a", "b"]);
+    fn draw_panel(p: &mut RemotePanel, cx: &ViewCx, width: u16, height: u16) -> Buffer {
         let area = Rect {
             x: 0,
             y: 0,
-            width: 40,
-            height: 10,
+            width,
+            height,
         };
         let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
+        p.draw(cx, area, &mut buf);
+        buf
+    }
+
+    /// Section header paints the cod-refresh glyph (not gear), registers compact
+    /// non-overlapping 2-cell pills and chevron hit rect, and keeps header
+    /// controls clickable while collapsing the host list.
+    #[test]
+    fn header_layout_glyph_and_collapse() {
+        assert_eq!(REFRESH_GLYPH, '\u{eb37}');
+
+        let mut p = populated_panel(&["a", "b", "c"]);
+        let buf = draw_panel(&mut p, &ViewCx::default(), 40, 10);
         let header_y = p.header_refresh_btn.y;
-        let mut header_row = String::new();
-        for x in area.left()..area.right() {
-            header_row.push_str(buf[(x, header_y)].symbol());
-        }
+        let header_row: String = (0..40).map(|x| buf[(x, header_y)].symbol()).collect();
         assert!(
             header_row.contains(REFRESH_GLYPH),
-            "section-header row must contain the cod-refresh glyph U+EB37 (got: {header_row:?})"
+            "header must paint cod-refresh U+EB37: {header_row:?}"
         );
         assert!(
             !header_row.contains('\u{2699}'),
-            "header must not paint the gear U+2699 anywhere"
+            "header must not paint gear U+2699"
         );
-    }
-
-    #[test]
-    fn header_add_pill_brightens_under_the_pointer() {
-        let mut cx = ViewCx::default();
-        let mut p = populated_panel(&["a", "b"]);
-        cx.theme = crate::theme::Theme::DARK_BLUE;
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&cx, area, &mut buf);
-        let add = p.header_add_btn;
-        let refresh = p.header_refresh_btn;
-        assert!(add.width > 0, "the + pill must have rendered");
-        // Rest the pointer on the + pill and re-render.
-        cx.pointer = Some((add.x, add.y));
-        let mut buf = Buffer::empty(area);
-        p.draw(&cx, area, &mut buf);
-        assert_eq!(
-            buf[(add.x, add.y)].bg,
-            crate::widgets::header_pill::HEADER_BTN_HOVER_BG,
-            "the + pill lifts to the hover navy under the pointer"
-        );
-        assert_eq!(
-            buf[(refresh.x, refresh.y)].bg,
-            crate::widgets::header_pill::HEADER_BTN_BG,
-            "the un-hovered refresh pill keeps the rest navy"
-        );
-    }
-
-    #[test]
-    fn hovering_an_unselected_host_row_lifts_it() {
-        let mut cx = ViewCx::default();
-        let mut p = populated_panel(&["a", "b", "c"]);
-        cx.theme = crate::theme::Theme::DARK_BLUE;
-        p.selected = 0; // row 0 is selected
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&cx, area, &mut buf);
-        let row_y = p.last_list_area.y + 1; // second host, unselected
-        cx.pointer = Some((p.last_list_area.x, row_y));
-        let mut buf = Buffer::empty(area);
-        p.draw(&cx, area, &mut buf);
-        assert_eq!(
-            buf[(p.last_list_area.x, row_y)].bg,
-            Color::Rgb(0x2b, 0x31, 0x42),
-            "the hovered unselected host row wears the Croft Dark hover lift"
-        );
-    }
-
-    #[test]
-    fn black_theme_selected_host_uses_muted_brand_teal_not_legacy_blue() {
-        let cx = ViewCx::default();
-        use crate::gradient::{POPUP_SEL_BG, rgb_color};
-        let mut p = populated_panel(&["a", "b"]);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&cx, area, &mut buf);
-        let sel_y = p.last_list_area.y; // selected defaults to row 0
-        assert_eq!(
-            buf[(p.last_list_area.x, sel_y)].bg,
-            rgb_color(POPUP_SEL_BG),
-            "under the Black theme the selected SSH host row must use the muted brand teal that Explorer/Search use, not the legacy bright-blue highlight"
-        );
-        assert_ne!(
-            buf[(p.last_list_area.x, sel_y)].bg,
-            Color::Rgb(0x09, 0x4d, 0x77),
-            "the old #094d77 blue is the regression the user reported on the Remote Explorer"
-        );
-    }
-
-    #[test]
-    fn croft_dark_selected_host_keeps_solid_blue_highlight() {
-        let mut cx = ViewCx::default();
-        let mut p = populated_panel(&["a", "b"]);
-        cx.theme = crate::theme::Theme::DARK_BLUE;
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&cx, area, &mut buf);
-        let sel_y = p.last_list_area.y;
-        assert_eq!(
-            buf[(p.last_list_area.x, sel_y)].bg,
-            Color::Rgb(0x09, 0x4d, 0x77),
-            "Croft Dark retains the historical solid-blue selection, matching the file tree's non-gradient branch"
-        );
-    }
-
-    #[test]
-    fn header_icon_buttons_are_two_cells_wide_so_they_read_as_compact_chips() {
-        let mut p = populated_panel(&["a"]);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        assert_eq!(
-            p.header_add_btn.width, 2,
-            "header + pill must be 2 cells wide — the 3-cell version felt oversized next to the SSH label per user feedback on 2026-05-18"
-        );
+        assert_eq!(p.header_add_btn.width, 2);
         assert_eq!(p.header_refresh_btn.width, 2);
         assert!(
             p.header_add_btn.x + p.header_add_btn.width <= p.header_refresh_btn.x
                 || p.header_refresh_btn.x + p.header_refresh_btn.width <= p.header_add_btn.x,
             "header pills must not overlap"
         );
-    }
-
-    #[test]
-    fn chevron_click_rect_is_registered_at_header_origin() {
-        let mut p = populated_panel(&["a"]);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        assert!(
-            p.header_chevron_btn.width > 0,
-            "chevron must register a hit rect so clicking the ▾ collapses the SSH section"
-        );
+        assert!(p.header_chevron_btn.width > 0);
         assert_eq!(p.header_chevron_btn.y, 1);
-    }
 
-    #[test]
-    fn toggle_collapsed_hides_list_rows_but_keeps_header_buttons_clickable() {
-        let mut p = populated_panel(&["a", "b", "c"]);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
         p.toggle_collapsed();
-        p.draw(&ViewCx::default(), area, &mut buf);
+        draw_panel(&mut p, &ViewCx::default(), 40, 10);
         assert!(p.collapsed);
-        assert_eq!(
-            p.last_list_area.height, 0,
-            "collapsed section must reserve zero rows for the host list"
-        );
-        assert!(
-            p.header_add_btn.width > 0,
-            "collapsed header still needs to be able to add a host"
-        );
+        assert_eq!(p.last_list_area.height, 0);
+        assert!(p.header_add_btn.width > 0);
         assert!(p.header_refresh_btn.width > 0);
         assert!(p.header_chevron_btn.width > 0);
     }
 
+    /// Black theme selects with muted brand teal while Croft Dark retains solid
+    /// blue selection, row hover lift, and header pill hover brightening.
     #[test]
-    fn type_to_filter_narrows_visible_aliases_case_insensitively() {
+    fn selection_and_hover_theme_styling() {
+        use crate::gradient::{POPUP_SEL_BG, rgb_color};
+
+        let mut p_black = populated_panel(&["a", "b"]);
+        let buf_black = draw_panel(&mut p_black, &ViewCx::default(), 40, 10);
+        let sel_bg = buf_black[(p_black.last_list_area.x, p_black.last_list_area.y)].bg;
+        assert_eq!(sel_bg, rgb_color(POPUP_SEL_BG));
+        assert_ne!(sel_bg, Color::Rgb(0x09, 0x4d, 0x77));
+
+        let mut cx = ViewCx {
+            theme: crate::theme::Theme::DARK_BLUE,
+            ..ViewCx::default()
+        };
+        let mut p = populated_panel(&["a", "b", "c"]);
+        let buf = draw_panel(&mut p, &cx, 40, 10);
+        assert_eq!(
+            buf[(p.last_list_area.x, p.last_list_area.y)].bg,
+            Color::Rgb(0x09, 0x4d, 0x77),
+            "Croft Dark selected host uses solid blue"
+        );
+
+        let add = p.header_add_btn;
+        let refresh = p.header_refresh_btn;
+        assert!(add.width > 0);
+        cx.pointer = Some((add.x, add.y));
+        let buf_pill = draw_panel(&mut p, &cx, 40, 10);
+        assert_eq!(
+            buf_pill[(add.x, add.y)].bg,
+            crate::widgets::header_pill::HEADER_BTN_HOVER_BG
+        );
+        assert_eq!(
+            buf_pill[(refresh.x, refresh.y)].bg,
+            crate::widgets::header_pill::HEADER_BTN_BG
+        );
+
+        let row_y = p.last_list_area.y + 1;
+        cx.pointer = Some((p.last_list_area.x, row_y));
+        let buf_row = draw_panel(&mut p, &cx, 40, 10);
+        assert_eq!(
+            buf_row[(p.last_list_area.x, row_y)].bg,
+            Color::Rgb(0x2b, 0x31, 0x42),
+            "hovered unselected host row lifts"
+        );
+    }
+
+    /// Type-to-filter narrows case-insensitively, restores via backspace/clear,
+    /// keeps selection within visible hosts, and resolves `target_at_y` against
+    /// filtered rows rather than raw target indices.
+    #[test]
+    fn filter_narrows_restores_selection_and_hit_testing() {
         let mut p = populated_panel(&["genesis-cloud", "github.com", "vllm-server"]);
         p.push_filter_char('G');
         p.push_filter_char('e');
@@ -1084,191 +977,131 @@ mod tests {
             .iter()
             .map(|&i| p.targets[i].alias.as_str())
             .collect();
-        assert_eq!(aliases, vec!["genesis-cloud"]);
-    }
-
-    #[test]
-    fn type_to_filter_empty_query_shows_every_host() {
-        let mut p = populated_panel(&["alpha", "beta"]);
-        p.push_filter_char('a');
-        p.pop_filter_char();
-        let n = p.visible_indices().len();
-        assert_eq!(
-            n, 2,
-            "after backspacing the only filter char the panel must show every host again"
-        );
-    }
-
-    #[test]
-    fn type_to_filter_keeps_selection_within_visible_set() {
-        let mut p = populated_panel(&["alpha", "bravo", "charlie"]);
-        p.selected = 2;
-        p.push_filter_char('a');
-        let sel = p.selected;
-        assert!(
-            p.visible_indices().contains(&sel),
-            "after applying a filter the selected index must still belong to the visible set; otherwise Enter would launch a hidden host"
-        );
-    }
-
-    #[test]
-    fn target_at_y_resolves_against_filtered_rows_not_raw_targets() {
-        let mut p = populated_panel(&["alpha", "bravo", "charlie"]);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        p.push_filter_char('b');
-        p.draw(&ViewCx::default(), area, &mut buf);
-        let first_row_y = p.last_list_area.y;
-        let idx = p
-            .target_at_y(first_row_y)
-            .expect("first row must resolve to a target");
-        assert_eq!(
-            p.targets[idx].alias, "bravo",
-            "clicking the first visible row under a filter must select the matching host, not raw targets[0]"
-        );
-    }
-
-    /// #2751: a wheel step and a click read in the same burst: the click
-    /// meets the rows the last frame drew, not the ones the wheel has moved
-    /// there before the next frame.
-    #[test]
-    fn a_click_after_a_wheel_step_meets_the_drawn_rows() {
-        let names: Vec<String> = (0..30).map(|i| format!("host{i:02}")).collect();
-        let aliases: Vec<&str> = names.iter().map(String::as_str).collect();
-        let mut p = populated_panel(&aliases);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        let y = p.last_list_area.y + 1;
-        let drawn = p.target_at_y(y);
-        assert!(drawn.is_some(), "a row is drawn there");
-        let before = p.scroll;
-        p.scroll_down(3);
-        assert!(p.scroll > before, "the wheel scrolled the rows");
-        assert_eq!(p.target_at_y(y), drawn, "the row drawn there");
-    }
-
-    /// #2751: a filter key and a click read in the same burst: the click
-    /// meets the host drawn on its line wherever the filter moved it, and
-    /// nothing once the filter dropped it, never a host the filter slid
-    /// under the pointer, which a double-click would connect to.
-    #[test]
-    fn a_click_after_a_filter_key_meets_the_drawn_host() {
-        let names: Vec<String> = (0..10)
-            .map(|i| format!("a{i:02}"))
-            .chain((0..20).map(|i| format!("z{i:02}")))
-            .collect();
-        let aliases: Vec<&str> = names.iter().map(String::as_str).collect();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        };
-        let alias_at = |p: &RemotePanel, y| p.target_at_y(y).map(|t| p.targets[t].alias.clone());
-
-        let mut p = populated_panel(&aliases);
-        p.selected = 10;
-        p.scroll = 10;
-        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
-        let top = p.last_list_area.y;
-        assert_eq!(
-            alias_at(&p, top).as_deref(),
-            Some("z00"),
-            "z00 drawn on top"
-        );
-        p.push_filter_char('z');
-        assert_eq!(
-            alias_at(&p, top).as_deref(),
-            Some("z00"),
-            "the host drawn there, now first under the filter, not z10"
-        );
-
-        let mut p = populated_panel(&aliases);
-        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
-        assert_eq!(
-            alias_at(&p, top).as_deref(),
-            Some("a00"),
-            "a00 drawn on top"
-        );
-        p.push_filter_char('z');
-        assert_eq!(
-            alias_at(&p, top),
-            None,
-            "the filter dropped the host drawn there, so the click meets none"
-        );
-    }
-
-    #[test]
-    fn clear_filter_returns_true_when_filter_had_chars() {
-        let mut p = populated_panel(&["alpha"]);
-        p.push_filter_char('x');
+        assert_eq!(aliases, ["genesis-cloud"]);
         assert!(p.clear_filter());
         assert!(!p.clear_filter());
         assert!(p.filter.is_empty());
+
+        let mut p2 = populated_panel(&["alpha", "bravo", "charlie"]);
+        p2.selected = 2;
+        p2.push_filter_char('a');
+        assert!(
+            p2.visible_indices().contains(&p2.selected),
+            "selection stays in the visible set"
+        );
+        p2.pop_filter_char();
+        assert_eq!(
+            p2.visible_indices().len(),
+            3,
+            "backspacing the last filter char restores every host"
+        );
+
+        p2.push_filter_char('b');
+        draw_panel(&mut p2, &ViewCx::default(), 40, 10);
+        let idx = p2
+            .target_at_y(p2.last_list_area.y)
+            .expect("first filtered row resolves");
+        assert_eq!(p2.targets[idx].alias, "bravo");
     }
 
+    /// #2751: clicks arriving in the same input burst after a wheel scroll or
+    /// filter key match the host that the last frame drew, or `None` if dropped.
     #[test]
-    fn empty_state_registers_hit_rects_for_every_actionable_affordance() {
-        let mut p = empty_panel();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 40,
+    fn clicks_after_scroll_or_filter_burst_meet_drawn_rows() {
+        let names: Vec<String> = (0..30).map(|i| format!("host{i:02}")).collect();
+        let aliases: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut p = populated_panel(&aliases);
+        draw_panel(&mut p, &ViewCx::default(), 40, 10);
+        let y = p.last_list_area.y + 1;
+        let drawn = p.target_at_y(y);
+        assert!(drawn.is_some());
+        let before = p.scroll;
+        p.scroll_down(3);
+        assert!(p.scroll > before);
+        assert_eq!(p.target_at_y(y), drawn);
+
+        let split_names: Vec<String> = (0..10)
+            .map(|i| format!("a{i:02}"))
+            .chain((0..20).map(|i| format!("z{i:02}")))
+            .collect();
+        let split_aliases: Vec<&str> = split_names.iter().map(String::as_str).collect();
+        let alias_at = |panel: &RemotePanel, row| {
+            panel
+                .target_at_y(row)
+                .map(|t| panel.targets[t].alias.clone())
         };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        assert!(p.header_add_btn.width > 0);
-        assert!(p.header_refresh_btn.width > 0);
-        assert!(p.empty_primary_btn.width > 0);
-        assert!(p.empty_secondary_btn.width > 0);
-        assert!(p.empty_learn_link.width > 0);
+
+        let mut p_kept = populated_panel(&split_aliases);
+        p_kept.selected = 10;
+        p_kept.scroll = 10;
+        draw_panel(&mut p_kept, &ViewCx::default(), 40, 10);
+        let top = p_kept.last_list_area.y;
+        assert_eq!(alias_at(&p_kept, top).as_deref(), Some("z00"));
+        p_kept.push_filter_char('z');
+        assert_eq!(
+            alias_at(&p_kept, top).as_deref(),
+            Some("z00"),
+            "still matches drawn z00 rather than z10"
+        );
+
+        let mut p_drop = populated_panel(&split_aliases);
+        draw_panel(&mut p_drop, &ViewCx::default(), 40, 10);
+        assert_eq!(alias_at(&p_drop, top).as_deref(), Some("a00"));
+        p_drop.push_filter_char('z');
+        assert_eq!(
+            alias_at(&p_drop, top),
+            None,
+            "dropped host returns None instead of clicking a newly slid host"
+        );
     }
 
+    /// Empty state registers every actionable hit rect (3-row buttons, link,
+    /// illustration anchor) and renders its copy; populated state clears them.
     #[test]
-    fn populated_state_does_not_register_empty_state_hit_rects() {
-        let mut p = populated_panel(&["dev"]);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 40,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        assert_eq!(p.empty_primary_btn, Rect::default());
-        assert_eq!(p.empty_secondary_btn, Rect::default());
-        assert_eq!(p.empty_learn_link, Rect::default());
+    fn empty_state_layout_controls_and_populated_clearing() {
+        let mut empty = empty_panel();
+        let buf = draw_panel(&mut empty, &ViewCx::default(), 40, 40);
+        assert!(empty.header_add_btn.width > 0);
+        assert!(empty.header_refresh_btn.width > 0);
+        assert!(empty.empty_primary_btn.width > 0);
+        assert_eq!(empty.empty_primary_btn.height, 3);
+        assert!(empty.empty_secondary_btn.width > 0);
+        assert_eq!(empty.empty_secondary_btn.height, 3);
+        assert!(empty.empty_learn_link.width > 0);
+        assert!(empty.last_image_cell.is_some());
+
+        let mut joined = String::new();
+        for y in 0..40 {
+            for x in 0..40 {
+                joined.push_str(buf[(x, y)].symbol());
+            }
+            joined.push('\n');
+        }
+        for needle in [
+            "No SSH hosts yet",
+            "Add New Host",
+            "Open SSH Config",
+            "Learn more about SSH",
+        ] {
+            assert!(joined.contains(needle), "missing {needle:?} in empty state");
+        }
+
+        let mut populated = populated_panel(&["dev"]);
+        draw_panel(&mut populated, &ViewCx::default(), 40, 40);
+        assert_eq!(populated.empty_primary_btn, Rect::default());
+        assert_eq!(populated.empty_secondary_btn, Rect::default());
+        assert_eq!(populated.empty_learn_link, Rect::default());
     }
 
+    /// Empty-state wrapped body copy never overflows the card border across
+    /// realistic sidebar widths.
     #[test]
     fn empty_state_body_text_never_overflows_card_width_at_real_sidebar_sizes() {
         for sidebar_w in 24u16..=44 {
             let mut p = empty_panel();
-            let area = Rect {
-                x: 0,
-                y: 0,
-                width: sidebar_w,
-                height: 40,
-            };
-            let mut buf = Buffer::empty(area);
-            p.draw(&ViewCx::default(), area, &mut buf);
-            for y in area.top()..area.bottom() {
-                let mut row = String::new();
-                for x in area.left()..area.right() {
-                    row.push_str(buf[(x, y)].symbol());
-                }
+            let buf = draw_panel(&mut p, &ViewCx::default(), sidebar_w, 40);
+            for y in 0..40 {
+                let row: String = (0..sidebar_w).map(|x| buf[(x, y)].symbol()).collect();
                 let chars: Vec<char> = row.chars().collect();
                 let cw = sidebar_w as usize;
                 if chars.len() < cw {
@@ -1286,58 +1119,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn empty_state_buttons_are_three_rows_tall_for_a_proper_click_target() {
-        let mut p = empty_panel();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 40,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        assert_eq!(p.empty_primary_btn.height, 3);
-        assert_eq!(p.empty_secondary_btn.height, 3);
-    }
-
-    #[test]
-    fn empty_state_reserves_a_cell_for_the_osc_1337_illustration() {
-        let mut p = empty_panel();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 40,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        assert!(p.last_image_cell.is_some());
-    }
-
-    #[test]
-    fn empty_state_renders_the_no_hosts_heading_so_the_user_knows_what_state_they_are_in() {
-        let mut p = empty_panel();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 40,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        let mut joined = String::new();
-        for y in area.top()..area.bottom() {
-            for x in area.left()..area.right() {
-                joined.push_str(buf[(x, y)].symbol());
-            }
-            joined.push('\n');
-        }
-        assert!(joined.contains("No SSH hosts yet"));
-        assert!(joined.contains("Add New Host"));
-        assert!(joined.contains("Open SSH Config"));
-        assert!(joined.contains("Learn more about SSH"));
     }
 }

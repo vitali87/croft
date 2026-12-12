@@ -2,6 +2,7 @@
 //! stderr teed to OUTPUT, and the exit code.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 impl<'a> EpochTx<'a> {
     pub(super) fn send(&self, resp: TestResponse) {
@@ -10,7 +11,7 @@ impl<'a> EpochTx<'a> {
         {
             owners.record(case.name.clone(), runner);
         }
-        let _ = self.tx.send((self.epoch, resp));
+        let _ = self.tx.send_to_ui((self.epoch, resp));
     }
 
     /// This sender, recording what it carries as `runner`'s.
@@ -100,7 +101,7 @@ pub(super) fn run_streaming_exit(
             for line in BufReader::new(err).lines().map_while(Result::ok) {
                 output::push(output::CHANNEL_TESTS, OutputLevel::Info, &line);
                 if let Some(p) = cargo_progress(&line) {
-                    let _ = tx.send((epoch, TestResponse::Progress(p)));
+                    let _ = tx.send_to_ui((epoch, TestResponse::Progress(p)));
                 }
             }
         })

@@ -620,6 +620,8 @@ impl App {
         self.hover.dwell.clear();
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn handle_mouse(&mut self, m: MouseEvent) {
         let _turn = crate::proc::UiTurn::enter();
         self.editor.sync_occurrence_word_sel();
@@ -1089,6 +1091,74 @@ impl App {
         }
     }
 
+    /// Move keyboard focus to whichever pane sits under `(col, row)` after a
+    /// left press outside an open palette or picker dismisses it (#966).
+    /// Deliberately changes pane focus only without forwarding the press into
+    /// buttons, tabs, or the editor caret, so dismissing a picker never closes
+    /// a tab or moves the cursor (#2674).
+    fn focus_pane_at_click(&mut self, col: u16, row: u16) {
+        if self.show_terminal {
+            match self.bottom_panel_tab {
+                BottomPanelTab::Terminal => {
+                    if let Some(idx) = self.terminal_at_pos(col, row) {
+                        self.activate_terminal_pane(idx);
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Problems => {
+                    if rect_contains(self.problems.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Output => {
+                    if rect_contains(self.output.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Ports => {
+                    if rect_contains(self.ports.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Captures => {
+                    if rect_contains(self.captures.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+            }
+        }
+        if self.terminal_maximized {
+            return;
+        }
+        if self.editor_layout.is_split()
+            && let Some(target) = self.editor_layout.inactive_dfs_index_at(col, row)
+        {
+            let current = std::mem::take(&mut self.editor);
+            self.editor = self.editor_layout.refocus_to_dfs(current, target);
+            self.focus_pane(Pane::Editor);
+            self.sync_run_debug_if_file_changed();
+            return;
+        }
+        if rect_contains(self.editor.last_full_area, col, row) {
+            self.focus_pane(Pane::Editor);
+            return;
+        }
+        if self.show_tree
+            && self
+                .last_sidebar_area
+                .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.focus_pane(Pane::Tree);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn handle_mouse_inner(&mut self, m: MouseEvent) {
         // A press starts a new gesture (#2859). One still live here lost its
         // release (the button let go outside the window, or a terminal that
@@ -1244,31 +1314,60 @@ impl App {
             self.handle_shortcuts_modal_mouse(m);
             return;
         }
-        if self.file_finder.is_some() {
+        let outside_left = |rect: Rect| {
+            matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+                && !rect_contains(rect, m.column, m.row)
+        };
+        if let Some(rect) = self.file_finder.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_file_finder_mouse(m);
+            if outside && self.file_finder.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.process_picker.is_some() {
+        if let Some(rect) = self.process_picker.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_process_picker_mouse(m);
+            if outside && self.process_picker.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.command_palette.is_some() {
+        if let Some(rect) = self.command_palette.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_command_palette_mouse(m);
+            if outside && self.command_palette.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.workspace_symbols.is_some() {
+        if let Some(rect) = self.workspace_symbols.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_workspace_symbols_mouse(m);
+            if outside && self.workspace_symbols.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.go_to_symbol.is_some() {
+        if let Some(rect) = self.go_to_symbol.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_go_to_symbol_mouse(m);
+            if outside && self.go_to_symbol.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.zoxide_jump.is_some() {
+        if let Some(rect) = self.zoxide_jump.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_zoxide_jump_mouse(m);
+            if outside && self.zoxide_jump.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.command_history_popup.is_some() {
+        if let Some(rect) = self.command_history_popup.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             // Keyboard-first popup: a click anywhere dismisses it (Esc's
             // mouse equivalent); the wheel moves the selection.
             match m.kind {
@@ -1285,18 +1384,33 @@ impl App {
                 MouseEventKind::Down(_) => self.command_history_popup = None,
                 _ => {}
             }
+            if outside && self.command_history_popup.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.branch_picker.is_some() {
+        if let Some(rect) = self.branch_picker.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_branch_picker_mouse(m);
+            if outside && self.branch_picker.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.input_prompt.is_some() {
+        if let Some(rect) = self.input_prompt.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_input_prompt_mouse(m);
+            if outside && self.input_prompt.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.list_picker.is_some() {
+        if let Some(rect) = self.list_picker.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_list_picker_mouse(m);
+            if outside && self.list_picker.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
         // Source Control's menus (#871) take left clicks here, where they
@@ -2685,8 +2799,7 @@ impl App {
                         return;
                     }
                     if self.source_control.click_header_refresh(m.column, m.row) {
-                        self.refresh_source_control();
-                        self.status = String::from("Refreshed Source Control");
+                        self.refresh_source_control_from_key();
                         return;
                     }
                     if self.source_control.click_commit_caret(m.column, m.row) {

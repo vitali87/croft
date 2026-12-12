@@ -234,129 +234,69 @@ fn diag(
 mod tests {
     use super::*;
 
-    #[test]
-    fn inline_code_at_a_line_start_does_not_open_a_fence() {
-        let d = lint("```ls``` lists files.\n\n#Bad\n");
-        assert!(
-            !d.is_empty(),
-            "the heading after inline code is still linted"
-        );
-        let d = lint("```\n```js\n#NotLinted\n```\n\n#Bad\n");
-        assert_eq!(
-            d.len(),
-            1,
-            "an info line inside a block does not close it: {d:?}"
-        );
+    fn has_rule(diags: &[Diagnostic], rule: &str) -> bool {
+        diags.iter().any(|d| d.message.contains(rule))
     }
 
+    /// ATX heading rules MD025 (multiple H1s) and MD018 (missing space after `#`),
+    /// including CommonMark 0-3 space indentation, tab separators, and UTF-16 spans.
     #[test]
-    fn flags_a_second_top_level_heading() {
-        let text = "# Title\n\nSome text.\n\n# Another Title\n";
-        let diags = lint(text);
-        assert!(
-            diags.iter().any(|d| d.message.contains("MD025")),
-            "found: {diags:?}"
-        );
-    }
+    fn md025_and_md018_heading_rules() {
+        let cases = [
+            (
+                "single H1 + H2",
+                "# Title\n\nSome text.\n\n## Subheading\n",
+                false,
+                false,
+            ),
+            (
+                "second H1",
+                "# Title\n\nSome text.\n\n# Another Title\n",
+                true,
+                false,
+            ),
+            (
+                "missing space after hash",
+                "#Title with no space\n",
+                false,
+                true,
+            ),
+            (
+                "4-space indented code is not a heading",
+                "# Title\n\nExample:\n\n    # Title\n    #NoSpace\n",
+                false,
+                false,
+            ),
+            (
+                "3-space indented heading counts",
+                "# Title\n\n   # Second\n",
+                true,
+                false,
+            ),
+            (
+                "tab separates heading marker",
+                "#\tTitle\n\n#\tSecond\n",
+                true,
+                false,
+            ),
+        ];
+        for (label, text, expect_md025, expect_md018) in cases {
+            let diags = lint(text);
+            assert_eq!(
+                has_rule(&diags, "MD025"),
+                expect_md025,
+                "{label}: {diags:?}"
+            );
+            assert_eq!(
+                has_rule(&diags, "MD018"),
+                expect_md018,
+                "{label}: {diags:?}"
+            );
+        }
 
-    #[test]
-    fn single_h1_is_not_flagged() {
-        let text = "# Title\n\nSome text.\n\n## Subheading\n";
-        let diags = lint(text);
-        assert!(!diags.iter().any(|d| d.message.contains("MD025")));
-    }
-
-    #[test]
-    fn flags_missing_space_after_hash() {
-        let text = "#Title with no space\n";
-        let diags = lint(text);
-        assert!(diags.iter().any(|d| d.message.contains("MD018")));
-    }
-
-    #[test]
-    fn flags_trailing_whitespace_but_not_hard_break() {
-        let text = "trailing spaces here   \nhard break here  \nclean line\n";
-        let diags = lint(text);
-        let md009: Vec<_> = diags
-            .iter()
-            .filter(|d| d.message.contains("MD009"))
-            .collect();
-        assert_eq!(md009.len(), 1, "found: {diags:?}");
-        assert_eq!(md009[0].start_line, 0);
-    }
-
-    #[test]
-    fn flags_multiple_consecutive_blank_lines() {
-        let text = "one\n\n\n\ntwo\n";
-        let diags = lint(text);
-        assert!(
-            diags.iter().any(|d| d.message.contains("MD012")),
-            "found: {diags:?}"
-        );
-    }
-
-    #[test]
-    fn single_blank_line_is_not_flagged() {
-        let text = "one\n\ntwo\n";
-        let diags = lint(text);
-        assert!(!diags.iter().any(|d| d.message.contains("MD012")));
-    }
-
-    /// A fenced code block is not Markdown structure: its contents are
-    /// literal. A `#NoSpace` line inside one is shell/Python syntax, not a
-    /// malformed heading, and a second `# Title` inside one is not a second
-    /// document heading. Linting them produces false positives on the most
-    /// common thing a Markdown file contains.
-    #[test]
-    fn fenced_code_is_not_linted_as_headings() {
-        let text = "# Title\n\n```sh\n#!/bin/sh\n#NoSpace\n# Title\n```\n";
-        let diags = lint(text);
-        assert!(
-            !diags.iter().any(|d| d.message.contains("MD018")),
-            "a comment inside a fence is not a heading: {diags:?}"
-        );
-        assert!(
-            !diags.iter().any(|d| d.message.contains("MD025")),
-            "a heading inside a fence is not a document heading: {diags:?}"
-        );
-    }
-
-    /// CommonMark allows an ATX heading 0-3 leading spaces; four or more
-    /// makes it an indented code block. `trim_start()` accepts any amount,
-    /// so indented code was linted as headings.
-    #[test]
-    fn four_space_indented_code_is_not_a_heading() {
-        let text = "# Title\n\nExample:\n\n    # Title\n    #NoSpace\n";
-        let diags = lint(text);
-        assert!(
-            !diags.iter().any(|d| d.message.contains("MD025")),
-            "4-space indented text is code, not a second H1: {diags:?}"
-        );
-        assert!(
-            !diags.iter().any(|d| d.message.contains("MD018")),
-            "4-space indented text is code, not a heading: {diags:?}"
-        );
-    }
-
-    /// A heading indented 0-3 spaces IS a heading - the control proving the
-    /// bound above rejects only what it should.
-    #[test]
-    fn three_space_indented_heading_still_counts() {
-        let text = "# Title\n\n   # Second\n";
-        let diags = lint(text);
-        assert!(
-            diags.iter().any(|d| d.message.contains("MD025")),
-            "3 spaces is still a heading: {diags:?}"
-        );
-    }
-
-    /// `Diagnostic`'s char fields are LSP UTF-16 offsets - the editor decodes
-    /// them with `utf16_to_char_col`. Handing it `line.len()` (UTF-8 bytes)
-    /// overshoots on any non-ASCII line, so the squiggle runs past the text.
-    #[test]
-    fn md025_end_is_a_utf16_offset_not_a_byte_count() {
-        let text = "# Title\n\n# Héllo wörld\n";
-        let diags = lint(text);
+        // `Diagnostic` char fields are LSP UTF-16 offsets, not UTF-8 byte lengths.
+        let non_ascii = "# Title\n\n# Héllo wörld\n";
+        let diags = lint(non_ascii);
         let md025 = diags
             .iter()
             .find(|d| d.message.contains("MD025"))
@@ -371,51 +311,105 @@ mod tests {
         );
     }
 
-    /// MD009 is trailing WHITESPACE. Trimming only `' '` let a line ending in
-    /// a tab through.
+    /// MD009 flags trailing spaces/tabs (including on fence delimiters) while
+    /// exempting exact two-space hard breaks and literal code inside fences.
     #[test]
-    fn md009_catches_a_trailing_tab() {
-        let text = "a line ending in a tab\t\n";
-        let diags = lint(text);
-        assert!(
-            diags.iter().any(|d| d.message.contains("MD009")),
-            "a trailing tab is trailing whitespace: {diags:?}"
-        );
-    }
-
-    /// The hard-break exemption is exactly two ASCII spaces; a tab plus a
-    /// space is not a hard break and must still be flagged.
-    #[test]
-    fn md009_hard_break_exemption_is_two_spaces_only() {
-        let text = "hard break  \nnot a break \t\n";
-        let diags = lint(text);
-        let md009: Vec<_> = diags
+    fn md009_trailing_whitespace_and_hard_breaks() {
+        let spaces = lint("trailing spaces here   \nhard break here  \nclean line\n");
+        let space_hits: Vec<_> = spaces
             .iter()
             .filter(|d| d.message.contains("MD009"))
             .collect();
-        assert_eq!(md009.len(), 1, "only the tab line: {diags:?}");
-        assert_eq!(md009[0].start_line, 1);
-    }
+        assert_eq!(space_hits.len(), 1, "found: {spaces:?}");
+        assert_eq!(space_hits[0].start_line, 0);
 
-    #[test]
-    fn repro_readme_has_no_false_md012() {
-        let text = include_str!("../README.md");
-        let md012: Vec<_> = lint(text)
-            .into_iter()
-            .filter(|d| d.message.contains("MD012"))
+        let tabs = lint("hard break  \nnot a break \t\n");
+        let tab_hits: Vec<_> = tabs
+            .iter()
+            .filter(|d| d.message.contains("MD009"))
             .collect();
-        assert!(
-            md012.is_empty(),
-            "false MD012 on the repo README: {md012:?}"
-        );
+        assert_eq!(tab_hits.len(), 1, "only the tab line: {tabs:?}");
+        assert_eq!(tab_hits[0].start_line, 1);
+
+        let cases = [
+            ("trailing tab", "a line ending in a tab\t\n", true),
+            ("opening fence info string", "```sh   \nx\n```\n", true),
+            ("closing fence", "```\nx\n```   \n", true),
+            (
+                "code inside fence is literal",
+                "```sh\ntrailing spaces are code   \n```\n",
+                false,
+            ),
+        ];
+        for (label, text, expect_md009) in cases {
+            let diags = lint(text);
+            assert_eq!(
+                has_rule(&diags, "MD009"),
+                expect_md009,
+                "{label}: {diags:?}"
+            );
+        }
     }
 
+    /// MD012 flags consecutive blank lines outside fences (including after a
+    /// code block) while allowing single blanks and blanks inside code blocks.
     #[test]
-    fn repro_four_tick_fence_not_closed_by_three() {
-        let diags = lint("````\n```\n````\n#RealTypo\n");
+    fn md012_consecutive_blank_lines() {
+        let cases = [
+            ("multiple blanks", "one\n\n\n\ntwo\n", true),
+            ("single blank", "one\n\ntwo\n", false),
+            (
+                "multiple blanks after fence",
+                "# T\n\n```sh\nx\n```\n\n\ntext\n",
+                true,
+            ),
+            (
+                "multiple blanks inside fence",
+                "# T\n\n```sh\none\n\n\n\ntwo\n```\n",
+                false,
+            ),
+        ];
+        for (label, text, expect_md012) in cases {
+            let diags = lint(text);
+            assert_eq!(
+                has_rule(&diags, "MD012"),
+                expect_md012,
+                "{label}: {diags:?}"
+            );
+        }
+    }
+
+    /// Fenced code suppresses heading lint inside the block and enforces
+    /// CommonMark opener/closer matching (inline code, info string, length, tilde).
+    #[test]
+    fn fenced_code_delimiter_and_content_rules() {
+        let fenced_headings = lint("# Title\n\n```sh\n#!/bin/sh\n#NoSpace\n# Title\n```\n");
+        assert!(!has_rule(&fenced_headings, "MD018"), "{fenced_headings:?}");
+        assert!(!has_rule(&fenced_headings, "MD025"), "{fenced_headings:?}");
+
+        let inline_code = lint("```ls``` lists files.\n\n#Bad\n");
         assert!(
-            diags.iter().any(|d| d.message.contains("MD018")),
-            "a 3-tick line must not close a 4-tick fence: {diags:?}"
+            has_rule(&inline_code, "MD018"),
+            "inline code does not open a fence"
+        );
+
+        let info_inside = lint("```\n```js\n#NotLinted\n```\n\n#Bad\n");
+        assert_eq!(
+            info_inside.len(),
+            1,
+            "an info line inside a block does not close it: {info_inside:?}"
+        );
+
+        let four_tick = lint("````\n```\n````\n#RealTypo\n");
+        assert!(
+            has_rule(&four_tick, "MD018"),
+            "a 3-tick line must not close a 4-tick fence: {four_tick:?}"
+        );
+
+        let tilde = lint("~~~\n```\n~~~\n#RealTypo\n");
+        assert!(
+            has_rule(&tilde, "MD018"),
+            "a backtick line must not close a tilde fence: {tilde:?}"
         );
     }
 
@@ -428,75 +422,17 @@ mod tests {
         assert!(lint(text).is_empty(), "found: {:?}", lint(text));
     }
 
-    /// MD012 still fires on a genuine double blank - the control proving the
-    /// fence fix above did not simply disable the rule.
+    /// Regression guard: the repository's own README draws no false MD012 hits.
     #[test]
-    fn md012_still_fires_outside_a_fence() {
-        let diags = lint("# T\n\n```sh\nx\n```\n\n\ntext\n");
+    fn repro_readme_has_no_false_md012() {
+        let text = include_str!("../README.md");
+        let md012: Vec<_> = lint(text)
+            .into_iter()
+            .filter(|d| d.message.contains("MD012"))
+            .collect();
         assert!(
-            diags.iter().any(|d| d.message.contains("MD012")),
-            "two blanks after a fence is still a violation: {diags:?}"
-        );
-    }
-
-    /// Blank lines INSIDE a fence are code content, never MD012.
-    #[test]
-    fn blank_lines_inside_a_fence_are_not_md012() {
-        let diags = lint("# T\n\n```sh\none\n\n\n\ntwo\n```\n");
-        assert!(
-            !diags.iter().any(|d| d.message.contains("MD012")),
-            "blank lines in a code block are content: {diags:?}"
-        );
-    }
-
-    /// A fence line is Markdown structure, so trailing whitespace on it is
-    /// still MD009 - on the info string and on the closing fence alike.
-    #[test]
-    fn md009_applies_to_the_fence_lines_themselves() {
-        let opening = lint("```sh   \nx\n```\n");
-        assert!(
-            opening.iter().any(|d| d.message.contains("MD009")),
-            "trailing space on an info string: {opening:?}"
-        );
-        let closing = lint("```\nx\n```   \n");
-        assert!(
-            closing.iter().any(|d| d.message.contains("MD009")),
-            "trailing space on a closing fence: {closing:?}"
-        );
-    }
-
-    /// ...but NOT to the code inside it, which is literal text.
-    #[test]
-    fn md009_does_not_apply_inside_a_fence() {
-        let diags = lint("```sh\ntrailing spaces are code   \n```\n");
-        assert!(
-            !diags.iter().any(|d| d.message.contains("MD009")),
-            "code content is literal: {diags:?}"
-        );
-    }
-
-    /// A tab after the marker is a valid separator in CommonMark: `#\tTitle`
-    /// is a heading, so it is not MD018 and it does count toward MD025.
-    #[test]
-    fn a_tab_separates_the_heading_marker() {
-        let diags = lint("#\tTitle\n\n#\tSecond\n");
-        assert!(
-            !diags.iter().any(|d| d.message.contains("MD018")),
-            "a tab is a separator: {diags:?}"
-        );
-        assert!(
-            diags.iter().any(|d| d.message.contains("MD025")),
-            "two tab-separated H1s are still two H1s: {diags:?}"
-        );
-    }
-
-    /// A tilde fence is not closed by a backtick line.
-    #[test]
-    fn a_backtick_line_does_not_close_a_tilde_fence() {
-        let diags = lint("~~~\n```\n~~~\n#RealTypo\n");
-        assert!(
-            diags.iter().any(|d| d.message.contains("MD018")),
-            "the ~~~ close ends the block, so line 4 is linted: {diags:?}"
+            md012.is_empty(),
+            "false MD012 on the repo README: {md012:?}"
         );
     }
 }

@@ -964,133 +964,269 @@ pub const TEMPLATE: &str = r#"// croft keyboard shortcuts. Rebind any palette co
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_chord_round_trips_through_its_config_spelling() {
-        use super::*;
-        for spec in ["ctrl+alt+j", "cmd+shift+p", "f6", "alt+space", "ctrl+/"] {
-            let chord = Chord::parse(spec).unwrap();
-            assert_eq!(
-                Chord::parse(&chord.to_config_string()),
-                Some(chord),
-                "{spec}"
-            );
-        }
-    }
-
-    #[test]
-    fn rebinding_keeps_comments_and_replaces_the_commands_old_entry() {
-        use super::*;
-        let src = "// my bindings\n[\n  {\"key\": \"alt+j\", \"command\": \"toggle_live_run\"},\n  // keep me\n  {\"key\": \"f7\", \"command\": \"toggle_word_wrap\"}\n]\n";
-        let out = rebind_text(Some(src), "toggle_live_run", "ctrl+alt+l").unwrap();
-        assert!(
-            out.contains("// my bindings") && out.contains("// keep me"),
-            "{out}"
-        );
-        assert!(!out.contains("alt+j"), "the old chord is gone: {out}");
-        let map = Keymap::from_json(&out);
-        let key = |spec: &str| {
-            let c = Chord::parse(spec).unwrap();
-            KeyEvent::new(c.code, c.mods)
-        };
-        assert_eq!(
-            map.command_for(key("ctrl+alt+l")),
-            Some(Command::ToggleLiveRun)
-        );
-        assert_eq!(map.command_for(key("f7")), Some(Command::ToggleWordWrap));
-    }
-
-    #[test]
-    fn rebinding_refuses_a_file_that_does_not_parse() {
-        use super::*;
-        // A missing comma between two keys: no JSONC reading fixes that.
-        let src = "[{\"key\":\"ctrl+a\" \"command\":\"save_file\"}]\n";
-        assert_eq!(rebind_text(Some(src), "close_tab", "ctrl+w"), None);
-    }
+    use super::*;
 
     /// keybindings.json the way VS Code users write it (#1191): a block
     /// comment and trailing commas.
     const JSONC_BINDINGS: &str = "/* mine */\n[\n  { \"key\": \"ctrl+alt+q\", \"command\": \"quick_open\" },\n  { \"key\": \"f7\", \"command\": \"toggle_word_wrap\", /* wrap */ },\n]\n";
 
+    fn ev(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    fn chord_event(spec: &str) -> KeyEvent {
+        let c = Chord::parse(spec).unwrap();
+        KeyEvent::new(c.code, c.mods)
+    }
+
+    /// #612, #863: chords parse modifiers, named/function/literal-plus keys,
+    /// platform `mod` (matching `mod_key_name`), fold uppercase events to
+    /// Shift, reject junk tokens, and round-trip through `to_config_string`.
     #[test]
-    fn keybindings_with_a_trailing_comma_or_block_comment_still_load() {
-        use super::*;
-        let (map, warnings) = Keymap::resolve(JSONC_BINDINGS);
-        assert!(warnings.is_empty(), "{warnings:?}");
-        let key = |spec: &str| {
-            let c = Chord::parse(spec).unwrap();
-            KeyEvent::new(c.code, c.mods)
+    fn chord_parsing_normalization_and_round_trip() {
+        let mod_expected = if cfg!(target_os = "macos") {
+            KeyModifiers::SUPER
+        } else {
+            KeyModifiers::CONTROL
         };
-        assert_eq!(map.command_for(key("ctrl+alt+q")), Some(Command::QuickOpen));
-        assert_eq!(map.command_for(key("f7")), Some(Command::ToggleWordWrap));
-    }
-
-    #[test]
-    fn rebinding_a_jsonc_file_keeps_its_comments_and_bindings() {
-        use super::*;
-        let out = rebind_text(Some(JSONC_BINDINGS), "toggle_live_run", "f8").unwrap();
-        assert!(out.contains("/* mine */"), "{out}");
-        let (map, warnings) = Keymap::resolve(&out);
-        assert!(warnings.is_empty(), "{warnings:?}\n{out}");
-        assert_eq!(map.chord_for(Command::ToggleLiveRun).as_deref(), Some("f8"));
-        assert_eq!(
-            map.chord_for(Command::QuickOpen).as_deref(),
-            Some("ctrl+alt+q")
-        );
-    }
-
-    #[test]
-    fn keybindings_that_really_do_not_parse_still_say_so() {
-        // Negative: the JSONC reading must not swallow a broken file.
-        use super::*;
-        let (_, warnings) = Keymap::resolve("[{\"key\": \"f7\" \"command\": \"save_file\"},]");
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("does not parse"), "{warnings:?}");
-    }
-
-    #[test]
-    fn rebinding_starts_a_file_when_there_is_none() {
-        use super::*;
-        let out = rebind_text(None, "toggle_live_run", "f8").unwrap();
-        let map = Keymap::from_json(&out);
-        assert_eq!(map.chord_for(Command::ToggleLiveRun).as_deref(), Some("f8"));
-        let empty = rebind_text(Some("[]\n"), "toggle_live_run", "f8").unwrap();
-        assert_eq!(
-            Keymap::from_json(&empty)
-                .chord_for(Command::ToggleLiveRun)
-                .as_deref(),
-            Some("f8")
-        );
-    }
-
-    #[test]
-    fn a_bare_double_click_is_reserved_wherever_word_selection_lives() {
-        use super::{Gesture, GestureKind, Keymap, MouseContext};
-        use crossterm::event::KeyModifiers;
-        // The reservation's stated reason -- in the doc above `is_reserved_in`
-        // and in the refusal table at docs/KEYBINDINGS.md -- is that the
-        // gesture "is how the caret is placed AND TEXT IS SELECTED". Placing
-        // the caret is Click; selecting a word is DOUBLE-click, and it is the
-        // only route to word-selection in either pane (`select_word_at` has
-        // exactly two production call sites, both below the matched
-        // dispatch's early return). Reserving only Click protects half of the
-        // justification and leaves the other half bindable, so binding
-        // `double_click` removes word-selection with no warning at all.
-        for ctx in [MouseContext::Editor, MouseContext::Terminal] {
-            let bare_double = Gesture {
-                kind: GestureKind::DoubleClick,
-                mods: KeyModifiers::NONE,
-            };
-            assert!(
-                bare_double.is_reserved_in(ctx),
-                "{ctx:?}: a bare double-click is the only way to select a word, \
-                 so it is reserved for the same reason a bare click is"
+        let cases = [
+            (
+                "modifier stack",
+                "ctrl+shift+p",
+                ev(
+                    KeyCode::Char('p'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+            ),
+            (
+                "uppercase event folds to shift",
+                "cmd+shift+p",
+                ev(KeyCode::Char('P'), KeyModifiers::SUPER),
+            ),
+            (
+                "function key",
+                "f2",
+                ev(KeyCode::F(2), KeyModifiers::empty()),
+            ),
+            (
+                "named key",
+                "cmd+enter",
+                ev(KeyCode::Enter, KeyModifiers::SUPER),
+            ),
+            (
+                "literal plus key",
+                "ctrl++",
+                ev(KeyCode::Char('+'), KeyModifiers::CONTROL),
+            ),
+            (
+                "portable mod",
+                "mod+s",
+                ev(KeyCode::Char('s'), mod_expected),
+            ),
+        ];
+        for (label, spec, event) in cases {
+            assert_eq!(
+                Chord::parse(spec),
+                Some(Chord::from_event(event)),
+                "{label}: {spec}"
             );
         }
-        // ... and the refusal must actually reach the user, not just be
-        // computable: a silently-dropped row and an accepted one look
-        // identical from the keymap.
+        assert_eq!(
+            Chord::parse(&format!("{}+s", mod_key_name())),
+            Chord::parse("mod+s"),
+            "mod_key_name must parse back to the same chord as `mod`"
+        );
+        for junk in ["ctrl+notakey", ""] {
+            assert_eq!(Chord::parse(junk), None, "invalid chord: {junk:?}");
+        }
+        for spec in ["ctrl+alt+j", "cmd+shift+p", "f6", "alt+space", "ctrl+/"] {
+            let chord = Chord::parse(spec).unwrap();
+            assert_eq!(
+                Chord::parse(&chord.to_config_string()),
+                Some(chord),
+                "round-trip: {spec}"
+            );
+        }
+    }
+
+    /// Generated iTerm2 forwarders match the hand-written `iterm2.rs` constants
+    /// byte-for-byte and skip chords that need no forwarding or cannot encode.
+    #[test]
+    fn iterm2_forwarder_encodes_cmd_chords_and_skips_others() {
+        let encoded = [
+            (
+                "cmd+f",
+                "0x66-0x100000-0x3",
+                Some("0x1b 0x5b 0x31 0x30 0x32 0x3b 0x39 0x75"),
+            ),
+            (
+                "cmd+shift+p",
+                "0x50-0x120000-0x23",
+                Some("0x1b 0x5b 0x38 0x30 0x3b 0x31 0x30 0x75"),
+            ),
+            (
+                "cmd+.",
+                "0x2e-0x100000-0x2f",
+                Some("0x1b 0x5b 0x34 0x36 0x3b 0x39 0x75"),
+            ),
+            (
+                "cmd+shift+z",
+                "0x5a-0x120000-0x6",
+                Some("0x1b 0x5b 0x39 0x30 0x3b 0x31 0x30 0x75"),
+            ),
+            ("cmd+0", "0x30-0x100000-0x1d", None),
+        ];
+        for (spec, want_key, want_hex) in encoded {
+            let (k, h) = Chord::parse(spec)
+                .unwrap()
+                .iterm2_forwarder()
+                .unwrap_or_else(|| panic!("{spec} should encode"));
+            assert_eq!(k, want_key, "{spec} key");
+            if let Some(hex) = want_hex {
+                assert_eq!(h, hex, "{spec} hex");
+            }
+        }
+        for skipped in ["ctrl+alt+g", "f2", "cmd+shift+/", "cmd+enter"] {
+            assert_eq!(
+                Chord::parse(skipped).unwrap().iterm2_forwarder(),
+                None,
+                "{skipped} should not forward"
+            );
+        }
+    }
+
+    /// #1482: built-in hints parse into platform chords, leader/view hints
+    /// yield `None`, and `display_chord` renders palette shortcut spelling.
+    #[test]
+    fn hint_chord_builtin_lookup_and_display_chord() {
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let a = if cfg!(target_os = "macos") {
+            "opt"
+        } else {
+            "alt"
+        };
+        let alt_display = if cfg!(target_os = "macos") {
+            "Opt"
+        } else {
+            "Alt"
+        };
+
+        assert_eq!(hint_chord("Cmd+/"), Chord::parse(&format!("{m}+/")));
+        assert_eq!(hint_chord("Alt+\u{2191}"), Chord::parse("alt+up"));
+        assert_eq!(
+            hint_chord("Cmd+Opt+Shift+U"),
+            Chord::parse(&format!("{m}+{a}+shift+u"))
+        );
+        assert_eq!(hint_chord("F12"), Chord::parse("f12"));
+        for none_hint in ["Cmd+K A", "R in diff", ""] {
+            assert_eq!(hint_chord(none_hint), None, "hint: {none_hint:?}");
+        }
+
+        let slash = Chord::parse(&format!("{m}+/")).unwrap();
+        assert_eq!(builtin_commands_on(slash), vec![Command::ToggleLineComment]);
+        assert!(builtin_commands_on(Chord::parse("ctrl+alt+j").unwrap()).is_empty());
+
+        for (config, expected) in [
+            ("ctrl+alt+j", format!("Ctrl+{alt_display}+J")),
+            ("cmd+shift+p", String::from("Cmd+Shift+P")),
+            ("ctrl++", String::from("Ctrl++")),
+            ("f8", String::from("F8")),
+            ("alt+up", format!("{alt_display}+\u{2191}")),
+        ] {
+            assert_eq!(display_chord(config), expected, "display: {config}");
+        }
+    }
+
+    /// #259: mouse gestures parse modifiers (`mod` always resolves to Ctrl),
+    /// reject non-gestures, and refuse `triple_click` / `cmd+click` with reasons.
+    #[test]
+    fn gesture_parsing_modifiers_and_refusals() {
+        let valid = [
+            ("ctrl+click", GestureKind::Click, KeyModifiers::CONTROL),
+            ("middle_click", GestureKind::MiddleClick, KeyModifiers::NONE),
+            (
+                "alt+shift+wheel_up",
+                GestureKind::WheelUp,
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+            ),
+            ("mod+click", GestureKind::Click, KeyModifiers::CONTROL),
+        ];
+        for (spec, kind, mods) in valid {
+            let (g, warn) = Gesture::parse(spec).unwrap_or_else(|| panic!("{spec} should parse"));
+            let g = g.unwrap_or_else(|| panic!("{spec} should bind"));
+            assert_eq!(g, Gesture { kind, mods }, "{spec}");
+            assert!(warn.is_none(), "{spec}: unexpected warning {warn:?}");
+        }
+
+        for non_gesture in ["ctrl+f", "click+wheel_up"] {
+            assert!(
+                Gesture::parse(non_gesture).is_none(),
+                "{non_gesture} is not a valid gesture"
+            );
+        }
+
+        for (spec, expected_reason) in [
+            ("triple_click", "second click"),
+            ("cmd+click", "can never fire"),
+        ] {
+            let (g, warn) = Gesture::parse(spec).unwrap_or_else(|| panic!("{spec} is recognised"));
+            assert!(g.is_none(), "{spec} must be refused, not bound");
+            let warn = warn.unwrap_or_else(|| panic!("{spec} must include a reason"));
+            assert!(
+                warn.contains(expected_reason),
+                "{spec}: expected {expected_reason:?} in {warn:?}"
+            );
+        }
+    }
+
+    /// #259: bare clicks and double-clicks are reserved in editor/terminal
+    /// (but allowed modified or in `file_tree`), one gesture binds per context,
+    /// and mouse-only rows leave the keymap `is_empty`.
+    #[test]
+    fn mouse_reserved_gestures_and_context_dispatch() {
+        for ctx in [MouseContext::Editor, MouseContext::Terminal] {
+            for kind in [GestureKind::Click, GestureKind::DoubleClick] {
+                let bare = Gesture {
+                    kind,
+                    mods: KeyModifiers::NONE,
+                };
+                assert!(
+                    bare.is_reserved_in(ctx),
+                    "bare {kind:?} must be reserved in {ctx:?}"
+                );
+            }
+        }
+        let modified_double = Gesture {
+            kind: GestureKind::DoubleClick,
+            mods: KeyModifiers::CONTROL,
+        };
+        assert!(
+            !modified_double.is_reserved_in(MouseContext::Editor),
+            "only the bare double-click is reserved"
+        );
+
         let (km, warnings) = Keymap::resolve(
-            r#"[{"key": "double_click", "command": "toggle_word_wrap", "when": "editor"}]"#,
+            r#"[{"key": "click", "command": "save_file"},
+                {"key": "click", "command": "save_file", "when": "terminal"},
+                {"key": "double_click", "command": "toggle_word_wrap", "when": "editor"},
+                {"key": "click", "command": "save_file", "when": "file_tree"}]"#,
+        );
+        assert_eq!(
+            warnings.len(),
+            3,
+            "all three reserved rows warn: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|w| w.contains("reserved")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("double_click")),
+            "{warnings:?}"
         );
         let bare_double = Gesture {
             kind: GestureKind::DoubleClick,
@@ -1098,340 +1234,149 @@ mod tests {
         };
         assert!(
             km.command_for_mouse(bare_double, MouseContext::Editor)
-                .is_none(),
-            "the reserved row must not bind"
+                .is_none()
+        );
+        let bare_click = Gesture::parse("click").unwrap().0.unwrap();
+        assert!(
+            km.command_for_mouse(bare_click, MouseContext::FileTree)
+                .is_some(),
+            "file-tree bare click survives"
+        );
+
+        let (ctx_km, ctx_warnings) = Keymap::resolve(
+            r#"[{"key": "ctrl+click", "command": "save_file", "when": "editor"},
+                {"key": "ctrl+click", "command": "quick_open", "when": "file_tree"}]"#,
+        );
+        assert!(ctx_warnings.is_empty(), "{ctx_warnings:?}");
+        assert!(
+            ctx_km.is_empty(),
+            "mouse rows do not make key map non-empty"
+        );
+        assert!(ctx_km.has_mouse_bindings());
+        let g = Gesture::parse("ctrl+click").unwrap().0.unwrap();
+        assert_eq!(
+            ctx_km
+                .command_for_mouse(g, MouseContext::Editor)
+                .map(Command::id),
+            Some("save_file")
+        );
+        assert_eq!(
+            ctx_km
+                .command_for_mouse(g, MouseContext::FileTree)
+                .map(Command::id),
+            Some("quick_open")
         );
         assert!(
-            warnings.iter().any(|w| w.contains("double_click")),
-            "the user must be told why their binding did nothing; warnings were {:?}",
-            warnings
+            ctx_km
+                .command_for_mouse(g, MouseContext::Terminal)
+                .is_none()
         );
     }
 
-    #[test]
-    fn a_modified_double_click_is_still_bindable() {
-        use super::{Gesture, GestureKind, MouseContext};
-        use crossterm::event::KeyModifiers;
-        // The reservation is about the BARE gesture: `ctrl+double_click` does
-        // not collide with word-selection, and reserving it would break the
-        // feature this PR exists to add. Without this, "reserve double-click"
-        // could be satisfied by refusing every double-click.
-        let modified = Gesture {
-            kind: GestureKind::DoubleClick,
-            mods: KeyModifiers::CONTROL,
-        };
-        assert!(
-            !modified.is_reserved_in(MouseContext::Editor),
-            "only the BARE double-click is reserved"
-        );
-    }
-
+    /// #259: a single click is a double-click prefix only when the double is
+    /// bound and the single click itself is not.
     #[test]
     fn a_bound_single_click_is_not_a_double_click_prefix() {
-        use super::{Keymap, MouseContext};
-        use crossterm::event::KeyModifiers;
-        // The doc says this answers true only when the user bound the DOUBLE
-        // but NOT the single — "the first HALF of a bound double-click". A
-        // click that is itself bound is not a prefix: it has its own command,
-        // and swallowing it would eat that command.
-        //
-        // The sole caller today matches `Some((ctx, gesture, None))`, where
-        // the None IS "no command for this single click", so it cannot reach
-        // the bad case. But this is `pub`, and a contract enforced only by
-        // caller discipline is one the next caller does not know about.
         let both = Keymap::from_json(
             r#"[{"key": "ctrl+click", "command": "quick_open", "when": "editor"},
                  {"key": "ctrl+double_click", "command": "toggle_word_wrap", "when": "editor"}]"#,
         );
-        let click = super::Gesture {
-            kind: super::GestureKind::Click,
+        let click = Gesture {
+            kind: GestureKind::Click,
             mods: KeyModifiers::CONTROL,
         };
-        // Precondition: BOTH rows must have loaded, or "not a prefix" would be
-        // true for the trivial reason that no double is bound either.
         assert!(
             both.command_for_mouse(click, MouseContext::Editor)
-                .is_some(),
-            "precondition: the single click must be bound"
+                .is_some()
         );
         assert!(
             !both.is_double_click_prefix(click, MouseContext::Editor),
-            "a click with its own binding is not the first half of anything: \
-             swallowing it would eat the command the user bound to it"
+            "bound single click must not be swallowed as a prefix"
         );
 
-        // And the documented positive case still answers true.
         let double_only = Keymap::from_json(
             r#"[{"key": "ctrl+double_click", "command": "toggle_word_wrap", "when": "editor"}]"#,
         );
         assert!(
             double_only
                 .command_for_mouse(click, MouseContext::Editor)
-                .is_none(),
-            "precondition: the single click must NOT be bound here"
+                .is_none()
         );
         assert!(
             double_only.is_double_click_prefix(click, MouseContext::Editor),
-            "the first half of a bound double, with no single bound, IS a prefix"
+            "unbound single click with bound double IS a prefix"
         );
     }
 
+    /// #1191: JSONC comments/trailing commas and `TEMPLATE` load cleanly;
+    /// missing or empty files stay silent while malformed JSON warns once.
     #[test]
-    fn gestures_parse_with_modifiers_and_reject_nonsense() {
-        use super::{Gesture, GestureKind};
-        let (g, warn) = Gesture::parse("ctrl+click").expect("ctrl+click parses");
-        let g = g.expect("and binds");
-        assert_eq!(g.kind, GestureKind::Click);
-        assert_eq!(g.mods, KeyModifiers::CONTROL);
-        assert!(warn.is_none());
-
-        let (g, _) = Gesture::parse("middle_click").expect("bare gesture parses");
-        let g = g.expect("and binds");
-        assert_eq!(g.kind, GestureKind::MiddleClick);
-        assert_eq!(g.mods, KeyModifiers::NONE);
-
-        let (g, _) = Gesture::parse("alt+shift+wheel_up").expect("two modifiers parse");
-        let g = g.expect("and binds");
-        assert_eq!(g.kind, GestureKind::WheelUp);
-        assert_eq!(g.mods, KeyModifiers::ALT | KeyModifiers::SHIFT);
-
-        assert!(
-            Gesture::parse("ctrl+f").is_none(),
-            "a key chord is not a gesture"
-        );
-        assert!(
-            Gesture::parse("click+wheel_up").is_none(),
-            "two gestures in one binding is nonsense"
-        );
-        let (g, warn) = Gesture::parse("triple_click").expect("it is recognised");
-        assert!(g.is_none(), "but refused rather than bound");
-        assert!(
-            warn.expect("with a reason").contains("second click"),
-            "the reason names the real problem, not a typo"
-        );
-    }
-
-    #[test]
-    fn a_cmd_gesture_warns_because_terminals_never_report_super() {
-        use super::Gesture;
-        let (g, warn) = Gesture::parse("cmd+click").expect("it still parses");
-        assert!(g.is_none(), "and is refused, not bound to a dead entry");
-        let warn = warn.expect("but it warns");
-        assert!(
-            warn.contains("can never fire"),
-            "the warning says why, not just that: {warn}"
-        );
-        // `mod` resolves to Ctrl for mouse on every platform rather than
-        // becoming an unfirable Cmd binding.
-        let (g, warn) = Gesture::parse("mod+click").expect("mod parses");
-        assert_eq!(g.expect("and binds").mods, KeyModifiers::CONTROL);
-        assert!(warn.is_none(), "and needs no warning");
-    }
-
-    #[test]
-    fn a_bare_click_is_refused_in_the_editor_and_terminal() {
-        let (km, warnings) = Keymap::resolve(
-            r#"[{"key": "click", "command": "save_file"},
-                {"key": "click", "command": "save_file", "when": "terminal"},
-                {"key": "click", "command": "save_file", "when": "file_tree"}]"#,
-        );
-        // Editor and terminal refuse; the file tree is fair game, since a
-        // click there is not how text gets selected.
+    fn keymap_loading_jsonc_template_and_malformed_files() {
+        let (map, warnings) = Keymap::resolve(JSONC_BINDINGS);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
-            warnings.len(),
-            2,
-            "both reserved contexts warn: {:?}",
-            warnings
-        );
-        assert!(
-            warnings.iter().all(|w| w.contains("reserved")),
-            "and say why: {:?}",
-            warnings
-        );
-        assert!(
-            km.command_for_mouse(
-                Gesture::parse("click").unwrap().0.unwrap(),
-                MouseContext::FileTree
-            )
-            .is_some(),
-            "the file-tree binding survived"
-        );
-    }
-
-    #[test]
-    fn one_gesture_binds_differently_per_context() {
-        let (km, _warnings) = Keymap::resolve(
-            r#"[{"key": "ctrl+click", "command": "save_file", "when": "editor"},
-                {"key": "ctrl+click", "command": "quick_open", "when": "file_tree"}]"#,
-        );
-        let g = Gesture::parse("ctrl+click").unwrap().0.unwrap();
-        assert_eq!(
-            km.command_for_mouse(g, MouseContext::Editor)
-                .map(|c| c.id()),
-            Some("save_file")
+            map.command_for(chord_event("ctrl+alt+q")),
+            Some(Command::QuickOpen)
         );
         assert_eq!(
-            km.command_for_mouse(g, MouseContext::FileTree)
-                .map(|c| c.id()),
-            Some("quick_open"),
-            "the same gesture means something else in another region"
+            map.command_for(chord_event("f7")),
+            Some(Command::ToggleWordWrap)
         );
-        assert!(
-            km.command_for_mouse(g, MouseContext::Terminal).is_none(),
-            "and nothing at all where it was not bound"
+
+        let stripped = crate::jsonc::strip_jsonc(
+            "// lead\n[{ \"key\": \"a//b\", \"command\": \"x\" }] // trailing",
         );
-    }
+        assert!(!stripped.contains("lead") && !stripped.contains("trailing"));
+        assert!(stripped.contains("a//b"), "// inside a string must survive");
 
-    #[test]
-    fn a_bad_row_warns_instead_of_vanishing() {
-        let (_km, warnings) = Keymap::resolve(
-            r#"[{"key": "ctrl+click", "command": "no_such_command"},
-                {"key": "ctrl+click", "command": "save_file", "when": "nowhere"},
-                {"key": "not-a-thing", "command": "save_file"}]"#,
-        );
-        assert_eq!(warnings.len(), 3, "{:?}", warnings);
-        assert!(warnings[0].contains("unknown command id"));
-        assert!(warnings[1].contains("when"));
-        assert!(warnings[2].contains("not a key chord or mouse gesture"));
-    }
-
-    #[test]
-    fn mouse_rows_do_not_make_the_key_map_look_non_empty() {
-        // `is_empty` gates the KEY lookup in handle_key; a mouse-only file
-        // must not make it start asking.
-        let (km, _warnings) = Keymap::resolve(r#"[{"key": "ctrl+click", "command": "save_file"}]"#);
-        assert!(km.is_empty(), "no key chords bound");
-        assert!(km.has_mouse_bindings(), "but a gesture is");
-    }
-    use super::*;
-
-    fn ev(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
-        KeyEvent::new(code, mods)
-    }
-
-    #[test]
-    fn parses_modifier_stack_and_letter() {
-        let c = Chord::parse("ctrl+shift+p").unwrap();
-        assert_eq!(
-            c,
-            Chord::from_event(ev(
-                KeyCode::Char('p'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT
-            ))
-        );
-    }
-
-    #[test]
-    fn uppercase_letter_event_folds_to_shift_so_it_matches_a_shift_binding() {
-        // Terminals deliver Cmd+Shift+P as an uppercase char; the binding is
-        // written lowercase with an explicit shift. They must still match.
-        let bound = Chord::parse("cmd+shift+p").unwrap();
-        let live = Chord::from_event(ev(KeyCode::Char('P'), KeyModifiers::SUPER));
-        assert_eq!(bound, live);
-    }
-
-    #[test]
-    fn function_key_and_named_keys_parse() {
-        assert_eq!(
-            Chord::parse("f2"),
-            Some(Chord::normalize(KeyCode::F(2), KeyModifiers::empty()))
-        );
-        assert_eq!(
-            Chord::parse("cmd+enter").unwrap(),
-            Chord::from_event(ev(KeyCode::Enter, KeyModifiers::SUPER))
-        );
-    }
-
-    #[test]
-    fn literal_plus_key_parses() {
-        assert_eq!(
-            Chord::parse("ctrl++").unwrap(),
-            Chord::from_event(ev(KeyCode::Char('+'), KeyModifiers::CONTROL))
-        );
-    }
-
-    #[test]
-    fn mod_resolves_per_platform() {
-        let c = Chord::parse("mod+s").unwrap();
-        let expected = if cfg!(target_os = "macos") {
+        let (tpl, tpl_warnings) = Keymap::resolve(TEMPLATE);
+        assert!(tpl_warnings.is_empty(), "{tpl_warnings:?}");
+        let mod_bit = if cfg!(target_os = "macos") {
             KeyModifiers::SUPER
         } else {
             KeyModifiers::CONTROL
         };
-        assert_eq!(c, Chord::from_event(ev(KeyCode::Char('s'), expected)));
-    }
-
-    #[test]
-    fn the_mod_key_is_named_as_the_modifier_it_resolves_to() {
-        // #863: the name prose shows for `mod` parses back to the same
-        // chord, so a caption never names a key `mod` does not mean.
         assert_eq!(
-            Chord::parse(&format!("{}+s", mod_key_name())),
-            Chord::parse("mod+s")
+            tpl.command_for(ev(KeyCode::Char(','), mod_bit)),
+            Some(Command::OpenSettings)
+        );
+
+        assert!(Keymap::from_json("").is_empty());
+        assert!(Keymap::from_json("not json").is_empty());
+        assert!(Keymap::load(Path::new("/no/such/keybindings.json")).is_empty());
+
+        let (empty, empty_warnings) = Keymap::resolve("[]");
+        assert!(empty.is_empty());
+        assert!(empty_warnings.is_empty(), "{empty_warnings:?}");
+
+        let broken = r#"[
+            { "key": "cmd+1", "command": "save_file" }
+            { "key": "cmd+2", "command": "save_file" }
+        ]"#;
+        let (bad_map, bad_warnings) = Keymap::resolve(broken);
+        assert!(bad_map.is_empty());
+        assert_eq!(bad_warnings.len(), 1, "{bad_warnings:?}");
+        assert!(
+            bad_warnings[0].contains("does not parse")
+                && bad_warnings[0].contains("NO keybindings"),
+            "{bad_warnings:?}"
         );
     }
 
+    /// #315: valid rows bind while bad rows (unknown command, invalid `when`,
+    /// unparseable chord) and duplicate overrides each report clear warnings.
     #[test]
-    fn iterm2_forwarder_reproduces_the_hand_written_consts() {
-        // These are copied from src/iterm2.rs; the generated forwarder for a
-        // user binding of the same chord must match byte-for-byte, or iTerm2
-        // would install a subtly different (broken) entry.
-        let (k, h) = Chord::parse("cmd+f").unwrap().iterm2_forwarder().unwrap();
-        assert_eq!(k, "0x66-0x100000-0x3");
-        assert_eq!(h, "0x1b 0x5b 0x31 0x30 0x32 0x3b 0x39 0x75");
-
-        let (k, h) = Chord::parse("cmd+shift+p")
-            .unwrap()
-            .iterm2_forwarder()
-            .unwrap();
-        assert_eq!(k, "0x50-0x120000-0x23");
-        assert_eq!(h, "0x1b 0x5b 0x38 0x30 0x3b 0x31 0x30 0x75");
-
-        let (k, h) = Chord::parse("cmd+.").unwrap().iterm2_forwarder().unwrap();
-        assert_eq!(k, "0x2e-0x100000-0x2f");
-        assert_eq!(h, "0x1b 0x5b 0x34 0x36 0x3b 0x39 0x75");
-
-        // Matches the hand-written CMD_SHIFT_Z consts in iterm2.rs (editor redo).
-        let (k, h) = Chord::parse("cmd+shift+z")
-            .unwrap()
-            .iterm2_forwarder()
-            .unwrap();
-        assert_eq!(k, "0x5a-0x120000-0x6");
-        assert_eq!(h, "0x1b 0x5b 0x39 0x30 0x3b 0x31 0x30 0x75");
-
-        let (k, _) = Chord::parse("cmd+0").unwrap().iterm2_forwarder().unwrap();
-        assert_eq!(k, "0x30-0x100000-0x1d");
-    }
-
-    #[test]
-    fn iterm2_forwarder_skips_chords_that_need_no_forwarding_or_cant_encode() {
-        // No Super: the terminal already delivers Ctrl/Alt/function chords.
-        assert_eq!(Chord::parse("ctrl+alt+g").unwrap().iterm2_forwarder(), None);
-        assert_eq!(Chord::parse("f2").unwrap().iterm2_forwarder(), None);
-        // Shifted punctuation is layout-dependent, so it's skipped.
-        assert_eq!(
-            Chord::parse("cmd+shift+/").unwrap().iterm2_forwarder(),
-            None
-        );
-        // A key not on the ANSI table has no virtual keycode.
-        assert_eq!(Chord::parse("cmd+enter").unwrap().iterm2_forwarder(), None);
-    }
-
-    #[test]
-    fn junk_tokens_yield_none() {
-        assert_eq!(Chord::parse("ctrl+notakey"), None);
-        assert_eq!(Chord::parse(""), None);
-    }
-
-    #[test]
-    fn keymap_resolves_command_ids_and_skips_bad_rows() {
+    fn keymap_resolve_warnings_for_bad_rows_and_duplicates() {
         let json = r#"[
             { "key": "cmd+,", "command": "open_settings" },
             { "key": "ctrl+shift+p", "command": "quick_open" },
-            { "key": "garbage++key", "command": "save_file" },
-            { "key": "cmd+j", "command": "no_such_command" }
+            { "key": "cmd+shift+not-a-key", "command": "save_file" },
+            { "key": "cmd+2", "command": "definitely_not_a_command" },
+            { "key": "ctrl+click", "command": "no_such_command" },
+            { "key": "ctrl+click", "command": "save_file", "when": "nowhere" },
+            { "key": "not-a-thing", "command": "save_file" }
         ]"#;
-        let (km, _warnings) = Keymap::resolve(json);
+        let (km, warnings) = Keymap::resolve(json);
         assert_eq!(
             km.command_for(ev(KeyCode::Char(','), KeyModifiers::SUPER)),
             Some(Command::OpenSettings)
@@ -1443,165 +1388,50 @@ mod tests {
             )),
             Some(Command::QuickOpen)
         );
-        // Unknown command id is dropped, not fatal.
-        assert_eq!(
-            km.command_for(ev(KeyCode::Char('j'), KeyModifiers::SUPER)),
-            None
-        );
-    }
-
-    #[test]
-    fn strips_line_comments_but_keeps_slashes_in_strings() {
-        let stripped = crate::jsonc::strip_jsonc(
-            "// lead\n[{ \"key\": \"a//b\", \"command\": \"x\" }] // trailing",
-        );
-        assert!(!stripped.contains("lead"));
-        assert!(!stripped.contains("trailing"));
-        assert!(
-            stripped.contains("a//b"),
-            "// inside a quoted value must survive"
-        );
-    }
-
-    #[test]
-    fn empty_or_missing_json_is_empty_keymap() {
-        assert!(Keymap::from_json("").is_empty());
-        assert!(Keymap::from_json("not json").is_empty());
-        assert!(Keymap::load(Path::new("/no/such/keybindings.json")).is_empty());
-    }
-
-    // An empty file and a broken one produce the same keymap and mean opposite
-    // things: one is "I bound nothing", the other is "everything I bound is
-    // gone". The test above passing made this look covered when it was not.
-    #[test]
-    fn a_file_that_does_not_parse_says_so_instead_of_dropping_every_binding() {
-        // A missing comma between two rows, the classic hand-edit. (A
-        // trailing comma is JSONC and parses, #1191.)
-        let broken = r#"[
-            { "key": "cmd+1", "command": "save_file" }
-            { "key": "cmd+2", "command": "save_file" }
-        ]"#;
-        let (map, warnings) = Keymap::resolve(broken);
-        assert!(map.is_empty(), "a broken file binds nothing");
-        assert_eq!(
-            warnings.len(),
-            1,
-            "and must say so exactly once: {warnings:?}"
-        );
-        assert!(
-            warnings[0].contains("does not parse"),
-            "the warning must name the cause: {}",
-            warnings[0]
-        );
-        assert!(
-            warnings[0].contains("NO keybindings"),
-            "and the consequence, since the file looks fine to the user: {}",
-            warnings[0]
-        );
-
-        // An EMPTY file is not an error: it legitimately means no bindings,
-        // and warning about it would train the reader to ignore the channel.
-        let (map, warnings) = Keymap::resolve("[]");
-        assert!(map.is_empty());
-        assert!(
-            warnings.is_empty(),
-            "an empty list is not a failure: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn template_parses_as_a_valid_keymap() {
-        // The seeded starter must itself resolve, or first-run users hit a
-        // dead example. Strip the // comments the way the loader tolerates.
-        let (km, _warnings) = Keymap::resolve(TEMPLATE);
-        assert_eq!(
-            km.command_for(ev(
-                KeyCode::Char(','),
-                if cfg!(target_os = "macos") {
-                    KeyModifiers::SUPER
-                } else {
-                    KeyModifiers::CONTROL
-                }
-            )),
-            Some(Command::OpenSettings)
-        );
-    }
-
-    // #315: a row that does not do what it says must say so. All three ways a
-    // row can fail to bind were silent, and a duplicate is the worst of them:
-    // the file looks like it bound both, and nothing anywhere says otherwise.
-    #[test]
-    fn a_duplicate_row_reports_which_binding_was_discarded() {
-        let json = r#"[
-            { "key": "cmd+1", "command": "save_file" },
-            { "key": "cmd+1", "command": "close_editor" }
-        ]"#;
-        let (map, warnings) = Keymap::resolve(json);
-        // VS Code semantics are preserved: the later row deliberately
-        // overrides the earlier one, which is how a default gets rebound.
-        assert_eq!(
-            map.bindings.get(&Chord::parse("cmd+1").unwrap()).copied(),
-            Some(Command::CloseEditor),
-            "the later row must still win"
-        );
-        assert_eq!(
-            warnings.len(),
-            1,
-            "one duplicate, one warning: {warnings:?}"
-        );
-        let w = &warnings[0];
-        assert!(w.contains("cmd+1"), "the warning must name the chord: {w}");
-        assert!(
-            w.contains("close_editor") && w.contains("save_file"),
-            "it must name BOTH the winner and the discarded row, or the reader \
-             cannot tell which of their two lines stopped working: {w}"
-        );
-    }
-
-    #[test]
-    fn an_unparseable_chord_and_an_unknown_command_each_report_their_row() {
-        let json = r#"[
-            { "key": "cmd+shift+not-a-key", "command": "save_file" },
-            { "key": "cmd+2", "command": "definitely_not_a_command" }
-        ]"#;
-        let (map, warnings) = Keymap::resolve(json);
-        assert!(map.is_empty(), "neither row can bind");
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
         assert!(
             warnings[0].contains("cmd+shift+not-a-key") && warnings[0].contains("save_file"),
-            "an unparseable chord must name the chord AND the command it meant to bind: {:?}",
-            warnings[0]
+            "{warnings:?}"
         );
         assert!(
             warnings[1].contains("definitely_not_a_command") && warnings[1].contains("cmd+2"),
-            "an unknown command must name the command AND the chord: {:?}",
-            warnings[1]
+            "{warnings:?}"
+        );
+        assert!(warnings[2].contains("unknown command id"), "{warnings:?}");
+        assert!(warnings[3].contains("when"), "{warnings:?}");
+        assert!(
+            warnings[4].contains("not a key chord or mouse gesture"),
+            "{warnings:?}"
+        );
+
+        let dup_json = r#"[
+            { "key": "cmd+1", "command": "save_file" },
+            { "key": "cmd+1", "command": "close_editor" }
+        ]"#;
+        let (dup_map, dup_warnings) = Keymap::resolve(dup_json);
+        assert_eq!(
+            dup_map.command_for(ev(KeyCode::Char('1'), KeyModifiers::SUPER)),
+            Some(Command::CloseEditor),
+            "later row wins"
+        );
+        assert_eq!(dup_warnings.len(), 1, "{dup_warnings:?}");
+        let w = &dup_warnings[0];
+        assert!(
+            w.contains("cmd+1") && w.contains("close_editor") && w.contains("save_file"),
+            "duplicate warning must name chord, winner, and discarded command: {w}"
         );
     }
 
-    // A file where every row is fine must stay silent, or the channel fills
-    // with noise and the real warnings stop being findable.
+    /// #1436: chord `when` scopes apply per pane without override warnings,
+    /// deduplicate forwarder chords, and refuse `terminal`/`tab_strip`/unknown.
     #[test]
-    fn a_clean_file_produces_no_warnings() {
-        let json = r#"[
-            { "key": "cmd+1", "command": "save_file" },
-            { "key": "cmd+2", "command": "close_editor" }
-        ]"#;
-        let (map, warnings) = Keymap::resolve(json);
-        assert_eq!(map.chords().len(), 2);
-        assert!(warnings.is_empty(), "{warnings:?}");
-    }
-
-    /// #1436: a key chord's `when` is no longer ignored. The terminal and
-    /// the tab strip would bind nothing, so they are refused with a reason,
-    /// and an unknown context warns as it does on a mouse row.
-    #[test]
-    fn a_chord_when_that_can_never_apply_is_refused_with_a_reason() {
-        let (km, warnings) = Keymap::resolve(
+    fn scoped_chord_when_contexts_and_refusals() {
+        let (bad, warnings) = Keymap::resolve(
             r#"[{"key": "ctrl+n", "command": "new_terminal", "when": "terminal"},
                 {"key": "ctrl+alt+n", "command": "new_terminal", "when": "tab_strip"},
                 {"key": "ctrl+alt+m", "command": "new_terminal", "when": "nowhere"}]"#,
         );
+        assert!(bad.is_empty(), "none of the refused rows should bind");
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(
             warnings[0].contains("ctrl+n") && warnings[0].contains("never applies to a key chord"),
@@ -1615,69 +1445,76 @@ mod tests {
             warnings[2].contains("unknown \"when\" context"),
             "{warnings:?}"
         );
-        assert!(km.is_empty(), "none of them binds");
-    }
 
-    /// #1436 negative: one chord bound unscoped, for the editor and for the
-    /// file tree is three bindings, not an override, and installs one
-    /// terminal forwarder.
-    #[test]
-    fn one_chord_per_context_loads_without_an_override_warning() {
-        let (km, warnings) = Keymap::resolve(
+        let (km, ok_warnings) = Keymap::resolve(
             r#"[{"key": "ctrl+alt+j", "command": "quick_open"},
                 {"key": "ctrl+alt+j", "command": "join_lines", "when": "editor"},
                 {"key": "ctrl+alt+j", "command": "save_file", "when": "file_tree"}]"#,
         );
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(ok_warnings.is_empty(), "{ok_warnings:?}");
         assert_eq!(km.chords().len(), 1);
         assert!(!km.is_empty());
-    }
-
-    /// #1482: built-in hints read back as the chords croft binds them to.
-    #[test]
-    fn built_in_hints_name_their_chords() {
-        let m = if cfg!(target_os = "macos") {
-            "cmd"
-        } else {
-            "ctrl"
-        };
-        let a = if cfg!(target_os = "macos") {
-            "opt"
-        } else {
-            "alt"
-        };
-        assert_eq!(hint_chord("Cmd+/"), Chord::parse(&format!("{m}+/")));
-        assert_eq!(hint_chord("Alt+\u{2191}"), Chord::parse("alt+up"));
+        let key = chord_event("ctrl+alt+j");
         assert_eq!(
-            hint_chord("Cmd+Opt+Shift+U"),
-            Chord::parse(&format!("{m}+{a}+shift+u"))
+            km.command_in(key, MouseContext::Editor),
+            Some(Command::JoinLines)
         );
-        assert_eq!(hint_chord("F12"), Chord::parse("f12"));
-        let slash = Chord::parse(&format!("{m}+/")).unwrap();
-        assert_eq!(builtin_commands_on(slash), vec![Command::ToggleLineComment]);
+        assert_eq!(
+            km.command_in(key, MouseContext::FileTree),
+            Some(Command::SaveFile)
+        );
+        assert_eq!(
+            km.command_in(key, MouseContext::TabStrip),
+            Some(Command::QuickOpen)
+        );
     }
 
-    /// #1482 negative: two-step chords, view-only hints and no hint name no
-    /// chord, so they never count as taken.
+    /// #612, #1191: `rebind_text` preserves comments across plain and JSONC
+    /// files, starts new/empty files, and returns `None` on unparseable JSON.
     #[test]
-    fn leader_and_view_hints_name_no_chord() {
-        assert_eq!(hint_chord("Cmd+K A"), None);
-        assert_eq!(hint_chord("R in diff"), None);
-        assert_eq!(hint_chord(""), None);
-        assert!(builtin_commands_on(Chord::parse("ctrl+alt+j").unwrap()).is_empty());
-    }
+    fn rebind_text_preserves_comments_handles_jsonc_empty_and_invalid() {
+        let src = "// my bindings\n[\n  {\"key\": \"alt+j\", \"command\": \"toggle_live_run\"},\n  // keep me\n  {\"key\": \"f7\", \"command\": \"toggle_word_wrap\"}\n]\n";
+        let out = rebind_text(Some(src), "toggle_live_run", "ctrl+alt+l").unwrap();
+        assert!(
+            out.contains("// my bindings") && out.contains("// keep me"),
+            "{out}"
+        );
+        assert!(!out.contains("alt+j"), "old chord removed: {out}");
+        let map = Keymap::from_json(&out);
+        assert_eq!(
+            map.command_for(chord_event("ctrl+alt+l")),
+            Some(Command::ToggleLiveRun)
+        );
+        assert_eq!(
+            map.command_for(chord_event("f7")),
+            Some(Command::ToggleWordWrap)
+        );
 
-    #[test]
-    fn display_chord_spells_a_chord_as_the_palette_does() {
-        let alt = if cfg!(target_os = "macos") {
-            "Opt"
-        } else {
-            "Alt"
-        };
-        assert_eq!(display_chord("ctrl+alt+j"), format!("Ctrl+{alt}+J"));
-        assert_eq!(display_chord("cmd+shift+p"), "Cmd+Shift+P");
-        assert_eq!(display_chord("ctrl++"), "Ctrl++");
-        assert_eq!(display_chord("f8"), "F8");
-        assert_eq!(display_chord("alt+up"), format!("{alt}+\u{2191}"));
+        let jsonc_out = rebind_text(Some(JSONC_BINDINGS), "toggle_live_run", "f8").unwrap();
+        assert!(jsonc_out.contains("/* mine */"), "{jsonc_out}");
+        let (jsonc_map, jsonc_warnings) = Keymap::resolve(&jsonc_out);
+        assert!(jsonc_warnings.is_empty(), "{jsonc_warnings:?}\n{jsonc_out}");
+        assert_eq!(
+            jsonc_map.chord_for(Command::ToggleLiveRun).as_deref(),
+            Some("f8")
+        );
+        assert_eq!(
+            jsonc_map.chord_for(Command::QuickOpen).as_deref(),
+            Some("ctrl+alt+q")
+        );
+
+        for initial in [None, Some("[]\n")] {
+            let fresh = rebind_text(initial, "toggle_live_run", "f8").unwrap();
+            assert_eq!(
+                Keymap::from_json(&fresh)
+                    .chord_for(Command::ToggleLiveRun)
+                    .as_deref(),
+                Some("f8"),
+                "initial={initial:?}"
+            );
+        }
+
+        let broken = "[{\"key\":\"ctrl+a\" \"command\":\"save_file\"}]\n";
+        assert_eq!(rebind_text(Some(broken), "close_tab", "ctrl+w"), None);
     }
 }
