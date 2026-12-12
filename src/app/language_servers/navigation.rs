@@ -247,6 +247,7 @@ impl App {
         targets: Vec<(PathBuf, u32, u32)>,
         noun: &str,
     ) {
+        self.dismiss_stale_context_menu();
         // Same guard as present_call_hierarchy_menu: the LSP can answer
         // seconds later, and the reply must not replace a menu the user
         // opened while waiting (or yank focus to the editor).
@@ -280,6 +281,7 @@ impl App {
         // Start on the reference the caret is on, as VS Code's peek does.
         menu.selected = current;
         self.context_menu = Some(menu);
+        self.bind_context_menu_to_active_editor();
     }
 
     /// Which of `targets` the caret is on: the one in this file, on the

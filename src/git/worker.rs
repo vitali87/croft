@@ -2,6 +2,7 @@
 //! coalesces into one, and the answers it sends back.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// Unit of work the App posts to the background git worker. Coalesced
 /// inside the loop so a burst of clicks / FS-watcher ticks turns into a
@@ -67,7 +68,7 @@ pub fn git_worker_loop(
         let mut pending: Option<GitRequest> = match first {
             GitRequest::SetRoot(p) => {
                 root = p;
-                if tx.send(GitResponse::RootSet).is_err() {
+                if tx.send_to_ui(GitResponse::RootSet).is_err() {
                     return;
                 }
                 None
@@ -78,7 +79,7 @@ pub fn git_worker_loop(
             match newer {
                 GitRequest::SetRoot(p) => {
                     root = p;
-                    if tx.send(GitResponse::RootSet).is_err() {
+                    if tx.send_to_ui(GitResponse::RootSet).is_err() {
                         return;
                     }
                 }
@@ -102,7 +103,7 @@ pub fn git_worker_loop(
             }
             GitRequest::SetRoot(_) => unreachable!("SetRoot was drained inline"),
         };
-        if tx.send(resp).is_err() {
+        if tx.send_to_ui(resp).is_err() {
             return;
         }
     }

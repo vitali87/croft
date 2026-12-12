@@ -2,6 +2,7 @@
 //! with, and the pause in typing it waits for before a search starts.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 use crate::jobs::{Job, Poll, Start};
 
 /// One unit of streamed output from the search worker, for the search run
@@ -148,7 +149,7 @@ pub(super) fn search_worker_loop_with(
                 // The waiting run never starts, and says so.
                 Ok(SearchRequest::Cancel) => {
                     if let SearchRequest::Query { run, .. } = latest
-                        && tx.send(SearchEvent::Cancelled(run)).is_err()
+                        && tx.send_to_ui(SearchEvent::Cancelled(run)).is_err()
                     {
                         return;
                     }
@@ -163,7 +164,7 @@ pub(super) fn search_worker_loop_with(
             continue;
         };
         if as_typed(&query).is_empty() {
-            if tx.send(SearchEvent::Done(run)).is_err() {
+            if tx.send_to_ui(SearchEvent::Done(run)).is_err() {
                 return;
             }
             continue;
@@ -223,17 +224,18 @@ pub(super) fn search_worker_loop_with(
                 );
             }
             // A scan stopped part-way has not looked at every file.
-            let _ = tx_for_thread.send(if cancel_for_thread.load(Ordering::Relaxed) {
+            let result = if cancel_for_thread.load(Ordering::Relaxed) {
                 SearchEvent::Cancelled(run)
             } else {
                 SearchEvent::Done(run)
-            });
+            };
+            let _ = tx_for_thread.send_to_ui(result);
         });
         match spawned {
             Ok(job) => current = Some(Scan { job, cancel, run }),
             // No thread for the scan: the run ends here, as one that crashed.
             Err(_) => {
-                if tx.send(SearchEvent::Crashed(run)).is_err() {
+                if tx.send_to_ui(SearchEvent::Crashed(run)).is_err() {
                     return;
                 }
             }
@@ -262,7 +264,7 @@ impl Scan {
     fn stop(self, tx: &std::sync::mpsc::Sender<SearchEvent>) {
         self.cancel.store(true, Ordering::Relaxed);
         if self.job.wait().is_none() {
-            let _ = tx.send(SearchEvent::Crashed(self.run));
+            let _ = tx.send_to_ui(SearchEvent::Crashed(self.run));
         }
     }
 }
@@ -290,7 +292,7 @@ fn next_request(
                     Poll::Done(()) => *current = None,
                     Poll::Died => {
                         *current = None;
-                        if tx.send(SearchEvent::Crashed(run)).is_err() {
+                        if tx.send_to_ui(SearchEvent::Crashed(run)).is_err() {
                             return None;
                         }
                     }
@@ -309,7 +311,7 @@ pub(super) struct Emit {
 
 impl Emit {
     fn send(&self, batch: Vec<SearchHit>) {
-        let _ = self.tx.send(SearchEvent::Hits(self.run, batch));
+        let _ = self.tx.send_to_ui(SearchEvent::Hits(self.run, batch));
     }
 }
 

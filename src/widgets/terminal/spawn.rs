@@ -53,7 +53,7 @@ impl EventListener for VoidListener {
 /// * right after a line a `capture` trigger caught (the index of its hit),
 ///   to record the row the line starts on (#1450).
 pub(super) enum ReadStop {
-    Mark(crate::shell_integration::OscEvent),
+    Mark(crate::shell_integration::OscEvent, bool),
     Wipe(Wipe),
     Capture(usize),
 }
@@ -96,21 +96,34 @@ impl PtyTerminal {
     /// below or through the prompt instead of above it.
     pub fn new_with_transcript(cwd: &std::path::Path, transcript: &[String]) -> Result<Self> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-        let mut cmd = interactive_shell_command(&shell, &crate::paths::config_dir());
+        let token = crate::shell_integration::new_osc133_token();
+        let (mut cmd, armed) =
+            interactive_shell_command_with_token(&shell, &crate::paths::config_dir(), Some(&token));
         cmd.cwd(cwd);
-        Self::spawn_with_preamble(cmd, None, &transcript_bytes(transcript))
+        Self::spawn_with_preamble(
+            cmd,
+            None,
+            &transcript_bytes(transcript),
+            armed.then_some(token),
+        )
     }
 
     /// Spawn an interactive login session for a specific shell (a terminal
     /// profile), rather than `$SHELL`. The same login-flag handling as [`new`].
     pub fn new_shell(shell_path: &str, cwd: &std::path::Path) -> Result<Self> {
-        let mut cmd = interactive_shell_command(shell_path, &crate::paths::config_dir());
+        let token = crate::shell_integration::new_osc133_token();
+        let (mut cmd, armed) = interactive_shell_command_with_token(
+            shell_path,
+            &crate::paths::config_dir(),
+            Some(&token),
+        );
         cmd.cwd(cwd);
-        Self::spawn_with(cmd, None)
+        Self::spawn_with_token(cmd, None, armed.then_some(token))
     }
 
     pub fn new_running(program: &str, args: &[String], cwd: &std::path::Path) -> Result<Self> {
         let mut cmd = CommandBuilder::new(program);
+        cmd.env_remove(crate::shell_integration::OSC133_TOKEN_ENV);
         for a in args {
             cmd.arg(a);
         }
@@ -123,8 +136,45 @@ impl PtyTerminal {
         Self::spawn_with(cmd, Some(label))
     }
 
+    /// Spawn a command in a pane with a known OSC 133 authentication token so
+    /// tests can simulate an authenticated shell emitting OSC 133 marks
+    /// without starting a full interactive login shell.
+    #[cfg(test)]
+    pub fn new_running_with_osc_token_for_test(
+        program: &str,
+        args: &[String],
+        cwd: &std::path::Path,
+        token: &str,
+    ) -> Result<Self> {
+        let mut cmd = CommandBuilder::new(program);
+        cmd.env_remove(crate::shell_integration::OSC133_TOKEN_ENV);
+        for a in args {
+            cmd.arg(a);
+        }
+        cmd.cwd(cwd);
+        let label = if args.is_empty() {
+            program.to_string()
+        } else {
+            format!("{program} {}", args.join(" "))
+        };
+        Self::spawn_with_token(cmd, Some(label), Some(token.to_string()))
+    }
+
     pub(super) fn spawn_with(cmd: CommandBuilder, run_label: Option<String>) -> Result<Self> {
-        Self::spawn_with_preamble(cmd, run_label, &[])
+        Self::spawn_with_preamble(cmd, run_label, &[], None)
+    }
+
+    pub(super) fn spawn_with_token(
+        cmd: CommandBuilder,
+        run_label: Option<String>,
+        osc_token: Option<String>,
+    ) -> Result<Self> {
+        Self::spawn_with_preamble(cmd, run_label, &[], osc_token)
+    }
+
+    fn next_pane_uid() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// As [`Self::spawn_with`], but paints `preamble` into the grid before the
@@ -134,11 +184,15 @@ impl PtyTerminal {
         mut cmd: CommandBuilder,
         run_label: Option<String>,
         preamble: &[u8],
+        osc_token: Option<String>,
     ) -> Result<Self> {
-        apply_pane_env(
-            &mut cmd,
-            crate::view_ipc::SOCK_PATH.get().map(|p| p.as_path()),
-        );
+        let uid = Self::next_pane_uid();
+        let view_sock = crate::view_ipc::SOCK_PATH.get().map(|p| p.as_path());
+        apply_pane_env(&mut cmd, view_sock);
+        match view_sock {
+            Some(_) => cmd.env(crate::view_ipc::PANE_UID_ENV, uid.to_string()),
+            None => cmd.env_remove(crate::view_ipc::PANE_UID_ENV),
+        }
         // Not under test: the running binary there is the test harness, and
         // its link would land in the developer's real cache dir.
         if !cfg!(test) {
@@ -147,19 +201,34 @@ impl PtyTerminal {
         // An interactive shell may live in a pane host (#694); a task or
         // run pane is croft's own.
         let hosted = run_label.is_none() && persistent_panes_enabled();
-        Self::spawn_from(PaneSource::Spawn { cmd, hosted }, run_label, preamble)
+        Self::spawn_from(
+            PaneSource::Spawn { cmd, hosted },
+            run_label,
+            preamble,
+            uid,
+            osc_token,
+        )
     }
 
     /// Reattach to the pane host at `socket` (#694): a pane whose shell
     /// outlived the croft that opened it. The host redraws the screen.
     pub fn attach_hosted(socket: &std::path::Path) -> Result<Self> {
-        Self::spawn_from(PaneSource::Attach(socket.to_path_buf()), None, &[])
+        let uid = Self::next_pane_uid();
+        Self::spawn_from(
+            PaneSource::Attach(socket.to_path_buf()),
+            None,
+            &[],
+            uid,
+            None,
+        )
     }
 
     pub(super) fn spawn_from(
         source: PaneSource,
         run_label: Option<String>,
         preamble: &[u8],
+        uid: u64,
+        osc_token: Option<String>,
     ) -> Result<Self> {
         let cols = 80u16;
         let rows = 24u16;
@@ -168,8 +237,10 @@ impl PtyTerminal {
             mut reader,
             poll_fd: pty_fd,
             shell_pid,
+            osc_token: link_osc_token,
             backend,
         } = PaneLink::open(source, cols, rows)?;
+        let osc_token = osc_token.or(link_osc_token);
         let (input_tx, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         // Ends once every sender is gone (the pane and its responder), or
         // when the child stops taking input.
@@ -232,6 +303,8 @@ impl PtyTerminal {
         let pty_dirty_for_thread = pty_dirty.clone();
         let pty_pending_bytes = Arc::new(AtomicUsize::new(0));
         let pty_pending_bytes_for_thread = pty_pending_bytes.clone();
+        let pty_output_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let pty_output_bytes_for_thread = pty_output_bytes.clone();
         // Seeded with the spawn time, not zero: a pane that has not output
         // yet is quiet since it STARTED, so a just-launched agent reads as
         // working for its first seconds rather than as idle since 1970.
@@ -332,7 +405,9 @@ impl PtyTerminal {
         let reader_thread = std::thread::spawn(move || {
             let mut processor = Processor::<StdSyncHandler>::new();
             let mut port_sniffer = crate::port_detect::PortSniffer::new();
-            let mut osc_sniffer = crate::shell_integration::OscSniffer::default();
+            let mut osc_sniffer =
+                crate::shell_integration::OscSniffer::with_token(osc_token.clone());
+            let mut has_authenticated_shell = osc_token.is_some();
             let mut wipe_sniffer = WipeSniffer::default();
             let mut trigger_scanner = crate::triggers::TriggerScanner::new();
             let mut trigger_hits = Vec::new();
@@ -405,19 +480,19 @@ impl PtyTerminal {
                         // OSC 133 so the cursor can be sampled exactly where
                         // the mark landed (alacritty drops the sequences
                         // themselves as unknown OSC).
-                        let osc_events = osc_sniffer.scan(&buf[..n]);
+                        let osc_events = osc_sniffer.scan_with_auth(&buf[..n]);
                         // Where the shell's prompt and command marks fall in
                         // the chunk, for the watch engine below (#1541): the
                         // lines before a task's `133;C` are the shell echoing
                         // its command line, not its output.
                         let watch_marks: Vec<(usize, bool)> = osc_events
                             .iter()
-                            .filter_map(|(end, ev)| {
+                            .filter_map(|item| {
                                 use crate::shell_integration::OscEvent as E;
-                                match ev {
-                                    E::CommandStart => Some((*end, true)),
+                                match &item.event {
+                                    E::CommandStart => Some((item.end, true)),
                                     E::PromptStart | E::PromptEnd | E::CommandEnd(_) => {
-                                        Some((*end, false))
+                                        Some((item.end, false))
                                     }
                                     _ => None,
                                 }
@@ -463,7 +538,7 @@ impl PtyTerminal {
                         // loses count of what scrolls after it (#876).
                         let mut stops: Vec<(usize, ReadStop)> = osc_events
                             .into_iter()
-                            .map(|(end, ev)| (end, ReadStop::Mark(ev)))
+                            .map(|item| (item.end, ReadStop::Mark(item.event, item.authenticated)))
                             .chain(wipes.into_iter().map(|w| (w.end, ReadStop::Wipe(w))))
                             .chain(trigger_hits.iter().enumerate().filter_map(|(i, h)| {
                                 (h.action == crate::triggers::TriggerAction::Capture)
@@ -510,8 +585,8 @@ impl PtyTerminal {
                         for (end, stop) in stops {
                             processor.advance(&mut *t, &buf[done..end]);
                             done = end;
-                            let ev = match stop {
-                                ReadStop::Mark(ev) => ev,
+                            let (ev, mark_authenticated) = match stop {
+                                ReadStop::Mark(ev, auth) => (ev, auth),
                                 ReadStop::Wipe(w) => {
                                     // Only RIS wipes both, and a full reset
                                     // removes every OSC 7501 record.
@@ -557,28 +632,45 @@ impl PtyTerminal {
                                     program_status_for_thread.lock().unwrap().apply(report);
                                 }
                                 E::InlineImage(data) => {
-                                    // Anchor the picture at the cursor's grid
-                                    // position, keyed on the scroll clock like
-                                    // an annotation (lock order term → clock).
-                                    let line_rec = t.grid().cursor.point.line.0;
-                                    let clock_rec = clock_for_thread.lock().unwrap().tick(&mut t);
-                                    let mut imgs = images_for_thread.lock().unwrap();
-                                    if imgs.len() >= IMAGES_MAX {
-                                        let drop_n = imgs.len() + 1 - IMAGES_MAX;
-                                        imgs.drain(..drop_n);
+                                    // Drop malformed or oversized decompression
+                                    // bombs on the reader thread in O(1) before
+                                    // storing or handing them to App::render.
+                                    if crate::iterm2_inline::validate_terminal_inline_image(&data)
+                                        .is_ok()
+                                    {
+                                        // Anchor the picture at the cursor's grid
+                                        // position, keyed on the scroll clock like
+                                        // an annotation (lock order term → clock).
+                                        let line_rec = t.grid().cursor.point.line.0;
+                                        let clock_rec =
+                                            clock_for_thread.lock().unwrap().tick(&mut t);
+                                        let mut imgs = images_for_thread.lock().unwrap();
+                                        if imgs.len() >= IMAGES_MAX {
+                                            let drop_n = imgs.len() + 1 - IMAGES_MAX;
+                                            imgs.drain(..drop_n);
+                                        }
+                                        image_seq += 1;
+                                        imgs.push(StoredImage {
+                                            seq: image_seq,
+                                            data: std::sync::Arc::new(data),
+                                            line_rec,
+                                            clock_rec,
+                                        });
                                     }
-                                    image_seq += 1;
-                                    imgs.push(StoredImage {
-                                        seq: image_seq,
-                                        data: std::sync::Arc::new(data),
-                                        line_rec,
-                                        clock_rec,
-                                    });
                                 }
                                 kind @ (E::PromptStart
                                 | E::PromptEnd
                                 | E::CommandStart
                                 | E::CommandEnd(_)) => {
+                                    if mark_authenticated {
+                                        has_authenticated_shell = true;
+                                    } else if has_authenticated_shell {
+                                        // Once croft's own authenticated shell hooks have
+                                        // spoken in this pane, drop unauthenticated OSC 133
+                                        // sequences so program output cannot forge prompts,
+                                        // hijack an active command, or create fake decorations.
+                                        continue;
+                                    }
                                     // The program that reported is gone once
                                     // the shell draws its prompt again.
                                     if kind == E::PromptStart {
@@ -601,9 +693,18 @@ impl PtyTerminal {
                                                 let start =
                                                     run.out_line - (now - run.out_clock) as i32;
                                                 let output = command_output_text(&t, start);
-                                                let cwd = osc7_for_thread.lock().unwrap().clone();
-                                                let host =
+                                                let raw_cwd =
+                                                    osc7_for_thread.lock().unwrap().clone();
+                                                let raw_host =
                                                     osc7_host_for_thread.lock().unwrap().clone();
+                                                // Verify local cwd against the kernel at 133;D
+                                                // completion time rather than drain time, so a
+                                                // subsequent `cd` never overwrites an earlier
+                                                // command's directory while forged local OSC 7
+                                                // paths are still rejected.
+                                                let (cwd, host) = verify_completion_cwd(
+                                                    raw_cwd, raw_host, shell_pid,
+                                                );
                                                 let _ = finished_tx.send(FinishedCommand {
                                                     exit: *exit,
                                                     dur,
@@ -611,6 +712,8 @@ impl PtyTerminal {
                                                     cwd,
                                                     host,
                                                     output,
+                                                    authenticated: run.authenticated
+                                                        && mark_authenticated,
                                                 });
                                                 dur
                                             })
@@ -633,16 +736,20 @@ impl PtyTerminal {
                                         clock_rec,
                                         col_rec,
                                         dur,
+                                        authenticated: mark_authenticated,
                                     });
                                     // Read the typed line now, while it is
                                     // still on screen: the command may clear
                                     // it before its 133;D (#876).
                                     if started {
+                                        let (typed, typed_auth) =
+                                            last_command_input_text(&t, &ms, clock_rec);
                                         running = Some(RunningCommand {
                                             started: std::time::Instant::now(),
-                                            typed: last_command_input_text(&t, &ms, clock_rec),
+                                            typed,
                                             out_line: line_rec,
                                             out_clock: clock_rec,
+                                            authenticated: mark_authenticated && typed_auth,
                                         });
                                     }
                                 }
@@ -740,6 +847,7 @@ impl PtyTerminal {
                             let _ = trigger_tx.send(h);
                         }
                         pty_pending_bytes_for_thread.fetch_add(n, Ordering::Relaxed);
+                        pty_output_bytes_for_thread.fetch_add(n as u64, Ordering::Relaxed);
                         last_output_ms_for_thread.store(
                             std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -747,7 +855,9 @@ impl PtyTerminal {
                                 .unwrap_or(0),
                             Ordering::Relaxed,
                         );
-                        pty_dirty_for_thread.store(true, Ordering::Release);
+                        if !pty_dirty_for_thread.swap(true, Ordering::Release) {
+                            crate::idle_wait::notify();
+                        }
                     }
                     Err(_) => break,
                 }
@@ -757,7 +867,9 @@ impl PtyTerminal {
                 let mut t = term_for_thread.lock();
                 processor.advance(&mut *t, footer);
                 drop(t);
-                pty_dirty_for_thread.store(true, Ordering::Release);
+                if !pty_dirty_for_thread.swap(true, Ordering::Release) {
+                    crate::idle_wait::notify();
+                }
             }
         });
 
@@ -765,6 +877,7 @@ impl PtyTerminal {
             term,
             pty_dirty,
             pty_pending_bytes,
+            pty_output_bytes,
             last_output_ms,
             agent: None,
             program_status,
@@ -778,10 +891,7 @@ impl PtyTerminal {
             shell_pid,
             exit: None,
             reaped_at: None,
-            uid: {
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            },
+            uid,
             input_seen: false,
             last_input_ms: 0,
             run_pane: script_mode,
@@ -918,4 +1028,37 @@ fn pane_settings() -> PaneSettings {
     #[cfg(test)]
     let published = PUBLISHED.get();
     published.unwrap_or_else(|| PaneSettings::from_prefs(&crate::config_layers::user_prefs()))
+}
+
+/// Verify a finished command's cwd/host right at `133;D` completion time.
+///
+/// For local hosts (empty, `"localhost"`, or the local hostname), compares any
+/// OSC 7 claim against [`crate::proc::cwd_of_pid`] so untrusted PTY output
+/// cannot forge a local directory while a subsequent `cd` before UI drain
+/// cannot overwrite an earlier completion's directory. Remote SSH hosts keep
+/// their OSC 7 claim and host label.
+fn verify_completion_cwd(
+    raw_cwd: Option<std::path::PathBuf>,
+    raw_host: Option<String>,
+    shell_pid: Option<i32>,
+) -> (Option<std::path::PathBuf>, Option<String>) {
+    let host_str = raw_host.as_deref().unwrap_or("");
+    if !crate::command_history::is_local_host(host_str) {
+        return (raw_cwd, raw_host);
+    }
+    let real = shell_pid
+        .and_then(|p| u32::try_from(p).ok())
+        .and_then(cwd_of_pid);
+    let verified = match (raw_cwd, real) {
+        (Some(claim), Some(real)) => {
+            if claim.canonicalize().ok() == real.canonicalize().ok() {
+                Some(claim)
+            } else {
+                Some(real)
+            }
+        }
+        (None, Some(real)) => Some(real),
+        (_, None) => None,
+    };
+    (verified, None)
 }

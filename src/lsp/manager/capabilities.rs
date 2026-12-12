@@ -84,7 +84,11 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
                 dynamic_registration: Some(false),
                 context_support: Some(true),
                 completion_item: Some(CompletionItemCapability {
-                    snippet_support: Some(false),
+                    // Advertise snippet support (#978): the editor expands LSP
+                    // snippet bodies via `crate::snippets::parse_body`, and
+                    // `vscode-{json,css,html}-language-server` omit
+                    // `completionProvider` entirely when this is false.
+                    snippet_support: Some(true),
                     commit_characters_support: Some(false),
                     documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     deprecated_support: Some(true),

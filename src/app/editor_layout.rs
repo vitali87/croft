@@ -872,14 +872,18 @@ mod tests {
         LayoutNode::Leaf(None)
     }
 
+    fn child(node: LayoutNode, weight: u16) -> LayoutChild {
+        LayoutChild { node, weight }
+    }
+
     fn area(w: u16, h: u16) -> Rect {
         Rect::new(0, 0, w, h)
     }
 
+    /// `apportion` always tiles `total` exactly — dropping its floor below `min`
+    /// when `total < n * min` (#1132) while enforcing `min` whenever it fits.
     #[test]
-    fn apportion_never_hands_out_more_than_the_total() {
-        // #1132: below n * min the last child was forced up to `min` anyway,
-        // so the lengths overran the area and the group drew off-screen.
+    fn apportion_tiles_exactly_and_respects_minimum_when_it_fits() {
         for (total, n) in [(18u16, 2usize), (47, 5), (25, 4), (3, 2), (0, 3)] {
             let lens = apportion(total, &vec![1; n], 10);
             assert_eq!(lens.len(), n);
@@ -889,161 +893,111 @@ mod tests {
                 "{lens:?}"
             );
         }
-        let node = LayoutNode::Split {
+        let narrow = LayoutNode::Split {
             dir: SplitDir::Horizontal,
-            children: vec![
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-            ],
+            children: vec![child(leaf(), 1), child(leaf(), 1)],
         };
-        let rects = leaf_rects(&node, area(18, 8), 10);
+        let rects = leaf_rects(&narrow, area(18, 8), 10);
         assert!(rects.iter().all(|r| r.right() <= 18), "{rects:?}");
+
+        assert_eq!(apportion(100, &[9, 1], 10), [90, 10]);
+        assert_eq!(apportion(100, &[98, 1, 1], 10), [80, 10, 10]);
+        assert_eq!(apportion(20, &[1, 1], 10), [10, 10]);
     }
 
+    /// `leaf_rects` tiles single leaves, equal/weighted horizontal and vertical
+    /// splits, min-clamped starved children, and nested splits depth-first.
     #[test]
-    fn apportion_still_enforces_the_minimum_when_it_fits() {
-        // Negative: with room for every child at `min`, a lopsided weight is
-        // still raised to `min`, and the total is still tiled exactly.
-        assert_eq!(apportion(100, &[9, 1], 10), vec![90, 10]);
-        assert_eq!(apportion(100, &[98, 1, 1], 10), vec![80, 10, 10]);
-        assert_eq!(apportion(20, &[1, 1], 10), vec![10, 10]);
+    fn leaf_rects_tiles_single_weighted_clamped_and_nested_splits() {
+        let cases: [(&str, LayoutNode, &[Rect]); 6] = [
+            ("single leaf", leaf(), &[area(100, 40)]),
+            (
+                "equal horizontal split",
+                LayoutNode::Split {
+                    dir: SplitDir::Horizontal,
+                    children: vec![child(leaf(), 1), child(leaf(), 1)],
+                },
+                &[Rect::new(0, 0, 50, 40), Rect::new(50, 0, 50, 40)],
+            ),
+            (
+                "equal vertical split",
+                LayoutNode::Split {
+                    dir: SplitDir::Vertical,
+                    children: vec![child(leaf(), 1), child(leaf(), 1)],
+                },
+                &[Rect::new(0, 0, 100, 20), Rect::new(0, 20, 100, 20)],
+            ),
+            (
+                "weighted 3:1 horizontal split",
+                LayoutNode::Split {
+                    dir: SplitDir::Horizontal,
+                    children: vec![child(leaf(), 3), child(leaf(), 1)],
+                },
+                &[Rect::new(0, 0, 75, 40), Rect::new(75, 0, 25, 40)],
+            ),
+            (
+                "starved 24:1 child clamped to min",
+                LayoutNode::Split {
+                    dir: SplitDir::Horizontal,
+                    children: vec![child(leaf(), 24), child(leaf(), 1)],
+                },
+                &[Rect::new(0, 0, 90, 40), Rect::new(90, 0, 10, 40)],
+            ),
+            (
+                "nested H[leaf, V[leaf, leaf]] depth-first",
+                LayoutNode::Split {
+                    dir: SplitDir::Horizontal,
+                    children: vec![
+                        child(leaf(), 1),
+                        child(
+                            LayoutNode::Split {
+                                dir: SplitDir::Vertical,
+                                children: vec![child(leaf(), 1), child(leaf(), 1)],
+                            },
+                            1,
+                        ),
+                    ],
+                },
+                &[
+                    Rect::new(0, 0, 50, 40),
+                    Rect::new(50, 0, 50, 20),
+                    Rect::new(50, 20, 50, 20),
+                ],
+            ),
+        ];
+        for (label, node, expected) in cases {
+            assert_eq!(leaf_rects(&node, area(100, 40), 10), expected, "{label}");
+        }
     }
 
+    /// Splitting (same-axis flat vs cross-axis nested), refocusing, and
+    /// collapsing preserve the single active leaf and unwrap empty splits.
     #[test]
-    fn single_leaf_fills_the_whole_area() {
-        let rects = leaf_rects(&leaf(), area(100, 40), 10);
-        assert_eq!(rects, vec![area(100, 40)]);
-    }
-
-    #[test]
-    fn horizontal_split_with_equal_weights_halves_the_width() {
-        let node = LayoutNode::Split {
-            dir: SplitDir::Horizontal,
-            children: vec![
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-            ],
-        };
-        let rects = leaf_rects(&node, area(100, 40), 10);
-        assert_eq!(rects.len(), 2);
-        // Left half then right half; together they tile the area with no gap
-        // and no overlap.
-        assert_eq!(rects[0], Rect::new(0, 0, 50, 40));
-        assert_eq!(rects[1], Rect::new(50, 0, 50, 40));
-    }
-
-    #[test]
-    fn vertical_split_with_equal_weights_halves_the_height() {
-        let node = LayoutNode::Split {
-            dir: SplitDir::Vertical,
-            children: vec![
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-            ],
-        };
-        let rects = leaf_rects(&node, area(100, 40), 10);
-        assert_eq!(rects.len(), 2);
-        assert_eq!(rects[0], Rect::new(0, 0, 100, 20));
-        assert_eq!(rects[1], Rect::new(0, 20, 100, 20));
-    }
-
-    #[test]
-    fn weights_apportion_length_proportionally() {
-        let node = LayoutNode::Split {
-            dir: SplitDir::Horizontal,
-            children: vec![
-                LayoutChild {
-                    node: leaf(),
-                    weight: 3,
-                },
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-            ],
-        };
-        let rects = leaf_rects(&node, area(100, 40), 10);
-        assert_eq!(rects[0], Rect::new(0, 0, 75, 40));
-        assert_eq!(rects[1], Rect::new(75, 0, 25, 40));
-    }
-
-    #[test]
-    fn a_starved_child_is_clamped_to_the_minimum() {
-        // Weight would give the right child 4 cells; min forces 10, and the
-        // left child gives up the difference. Tiling is preserved.
-        let node = LayoutNode::Split {
-            dir: SplitDir::Horizontal,
-            children: vec![
-                LayoutChild {
-                    node: leaf(),
-                    weight: 24,
-                },
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-            ],
-        };
-        let rects = leaf_rects(&node, area(100, 40), 10);
-        assert_eq!(rects[1].width, 10);
-        assert_eq!(rects[0].width, 90);
-        assert_eq!(rects[0].x, 0);
-        assert_eq!(rects[1].x, 90);
-    }
-
-    #[test]
-    fn split_active_makes_a_two_leaf_horizontal_split_with_the_new_group_active_after() {
+    fn split_refocus_and_collapse_maintain_tree_structure() {
         let mut layout = EditorLayout::single();
         assert_eq!(layout.leaf_count(), 1);
         assert!(!layout.is_split());
         assert_eq!(layout.active_dfs_index(), 0);
 
+        // First split places the new active placeholder after the existing leaf.
         layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
-
         assert_eq!(layout.leaf_count(), 2);
         assert!(layout.is_split());
-        // New focused group is the right (after) leaf → depth-first index 1.
         assert_eq!(layout.active_dfs_index(), 1);
         match &layout.root {
             LayoutNode::Split { dir, children } => {
                 assert_eq!(*dir, SplitDir::Horizontal);
                 assert_eq!(children.len(), 2);
-                // Existing tabs settle on the left; the active placeholder is right.
                 assert!(matches!(children[0].node, LayoutNode::Leaf(Some(_))));
                 assert!(matches!(children[1].node, LayoutNode::Leaf(None)));
             }
             _ => panic!("expected a split at the root"),
         }
-    }
 
-    #[test]
-    fn refocus_to_dfs_moves_the_active_marker_to_the_target_leaf() {
-        let mut layout = EditorLayout::single();
-        layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
-        assert_eq!(layout.active_dfs_index(), 1); // active is the right leaf
-
+        // Refocus swaps the active placeholder to dfs index 0.
         let _moved = layout.refocus_to_dfs(EditorTabs::default(), 0);
-
         assert_eq!(layout.leaf_count(), 2);
-        assert_eq!(layout.active_dfs_index(), 0); // active is now the left leaf
+        assert_eq!(layout.active_dfs_index(), 0);
         match &layout.root {
             LayoutNode::Split { children, .. } => {
                 assert!(matches!(children[0].node, LayoutNode::Leaf(None)));
@@ -1051,52 +1005,38 @@ mod tests {
             }
             _ => panic!("expected a split"),
         }
-    }
 
-    #[test]
-    fn collapse_active_promotes_the_sibling_back_to_a_single_leaf() {
-        let mut layout = EditorLayout::single();
-        layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
-        assert!(layout.is_split());
-
+        // Collapsing a 2-leaf split promotes the sibling back to a single leaf.
         let _promoted = layout.collapse_active();
-
         assert_eq!(layout.leaf_count(), 1);
         assert!(!layout.is_split());
         assert_eq!(layout.active_dfs_index(), 0);
         assert!(matches!(&layout.root, LayoutNode::Leaf(None)));
-    }
 
-    #[test]
-    fn same_axis_split_inserts_a_flat_sibling_not_a_nested_split() {
-        let mut layout = EditorLayout::single();
-        layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
-        // Split the active (right) leaf along the SAME axis again.
-        layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
-        match &layout.root {
+        // Same-axis split inserts a flat sibling rather than nesting.
+        let mut flat = EditorLayout::single();
+        flat.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
+        flat.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
+        match &flat.root {
             LayoutNode::Split { dir, children } => {
                 assert_eq!(*dir, SplitDir::Horizontal);
-                assert_eq!(children.len(), 3, "VS Code flattens same-axis splits");
+                assert_eq!(children.len(), 3, "same-axis splits stay flat");
                 assert!(
                     children
                         .iter()
-                        .all(|c| matches!(c.node, LayoutNode::Leaf(_))),
-                    "all three children are leaves, no nesting"
+                        .all(|c| matches!(c.node, LayoutNode::Leaf(_)))
                 );
             }
             _ => panic!("expected one flat 3-way split"),
         }
-        assert_eq!(layout.leaf_count(), 3);
-        assert_eq!(layout.active_dfs_index(), 2, "newest group is rightmost");
-    }
+        assert_eq!(flat.leaf_count(), 3);
+        assert_eq!(flat.active_dfs_index(), 2);
 
-    #[test]
-    fn cross_axis_split_wraps_the_active_leaf_in_a_nested_split() {
-        let mut layout = EditorLayout::single();
-        layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
-        // Split the active (right) leaf along the CROSS axis.
-        layout.split_active(EditorTabs::default(), SplitDir::Vertical, true);
-        match &layout.root {
+        // Cross-axis split nests under the active leaf; collapsing it unwraps.
+        let mut nested = EditorLayout::single();
+        nested.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
+        nested.split_active(EditorTabs::default(), SplitDir::Vertical, true);
+        match &nested.root {
             LayoutNode::Split { dir, children } => {
                 assert_eq!(*dir, SplitDir::Horizontal);
                 assert_eq!(children.len(), 2);
@@ -1109,129 +1049,15 @@ mod tests {
                     }
                 ));
             }
-            _ => panic!("expected the root to stay a 2-way horizontal split"),
+            _ => panic!("expected a 2-way horizontal root split"),
         }
-        assert_eq!(layout.leaf_count(), 3);
-        assert_eq!(layout.active_dfs_index(), 2, "newest group is lower-right");
-    }
+        assert_eq!(nested.leaf_count(), 3);
+        assert_eq!(nested.active_dfs_index(), 2);
 
-    #[test]
-    fn seams_lists_one_draggable_boundary_per_internal_split_edge() {
-        let mut layout = EditorLayout::single();
-        layout.root = LayoutNode::Split {
-            dir: SplitDir::Horizontal,
-            children: vec![
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-            ],
-        };
-        let seams = layout.seams(area(99, 40), 10);
-        assert_eq!(seams.len(), 2, "two internal boundaries → two seams");
-        assert!(seams.iter().all(|s| s.dir == SplitDir::Horizontal));
-        assert_eq!(seams[0].pos, 33); // 1/3 column
-        assert_eq!(seams[1].pos, 66); // 2/3 column
-        assert_eq!((seams[0].cross_start, seams[0].cross_end), (0, 40));
-        assert_eq!(seams[0].boundary, 0);
-        assert_eq!(seams[1].boundary, 1);
-    }
-
-    #[test]
-    fn seams_includes_nested_split_boundaries_scoped_to_their_region() {
-        // H[ leaf | V[leaf, leaf] ]: one outer vertical seam (full height) and
-        // one inner horizontal seam confined to the right column.
-        let mut layout = EditorLayout::single();
-        layout.root = LayoutNode::Split {
-            dir: SplitDir::Horizontal,
-            children: vec![
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-                LayoutChild {
-                    node: LayoutNode::Split {
-                        dir: SplitDir::Vertical,
-                        children: vec![
-                            LayoutChild {
-                                node: leaf(),
-                                weight: 1,
-                            },
-                            LayoutChild {
-                                node: leaf(),
-                                weight: 1,
-                            },
-                        ],
-                    },
-                    weight: 1,
-                },
-            ],
-        };
-        let seams = layout.seams(area(100, 40), 10);
-        assert_eq!(seams.len(), 2);
-        let outer = seams
-            .iter()
-            .find(|s| s.dir == SplitDir::Horizontal)
-            .unwrap();
-        assert_eq!(outer.pos, 50);
-        assert_eq!((outer.cross_start, outer.cross_end), (0, 40));
-        assert_eq!(outer.path, Vec::<usize>::new());
-        let inner = seams.iter().find(|s| s.dir == SplitDir::Vertical).unwrap();
-        assert_eq!(inner.pos, 20);
-        assert_eq!(
-            (inner.cross_start, inner.cross_end),
-            (50, 100),
-            "the inner seam spans only the right column"
-        );
-        assert_eq!(inner.path, vec![1]);
-    }
-
-    #[test]
-    fn dragging_a_seam_repartitions_only_its_two_groups() {
-        let mut layout = EditorLayout::single();
-        layout.root = LayoutNode::Split {
-            dir: SplitDir::Horizontal,
-            children: vec![
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-            ],
-        };
-        let seams = layout.seams(area(99, 40), 10);
-        // Drag the SECOND seam (between columns 1 and 2) to x = 50.
-        layout.drag_seam(&seams[1], 50, 10);
-        let rects = layout.leaf_rects(area(99, 40), 10);
-        assert_eq!(rects[0].x, 0);
-        assert_eq!(rects[0].width, 33, "the first boundary did not move");
-        assert_eq!(rects[2].x, 50, "only the dragged second boundary moved");
-    }
-
-    #[test]
-    fn collapse_active_in_a_nested_grid_unwraps_the_emptied_split() {
-        let mut layout = EditorLayout::single();
-        layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true); // H[A, active]
-        layout.split_active(EditorTabs::default(), SplitDir::Vertical, true); // H[A, V[B, active]]
-        assert_eq!(layout.leaf_count(), 3);
-        let _ = layout.collapse_active(); // close the lower-right group
-        assert_eq!(layout.leaf_count(), 2);
-        match &layout.root {
+        let _ = nested.collapse_active();
+        assert_eq!(nested.leaf_count(), 2);
+        assert!(nested.is_split());
+        match &nested.root {
             LayoutNode::Split { dir, children } => {
                 assert_eq!(*dir, SplitDir::Horizontal, "the outer split survives");
                 assert_eq!(children.len(), 2);
@@ -1244,77 +1070,97 @@ mod tests {
             }
             _ => panic!("expected the root H-split to remain"),
         }
-        assert!(layout.is_split());
     }
 
+    /// `seams` reports every flat and nested internal boundary scoped to its
+    /// region, and `drag_seam` repartitions only the two adjacent groups.
     #[test]
-    fn nested_splits_lay_out_depth_first() {
-        // Root H-split: left leaf | right is a V-split of two leaves.
-        let node = LayoutNode::Split {
-            dir: SplitDir::Horizontal,
-            children: vec![
-                LayoutChild {
-                    node: leaf(),
-                    weight: 1,
-                },
-                LayoutChild {
-                    node: LayoutNode::Split {
-                        dir: SplitDir::Vertical,
-                        children: vec![
-                            LayoutChild {
-                                node: leaf(),
-                                weight: 1,
-                            },
-                            LayoutChild {
-                                node: leaf(),
-                                weight: 1,
-                            },
-                        ],
-                    },
-                    weight: 1,
-                },
-            ],
+    fn seams_and_drag_seam_scope_and_repartition_boundaries() {
+        let mut flat = EditorLayout {
+            root: LayoutNode::Split {
+                dir: SplitDir::Horizontal,
+                children: vec![child(leaf(), 1), child(leaf(), 1), child(leaf(), 1)],
+            },
         };
-        let rects = leaf_rects(&node, area(100, 40), 10);
-        assert_eq!(rects.len(), 3);
-        assert_eq!(rects[0], Rect::new(0, 0, 50, 40)); // left column
-        assert_eq!(rects[1], Rect::new(50, 0, 50, 20)); // right-top
-        assert_eq!(rects[2], Rect::new(50, 20, 50, 20)); // right-bottom
+        let seams = flat.seams(area(99, 40), 10);
+        assert_eq!(seams.len(), 2, "two internal boundaries -> two seams");
+        assert!(seams.iter().all(|s| s.dir == SplitDir::Horizontal));
+        assert_eq!(seams[0].pos, 33);
+        assert_eq!(seams[1].pos, 66);
+        assert_eq!((seams[0].cross_start, seams[0].cross_end), (0, 40));
+        assert_eq!(seams[0].boundary, 0);
+        assert_eq!(seams[1].boundary, 1);
+
+        // Dragging seam 1 leaves the first boundary untouched.
+        flat.drag_seam(&seams[1], 50, 10);
+        let rects = flat.leaf_rects(area(99, 40), 10);
+        assert_eq!(rects[0].x, 0);
+        assert_eq!(rects[0].width, 33, "the first boundary did not move");
+        assert_eq!(rects[2].x, 50, "only the dragged second boundary moved");
+
+        // Nested H[leaf, V[leaf, leaf]]: inner vertical seam spans right column only.
+        let nested = EditorLayout {
+            root: LayoutNode::Split {
+                dir: SplitDir::Horizontal,
+                children: vec![
+                    child(leaf(), 1),
+                    child(
+                        LayoutNode::Split {
+                            dir: SplitDir::Vertical,
+                            children: vec![child(leaf(), 1), child(leaf(), 1)],
+                        },
+                        1,
+                    ),
+                ],
+            },
+        };
+        let seams = nested.seams(area(100, 40), 10);
+        assert_eq!(seams.len(), 2);
+        let outer = seams
+            .iter()
+            .find(|s| s.dir == SplitDir::Horizontal)
+            .unwrap();
+        assert_eq!(outer.pos, 50);
+        assert_eq!((outer.cross_start, outer.cross_end), (0, 40));
+        assert!(outer.path.is_empty());
+        let inner = seams.iter().find(|s| s.dir == SplitDir::Vertical).unwrap();
+        assert_eq!(inner.pos, 20);
+        assert_eq!(
+            (inner.cross_start, inner.cross_end),
+            (50, 100),
+            "the inner seam spans only the right column"
+        );
+        assert_eq!(inner.path, [1]);
     }
 
+    /// `Dir` maps to split axis/placement and `neighbor_leaf_in_dir` finds the
+    /// adjacent group across each edge.
     #[test]
-    fn neighbor_leaf_in_dir_finds_the_group_across_each_edge() {
-        // Two side-by-side columns; the active group is the right one (dfs 1).
+    fn dir_mapping_and_neighbor_leaf_in_dir() {
+        for (dir, axis, after) in [
+            (Dir::Right, SplitDir::Horizontal, true),
+            (Dir::Left, SplitDir::Horizontal, false),
+            (Dir::Down, SplitDir::Vertical, true),
+            (Dir::Up, SplitDir::Vertical, false),
+        ] {
+            assert_eq!(dir.split_dir(), axis, "{dir:?}");
+            assert_eq!(dir.places_new_after(), after, "{dir:?}");
+        }
+
         let mut layout = EditorLayout::single();
         layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
         assert_eq!(layout.active_dfs_index(), 1);
-        // Its only spatial neighbour is the left column, reached by going Left.
         assert_eq!(
             layout.neighbor_leaf_in_dir(area(100, 40), 10, Dir::Left),
             Some(0)
         );
-        assert_eq!(
-            layout.neighbor_leaf_in_dir(area(100, 40), 10, Dir::Right),
-            None
-        );
-        assert_eq!(
-            layout.neighbor_leaf_in_dir(area(100, 40), 10, Dir::Up),
-            None
-        );
-        assert_eq!(
-            layout.neighbor_leaf_in_dir(area(100, 40), 10, Dir::Down),
-            None
-        );
-    }
-
-    #[test]
-    fn dir_maps_to_split_axis_and_placement() {
-        assert_eq!(Dir::Right.split_dir(), SplitDir::Horizontal);
-        assert_eq!(Dir::Left.split_dir(), SplitDir::Horizontal);
-        assert_eq!(Dir::Down.split_dir(), SplitDir::Vertical);
-        assert_eq!(Dir::Up.split_dir(), SplitDir::Vertical);
-        assert!(Dir::Right.places_new_after() && Dir::Down.places_new_after());
-        assert!(!Dir::Left.places_new_after() && !Dir::Up.places_new_after());
+        for dir in [Dir::Right, Dir::Up, Dir::Down] {
+            assert_eq!(
+                layout.neighbor_leaf_in_dir(area(100, 40), 10, dir),
+                None,
+                "{dir:?}"
+            );
+        }
     }
 
     /// How many splits deep the tree goes: 0 for a single group.
@@ -1390,24 +1236,19 @@ mod tests {
         drop(active);
     }
 
-    /// A root leaf yields its tabs when it owns them and nothing when it is
-    /// the active placeholder.
+    /// Inactive-group walks handle bare root leaves and walk a single flat
+    /// split without allocating the nested stack.
     #[test]
-    fn inactive_groups_walk_a_root_leaf() {
-        let mut layout = EditorLayout::single();
-        assert_eq!(layout.inactive_groups().count(), 0);
-        assert_eq!(layout.inactive_groups_mut().count(), 0);
+    fn inactive_groups_walk_root_leaf_and_flat_split_without_allocating() {
+        let mut single = EditorLayout::single();
+        assert_eq!(single.inactive_groups().count(), 0);
+        assert_eq!(single.inactive_groups_mut().count(), 0);
         let mut owned = EditorLayout {
             root: LayoutNode::Leaf(Some(EditorTabs::default())),
         };
         assert_eq!(owned.inactive_groups().count(), 1);
         assert_eq!(owned.inactive_groups_mut().count(), 1);
-    }
 
-    /// Walking a single split, groups side by side or stacked, allocates
-    /// nothing: only a split inside a split needs the walk's stack.
-    #[test]
-    fn inactive_groups_walk_a_single_split_without_allocating() {
         let mut layout = EditorLayout::single();
         let mut active = EditorTabs::default();
         for _ in 0..3 {
@@ -1425,49 +1266,36 @@ mod tests {
         assert_eq!(layout.inactive_groups().count(), 4);
     }
 
-    /// `prune_inactive_at` drops the named inactive groups and no other: with
-    /// two inactive leaves, dooming the first leaves the second in place.
+    /// `prune_inactive_at` drops only the named positions and
+    /// `prune_blank_inactive` drops matching groups, collapsing empty splits.
     #[test]
-    fn prune_inactive_at_drops_only_the_named_groups() {
+    fn prune_inactive_drops_named_or_blank_groups_and_collapses() {
         let mut layout = EditorLayout::single();
         layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
         layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
-        assert_eq!(
-            layout.inactive_groups().count(),
-            2,
-            "fixture: two inactive leaves"
-        );
+        assert_eq!(layout.inactive_groups().count(), 2);
+
         layout.prune_inactive_at(&[0]);
-        assert_eq!(
-            layout.inactive_groups().count(),
-            1,
-            "one named group is gone"
-        );
-        assert!(layout.is_split(), "the other keeps its split");
+        assert_eq!(layout.inactive_groups().count(), 1);
+        assert!(layout.is_split(), "the surviving group keeps its split");
+
         layout.prune_inactive_at(&[5]);
         assert_eq!(
             layout.inactive_groups().count(),
             1,
-            "a position past the end drops nothing"
+            "out-of-range position drops nothing"
         );
-        layout.prune_inactive_at(&[0]);
-        assert!(
-            !layout.is_split(),
-            "the last inactive group gone collapses the split"
-        );
-        assert_eq!(layout.active_dfs_index(), 0);
-    }
 
-    #[test]
-    fn prune_blank_inactive_drops_an_emptied_group_and_collapses_the_split() {
-        let mut layout = EditorLayout::single();
-        layout.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
-        // Mark the inactive (left) group blank so prune should drop it, leaving
-        // a single active leaf.
-        assert_eq!(layout.leaf_count(), 2);
-        layout.prune_blank_inactive(|_t| true);
-        assert_eq!(layout.leaf_count(), 1);
-        assert!(!layout.is_split());
+        layout.prune_inactive_at(&[0]);
+        assert!(!layout.is_split(), "last inactive gone collapses the split");
         assert_eq!(layout.active_dfs_index(), 0);
+
+        let mut blank = EditorLayout::single();
+        blank.split_active(EditorTabs::default(), SplitDir::Horizontal, true);
+        assert_eq!(blank.leaf_count(), 2);
+        blank.prune_blank_inactive(|_t| true);
+        assert_eq!(blank.leaf_count(), 1);
+        assert!(!blank.is_split());
+        assert_eq!(blank.active_dfs_index(), 0);
     }
 }

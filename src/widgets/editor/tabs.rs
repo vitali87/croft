@@ -231,6 +231,35 @@ impl EditorTabs {
         report
     }
 
+    /// Reload clean open tabs whose path is in `paths` after an in-app disk
+    /// rewrite (such as Search Replace All, #1052). Updating the tab and its
+    /// disk stamp immediately keeps the next file-watcher sweep from reporting
+    /// croft's own write as an external change and overwriting the Replace All
+    /// summary.
+    pub fn reload_paths_after_internal_write(
+        &mut self,
+        paths: &std::collections::HashSet<&Path>,
+        skip: &dyn Fn(&Path) -> bool,
+    ) -> Vec<PathBuf> {
+        let mut reloaded = Vec::new();
+        for ed in &mut self.editors {
+            if ed.dirty || ed.diff.is_some() {
+                continue;
+            }
+            let Some(path) = ed.path.clone() else {
+                continue;
+            };
+            if !paths.contains(path.as_path()) || skip(&path) {
+                continue;
+            }
+            if ed.reload_from_disk().is_ok() {
+                ed.disk_report = None;
+                reloaded.push(path);
+            }
+        }
+        reloaded
+    }
+
     /// The PDF rebuilds that landed since the last ask (#2827), as the
     /// sweep would have reported them had they rendered there.
     pub fn take_landed_reloads(&mut self) -> ExternalReloadReport {
@@ -699,6 +728,12 @@ impl EditorTabs {
         };
         let mut then = seqs.iter().filter(|(q, _)| q == p).peekable();
         then.peek().is_some() && !then.any(|(_, seq)| *seq == e.edit_seq)
+    }
+
+    /// First regular source tab matching `target` (direct or canonical path),
+    /// excluding diffs and symbol-slice tabs (#1031).
+    pub fn find_source_tab(&self, target: &Path) -> Option<usize> {
+        self.find_tab_matching(target, |e| e.diff.is_none() && e.symbol_view.is_none())
     }
 
     pub(super) fn find_tab_matching(
@@ -1529,7 +1564,7 @@ pub(super) const TAB_ACTIVE_FG: Color = Color::White;
 pub(super) fn close_pill_fg(theme: crate::theme::Theme, pill: Color) -> Color {
     match pill {
         Color::Rgb(r, g, b)
-            if theme.high_contrast()
+            if (theme.is_light() || theme.high_contrast())
                 && crate::theme::contrast_ratio((r, g, b), (0, 0, 0))
                     > crate::theme::contrast_ratio((r, g, b), (0xff, 0xff, 0xff)) =>
         {
@@ -1624,7 +1659,7 @@ pub(super) fn paint_surface_tab(buf: &mut Buffer, tab: SurfaceTab<'_>) {
     // The icon in its own colour on the active or hovered tab, eased most
     // of the way into the tab's fill on the others.
     let icon = tab_icon(ed);
-    let icon_fg = match (theme.ui(icon.color), bg) {
+    let icon_fg = match (theme.icon_fg(icon.color), bg) {
         (Color::Rgb(r, g, b), Color::Rgb(br, bgc, bb)) if !(is_active || tab_hovered) => {
             crate::gradient::rgb_color(crate::gradient::lerp_rgb((r, g, b), (br, bgc, bb), 0.45))
         }
@@ -1911,10 +1946,10 @@ impl Widget for &mut EditorTabs {
             } else {
                 TAB_INACTIVE_FG
             };
-            // A high contrast theme resolves the label greys to its pure
-            // foreground (#1548): white on High Contrast Light's pale active
-            // tab would be unreadable.
-            let fg = if theme.high_contrast() {
+            // Light and high-contrast themes resolve the dark-mode label
+            // constants through `theme.ui` (#1024, #1548): raw `Color::White`
+            // on Croft Light's `#ffffff` active tab would be 1:1 invisible.
+            let fg = if theme.is_light() || theme.high_contrast() {
                 theme.ui(fg)
             } else {
                 fg
@@ -1994,7 +2029,7 @@ impl Widget for &mut EditorTabs {
                     && let Some((glyph, color)) = crumb.icon
                     && x + 2 < max_x
                 {
-                    let icon_style = Style::default().fg(theme.ui(color)).bg(bg);
+                    let icon_style = Style::default().fg(theme.icon_fg(color)).bg(bg);
                     buf.set_string(x, crumb_y, glyph.to_string(), icon_style);
                     x += 2;
                 }

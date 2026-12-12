@@ -234,6 +234,31 @@ pub fn set_key(text: &str, key: &str, value: Value) -> Result<String, String> {
     written(text, map)
 }
 
+/// Like [`set_key`], and also drops `key` from the active `platform` block
+/// (`"macos"` / `"linux"` / `"android"`) when present so a platform-scoped
+/// entry in the same file cannot shadow the newly written flat value (#1055).
+pub fn set_key_for_platform(
+    text: &str,
+    key: &str,
+    value: Value,
+    platform: &str,
+) -> Result<String, String> {
+    let mut map = if text.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        parse_layer(text)?
+    };
+    if let Some(Value::Object(block)) = map.get_mut(platform) {
+        block.remove(key);
+    }
+    if value.is_null() {
+        map.remove(key);
+    } else {
+        map.insert(key.to_string(), value);
+    }
+    written(text, map)
+}
+
 /// A layer file's text as its JSON object, read as JSONC like the layer
 /// loader: comments and trailing commas are allowed, as in VS Code's
 /// `settings.json` and in the file Open Settings (JSON) creates.
@@ -319,8 +344,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn row(key: &str, value: Value, kind: Kind) -> Row {
+        Row {
+            key: key.into(),
+            value,
+            kind,
+            layer: LayerKind::Default,
+            modified: false,
+        }
+    }
+
+    /// #612, #1555, #2908: `rows` lists every setting in key order with its
+    /// provenance and edit kind, every default-unset (`null`) setting has a
+    /// declared non-JSON kind, and objects/lists stay `Kind::Json`.
     #[test]
-    fn rows_cover_every_setting_with_its_kind_and_layer() {
+    fn rows_cover_all_settings_with_kinds_layers_and_unset_invariant() {
         let prefs = crate::prefs::Prefs {
             auto_save: true,
             problems_scope: String::from("open_files"),
@@ -338,6 +376,7 @@ mod tests {
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted, "in key order");
+
         let get = |k: &str| all.iter().find(|r| r.key == k).unwrap();
         assert_eq!(get("auto_save").kind, Kind::Bool);
         assert_eq!(get("auto_save").value, json!(true));
@@ -348,15 +387,244 @@ mod tests {
             Kind::Choice(vec!["whole_project".into(), "open_files".into()])
         );
         assert!(matches!(get("theme").kind, Kind::Choice(ref c) if c.len() > 1));
+        assert_eq!(get("files_exclude").kind, Kind::Json);
         assert_eq!(get("explorer_views").kind, Kind::Json);
+
+        // Default-unset optional settings (#1555, #2908).
+        let defaults = rows(&crate::prefs::Prefs::default(), &BTreeMap::new());
+        for r in &defaults {
+            if r.value.is_null() {
+                assert_ne!(r.kind, Kind::Json, "{} has no declared kind", r.key);
+            }
+        }
+        let kind_of = |k: &str| defaults.iter().find(|r| r.key == k).unwrap().kind.clone();
+        let Kind::Choice(langs) = kind_of("locale") else {
+            panic!("locale is a choice: {:?}", kind_of("locale"));
+        };
+        assert_eq!(langs[0], "", "the first choice is the system's language");
+        for lang in ["en", "de", "es"] {
+            assert!(langs.iter().any(|l| l == lang), "{lang} in {langs:?}");
+        }
+        let Kind::Choice(depths) = kind_of("color_depth") else {
+            panic!("color_depth is a choice: {:?}", kind_of("color_depth"));
+        };
+        assert_eq!(depths[0], "", "the first choice is the terminal's own");
+        for depth in &depths[1..] {
+            assert!(
+                crate::color_depth::ColorDepth::from_setting(depth).is_some(),
+                "{depth} is a depth croft reads"
+            );
+        }
+        assert_eq!(kind_of("terminal_rewind_mb"), Kind::Number);
+        for key in [
+            "default_formatter",
+            "codeql_cli_path",
+            "lane_agent",
+            "review_ai_prefix",
+            "screen_reader_command",
+        ] {
+            assert_eq!(kind_of(key), Kind::Text, "{key}");
+        }
+        assert_eq!(
+            kind_of("code_scanning"),
+            Kind::Choice(vec!["off".into(), "on".into(), "prompt".into()])
+        );
     }
 
-    /// #2920 review: an item comes out of the list wherever a layer file
-    /// sets it, the top level and each platform block, and the file keeps
-    /// its comments and other keys; a file that does not list it is left
-    /// alone.
+    /// #612, #1555: single-line value display, underscore-aware search matching,
+    /// and top-level `key_line` lookup.
     #[test]
-    fn an_item_comes_out_of_a_list_at_the_top_and_in_every_platform_block() {
+    fn display_search_and_key_line_helpers() {
+        for (val, expected) in [
+            (json!("open_files"), "open_files"),
+            (json!(""), "(default)"),
+            (Value::Null, "(default)"),
+            (json!(true), "true"),
+            (json!(12), "12"),
+            (json!({"a": 1}), "{\"a\":1}"),
+        ] {
+            assert_eq!(display(&val), expected, "{val}");
+        }
+
+        let r = row("format_on_save", json!(true), Kind::Bool);
+        for (query, matched) in [
+            ("format save", true),
+            ("FORMAT_ON", true),
+            ("true", true),
+            ("format type", false),
+        ] {
+            assert_eq!(matches(&r, query), matched, "{query}");
+        }
+
+        let text = "{\n  \"files\": 1,\n  \"files_exclude\" : [],\n  \"x\": \"files_exclude\"\n}";
+        assert_eq!(key_line(text, "files_exclude"), Some(2));
+        assert_eq!(key_line(text, "files"), Some(1));
+        assert_eq!(key_line(text, "search_exclude"), None);
+    }
+
+    /// #612, #1555, #2908: `next_value` flips bools, steps and wraps choices
+    /// (treating empty/unknown as the first choice), unsets optional choices past
+    /// their last entry, and returns `None` for non-steppable kinds.
+    #[test]
+    fn next_value_steps_bools_and_choices_including_optional_unset() {
+        assert_eq!(
+            next_value(&row("a", json!(false), Kind::Bool)),
+            Some(json!(true))
+        );
+        let c = Kind::Choice(vec!["auto".into(), "on".into(), "off".into()]);
+        assert_eq!(
+            next_value(&row("p", json!("on"), c.clone())),
+            Some(json!("off"))
+        );
+        assert_eq!(
+            next_value(&row("p", json!("off"), c.clone())),
+            Some(json!("auto"))
+        );
+        assert_eq!(next_value(&row("p", json!(""), c)), Some(json!("on")));
+        assert_eq!(next_value(&row("n", json!(3), Kind::Number)), None);
+
+        // Optional choices step from unset to the first real option and wrap back to `null`.
+        let langs = Kind::Choice(vec!["".into(), "de".into(), "es".into()]);
+        assert_eq!(
+            next_value(&row("locale", Value::Null, langs.clone())),
+            Some(json!("de"))
+        );
+        assert_eq!(
+            next_value(&row("locale", json!("es"), langs)),
+            Some(Value::Null)
+        );
+        let depth_kind = rows(&crate::prefs::Prefs::default(), &BTreeMap::new())
+            .into_iter()
+            .find(|r| r.key == "color_depth")
+            .unwrap()
+            .kind;
+        assert_eq!(
+            next_value(&row("color_depth", json!("16"), depth_kind)),
+            Some(Value::Null)
+        );
+    }
+
+    /// #1555: `typed_value` parses numbers and unsets only optional settings
+    /// (keeping empty `review_ai_prefix` as `""`), and `check` refuses values
+    /// that cannot deserialize into `Prefs`.
+    #[test]
+    fn typed_value_and_check_validate_and_unset_settings() {
+        let rewind = row("terminal_rewind_mb", Value::Null, Kind::Number);
+        assert_eq!(typed_value(&rewind, " 500 "), Ok(json!(500)));
+        assert_eq!(typed_value(&rewind, ""), Ok(Value::Null));
+        assert_eq!(typed_value(&rewind, "(default)"), Ok(Value::Null));
+        assert!(typed_value(&rewind, "lots").unwrap_err().contains("number"));
+
+        let codeql = row("codeql_cli_path", Value::Null, Kind::Text);
+        assert_eq!(
+            typed_value(&codeql, "/opt/codeql"),
+            Ok(json!("/opt/codeql"))
+        );
+        assert_eq!(typed_value(&codeql, "  "), Ok(Value::Null));
+
+        let scrollback = row("terminal_scrollback", json!(1000), Kind::Number);
+        assert!(typed_value(&scrollback, "").is_err());
+
+        let prefix = row("review_ai_prefix", Value::Null, Kind::Text);
+        assert_eq!(typed_value(&prefix, ""), Ok(json!("")));
+        assert_eq!(typed_value(&prefix, "(default)"), Ok(Value::Null));
+
+        let plain_text = row("a_text_setting", json!(""), Kind::Text);
+        assert_eq!(typed_value(&plain_text, "(default)"), Ok(json!("")));
+
+        let prefs = crate::prefs::Prefs::default();
+        assert!(check(&prefs, "code_scanning", &json!("enabled")).is_err());
+        assert!(check(&prefs, "auto_save", &json!("yes")).is_err());
+        assert_eq!(check(&prefs, "code_scanning", &json!("prompt")), Ok(()));
+        assert_eq!(check(&prefs, "terminal_rewind_mb", &json!(500)), Ok(()));
+        assert_eq!(check(&prefs, "locale", &Value::Null), Ok(()));
+    }
+
+    /// #612, #1555, #2904: `set_key` updates, inserts, and removes (`null`) keys
+    /// in place while keeping JSONC comments and trailing commas, seeds empty
+    /// files, and rejects non-object or malformed JSON.
+    #[test]
+    fn set_key_updates_adds_removes_and_preserves_jsonc_comments() {
+        let out = set_key(
+            "{\n  \"theme\": \"dark\",\n  \"auto_save\": false\n}",
+            "auto_save",
+            json!(true),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            json!({"theme": "dark", "auto_save": true})
+        );
+        let removed = set_key(
+            "{\"locale\": \"de\", \"auto_save\": true}",
+            "locale",
+            Value::Null,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&removed).unwrap(),
+            json!({"auto_save": true})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&set_key("", "k", json!(1)).unwrap()).unwrap(),
+            json!({"k": 1})
+        );
+        assert!(set_key("[1, 2]", "k", json!(1)).is_err());
+        assert!(set_key("{ broken", "k", json!(1)).is_err());
+
+        // Commented JSONC edited in place (#2904).
+        let text =
+            "{\n  // mine\n  \"theme\": \"dark\", // the colours\n  \"auto_save\": false,\n}\n";
+        let updated = set_key(text, "auto_save", json!(true)).unwrap();
+        assert!(
+            updated.contains("// mine") && updated.contains("// the colours"),
+            "{updated}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&crate::jsonc::strip_jsonc(&updated)).unwrap(),
+            json!({"theme": "dark", "auto_save": true})
+        );
+        let added = set_key(text, "format_on_save", json!(true)).unwrap();
+        assert!(added.contains("// mine"), "{added}");
+        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&added)).unwrap();
+        assert_eq!(v["format_on_save"], json!(true));
+        assert_eq!(v["theme"], json!("dark"));
+    }
+
+    /// #1655, #2904, #2920: `remove_key` clears flat and active-platform entries
+    /// in JSONC in place, and `remove_from_list` drops an item from top-level and
+    /// every platform block while returning `Ok(None)` when untouched.
+    #[test]
+    fn remove_key_and_remove_from_list_handle_jsonc_and_platform_blocks() {
+        let jsonc = "{\n  // mine\n  \"theme\": \"dark\",\n  \"auto_save\": true,\n}";
+        let out = remove_key(jsonc, "auto_save", "linux").unwrap().unwrap();
+        assert!(out.contains("// mine"), "{out}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&crate::jsonc::strip_jsonc(&out)).unwrap(),
+            json!({"theme": "dark"})
+        );
+
+        let scoped = r#"{"theme":"dark","linux":{"theme":"nord"},"macos":{"theme":"x"}}"#;
+        let out = remove_key(scoped, "theme", "linux").unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            json!({"linux": {}, "macos": {"theme": "x"}})
+        );
+
+        let only_scoped = r#"{"linux":{"auto_save":true}}"#;
+        let out = remove_key(only_scoped, "auto_save", "linux")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            json!({"linux": {}})
+        );
+        assert_eq!(remove_key(only_scoped, "auto_save", "macos").unwrap(), None);
+        assert_eq!(remove_key("", "k", "linux").unwrap(), None);
+        assert!(remove_key("[1, 2]", "k", "linux").is_err());
+        assert!(remove_key("{ broken", "k", "linux").is_err());
+
+        // List removal across top-level and every platform block (#2920).
         let text = "{\n  // mine\n  \"theme\": \"nord\",\n  \"mcp_consented\": [\"a\", \"b\"],\n  \"linux\": { \"mcp_consented\": [\"a\"] },\n  \"macos\": { \"mcp_consented\": [\"c\", \"a\"] }\n}\n";
         let edited = remove_from_list(text, "mcp_consented", "a")
             .unwrap()
@@ -371,278 +639,5 @@ mod tests {
         );
         assert_eq!(remove_from_list(&edited, "mcp_consented", "a"), Ok(None));
         assert_eq!(remove_from_list("", "mcp_consented", "a"), Ok(None));
-    }
-
-    #[test]
-    fn values_display_on_one_line() {
-        assert_eq!(display(&json!("open_files")), "open_files");
-        assert_eq!(display(&json!("")), "(default)");
-        assert_eq!(display(&json!(true)), "true");
-        assert_eq!(display(&json!(12)), "12");
-        assert_eq!(display(&json!({"a": 1})), "{\"a\":1}");
-        assert_eq!(display(&Value::Null), "(default)", "#1555: not `null`");
-    }
-
-    /// #1555: an unset optional setting is edited as what it is, not sent
-    /// to the JSON file because its value, `null`, says nothing of its type.
-    #[test]
-    fn unset_optional_settings_get_their_real_kind() {
-        let all = rows(&crate::prefs::Prefs::default(), &BTreeMap::new());
-        let get = |k: &str| all.iter().find(|r| r.key == k).unwrap().kind.clone();
-        let Kind::Choice(langs) = get("locale") else {
-            panic!("locale is a choice: {:?}", get("locale"));
-        };
-        assert_eq!(langs[0], "", "the first choice is the system's language");
-        for lang in ["en", "de", "es"] {
-            assert!(langs.iter().any(|l| l == lang), "{lang} in {langs:?}");
-        }
-        assert_eq!(get("terminal_rewind_mb"), Kind::Number);
-        for key in [
-            "codeql_cli_path",
-            "lane_agent",
-            "review_ai_prefix",
-            "screen_reader_command",
-        ] {
-            assert_eq!(get(key), Kind::Text, "{key}");
-        }
-        assert_eq!(
-            get("code_scanning"),
-            Kind::Choice(vec!["off".into(), "on".into(), "prompt".into()])
-        );
-    }
-
-    /// #2908: the two optional settings added after #1555 get their kinds
-    /// too. They were edited as raw JSON, so a formatter id needed its
-    /// quotes and `color_depth` offered no list of its values.
-    #[test]
-    fn default_formatter_and_color_depth_unset_get_their_real_kind() {
-        let all = rows(&crate::prefs::Prefs::default(), &BTreeMap::new());
-        let get = |k: &str| all.iter().find(|r| r.key == k).unwrap().kind.clone();
-        assert_eq!(get("default_formatter"), Kind::Text);
-        let Kind::Choice(depths) = get("color_depth") else {
-            panic!("color_depth is a choice: {:?}", get("color_depth"));
-        };
-        assert_eq!(depths[0], "", "the first choice is the terminal's own");
-        for depth in &depths[1..] {
-            assert!(
-                crate::color_depth::ColorDepth::from_setting(depth).is_some(),
-                "{depth} is a depth croft reads"
-            );
-        }
-        // Stepping past the last depth goes back to unset, not to "".
-        let last = Row {
-            key: "color_depth".into(),
-            value: json!("16"),
-            kind: get("color_depth"),
-            layer: LayerKind::Default,
-            modified: true,
-        };
-        assert_eq!(next_value(&last), Some(Value::Null));
-    }
-
-    /// #2908: every setting that is unset by default has a declared kind, so
-    /// the next optional setting added cannot fall back to the JSON file
-    /// unnoticed, as these two did.
-    #[test]
-    fn every_unset_setting_has_a_declared_kind() {
-        for row in rows(&crate::prefs::Prefs::default(), &BTreeMap::new()) {
-            if row.value.is_null() {
-                assert_ne!(row.kind, Kind::Json, "{} has no declared kind", row.key);
-            }
-        }
-    }
-
-    /// #1555 negative: objects and lists are still edited in the JSON file.
-    #[test]
-    fn objects_and_lists_stay_json_rows() {
-        let all = rows(&crate::prefs::Prefs::default(), &BTreeMap::new());
-        let get = |k: &str| all.iter().find(|r| r.key == k).unwrap().kind.clone();
-        assert_eq!(get("files_exclude"), Kind::Json);
-        assert_eq!(get("explorer_views"), Kind::Json);
-    }
-
-    /// #1555: stepping an optional choice past its last value unsets it.
-    #[test]
-    fn an_optional_choice_steps_back_to_unset() {
-        let langs = Kind::Choice(vec!["".into(), "de".into(), "es".into()]);
-        let locale = |v: Value| row("locale", v, langs.clone());
-        assert_eq!(next_value(&locale(Value::Null)), Some(json!("de")));
-        assert_eq!(next_value(&locale(json!("es"))), Some(Value::Null));
-    }
-
-    /// #1555: a typed value is a number for a number row, and an optional
-    /// setting left empty, or given `(default)`, is unset.
-    #[test]
-    fn a_typed_value_parses_or_unsets_an_optional_setting() {
-        let rewind = row("terminal_rewind_mb", Value::Null, Kind::Number);
-        assert_eq!(typed_value(&rewind, " 500 "), Ok(json!(500)));
-        assert_eq!(typed_value(&rewind, ""), Ok(Value::Null));
-        assert_eq!(typed_value(&rewind, "(default)"), Ok(Value::Null));
-        assert!(typed_value(&rewind, "lots").unwrap_err().contains("number"));
-        let codeql = row("codeql_cli_path", Value::Null, Kind::Text);
-        assert_eq!(
-            typed_value(&codeql, "/opt/codeql"),
-            Ok(json!("/opt/codeql"))
-        );
-        assert_eq!(typed_value(&codeql, "  "), Ok(Value::Null));
-    }
-
-    /// #1555 negative: a required number still needs one, an empty AI
-    /// review prefix is its own setting (no marker), and a plain text
-    /// setting's `(default)` is its empty default, not unset.
-    #[test]
-    fn empty_entries_unset_only_what_may_be_unset() {
-        let scrollback = row("terminal_scrollback", json!(1000), Kind::Number);
-        assert!(typed_value(&scrollback, "").is_err());
-        let prefix = row("review_ai_prefix", Value::Null, Kind::Text);
-        assert_eq!(typed_value(&prefix, ""), Ok(json!("")));
-        assert_eq!(typed_value(&prefix, "(default)"), Ok(Value::Null));
-        let font = row("a_text_setting", json!(""), Kind::Text);
-        assert_eq!(typed_value(&font, "(default)"), Ok(json!("")));
-    }
-
-    /// #1555: a value the setting can't hold is refused; one it can, and
-    /// unsetting an optional setting, are not.
-    #[test]
-    fn check_refuses_a_value_the_setting_cannot_hold() {
-        let prefs = crate::prefs::Prefs::default();
-        assert!(check(&prefs, "code_scanning", &json!("enabled")).is_err());
-        assert!(check(&prefs, "auto_save", &json!("yes")).is_err());
-        assert_eq!(check(&prefs, "code_scanning", &json!("prompt")), Ok(()));
-        assert_eq!(check(&prefs, "terminal_rewind_mb", &json!(500)), Ok(()));
-        assert_eq!(check(&prefs, "locale", &Value::Null), Ok(()));
-    }
-
-    /// #1555: a `null` value takes the key out of the layer file.
-    #[test]
-    fn set_key_with_null_removes_the_key() {
-        let out = set_key(
-            "{\"locale\": \"de\", \"auto_save\": true}",
-            "locale",
-            Value::Null,
-        )
-        .unwrap();
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v, json!({"auto_save": true}));
-    }
-
-    #[test]
-    fn key_line_finds_a_top_level_key() {
-        let text = "{\n  \"files\": 1,\n  \"files_exclude\" : [],\n  \"x\": \"files_exclude\"\n}";
-        assert_eq!(key_line(text, "files_exclude"), Some(2));
-        assert_eq!(key_line(text, "files"), Some(1));
-        assert_eq!(key_line(text, "search_exclude"), None);
-    }
-
-    fn row(key: &str, value: Value, kind: Kind) -> Row {
-        Row {
-            key: key.into(),
-            value,
-            kind,
-            layer: LayerKind::Default,
-            modified: false,
-        }
-    }
-
-    #[test]
-    fn search_reads_underscores_as_spaces_and_matches_values() {
-        let r = row("format_on_save", json!(true), Kind::Bool);
-        assert!(matches(&r, "format save"));
-        assert!(matches(&r, "FORMAT_ON"));
-        assert!(matches(&r, "true"));
-        assert!(!matches(&r, "format type"));
-    }
-
-    #[test]
-    fn enter_flips_a_bool_and_steps_a_choice_wrapping_round() {
-        assert_eq!(
-            next_value(&row("a", json!(false), Kind::Bool)),
-            Some(json!(true))
-        );
-        let c = Kind::Choice(vec!["auto".into(), "on".into(), "off".into()]);
-        assert_eq!(
-            next_value(&row("p", json!("on"), c.clone())),
-            Some(json!("off"))
-        );
-        assert_eq!(
-            next_value(&row("p", json!("off"), c.clone())),
-            Some(json!("auto"))
-        );
-        // An empty or unknown value is the first choice, so Enter moves on.
-        assert_eq!(next_value(&row("p", json!(""), c)), Some(json!("on")));
-        assert_eq!(next_value(&row("n", json!(3), Kind::Number)), None);
-    }
-
-    #[test]
-    fn set_key_writes_one_key_and_keeps_the_rest() {
-        let out = set_key(
-            "{\n  \"theme\": \"dark\",\n  \"auto_save\": false\n}",
-            "auto_save",
-            json!(true),
-        )
-        .unwrap();
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v, json!({"theme": "dark", "auto_save": true}));
-        assert_eq!(
-            serde_json::from_str::<Value>(&set_key("", "k", json!(1)).unwrap()).unwrap(),
-            json!({"k": 1})
-        );
-        assert!(set_key("[1, 2]", "k", json!(1)).is_err());
-        assert!(set_key("{ broken", "k", json!(1)).is_err());
-    }
-
-    /// #2904: a layer file is JSONC, like VS Code's `settings.json` and the
-    /// file Open Settings (JSON) creates. A change is written in place, so
-    /// its comments, trailing comma and layout survive; the strict parse
-    /// refused the file and a pretty-print would have dropped them.
-    #[test]
-    fn set_key_edits_a_commented_file_in_place() {
-        let text =
-            "{\n  // mine\n  \"theme\": \"dark\", // the colours\n  \"auto_save\": false,\n}\n";
-        let out = set_key(text, "auto_save", json!(true)).unwrap();
-        assert!(
-            out.contains("// mine") && out.contains("// the colours"),
-            "{out}"
-        );
-        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&out)).unwrap();
-        assert_eq!(v, json!({"theme": "dark", "auto_save": true}));
-
-        let added = set_key(text, "format_on_save", json!(true)).unwrap();
-        assert!(added.contains("// mine"), "{added}");
-        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&added)).unwrap();
-        assert_eq!(v["format_on_save"], json!(true));
-        assert_eq!(v["theme"], json!("dark"));
-
-        let cleared = remove_key(text, "theme", "linux").unwrap().unwrap();
-        assert!(cleared.contains("// mine"), "{cleared}");
-        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&cleared)).unwrap();
-        assert_eq!(v, json!({"auto_save": false}));
-    }
-
-    #[test]
-    fn remove_key_reads_jsonc_and_clears_the_active_platform_block() {
-        let jsonc = "{\n  // mine\n  \"theme\": \"dark\",\n  \"auto_save\": true,\n}";
-        let out = remove_key(jsonc, "auto_save", "linux").unwrap().unwrap();
-        // Edited in place, the comment stays (#2904).
-        assert!(out.contains("// mine"), "{out}");
-        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&out)).unwrap();
-        assert_eq!(v, json!({"theme": "dark"}));
-
-        let scoped = r#"{"theme":"dark","linux":{"theme":"nord"},"macos":{"theme":"x"}}"#;
-        let out = remove_key(scoped, "theme", "linux").unwrap().unwrap();
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v, json!({"linux": {}, "macos": {"theme": "x"}}));
-
-        let only_scoped = r#"{"linux":{"auto_save":true}}"#;
-        let out = remove_key(only_scoped, "auto_save", "linux")
-            .unwrap()
-            .unwrap();
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v, json!({"linux": {}}));
-
-        assert_eq!(remove_key(only_scoped, "auto_save", "macos").unwrap(), None);
-        assert_eq!(remove_key("", "k", "linux").unwrap(), None);
-        assert!(remove_key("[1, 2]", "k", "linux").is_err());
-        assert!(remove_key("{ broken", "k", "linux").is_err());
     }
 }

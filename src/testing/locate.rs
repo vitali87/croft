@@ -112,9 +112,10 @@ fn codeql_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> {
 /// to the workspace root), the last segment the test name — its parametrize
 /// suffix (`[1]`) stripped, since the source `def` carries no bracket.
 fn pytest_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> {
-    let (file, rest) = full_name.split_once(".py::")?;
+    let (file, _) = full_name.split_once(".py::")?;
     let path = root.join(format!("{file}.py"));
-    let leaf = rest.rsplit("::").next()?.split('[').next()?;
+    let (_, leaf_full) = super::model::split_suite_and_leaf(full_name);
+    let leaf = leaf_full.split('[').next()?;
     let matcher =
         RegexMatcher::new(&format!(r"\bdef\s+{}\s*\(", super::regex_escape(leaf))).ok()?;
     let mut searcher = SearcherBuilder::new()
@@ -316,13 +317,22 @@ fn path_score(path: &Path, module: &[&str]) -> usize {
 mod tests {
     use super::*;
 
+    fn lines(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Rust test lookup ranks module-matching paths over decoys, skips `target`/`node_modules`
+    /// even without `.gitignore`, honours `.gitignore` outside a `.git` repo, and returns `None`
+    /// when absent.
     #[test]
-    fn finds_the_fn_and_prefers_the_module_matching_path() {
+    fn find_test_source_resolves_rust_tests_and_skips_ignored_and_build_dirs() {
+        // Without .git or .gitignore: module ranking + unconditional skip of build/vendor dirs.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        // A decoy in an unrelated file, and the real one under the module path.
         std::fs::create_dir_all(root.join("src/other")).unwrap();
         std::fs::create_dir_all(root.join("src/widgets")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
         std::fs::write(
             root.join("src/other/misc.rs"),
             "fn helper() {}\nfn target_test() { /* decoy */ }\n",
@@ -333,6 +343,13 @@ mod tests {
             "mod tests {\n    fn setup() {}\n    fn target_test() { assert!(true); }\n}\n",
         )
         .unwrap();
+        std::fs::write(root.join("target/debug/parse.rs"), "fn target_case() {}\n").unwrap();
+        std::fs::write(
+            root.join("node_modules/pkg/parse.rs"),
+            "fn target_case() {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "fn target_case() {}\n").unwrap();
 
         let (path, line) = find_test_source(root, "widgets::testing::tests::target_test").unwrap();
         assert!(
@@ -340,33 +357,37 @@ mod tests {
             "the module-matching file wins over the decoy, got {path:?}"
         );
         assert_eq!(line, 2, "0-based line of `fn target_test` in testing.rs");
+
+        let (path, _) = find_test_source(root, "widgets::parse::tests::target_case").unwrap();
+        assert!(
+            path.ends_with("src/lib.rs"),
+            "build/vendor output must never win the jump target, got {path:?}"
+        );
+        assert!(find_test_source(root, "m::nope").is_none());
+
+        // Outside a git checkout, .gitignore still excludes generated trees that outscore src/.
+        let ignored_tmp = tempfile::tempdir().unwrap();
+        let ignored_root = ignored_tmp.path();
+        std::fs::write(ignored_root.join(".gitignore"), "gen/\n").unwrap();
+        std::fs::create_dir_all(ignored_root.join("gen/widgets")).unwrap();
+        std::fs::create_dir_all(ignored_root.join("src")).unwrap();
+        std::fs::write(
+            ignored_root.join("gen/widgets/parse.rs"),
+            "fn target_case() {}\n",
+        )
+        .unwrap();
+        std::fs::write(ignored_root.join("src/lib.rs"), "fn target_case() {}\n").unwrap();
+
+        let (path, _) =
+            find_test_source(ignored_root, "widgets::parse::tests::target_case").unwrap();
+        assert!(
+            path.ends_with("src/lib.rs"),
+            "an ignored dir must never win the jump target, got {path:?}"
+        );
     }
 
-    #[test]
-    fn enclosing_fn_scans_upward_to_the_nearest_fn() {
-        let lines: Vec<String> = [
-            "mod tests {",
-            "    fn first() {",
-            "        assert!(true);", // cursor here -> first
-            "    }",
-            "    fn second() {",
-            "        assert!(false);", // cursor here -> second
-            "    }",
-            "}",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-
-        assert_eq!(enclosing_fn_name(&lines, 2).as_deref(), Some("first"));
-        assert_eq!(enclosing_fn_name(&lines, 5).as_deref(), Some("second"));
-        // Above every fn: nothing to run.
-        assert_eq!(enclosing_fn_name(&lines, 0), None);
-        // A word merely ending in "fn" is not a keyword boundary.
-        let noise = vec![String::from("let define_fn_thing = 3;")];
-        assert_eq!(enclosing_fn_name(&noise, 0), None);
-    }
-
+    /// Pytest node IDs resolve top-level defs, class methods, and parametrized suffixes, and
+    /// return `None` when the file is missing.
     #[test]
     fn pytest_node_ids_resolve_to_the_def_in_their_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -381,90 +402,38 @@ mod tests {
         let (path, line) = find_test_source(root, "tests/test_sample.py::test_passes").unwrap();
         assert!(path.ends_with("tests/test_sample.py"), "got {path:?}");
         assert_eq!(line, 2, "0-based line of `def test_passes`");
-        let (_, line) =
-            find_test_source(root, "tests/test_sample.py::TestGroup::test_method").unwrap();
-        assert_eq!(line, 6, "class methods resolve through the last segment");
-        // Parametrized IDs strip their bracket suffix before the lookup.
-        let (_, line) = find_test_source(root, "tests/test_sample.py::test_passes[1]").unwrap();
-        assert_eq!(line, 2);
-        // A node ID pointing at a missing file finds nothing.
+        for (id, expected_line, label) in [
+            (
+                "tests/test_sample.py::TestGroup::test_method",
+                6,
+                "class method",
+            ),
+            (
+                "tests/test_sample.py::test_passes[1]",
+                2,
+                "simple parametrize",
+            ),
+            (
+                "tests/test_sample.py::test_passes[food::12]",
+                2,
+                "parametrize with ::",
+            ),
+            (
+                "tests/test_sample.py::TestGroup::test_method[a::b-c]",
+                6,
+                "parametrized class method",
+            ),
+        ] {
+            let (_, line) = find_test_source(root, id).unwrap();
+            assert_eq!(line, expected_line, "{label}");
+        }
         assert!(find_test_source(root, "tests/gone.py::test_x").is_none());
     }
 
+    /// JS/TS test lookup escapes regex metacharacters, prefers `test(`/`it(` declarations over
+    /// earlier comments or fixtures, and falls back to bare titles for exotic wrappers like `xit`.
     #[test]
-    fn enclosing_fn_understands_python_defs() {
-        let lines: Vec<String> = [
-            "import pytest",
-            "def test_first():",
-            "    assert True", // cursor here -> test_first
-            "class TestGroup:",
-            "    def test_method(self):",
-            "        assert True", // cursor here -> test_method
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        assert_eq!(enclosing_fn_name(&lines, 2).as_deref(), Some("test_first"));
-        assert_eq!(enclosing_fn_name(&lines, 5).as_deref(), Some("test_method"));
-        assert_eq!(enclosing_fn_name(&lines, 0), None);
-    }
-
-    #[test]
-    fn an_empty_buffer_has_no_enclosing_fn() {
-        // Cmd+K Enter with no file open: Editor::new() holds zero lines, and
-        // this must be a clean None, not a slice-range panic.
-        assert_eq!(enclosing_fn_name(&[], 0), None);
-        assert_eq!(enclosing_fn_name(&[], 5), None);
-    }
-
-    #[test]
-    fn gitignore_is_honoured_even_outside_a_git_repo() {
-        // An extracted tarball or vendored drop has no .git; its .gitignore
-        // must still keep generated trees out of the jump-target search.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
-        std::fs::create_dir_all(root.join("gen/widgets")).unwrap();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        // The ignored decoy outscores the real file on the module path.
-        std::fs::write(root.join("gen/widgets/parse.rs"), "fn target_case() {}\n").unwrap();
-        std::fs::write(root.join("src/lib.rs"), "fn target_case() {}\n").unwrap();
-
-        let (path, _) = find_test_source(root, "widgets::parse::tests::target_case").unwrap();
-        assert!(
-            path.ends_with("src/lib.rs"),
-            "an ignored dir must never win the jump target, got {path:?}"
-        );
-    }
-
-    #[test]
-    fn build_output_dirs_are_skipped_even_without_a_gitignore() {
-        // No .git AND no .gitignore: target/ and node_modules/ still hold
-        // only generated or vendored code and must never be jump targets.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("target/debug")).unwrap();
-        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("target/debug/parse.rs"), "fn target_case() {}\n").unwrap();
-        std::fs::write(
-            root.join("node_modules/pkg/parse.rs"),
-            "fn target_case() {}\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("src/lib.rs"), "fn target_case() {}\n").unwrap();
-
-        let (path, _) = find_test_source(root, "widgets::parse::tests::target_case").unwrap();
-        assert!(
-            path.ends_with("src/lib.rs"),
-            "build output must never win the jump target, got {path:?}"
-        );
-    }
-
-    #[test]
-    fn js_test_titles_resolve_to_their_file_and_line() {
-        // vitest/jest node IDs carry their file like pytest's, and the title
-        // is an arbitrary string: regex metacharacters are literals.
+    fn find_test_source_resolves_js_titles_preferring_declarations_over_comments() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -473,48 +442,29 @@ mod tests {
             "import { test } from 'vitest'\n\ntest('adds (1 + 1)', () => {})\n\ntest('parses [ tokens', () => {})\n",
         )
         .unwrap();
-
-        let (path, line) = find_test_source(root, "src/math.test.ts::adds (1 + 1)").unwrap();
-        assert!(path.ends_with("src/math.test.ts"), "got {path:?}");
-        assert_eq!(line, 2, "0-based line of the first test title");
-        // A describe chain still resolves through the last segment, and an
-        // unbalanced bracket must not abort the regex build.
-        let (_, line) = find_test_source(root, "src/math.test.ts::suite::parses [ tokens").unwrap();
-        assert_eq!(line, 4);
-    }
-
-    #[test]
-    fn a_title_in_a_comment_above_the_test_does_not_hijack_the_jump() {
-        // The title text often appears before the declaration — a comment, a
-        // fixture string — and the first bare match would land the jump
-        // there. The `test(`/`it(` line carrying the title must win.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
         std::fs::write(
             root.join("math.test.js"),
             "// adds (1 + 1) covers the carry path\nconst fixture = 'adds (1 + 1)'\n\ntest('adds (1 + 1)', () => {})\n",
         )
         .unwrap();
-        let (_, line) = find_test_source(root, "math.test.js::adds (1 + 1)").unwrap();
-        assert_eq!(line, 3, "the declaration, not the comment or the fixture");
-    }
-
-    #[test]
-    fn a_title_only_in_an_exotic_declaration_still_resolves() {
-        // `xit(` has no `test`/`it` word boundary, so the declaration-shaped
-        // match finds nothing; the bare-title fallback must still resolve
-        // instead of reporting no source.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
         std::fs::write(
             root.join("a.test.js"),
             "xit('odd little title', () => {})\n",
         )
         .unwrap();
+
+        let (path, line) = find_test_source(root, "src/math.test.ts::adds (1 + 1)").unwrap();
+        assert!(path.ends_with("src/math.test.ts"), "got {path:?}");
+        assert_eq!(line, 2, "0-based line of regex-metachar title");
+        let (_, line) = find_test_source(root, "src/math.test.ts::suite::parses [ tokens").unwrap();
+        assert_eq!(line, 4, "describe chain + unbalanced bracket");
+        let (_, line) = find_test_source(root, "math.test.js::adds (1 + 1)").unwrap();
+        assert_eq!(line, 3, "declaration wins over comment and fixture");
         let (_, line) = find_test_source(root, "a.test.js::odd little title").unwrap();
-        assert_eq!(line, 0);
+        assert_eq!(line, 0, "bare-title fallback resolves exotic `xit`");
     }
 
+    /// CodeQL test IDs resolve directly to line 0 of their `.ql`/`.qlref` query file.
     #[test]
     fn codeql_test_ids_jump_to_their_query_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -533,16 +483,11 @@ mod tests {
         assert_eq!(find_test_source(root, "test/Find::Gone.ql"), None);
     }
 
-    #[test]
-    fn returns_none_when_the_fn_is_absent() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("a.rs"), "fn something_else() {}\n").unwrap();
-        assert!(find_test_source(tmp.path(), "m::nope").is_none());
-    }
-
+    /// Go tests receive gutter beads only on top-level runnable funcs in `_test.go`, resolve
+    /// enclosing funcs for run-at-cursor, and locate subtests and root-package tests.
     #[test]
     fn go_tests_get_beads_run_at_the_caret_and_locate_by_id() {
-        let lines: Vec<String> = [
+        let go_lines = lines(&[
             "package foo",
             "func TestAdd(t *testing.T) {",
             "\tt.Run(\"x\", func(t *testing.T) {})",
@@ -550,28 +495,26 @@ mod tests {
             "func (s *S) TestMethod() {}",
             "func helper() {}",
             "func ExampleAdd() {}",
-        ]
-        .map(String::from)
-        .to_vec();
+        ]);
         let go = Some(Path::new("foo/foo_test.go"));
-        assert_eq!(test_fn_on_line(go, &lines, 1), Some("TestAdd"));
+        assert_eq!(test_fn_on_line(go, &go_lines, 1), Some("TestAdd"));
         assert_eq!(
-            test_fn_on_line(go, &lines, 4),
+            test_fn_on_line(go, &go_lines, 4),
             None,
             "a method is not a test"
         );
-        assert_eq!(test_fn_on_line(go, &lines, 5), None);
-        assert_eq!(test_fn_on_line(go, &lines, 6), Some("ExampleAdd"));
+        assert_eq!(test_fn_on_line(go, &go_lines, 5), None);
+        assert_eq!(test_fn_on_line(go, &go_lines, 6), Some("ExampleAdd"));
         assert_eq!(
-            test_fn_on_line(Some(Path::new("foo/foo.go")), &lines, 1),
+            test_fn_on_line(Some(Path::new("foo/foo.go")), &go_lines, 1),
             None,
             "go test only runs _test.go files"
         );
-        assert_eq!(enclosing_fn_name(&lines, 2).as_deref(), Some("TestAdd"));
+        assert_eq!(enclosing_fn_name(&go_lines, 2).as_deref(), Some("TestAdd"));
 
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join("foo")).unwrap();
-        std::fs::write(tmp.path().join("foo/foo_test.go"), lines.join("\n")).unwrap();
+        std::fs::write(tmp.path().join("foo/foo_test.go"), go_lines.join("\n")).unwrap();
         assert_eq!(
             find_test_source(tmp.path(), "./foo::TestAdd/x"),
             Some((tmp.path().join("foo/foo_test.go"), 1))
@@ -587,143 +530,112 @@ mod tests {
         );
     }
 
+    /// `enclosing_fn_name` scans upward across Rust `fn` and Python `def`, respects keyword word
+    /// boundaries, and returns `None` cleanly on empty buffers.
     #[test]
-    fn test_fn_on_line_detects_rust_test_attributes() {
-        let lines: Vec<String> = [
+    fn enclosing_fn_name_scans_upward_across_rust_python_and_empty_buffers() {
+        // Empty buffer (Cmd+K Enter with no file open) must not panic.
+        assert_eq!(enclosing_fn_name(&[], 0), None);
+        assert_eq!(enclosing_fn_name(&[], 5), None);
+
+        let rs_lines = lines(&[
+            "mod tests {",
+            "    fn first() {",
+            "        assert!(true);",
+            "    }",
+            "    fn second() {",
+            "        assert!(false);",
+            "    }",
+            "}",
+        ]);
+        assert_eq!(enclosing_fn_name(&rs_lines, 2).as_deref(), Some("first"));
+        assert_eq!(enclosing_fn_name(&rs_lines, 5).as_deref(), Some("second"));
+        assert_eq!(enclosing_fn_name(&rs_lines, 0), None, "above every fn");
+
+        let noise = lines(&["let define_fn_thing = 3;"]);
+        assert_eq!(enclosing_fn_name(&noise, 0), None, "word boundary guard");
+
+        let py_lines = lines(&[
+            "import pytest",
+            "def test_first():",
+            "    assert True",
+            "class TestGroup:",
+            "    def test_method(self):",
+            "        assert True",
+        ]);
+        assert_eq!(
+            enclosing_fn_name(&py_lines, 2).as_deref(),
+            Some("test_first")
+        );
+        assert_eq!(
+            enclosing_fn_name(&py_lines, 5).as_deref(),
+            Some("test_method")
+        );
+        assert_eq!(enclosing_fn_name(&py_lines, 0), None);
+    }
+
+    /// `test_fn_on_line` detects Rust test attributes and collectable pytest `def test_*`,
+    /// rejecting `#[cfg(test)]`/`#[cfg_attr(...)]`, suffix-named attributes, non-test files, and
+    /// unsaved buffers.
+    #[test]
+    fn test_fn_on_line_detects_rust_and_pytest_tests_and_rejects_non_test_attrs() {
+        let rs_lines = lines(&[
             "fn helper() {}",
             "#[test]",
             "fn plain_case() {}",
             "#[rstest]",
             "#[tokio::test(flavor = \"multi_thread\")]",
             "async fn async_case() {}",
+            "#[googletest::test]",
+            "fn qualified_case() {}",
             "#[derive(Debug)]",
             "fn derived_not_a_test() {}",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let rs = Some(Path::new("a.rs"));
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 0),
-            None,
-            "no attribute, no test"
-        );
-        assert_eq!(test_fn_on_line(rs, &lines, 2), Some("plain_case"));
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 5),
-            Some("async_case"),
-            "tokio::test in a stacked attribute block must count"
-        );
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 7),
-            None,
-            "a non-test attribute above a fn must not count"
-        );
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 1),
-            None,
-            "attribute lines define no fn"
-        );
-    }
-
-    #[test]
-    fn cfg_test_is_configuration_not_a_test_attribute() {
-        // croft's own source has dozens of `#[cfg(test)] fn helper()` sites
-        // (clipboard.rs, port_detect.rs, overlay.rs...). A bead on those
-        // runs `cargo test <helper_name>`, matches nothing, and wipes the
-        // Testing tree with an empty run.
-        let lines: Vec<String> = [
             "#[cfg(test)]",
             "pub fn clear_native() {}",
             "#[cfg(not(test))]",
             "fn scan() {}",
             "#[cfg_attr(test, derive(Clone))]",
             "fn configured() {}",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let rs = Some(Path::new("a.rs"));
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 1),
-            None,
-            "#[cfg(test)] gates compilation; it does not mark a test"
-        );
-        assert_eq!(test_fn_on_line(rs, &lines, 3), None);
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 5),
-            None,
-            "cfg_attr is configuration"
-        );
-    }
-
-    #[test]
-    fn suffix_named_attributes_are_not_test_markers() {
-        // `#[contest]` / `#[mytest]` are ordinary proc-macro attributes
-        // cargo never collects; a play bead on them runs zero tests. Only
-        // the exact `test` segment (bare or path-qualified) and `rstest`
-        // mark a test.
-        let lines: Vec<String> = [
             "#[contest]",
             "fn fake_case() {}",
             "#[mytest]",
             "fn other_fake_case() {}",
-            "#[googletest::test]",
-            "fn qualified_case() {}",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        ]);
         let rs = Some(Path::new("a.rs"));
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 1),
-            None,
-            "#[contest] merely ends in `test`"
-        );
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 3),
-            None,
-            "#[mytest] merely ends in `test`"
-        );
-        assert_eq!(
-            test_fn_on_line(rs, &lines, 5),
-            Some("qualified_case"),
-            "a path-qualified exact `test` segment still counts"
-        );
-    }
+        for (idx, expected, label) in [
+            (0, None, "no attribute"),
+            (1, None, "attribute line defines no fn"),
+            (2, Some("plain_case"), "plain #[test]"),
+            (5, Some("async_case"), "stacked #[tokio::test] on async fn"),
+            (7, Some("qualified_case"), "path-qualified exact `test`"),
+            (9, None, "non-test #[derive]"),
+            (11, None, "#[cfg(test)] is configuration"),
+            (13, None, "#[cfg(not(test))] is configuration"),
+            (15, None, "#[cfg_attr(test, ...)] is configuration"),
+            (17, None, "#[contest] merely ends in `test`"),
+            (19, None, "#[mytest] merely ends in `test`"),
+        ] {
+            assert_eq!(test_fn_on_line(rs, &rs_lines, idx), expected, "{label}");
+        }
 
-    #[test]
-    fn test_fn_on_line_detects_pytest_defs_by_name() {
-        let lines: Vec<String> = [
+        let py_lines = lines(&[
             "def test_first():",
             "def helper():",
             "    async def test_inner(self):",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let tf = Some(Path::new("test_app.py"));
-        assert_eq!(test_fn_on_line(tf, &lines, 0), Some("test_first"));
-        assert_eq!(
-            test_fn_on_line(tf, &lines, 1),
-            None,
-            "pytest only collects test_*"
-        );
-        assert_eq!(test_fn_on_line(tf, &lines, 2), Some("test_inner"));
-        assert_eq!(
-            test_fn_on_line(Some(Path::new("app_test.py")), &lines, 0),
-            Some("test_first"),
-            "the *_test.py collection form counts too"
-        );
-        assert_eq!(
-            test_fn_on_line(Some(Path::new("app.py")), &lines, 0),
-            None,
-            "a def test_* in production code (non-collectable file) gets no bead"
-        );
-        assert_eq!(
-            test_fn_on_line(None, &lines, 0),
-            None,
-            "an unsaved buffer has nothing a runner could target"
-        );
+        ]);
+        for (path, idx, expected, label) in [
+            (Some("test_app.py"), 0, Some("test_first"), "test_*.py def"),
+            (Some("test_app.py"), 1, None, "pytest skips non-test_*"),
+            (Some("test_app.py"), 2, Some("test_inner"), "async method"),
+            (Some("app_test.py"), 0, Some("test_first"), "*_test.py form"),
+            (Some("app.py"), 0, None, "non-collectable production file"),
+            (None, 0, None, "unsaved buffer"),
+        ] {
+            assert_eq!(
+                test_fn_on_line(path.map(Path::new), &py_lines, idx),
+                expected,
+                "{label}"
+            );
+        }
     }
 }

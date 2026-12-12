@@ -524,9 +524,11 @@ impl Editor {
     }
 
     /// VS Code "Sort Lines Ascending/Descending": sort the selected lines
-    /// lexicographically, or the whole buffer when nothing is selected. With
-    /// several carets each selection's lines are sorted on their own. No-op
-    /// on a single line.
+    /// using a locale-style collation key (case- and diacritic-folded primary
+    /// order, then diacritics, then lowercase-before-uppercase, then raw text),
+    /// or the whole buffer when nothing is selected (#1018). With several
+    /// carets each selection's lines are sorted on their own. No-op on a
+    /// single line.
     pub fn sort_lines(&mut self, ascending: bool) {
         let blocks = if self.carets.is_empty() {
             vec![match &self.selection {
@@ -553,12 +555,10 @@ impl Editor {
         }
         self.push_undo(EditKind::SortLines);
         for &(start, end) in &blocks {
-            let mut block: Vec<String> = self.lines[start..=end].to_vec();
-            block.sort();
-            if !ascending {
-                block.reverse();
-            }
-            self.lines.splice(start..=end, block);
+            self.lines[start..=end].sort_by(|a, b| {
+                let ord = cmp_lines_collated(a, b);
+                if ascending { ord } else { ord.reverse() }
+            });
             self.forget_folds_in(start, end);
         }
         // The rows changed under the carets: a column past the new line's
@@ -606,7 +606,16 @@ impl Editor {
     }
 
     pub(super) fn convert_indentation(&mut self, to_spaces: bool) {
-        let tab_w = (self.indent_style().width as usize).max(1);
+        let style = self.indent_style();
+        let tab_w = (style.width as usize).max(1);
+        // Match VS Code's `indentationToSpaces` / `indentationToTabs`: update
+        // the buffer's indent style even if no existing line had leading
+        // whitespace to rewrite, so the status pill and subsequent Enter / Tab
+        // stay consistent with the converted file (#1087).
+        self.set_indent_style(super::IndentStyle {
+            use_spaces: to_spaces,
+            width: style.width,
+        });
         let spaces = " ".repeat(tab_w);
         let mut new_lines = self.lines.clone();
         let mut changed = false;
@@ -675,7 +684,15 @@ impl Editor {
             let byte = this.byte_index(row, this.cursor_col);
             let (ins, advance): (String, usize) = if style.use_spaces {
                 let unit_w = (style.width as usize).max(1);
-                let pad = unit_w - (this.cursor_col % unit_w);
+                // Measure the caret's display column through the renderer's
+                // grapheme-aware tab-stop helper so preceding `\t` and
+                // multi-codepoint clusters (like `👍🏽`) match screen cells
+                // (#1087).
+                this.sync_tab_cells();
+                let visual_col: usize = super::render::char_cells_from(&this.lines[row][..byte], 0)
+                    .map(|(_, w)| w)
+                    .sum();
+                let pad = unit_w - (visual_col % unit_w);
                 (" ".repeat(pad), pad)
             } else {
                 // A tab-indented buffer inserts one literal tab (useTabStops).
@@ -785,6 +802,104 @@ pub(super) fn merge_row_blocks(
         }
     }
     out
+}
+
+/// Streaming combining-mark sequence for [`cmp_lines_collated`]: emits
+/// `Some(mark)` for each combining mark and `None` as a separator before each
+/// emitted base-character slot so `Iterator::cmp` matches per-slot
+/// lexicographical comparison (`"" < "\u{0301}"`) with zero heap allocation
+/// (#1018).
+struct CombiningMarkStream<I> {
+    nfd: I,
+    pending_separators: usize,
+}
+
+impl<I: Iterator<Item = char>> Iterator for CombiningMarkStream<I> {
+    type Item = Option<char>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        use unicode_normalization::char::is_combining_mark;
+
+        if self.pending_separators > 0 {
+            self.pending_separators -= 1;
+            return Some(None);
+        }
+        let c = self.nfd.next()?;
+        if is_combining_mark(c) {
+            Some(Some(c))
+        } else {
+            self.pending_separators = c.to_lowercase().count().saturating_sub(1);
+            Some(None)
+        }
+    }
+}
+
+/// Three-level zero-allocation collation comparator for Sort Lines (#1018),
+/// matching VS Code's default `Intl.Collator` order:
+/// 1. Primary: case-folded base characters with combining diacritics stripped
+///    (grouping `Apple` with `apple` and `Éclair` with `eclair`).
+/// 2. Secondary: combining marks per base position in NFD order (so unaccented
+///    `eclair` sorts before accented `éclair`).
+/// 3. Tertiary: uppercase flags per emitted character (`false < true`, so
+///    `apple` sorts before `Apple`).
+/// 4. Tiebreaker: raw UTF-8 text order (e.g. NFD vs NFC canonical stability).
+fn cmp_lines_collated(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::is_combining_mark;
+
+    // Fast path for ASCII lines: no combining marks exist and NFD is identity,
+    // keeping large log sorts completely free of Unicode normalization work or
+    // per-character allocations.
+    if a.is_ascii() && b.is_ascii() {
+        let primary = a
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+        if primary != Ordering::Equal {
+            return primary;
+        }
+        return a
+            .bytes()
+            .map(|c| c.is_ascii_uppercase())
+            .cmp(b.bytes().map(|c| c.is_ascii_uppercase()));
+    }
+
+    let primary = a
+        .nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .cmp(
+            b.nfd()
+                .filter(|c| !is_combining_mark(*c))
+                .flat_map(char::to_lowercase),
+        );
+    if primary != Ordering::Equal {
+        return primary;
+    }
+
+    let marks_a = CombiningMarkStream {
+        nfd: a.nfd(),
+        pending_separators: 0,
+    };
+    let marks_b = CombiningMarkStream {
+        nfd: b.nfd(),
+        pending_separators: 0,
+    };
+    let secondary = marks_a.cmp(marks_b);
+    if secondary != Ordering::Equal {
+        return secondary;
+    }
+
+    let cases_a = a.nfd().filter(|c| !is_combining_mark(*c)).flat_map(|c| {
+        let upper = c.is_uppercase();
+        std::iter::repeat_n(upper, c.to_lowercase().count())
+    });
+    let cases_b = b.nfd().filter(|c| !is_combining_mark(*c)).flat_map(|c| {
+        let upper = c.is_uppercase();
+        std::iter::repeat_n(upper, c.to_lowercase().count())
+    });
+    cases_a.cmp(cases_b).then_with(|| a.cmp(b))
 }
 
 /// How many rows the blocks that `keep` picks span.

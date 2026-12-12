@@ -1626,14 +1626,6 @@ fn number(s: &str, at: Counter) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_quote_in_an_attribute_value_is_escaped() {
-        let out = super::expand("a[title='say \"hi\"']", "  ", Profile::Html)
-            .unwrap()
-            .0;
-        assert!(out.contains("title=\"say &quot;hi&quot;\""), "{out}");
-    }
-
     /// The HTML profile, which is what every test below means unless it
     /// names another.
     fn expand(abbr: &str, indent: &str) -> Option<(String, usize)> {
@@ -1644,591 +1636,299 @@ mod tests {
         expand(abbr, "  ").expect("should expand").0
     }
 
+    /// Core HTML expansion covers tags, implicit names, classes/IDs,
+    /// child/sibling/group combinators, attributes, void tags, custom
+    /// elements, and caller-provided indentation.
     #[test]
-    fn a_bare_tag_expands_to_a_tag_pair() {
-        assert_eq!(ex("div"), "<div></div>\n");
-    }
-
-    #[test]
-    fn a_class_without_a_tag_implies_a_div() {
-        assert_eq!(ex(".wrapper"), "<div class=\"wrapper\"></div>\n");
-    }
-
-    #[test]
-    fn ids_and_several_classes_combine() {
-        assert_eq!(
-            ex("section#hero.a.b"),
-            "<section id=\"hero\" class=\"a b\"></section>\n"
-        );
-    }
-
-    #[test]
-    fn the_child_operator_nests_and_indents() {
-        assert_eq!(
-            ex("div>span"),
-            "<div>\n  <span></span>\n</div>\n",
-            "one indent level per depth"
-        );
-    }
-
-    #[test]
-    fn the_sibling_operator_keeps_nodes_at_the_same_level() {
-        assert_eq!(ex("h1+p"), "<h1></h1>\n<p></p>\n");
-    }
-
-    /// `a>b+c` gives `a` two children, not a chain: the sibling operator
-    /// binds inside the child list it was written in.
-    #[test]
-    fn a_sibling_after_a_child_stays_a_child_of_the_same_parent() {
-        assert_eq!(ex("div>h1+p"), "<div>\n  <h1></h1>\n  <p></p>\n</div>\n");
-    }
-
-    #[test]
-    fn multiplication_repeats_a_node() {
-        assert_eq!(
-            ex("ul>li*3"),
-            "<ul>\n  <li></li>\n  <li></li>\n  <li></li>\n</ul>\n"
-        );
-    }
-
-    #[test]
-    fn an_implicit_child_of_a_list_is_an_li() {
-        assert_eq!(
-            ex("ul>.item*2"),
-            "<ul>\n  <li class=\"item\"></li>\n  <li class=\"item\"></li>\n</ul>\n"
-        );
-    }
-
-    #[test]
-    fn an_implicit_child_of_a_row_is_a_cell() {
-        assert_eq!(ex("tr>.cell"), "<tr>\n  <td class=\"cell\"></td>\n</tr>\n");
-    }
-
-    /// #1197: `{text}`, `.class` and the rest may follow the multiplier, as
-    /// in Emmet.
-    #[test]
-    fn text_after_the_multiplier_belongs_to_the_element() {
-        assert_eq!(
-            ex("li*3{Item $}"),
-            "<li>Item 1</li>\n<li>Item 2</li>\n<li>Item 3</li>\n"
-        );
-        assert_eq!(
-            ex("ul>li.item$*2{Item $}"),
-            "<ul>\n  <li class=\"item1\">Item 1</li>\n  <li class=\"item2\">Item 2</li>\n</ul>\n"
-        );
-        assert_eq!(
-            ex("li*2.x"),
-            "<li class=\"x\"></li>\n<li class=\"x\"></li>\n"
-        );
-    }
-
-    /// #1197: a `{text}` with no tag is bare text on its own line, the
-    /// example from Emmet's docs, never a `<div>`.
-    #[test]
-    fn a_text_node_is_bare_text() {
-        assert_eq!(
-            ex("p>{Click }+a{here}+{ to continue}"),
-            "<p>\n  Click \n  <a href=\"\">here</a>\n   to continue\n</p>\n"
-        );
-        assert_eq!(ex("ul>{Item $}*2"), "<ul>\n  Item 1\n  Item 2\n</ul>\n");
-    }
-
-    /// Emmet's HTML profile gives a link an empty `href`; one the
-    /// abbreviation names is kept as it is.
-    #[test]
-    fn a_link_gets_an_empty_href_unless_it_names_one() {
-        assert_eq!(ex("a"), "<a href=\"\"></a>\n");
-        assert_eq!(ex("a[href=#top]"), "<a href=\"#top\"></a>\n");
-    }
-
-    /// Negative (#1197): text on a tag, class or id is still that element's
-    /// content, text before the multiplier still works, and a group or junk
-    /// after the multiplier still refuses to expand.
-    #[test]
-    fn text_on_an_element_and_bad_multipliers_are_unchanged() {
-        assert_eq!(ex(".x{hi}"), "<div class=\"x\">hi</div>\n");
-        assert_eq!(ex("ul>.x{hi}"), "<ul>\n  <li class=\"x\">hi</li>\n</ul>\n");
-        assert_eq!(ex("li{Item $}*2"), "<li>Item 1</li>\n<li>Item 2</li>\n");
-        assert!(expand("(li)*2{x}", "  ").is_none());
-        assert!(expand("li*3x", "  ").is_none());
-    }
-
-    #[test]
-    fn the_dollar_placeholder_numbers_each_repetition() {
-        assert_eq!(
-            ex("li.item$*3"),
-            "<li class=\"item1\"></li>\n<li class=\"item2\"></li>\n<li class=\"item3\"></li>\n"
-        );
-    }
-
-    #[test]
-    fn a_run_of_dollars_zero_pads_to_its_own_width() {
-        assert_eq!(
-            ex("li#row$$$*2"),
-            "<li id=\"row001\"></li>\n<li id=\"row002\"></li>\n"
-        );
-    }
-
-    /// #1108: `$@-` counts down, `$@N` starts at N, `$@-N` counts down to
-    /// N, in text, attribute values and names alike. The modifier was left
-    /// in the text (`Step 1@-`) and made a class or id expand to nothing.
-    #[test]
-    fn numbering_modifiers_count_down_and_start_where_asked() {
-        let lis = |items: &[&str]| -> String { items.iter().map(|i| format!("{i}\n")).collect() };
-        assert_eq!(
-            ex("li{Step $@-}*3"),
-            lis(&["<li>Step 3</li>", "<li>Step 2</li>", "<li>Step 1</li>"])
-        );
-        assert_eq!(
-            ex("li[data-i=$@-]*2"),
-            lis(&["<li data-i=\"2\"></li>", "<li data-i=\"1\"></li>"])
-        );
-        // Attribute names number too.
-        assert_eq!(
-            ex("li[data-$@-]*2"),
-            lis(&["<li data-2=\"\"></li>", "<li data-1=\"\"></li>"])
-        );
-        assert_eq!(
-            ex("li[data-$=x]*2"),
-            lis(&["<li data-1=\"x\"></li>", "<li data-2=\"x\"></li>"])
-        );
-        assert_eq!(ex("li{$$@-}*2"), lis(&["<li>02</li>", "<li>01</li>"]));
-        assert_eq!(
-            ex("li.item$@-*3"),
-            lis(&[
-                "<li class=\"item3\"></li>",
-                "<li class=\"item2\"></li>",
-                "<li class=\"item1\"></li>",
-            ])
-        );
-        assert_eq!(
-            ex("li#id$@5*2"),
-            lis(&["<li id=\"id5\"></li>", "<li id=\"id6\"></li>"])
-        );
-        assert_eq!(ex("h$@2*2"), lis(&["<h2></h2>", "<h3></h3>"]));
-        assert_eq!(
-            ex("li.a$@-3*2"),
-            lis(&["<li class=\"a4\"></li>", "<li class=\"a3\"></li>"])
-        );
-        // A child numbers from its repeated parent, modifier and all.
-        let out = ex("ul>li*3>a{Item $@3}");
-        for n in 3..=5 {
-            assert!(out.contains(&format!(">Item {n}</a>")), "{out}");
+    fn expand_html_elements_combinators_groups_and_attributes() {
+        let cases = [
+            ("bare tag", "div", "<div></div>\n"),
+            (
+                "implicit div",
+                ".wrapper",
+                "<div class=\"wrapper\"></div>\n",
+            ),
+            (
+                "id and classes",
+                "section#hero.a.b",
+                "<section id=\"hero\" class=\"a b\"></section>\n",
+            ),
+            (
+                "child nesting",
+                "div>span",
+                "<div>\n  <span></span>\n</div>\n",
+            ),
+            ("sibling", "h1+p", "<h1></h1>\n<p></p>\n"),
+            (
+                "sibling after child",
+                "div>h1+p",
+                "<div>\n  <h1></h1>\n  <p></p>\n</div>\n",
+            ),
+            (
+                "multiplication",
+                "ul>li*3",
+                "<ul>\n  <li></li>\n  <li></li>\n  <li></li>\n</ul>\n",
+            ),
+            (
+                "implicit list child",
+                "ul>.item*2",
+                "<ul>\n  <li class=\"item\"></li>\n  <li class=\"item\"></li>\n</ul>\n",
+            ),
+            (
+                "implicit table cell",
+                "tr>.cell",
+                "<tr>\n  <td class=\"cell\"></td>\n</tr>\n",
+            ),
+            ("link default href", "a", "<a href=\"\"></a>\n"),
+            (
+                "link explicit href",
+                "a[href=#top]",
+                "<a href=\"#top\"></a>\n",
+            ),
+            (
+                "bare/quoted/valueless attrs",
+                "a[href=# title=\"Go home\" download]",
+                "<a href=\"#\" title=\"Go home\" download=\"\"></a>\n",
+            ),
+            (
+                "multiple attr groups",
+                "a[href=x][title=y]",
+                "<a href=\"x\" title=\"y\"></a>\n",
+            ),
+            (
+                "repeated group",
+                "(li>a)*2",
+                "<li>\n  <a href=\"\"></a>\n</li>\n<li>\n  <a href=\"\"></a>\n</li>\n",
+            ),
+            (
+                "group beside sibling",
+                "(h1+p)+footer",
+                "<h1></h1>\n<p></p>\n<footer></footer>\n",
+            ),
+            ("void br", "br", "<br>\n"),
+            ("void img", "img[src=a.png]", "<img src=\"a.png\">\n"),
+            (
+                "hyphenated custom element",
+                "my-widget",
+                "<my-widget></my-widget>\n",
+            ),
+            (
+                "unknown tag with class",
+                "fox.red",
+                "<fox class=\"red\"></fox>\n",
+            ),
+            (
+                "unknown tag with child",
+                "fox>cub",
+                "<fox>\n  <cub></cub>\n</fox>\n",
+            ),
+            ("ordinary html tag", "html", "<html></html>\n"),
+            (
+                "ordinary head>title",
+                "head>title",
+                "<head>\n  <title></title>\n</head>\n",
+            ),
+            ("caret in text stays literal", "p{2^10}", "<p>2^10</p>\n"),
+            (
+                "realistic nav block",
+                "nav.menu>ul>li.item$*3>a[href=#]{Link $}",
+                concat!(
+                    "<nav class=\"menu\">\n",
+                    "  <ul>\n",
+                    "    <li class=\"item1\">\n",
+                    "      <a href=\"#\">Link 1</a>\n",
+                    "    </li>\n",
+                    "    <li class=\"item2\">\n",
+                    "      <a href=\"#\">Link 2</a>\n",
+                    "    </li>\n",
+                    "    <li class=\"item3\">\n",
+                    "      <a href=\"#\">Link 3</a>\n",
+                    "    </li>\n",
+                    "  </ul>\n",
+                    "</nav>\n"
+                ),
+            ),
+        ];
+        for (label, abbr, want) in cases {
+            assert_eq!(ex(abbr), want, "{label}: {abbr}");
         }
-        assert!(!out.contains('@'), "{out}");
-        // Outside a repetition, `$@-` is still the first of one.
-        assert_eq!(ex("p{$@-}"), "<p>1</p>\n");
-    }
 
-    #[test]
-    fn text_in_braces_renders_inline() {
-        assert_eq!(ex("p{Hello}"), "<p>Hello</p>\n");
-    }
+        // Embedded double quotes in attribute values are HTML-escaped.
+        let quoted = ex("a[title='say \"hi\"']");
+        assert!(quoted.contains("title=\"say &quot;hi&quot;\""), "{quoted}");
 
-    #[test]
-    fn text_is_numbered_too() {
-        assert_eq!(ex("li{Item $}*2"), "<li>Item 1</li>\n<li>Item 2</li>\n");
-    }
-
-    #[test]
-    fn attributes_parse_bare_quoted_and_valueless() {
-        assert_eq!(
-            ex("a[href=# title=\"Go home\" download]"),
-            "<a href=\"#\" title=\"Go home\" download=\"\"></a>\n"
-        );
-    }
-
-    #[test]
-    fn groups_repeat_as_a_unit() {
-        assert_eq!(
-            ex("(li>a)*2"),
-            "<li>\n  <a href=\"\"></a>\n</li>\n<li>\n  <a href=\"\"></a>\n</li>\n"
-        );
-    }
-
-    #[test]
-    fn a_group_can_sit_beside_other_nodes() {
-        assert_eq!(
-            ex("(h1+p)+footer"),
-            "<h1></h1>\n<p></p>\n<footer></footer>\n"
-        );
-    }
-
-    /// Emmet's html profile writes void elements bare, with no closing tag
-    /// and no self-closing slash.
-    #[test]
-    fn void_elements_get_no_closing_tag() {
-        assert_eq!(ex("br"), "<br>\n");
-        assert_eq!(ex("img[src=a.png]"), "<img src=\"a.png\">\n");
-    }
-
-    #[test]
-    fn a_realistic_abbreviation_builds_a_whole_block() {
-        assert_eq!(
-            ex("nav.menu>ul>li.item$*3>a[href=#]{Link $}"),
-            concat!(
-                "<nav class=\"menu\">\n",
-                "  <ul>\n",
-                "    <li class=\"item1\">\n",
-                "      <a href=\"#\">Link 1</a>\n",
-                "    </li>\n",
-                "    <li class=\"item2\">\n",
-                "      <a href=\"#\">Link 2</a>\n",
-                "    </li>\n",
-                "    <li class=\"item3\">\n",
-                "      <a href=\"#\">Link 3</a>\n",
-                "    </li>\n",
-                "  </ul>\n",
-                "</nav>\n"
-            )
-        );
-    }
-
-    #[test]
-    fn the_indent_string_is_the_callers() {
+        // Indentation uses the caller's unit verbatim.
         assert_eq!(
             expand("div>p", "\t").unwrap().0,
             "<div>\n\t<p></p>\n</div>\n"
         );
     }
 
+    /// #1197: inline text, bare text nodes, and modifiers/text following a
+    /// multiplier expand properly while invalid post-multiplier syntax fails.
     #[test]
-    fn the_caret_lands_inside_the_first_empty_element() {
-        let (out, caret) = expand("div>span", "  ").unwrap();
-        assert_eq!(&out[caret..caret + 7], "</span>");
+    fn expand_text_nodes_and_post_multiplier_modifiers() {
+        let cases = [
+            ("inline text", "p{Hello}", "<p>Hello</p>\n"),
+            ("class with text", ".x{hi}", "<div class=\"x\">hi</div>\n"),
+            (
+                "implicit child with text",
+                "ul>.x{hi}",
+                "<ul>\n  <li class=\"x\">hi</li>\n</ul>\n",
+            ),
+            (
+                "text before multiplier",
+                "li{Item $}*2",
+                "<li>Item 1</li>\n<li>Item 2</li>\n",
+            ),
+            (
+                "text after multiplier",
+                "li*3{Item $}",
+                "<li>Item 1</li>\n<li>Item 2</li>\n<li>Item 3</li>\n",
+            ),
+            (
+                "numbered class and text after multiplier",
+                "ul>li.item$*2{Item $}",
+                "<ul>\n  <li class=\"item1\">Item 1</li>\n  <li class=\"item2\">Item 2</li>\n</ul>\n",
+            ),
+            (
+                "class after multiplier",
+                "li*2.x",
+                "<li class=\"x\"></li>\n<li class=\"x\"></li>\n",
+            ),
+            (
+                "bare text nodes beside element",
+                "p>{Click }+a{here}+{ to continue}",
+                "<p>\n  Click \n  <a href=\"\">here</a>\n   to continue\n</p>\n",
+            ),
+            (
+                "repeated bare text node",
+                "ul>{Item $}*2",
+                "<ul>\n  Item 1\n  Item 2\n</ul>\n",
+            ),
+        ];
+        for (label, abbr, want) in cases {
+            assert_eq!(ex(abbr), want, "{label}: {abbr}");
+        }
+        assert!(expand("(li)*2{x}", "  ").is_none());
+        assert!(expand("li*3x", "  ").is_none());
     }
 
-    /// The end of the expansion's last line, not past its trailing newline:
-    /// the editor drops that newline when it splices the lines in, so an
-    /// offset beyond it lands on no line at all.
+    /// #1108: `$` numbering, zero-padding (`$$$`), descending (`$@-`), custom
+    /// start (`$@N`), and `$@-N` work across tags, classes, IDs, attributes,
+    /// text, and repeated parents.
     #[test]
-    fn the_caret_falls_to_the_end_when_nothing_is_empty() {
+    fn expand_numbering_and_modifiers() {
+        let lis = |items: &[&str]| -> String { items.iter().map(|i| format!("{i}\n")).collect() };
+        let cases = [
+            (
+                "basic $",
+                "li.item$*3",
+                lis(&[
+                    "<li class=\"item1\"></li>",
+                    "<li class=\"item2\"></li>",
+                    "<li class=\"item3\"></li>",
+                ]),
+            ),
+            (
+                "zero-padded $$$",
+                "li#row$$$*2",
+                lis(&["<li id=\"row001\"></li>", "<li id=\"row002\"></li>"]),
+            ),
+            (
+                "descending text",
+                "li{Step $@-}*3",
+                lis(&["<li>Step 3</li>", "<li>Step 2</li>", "<li>Step 1</li>"]),
+            ),
+            (
+                "descending attr value",
+                "li[data-i=$@-]*2",
+                lis(&["<li data-i=\"2\"></li>", "<li data-i=\"1\"></li>"]),
+            ),
+            (
+                "descending attr name",
+                "li[data-$@-]*2",
+                lis(&["<li data-2=\"\"></li>", "<li data-1=\"\"></li>"]),
+            ),
+            (
+                "ascending attr name",
+                "li[data-$=x]*2",
+                lis(&["<li data-1=\"x\"></li>", "<li data-2=\"x\"></li>"]),
+            ),
+            (
+                "padded descending",
+                "li{$$@-}*2",
+                lis(&["<li>02</li>", "<li>01</li>"]),
+            ),
+            (
+                "descending class",
+                "li.item$@-*3",
+                lis(&[
+                    "<li class=\"item3\"></li>",
+                    "<li class=\"item2\"></li>",
+                    "<li class=\"item1\"></li>",
+                ]),
+            ),
+            (
+                "start at N",
+                "li#id$@5*2",
+                lis(&["<li id=\"id5\"></li>", "<li id=\"id6\"></li>"]),
+            ),
+            (
+                "tag name numbering",
+                "h$@2*2",
+                lis(&["<h2></h2>", "<h3></h3>"]),
+            ),
+            (
+                "descending to N",
+                "li.a$@-3*2",
+                lis(&["<li class=\"a4\"></li>", "<li class=\"a3\"></li>"]),
+            ),
+            ("outside repetition", "p{$@-}", "<p>1</p>\n".to_string()),
+        ];
+        for (label, abbr, want) in cases {
+            assert_eq!(ex(abbr), want, "{label}: {abbr}");
+        }
+
+        // A child numbers from its repeated parent, modifier and all.
+        let out = ex("ul>li*3>a{Item $@3}");
+        for n in 3..=5 {
+            assert!(out.contains(&format!(">Item {n}</a>")), "{out}");
+        }
+        assert!(!out.contains('@'), "{out}");
+    }
+
+    /// Caret placement lands inside the first empty element, ignores markup
+    /// embedded in text or attribute values, and otherwise falls to the end of
+    /// the last line (before the trailing newline).
+    #[test]
+    fn expand_caret_lands_in_first_empty_element_ignoring_literal_markup() {
+        let (out, caret) = expand("div>span", "  ").unwrap();
+        assert_eq!(&out[caret..caret + 7], "</span>");
+
         let (out, caret) = expand("p{hi}", "  ").unwrap();
         assert_eq!(caret, out.len() - 1);
         assert_eq!(&out[caret..], "\n");
-    }
 
-    /// The caret is placed from the element structure, so markup-like text
-    /// in a brace or an attribute value cannot pass for an empty element.
-    #[test]
-    fn markup_inside_text_does_not_capture_the_caret() {
         let (out, caret) = expand("p{a></b}+span", "  ").unwrap();
         assert_eq!(&out[caret..], "</span>\n");
-    }
 
-    #[test]
-    fn markup_inside_an_attribute_value_does_not_capture_the_caret() {
         let (out, caret) = expand("a[title=\"></\"]", "  ").unwrap();
         assert_eq!(out, "<a href=\"\" title=\"></\"></a>\n");
         assert_eq!(&out[caret..], "</a>\n");
     }
 
+    /// XML and JSX profiles self-close void elements in their own syntax,
+    /// rename JSX `class`/`for`, preserve XML namespaces, and reject
+    /// dialect-inappropriate aliases (`#1230`).
     #[test]
-    fn every_attribute_group_is_kept() {
-        assert_eq!(ex("a[href=x][title=y]"), "<a href=\"x\" title=\"y\"></a>\n");
-    }
-
-    /// A void element has nowhere to put children, so accepting `img>span`
-    /// would silently throw the `span` away.
-    #[test]
-    fn a_void_element_with_content_does_not_expand() {
-        assert!(expand("img>span", "  ").is_none());
-        assert!(expand("br{text}", "  ").is_none());
-        // An implicit name resolving to a void element is caught too.
-        assert!(expand("map>.x>span", "  ").is_none());
-        assert!(expand("img+span", "  ").is_some());
-    }
-
-    #[test]
-    fn xml_self_closes_void_elements() {
+    fn expand_xml_and_jsx_profiles() {
         assert_eq!(
             super::expand("br+img[src=a]", "  ", Profile::Xml)
                 .unwrap()
                 .0,
             "<br/>\n<img src=\"a\"/>\n"
         );
-    }
-
-    /// JSX refuses an unclosed tag, and spells `class` and `for` its own way.
-    #[test]
-    fn jsx_self_closes_and_renames_attributes() {
-        assert_eq!(
-            super::expand("img.hero+label[for=q]", "  ", Profile::Jsx)
-                .unwrap()
-                .0,
-            "<img className=\"hero\" />\n<label htmlFor=\"q\"></label>\n"
-        );
-    }
-
-    // ---- Things that must NOT expand -------------------------------------
-
-    #[test]
-    fn prose_does_not_expand() {
-        assert!(expand("just some words", "  ").is_none());
-    }
-
-    /// A single English word in an HTML buffer is far more likely to be
-    /// prose than a custom element, so the bare form is gated on the tag
-    /// list.
-    #[test]
-    fn a_bare_word_that_is_not_a_tag_does_not_expand() {
-        assert!(expand("fox", "  ").is_none());
-        assert!(expand("section", "  ").is_some());
-    }
-
-    /// Custom elements must contain a hyphen, which is enough to tell them
-    /// apart from prose without listing every one.
-    #[test]
-    fn a_hyphenated_custom_element_expands() {
-        assert_eq!(ex("my-widget"), "<my-widget></my-widget>\n");
-    }
-
-    /// The gate is only for the ambiguous bare form. Any other syntax makes
-    /// the intent explicit, so an unknown name is taken at its word.
-    #[test]
-    fn an_unknown_name_with_other_syntax_still_expands() {
-        assert_eq!(ex("fox.red"), "<fox class=\"red\"></fox>\n");
-        assert_eq!(ex("fox>cub"), "<fox>\n  <cub></cub>\n</fox>\n");
-    }
-
-    // ---- Climbing up (#1640) ---------------------------------------------
-
-    /// The issue's abbreviation: `^` climbs out of `nav`, so the `h1` is
-    /// `nav`'s sibling inside `header`, and nothing is left as text.
-    #[test]
-    fn a_caret_climbs_out_of_the_child_list() {
-        assert_eq!(
-            ex("header>nav>a*2^h1"),
-            "<header>\n  <nav>\n    <a href=\"\"></a>\n    <a href=\"\"></a>\n  </nav>\n  <h1></h1>\n</header>\n"
-        );
-    }
-
-    #[test]
-    fn each_caret_climbs_one_level() {
-        assert_eq!(
-            ex("div>ul>li^p"),
-            "<div>\n  <ul>\n    <li></li>\n  </ul>\n  <p></p>\n</div>\n"
-        );
-        assert_eq!(
-            ex("div>ul>li^^p"),
-            "<div>\n  <ul>\n    <li></li>\n  </ul>\n</div>\n<p></p>\n"
-        );
-        assert_eq!(
-            ex("div.card>h2^div.card>h2"),
-            "<div class=\"card\">\n  <h2></h2>\n</div>\n<div class=\"card\">\n  <h2></h2>\n</div>\n"
-        );
-    }
-
-    /// Extra carets stop at the top, and at the top of a group, as in Emmet.
-    #[test]
-    fn extra_carets_stop_at_the_top_and_at_a_group() {
-        assert_eq!(
-            ex("div>p^^span"),
-            "<div>\n  <p></p>\n</div>\n<span></span>\n"
-        );
-        assert_eq!(
-            ex("section>(ul>li^^^p)+footer"),
-            "<section>\n  <ul>\n    <li></li>\n  </ul>\n  <p></p>\n  <footer></footer>\n</section>\n"
-        );
-    }
-
-    /// A climb continues the outer list, so `+` and `*` after it keep working.
-    #[test]
-    fn siblings_and_repeats_follow_a_climb() {
-        assert_eq!(
-            ex("ul>li^p*2+hr"),
-            "<ul>\n  <li></li>\n</ul>\n<p></p>\n<p></p>\n<hr>\n"
-        );
-    }
-
-    /// The scan back from the caret takes the whole abbreviation, `^` and
-    /// all, so nothing before it is left behind as text.
-    #[test]
-    fn the_abbreviation_before_the_caret_includes_its_carets() {
-        let line = "  header>nav>a*2^h1";
-        let (start, abbr) = abbreviation_before(line, line.chars().count()).unwrap();
-        assert_eq!(start, 2);
-        assert_eq!(abbr, "header>nav>a*2^h1");
-    }
-
-    /// Negative: a caret with nothing to climb into, or nothing to climb out
-    /// of, does not expand, so the chord stays inert on `x^2` in prose.
-    #[test]
-    fn a_caret_that_climbs_nothing_does_not_expand() {
-        assert!(expand("ul>li^", "  ").is_none(), "nothing after the climb");
-        assert!(expand("x^2", "  ").is_none(), "math, not markup");
-        assert!(expand("2^10", "  ").is_none());
-        assert!(
-            expand("(p^span)", "  ").is_none(),
-            "a group's top climbs nowhere"
-        );
-    }
-
-    /// Negative: abbreviations without a caret are unchanged.
-    #[test]
-    fn abbreviations_without_a_caret_are_unchanged() {
-        assert_eq!(
-            ex("ul>li*3"),
-            "<ul>\n  <li></li>\n  <li></li>\n  <li></li>\n</ul>\n"
-        );
-        assert_eq!(ex("div>h1+p"), "<div>\n  <h1></h1>\n  <p></p>\n</div>\n");
-        assert_eq!(ex("p{2^10}"), "<p>2^10</p>\n", "a caret in text is text");
-    }
-
-    #[test]
-    fn an_unbalanced_abbreviation_does_not_expand() {
-        assert!(expand("div>(span", "  ").is_none());
-        assert!(expand("a[href=#", "  ").is_none());
-        assert!(expand("p{text", "  ").is_none());
-    }
-
-    #[test]
-    fn a_dangling_operator_does_not_expand() {
-        assert!(expand("div>", "  ").is_none());
-        assert!(expand("div+", "  ").is_none());
-        assert!(expand("*3", "  ").is_none());
-    }
-
-    #[test]
-    fn an_empty_abbreviation_does_not_expand() {
-        assert!(expand("", "  ").is_none());
-        assert!(expand("   ", "  ").is_none());
-    }
-
-    /// A typo'd repeat count would otherwise build a multi-megabyte string
-    /// and freeze the editor.
-    #[test]
-    fn an_absurd_repeat_count_is_refused() {
-        assert!(expand("div*1000", "  ").is_some());
-        assert!(expand("div*1001", "  ").is_none());
-        assert!(expand("div*0", "  ").is_none());
-    }
-
-    /// The per-node cap does not bound a product of repeats: nested, it
-    /// would render a million spans. The total output is capped as well.
-    #[test]
-    fn a_nested_product_of_repeats_is_refused() {
-        assert!(expand("div*1000>span*1000", "  ").is_none());
-        assert!(expand("(div>(span*1000))*1000", "  ").is_none());
-        assert!(expand("div*100>span*100", "  ").is_some());
-    }
-
-    // ---- Locating the abbreviation in a line ------------------------------
-
-    #[test]
-    fn the_abbreviation_is_taken_from_the_caret_leftwards() {
-        let (start, abbr) = abbreviation_before("  ul>li*3", 9).unwrap();
-        assert_eq!(start, 2);
-        assert_eq!(abbr, "ul>li*3");
-    }
-
-    #[test]
-    fn leading_indentation_is_not_part_of_the_abbreviation() {
-        let (start, _) = abbreviation_before("\t\tdiv", 5).unwrap();
-        assert_eq!(start, 2);
-    }
-
-    /// An abbreviation typed after existing markup must not swallow it.
-    #[test]
-    fn an_earlier_tag_on_the_line_is_not_swallowed() {
-        let (start, abbr) = abbreviation_before("<div>span", 9).unwrap();
-        assert_eq!(start, 5);
-        assert_eq!(abbr, "span");
-    }
-
-    #[test]
-    fn nothing_to_the_left_means_no_abbreviation() {
-        assert!(abbreviation_before("   ", 3).is_none());
-        assert!(abbreviation_before("div", 0).is_none());
-    }
-
-    // ---- Aliases and lorem (#1230) -----------------------------------------
-
-    /// #1230: the issue's abbreviation expands like Emmet: typed inputs with
-    /// no closing tag, a submit button, and lorem text in the paragraph.
-    #[test]
-    fn colon_aliases_and_lorem_expand_inside_a_compound() {
-        let out = expand("form>input:email+input:password+btn:s+p>lorem5", "  ")
-            .unwrap()
-            .0;
-        assert_eq!(
-            out,
-            "<form>\n  <input type=\"email\" name=\"\" id=\"\">\n  \
-             <input type=\"password\" name=\"\" id=\"\">\n  \
-             <button type=\"submit\"></button>\n  \
-             <p>Lorem ipsum dolor sit amet.</p>\n</form>\n"
-        );
-    }
-
-    /// #1230: an alias on its own is an abbreviation now, like the tag it
-    /// names.
-    #[test]
-    fn a_lone_alias_expands() {
-        assert_eq!(
-            expand("input:text", "  ").unwrap().0,
-            "<input type=\"text\" name=\"\" id=\"\">\n"
-        );
-        assert_eq!(
-            expand("a:link", "  ").unwrap().0,
-            "<a href=\"http://\"></a>\n"
-        );
-        assert_eq!(
-            expand("link:css", "  ").unwrap().0,
-            "<link rel=\"stylesheet\" href=\"style.css\">\n"
-        );
-        assert_eq!(
-            expand("form:post", "  ").unwrap().0,
-            "<form action=\"\" method=\"post\"></form>\n"
-        );
-    }
-
-    /// #1230: what the abbreviation spells wins over the alias's defaults,
-    /// and an `#id` replaces the alias's empty `id` rather than doubling it.
-    #[test]
-    fn an_alias_takes_the_abbreviations_own_id_and_attributes() {
-        assert_eq!(
-            expand("input:text#q[name=query]", "  ").unwrap().0,
-            "<input id=\"q\" type=\"text\" name=\"query\">\n"
-        );
-    }
-
-    /// #1230: JSX closes the aliased void element its own way.
-    #[test]
-    fn an_alias_in_jsx_is_self_closed() {
-        assert_eq!(
-            super::expand("input:checkbox", "  ", Profile::Jsx)
-                .unwrap()
-                .0,
-            "<input type=\"checkbox\" name=\"\" id=\"\" />\n"
-        );
-    }
-
-    /// #1230: lorem on its own, or beside other elements, is bare text;
-    /// `loremN` takes N words and ends a sentence.
-    #[test]
-    fn lorem_is_text() {
-        assert_eq!(expand("lorem3", "  ").unwrap().0, "Lorem ipsum dolor.\n");
-        assert_eq!(
-            expand("div>h1+lorem4", "  ").unwrap().0,
-            "<div>\n  <h1></h1>\n  Lorem ipsum dolor sit.\n</div>\n"
-        );
-        let words = expand("lorem", "  ").unwrap().0;
-        assert_eq!(words.split_whitespace().count(), 30, "{words}");
-    }
-
-    /// #1230 negative: a colon name that is no alias refuses the whole
-    /// abbreviation in HTML, instead of writing `<input:bogus>`.
-    #[test]
-    fn an_unknown_colon_name_refuses_in_html() {
-        assert!(expand("form>input:bogus", "  ").is_none());
-        assert!(expand("div>svg:rect", "  ").is_none());
-        assert!(super::expand("form>btn:x", "  ", Profile::Jsx).is_none());
-    }
-
-    /// #1230 negative: XML keeps namespaced names as they are, and does not
-    /// read HTML aliases into them.
-    #[test]
-    fn xml_keeps_namespaced_names() {
         assert_eq!(
             super::expand("xsl:template>xsl:value-of", "  ", Profile::Xml)
                 .unwrap()
@@ -2236,11 +1936,197 @@ mod tests {
             "<xsl:template>\n  <xsl:value-of></xsl:value-of>\n</xsl:template>\n"
         );
         assert!(super::expand("input:email", "  ", Profile::Xml).is_none());
+
+        assert_eq!(
+            super::expand("img.hero+label[for=q]", "  ", Profile::Jsx)
+                .unwrap()
+                .0,
+            "<img className=\"hero\" />\n<label htmlFor=\"q\"></label>\n"
+        );
+        assert_eq!(
+            super::expand("input:checkbox", "  ", Profile::Jsx)
+                .unwrap()
+                .0,
+            "<input type=\"checkbox\" name=\"\" id=\"\" />\n"
+        );
+        assert!(super::expand("form>btn:x", "  ", Profile::Jsx).is_none());
     }
 
-    /// #1230 negative: a word that only starts like lorem is still prose.
+    /// #1640: `^` climbs one level per caret, clamps at the document or group
+    /// root, continues with siblings/repeats, and rejects climbs with nothing
+    /// to climb out of or into.
     #[test]
-    fn a_word_like_lorem_is_not_lorem() {
+    fn expand_climb_up_operator_levels_clamping_and_rejections() {
+        let cases = [
+            (
+                "issue example",
+                "header>nav>a*2^h1",
+                "<header>\n  <nav>\n    <a href=\"\"></a>\n    <a href=\"\"></a>\n  </nav>\n  <h1></h1>\n</header>\n",
+            ),
+            (
+                "single climb",
+                "div>ul>li^p",
+                "<div>\n  <ul>\n    <li></li>\n  </ul>\n  <p></p>\n</div>\n",
+            ),
+            (
+                "double climb",
+                "div>ul>li^^p",
+                "<div>\n  <ul>\n    <li></li>\n  </ul>\n</div>\n<p></p>\n",
+            ),
+            (
+                "card sibling climb",
+                "div.card>h2^div.card>h2",
+                "<div class=\"card\">\n  <h2></h2>\n</div>\n<div class=\"card\">\n  <h2></h2>\n</div>\n",
+            ),
+            (
+                "extra carets stop at top",
+                "div>p^^span",
+                "<div>\n  <p></p>\n</div>\n<span></span>\n",
+            ),
+            (
+                "extra carets stop at group",
+                "section>(ul>li^^^p)+footer",
+                "<section>\n  <ul>\n    <li></li>\n  </ul>\n  <p></p>\n  <footer></footer>\n</section>\n",
+            ),
+            (
+                "siblings and repeats after climb",
+                "ul>li^p*2+hr",
+                "<ul>\n  <li></li>\n</ul>\n<p></p>\n<p></p>\n<hr>\n",
+            ),
+        ];
+        for (label, abbr, want) in cases {
+            assert_eq!(ex(abbr), want, "{label}: {abbr}");
+        }
+
+        for (label, bad) in [
+            ("trailing caret", "ul>li^"),
+            ("math expression", "x^2"),
+            ("numeric power", "2^10"),
+            ("group top climbs nowhere", "(p^span)"),
+        ] {
+            assert!(expand(bad, "  ").is_none(), "{label}: {bad}");
+        }
+    }
+
+    /// Invalid abbreviations, prose, unknown bare words, unbalanced delimiters,
+    /// dangling operators, and void elements with content refuse to expand.
+    #[test]
+    fn expand_refuses_invalid_syntax_prose_and_void_children() {
+        for (label, bad) in [
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("prose", "just some words"),
+            ("unknown bare word", "fox"),
+            ("void with child", "img>span"),
+            ("void with text", "br{text}"),
+            ("implicit void with child", "map>.x>span"),
+            ("unclosed paren", "div>(span"),
+            ("unclosed bracket", "a[href=#"),
+            ("unclosed brace", "p{text"),
+            ("dangling child", "div>"),
+            ("dangling sibling", "div+"),
+            ("leading multiplier", "*3"),
+        ] {
+            assert!(expand(bad, "  ").is_none(), "{label}: {bad:?}");
+        }
+        // Controls: sibling after void and known bare tag still expand.
+        assert!(expand("img+span", "  ").is_some());
+        assert!(expand("section", "  ").is_some());
+    }
+
+    /// Repeat counts and nested repeat products are capped so typos cannot
+    /// allocate unbounded output.
+    #[test]
+    fn expand_enforces_repeat_and_output_size_caps() {
+        assert!(expand("div*1000", "  ").is_some());
+        assert!(expand("div*1001", "  ").is_none());
+        assert!(expand("div*0", "  ").is_none());
+        assert!(expand("div*1000>span*1000", "  ").is_none());
+        assert!(expand("(div>(span*1000))*1000", "  ").is_none());
+        assert!(expand("div*100>span*100", "  ").is_some());
+    }
+
+    /// `abbreviation_before` scans leftwards from the caret, includes `^`
+    /// climbs (`#1640`), and stops at indentation or earlier markup.
+    #[test]
+    fn abbreviation_before_extracts_abbreviation_and_stops_at_boundaries() {
+        let cases = [
+            ("spaces before abbr", "  ul>li*3", 9, Some((2, "ul>li*3"))),
+            ("tabs before abbr", "\t\tdiv", 5, Some((2, "div"))),
+            (
+                "earlier tag not swallowed",
+                "<div>span",
+                9,
+                Some((5, "span")),
+            ),
+            (
+                "includes climb carets",
+                "  header>nav>a*2^h1",
+                19,
+                Some((2, "header>nav>a*2^h1")),
+            ),
+            ("whitespace only", "   ", 3, None),
+            ("caret at col 0", "div", 0, None),
+        ];
+        for (label, line, col, want) in cases {
+            let got = abbreviation_before(line, col);
+            assert_eq!(got.as_ref().map(|(s, a)| (*s, a.as_str())), want, "{label}");
+        }
+    }
+
+    /// #1230: colon aliases expand standalone or inside compounds, accept
+    /// explicit `#id`/attribute overrides, and refuse unknown colon names in HTML.
+    #[test]
+    fn expand_colon_aliases_override_defaults_and_reject_unknown() {
+        let cases = [
+            (
+                "compound with aliases and lorem",
+                "form>input:email+input:password+btn:s+p>lorem5",
+                "<form>\n  <input type=\"email\" name=\"\" id=\"\">\n  \
+                 <input type=\"password\" name=\"\" id=\"\">\n  \
+                 <button type=\"submit\"></button>\n  \
+                 <p>Lorem ipsum dolor sit amet.</p>\n</form>\n",
+            ),
+            (
+                "lone input:text",
+                "input:text",
+                "<input type=\"text\" name=\"\" id=\"\">\n",
+            ),
+            ("lone a:link", "a:link", "<a href=\"http://\"></a>\n"),
+            (
+                "lone link:css",
+                "link:css",
+                "<link rel=\"stylesheet\" href=\"style.css\">\n",
+            ),
+            (
+                "lone form:post",
+                "form:post",
+                "<form action=\"\" method=\"post\"></form>\n",
+            ),
+            (
+                "explicit id and attr override defaults",
+                "input:text#q[name=query]",
+                "<input id=\"q\" type=\"text\" name=\"query\">\n",
+            ),
+        ];
+        for (label, abbr, want) in cases {
+            assert_eq!(ex(abbr), want, "{label}: {abbr}");
+        }
+        assert!(expand("form>input:bogus", "  ").is_none());
+        assert!(expand("div>svg:rect", "  ").is_none());
+    }
+
+    /// #1230: `lorem` and `loremN` emit bare placeholder text while near misses
+    /// (`loremipsum`, `lorem0`) stay rejected.
+    #[test]
+    fn expand_lorem_generates_text_and_rejects_near_misses() {
+        assert_eq!(ex("lorem3"), "Lorem ipsum dolor.\n");
+        assert_eq!(
+            ex("div>h1+lorem4"),
+            "<div>\n  <h1></h1>\n  Lorem ipsum dolor sit.\n</div>\n"
+        );
+        let words = ex("lorem");
+        assert_eq!(words.split_whitespace().count(), 30, "{words}");
         assert!(expand("loremipsum", "  ").is_none());
         assert!(expand("lorem0", "  ").is_none());
     }
@@ -2268,39 +2154,24 @@ mod tests {
         })
     }
 
-    /// #1550: `!` was read as a tag name that is no tag, so the page
-    /// skeleton, Emmet's most used snippet, expanded to nothing.
+    /// #1550: `!`, `html:5`, `doc`, and `!!!` expand HTML document snippets
+    /// using the caller's indent unit, while near misses and XML/JSX reject them.
     #[test]
-    fn an_exclamation_mark_writes_the_page_skeleton() {
-        assert_eq!(with_caret("!").as_deref(), Some(PAGE));
-    }
-
-    /// #1550: `html:5` is the same snippet under its long name.
-    #[test]
-    fn html5_writes_the_same_page() {
-        assert_eq!(with_caret("html:5").as_deref(), Some(PAGE));
-    }
-
-    /// #1550: `doc` is the page without its doctype, `!!!` the doctype alone.
-    #[test]
-    fn doc_and_triple_bang_write_their_parts_of_the_page() {
+    fn expand_html_page_snippets_indent_and_reject_near_misses() {
         let doc = PAGE.strip_prefix("<!DOCTYPE html>\n").unwrap();
-        assert_eq!(with_caret("doc").as_deref(), Some(doc));
-        assert_eq!(with_caret("!!!").as_deref(), Some("<!DOCTYPE html>|\n"));
-    }
+        for (abbr, want) in [
+            ("!", PAGE),
+            ("html:5", PAGE),
+            ("doc", doc),
+            ("!!!", "<!DOCTYPE html>|\n"),
+        ] {
+            assert_eq!(with_caret(abbr).as_deref(), Some(want), "{abbr}");
+        }
 
-    /// #1550: the skeleton is indented with the buffer's own unit.
-    #[test]
-    fn the_page_is_indented_with_the_buffers_unit() {
         let (page, _) = expand("!", "\t").unwrap();
         assert!(page.contains("\n\t<meta charset=\"UTF-8\">\n"), "{page}");
         assert!(page.contains("<body>\n\t\n</body>"), "{page}");
-    }
 
-    /// #1550 negative: near misses are no snippet, and XML and JSX, where a
-    /// whole HTML page makes no sense, get none.
-    #[test]
-    fn near_misses_and_other_dialects_write_no_page() {
         for abbr in ["!!", "!!!!", "html:4", "html:5x", "docs", "!div"] {
             assert!(
                 !expand(abbr, "  ").is_some_and(|(o, _)| o.contains("<head>")),
@@ -2318,39 +2189,29 @@ mod tests {
         }
     }
 
-    /// #1550 negative: ordinary abbreviations are unchanged.
-    #[test]
-    fn abbreviations_that_are_no_snippet_still_expand_as_before() {
-        assert_eq!(ex("html"), "<html></html>\n");
-        assert_eq!(ex("head>title"), "<head>\n  <title></title>\n</head>\n");
-    }
-
     const NAV_PAGE: &str = "<ul>\n  <li>Home</li>\n  <li>About</li>\n</ul>\n<p>Some text</p>\n";
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(String::from).collect()
     }
 
-    /// #1557: the issue's example: the `<ul>` wrapped in `nav.menu`, one
-    /// level in.
+    /// #1557: `wrap` indents wrapped lines, nests into the innermost element,
+    /// repeats per line on bare `*` (ignoring quoted `*`), supports inline
+    /// wraps, and rejects empty/invalid/void wrappers.
     #[test]
-    fn wrap_puts_the_lines_one_level_inside_the_new_element() {
+    fn wrap_handles_nesting_per_line_repeat_inline_quotes_and_rejections() {
         let ul = lines("<ul>\n  <li>Home</li>\n  <li>About</li>\n</ul>");
         assert_eq!(
             wrap("nav.menu", WrapContent::Lines(&ul), "  ", Profile::Html).unwrap(),
             "<nav class=\"menu\">\n  <ul>\n    <li>Home</li>\n    <li>About</li>\n  </ul>\n</nav>\n"
         );
-    }
 
-    /// #1557: the content goes in the innermost last element, and a bare
-    /// `*` repeats that element once per line.
-    #[test]
-    fn wrap_nests_in_the_innermost_element_and_repeats_per_line() {
         let three = lines("Home\nAbout\nContact");
         assert_eq!(
             wrap("ul>li*", WrapContent::Lines(&three), "  ", Profile::Html).unwrap(),
             "<ul>\n  <li>Home</li>\n  <li>About</li>\n  <li>Contact</li>\n</ul>\n"
         );
+
         let one = lines("<p>hi</p>");
         assert_eq!(
             wrap("div>section", WrapContent::Lines(&one), "\t", Profile::Html).unwrap(),
@@ -2361,12 +2222,7 @@ mod tests {
             "<b>Home</b>\n",
             "part of a line stays on its line; a lone word is a tag here"
         );
-    }
 
-    /// #1557: a `*` inside an attribute or text value is literal, not the
-    /// per-line repetition.
-    #[test]
-    fn wrap_leaves_a_quoted_asterisk_alone() {
         let two = lines("a\nb");
         assert_eq!(
             wrap(
@@ -2378,46 +2234,22 @@ mod tests {
             .unwrap(),
             "<div title=\"*\">\n  a\n  b\n</div>\n"
         );
+
+        let x = lines("x");
+        for bad in ["", "div>", "img"] {
+            assert_eq!(
+                wrap(bad, WrapContent::Lines(&x), "  ", Profile::Html),
+                None,
+                "{bad:?}"
+            );
+        }
     }
 
-    /// #1557: an HTML void name given a closing tag, as XML allows, pairs
-    /// with it, so Update Tag renames both tags.
+    /// #1557: `elements` pairs tags past comments, quoted `>`, void elements,
+    /// and script bodies, and pairs an XML-style explicitly closed void tag so
+    /// `rename_tag` updates both tags.
     #[test]
-    fn a_void_name_with_a_closing_tag_pairs_up() {
-        let text = "<form><input>value</input><br></form>";
-        let all = elements(text);
-        let input = all.iter().find(|e| e.name == "input").unwrap();
-        assert_eq!(input.outer(), 6..text.find("<br>").unwrap());
-        assert_eq!(all.iter().find(|e| e.name == "br").unwrap().close, None);
-        assert_eq!(
-            rename_tag(text, 8, "field").unwrap(),
-            "<form><field>value</field><br></form>"
-        );
-    }
-
-    /// #1557 negative: nothing to wrap with, or an element that can hold
-    /// nothing, wraps nothing.
-    #[test]
-    fn wrap_refuses_what_is_not_an_abbreviation_or_holds_nothing() {
-        let one = lines("x");
-        assert_eq!(
-            wrap("", WrapContent::Lines(&one), "  ", Profile::Html),
-            None
-        );
-        assert_eq!(
-            wrap("div>", WrapContent::Lines(&one), "  ", Profile::Html),
-            None
-        );
-        assert_eq!(
-            wrap("img", WrapContent::Lines(&one), "  ", Profile::Html),
-            None
-        );
-    }
-
-    /// #1557: tags pair up past comments, quoted `>`, void elements and a
-    /// script body.
-    #[test]
-    fn elements_pair_tags_and_skip_what_is_not_markup() {
+    fn elements_pairs_tags_skips_non_markup_and_handles_closed_void_tags() {
         let text =
             "<div a=\"x>y\"><!-- <p> --><br><img src=x/><script>if (a < b) {}</script></div>";
         let all = elements(text);
@@ -2426,44 +2258,47 @@ mod tests {
         assert_eq!(all[0].outer(), 0..text.len());
         assert_eq!(all[1].close, None);
         assert!(all[3].close.is_some(), "the script closes, its `<` aside");
+
+        let void_closed = "<form><input>value</input><br></form>";
+        let all = elements(void_closed);
+        let input = all.iter().find(|e| e.name == "input").unwrap();
+        assert_eq!(input.outer(), 6..void_closed.find("<br>").unwrap());
+        assert_eq!(all.iter().find(|e| e.name == "br").unwrap().close, None);
+        assert_eq!(
+            rename_tag(void_closed, 8, "field").unwrap(),
+            "<form><field>value</field><br></form>"
+        );
     }
 
-    /// #1557: Go to Matching Pair hops between an element's two tags.
+    /// #1557: `matching_tag` hops between opening and closing tags and returns
+    /// `None` off a tag or on a void element.
     #[test]
-    fn matching_tag_hops_between_the_two_tags() {
+    fn matching_tag_hops_paired_tags_and_ignores_unpaired() {
         let close = NAV_PAGE.find("</ul>").unwrap();
         assert_eq!(matching_tag(NAV_PAGE, 1), Some(close));
         assert_eq!(matching_tag(NAV_PAGE, close + 2), Some(0));
         let li = NAV_PAGE.find("<li>").unwrap();
         assert_eq!(matching_tag(NAV_PAGE, li + 1), NAV_PAGE.find("</li>"));
-    }
 
-    /// #1557 negative: off a tag, or on one that closes itself, there is no
-    /// pair to go to.
-    #[test]
-    fn matching_tag_needs_a_tag_with_a_pair() {
         let home = NAV_PAGE.find("Home").unwrap();
         assert_eq!(matching_tag(NAV_PAGE, home), None);
         assert_eq!(matching_tag("<br>", 1), None);
     }
 
-    /// #1557: Remove Tag takes both tags and their lines, and moves the
-    /// content out one level.
+    /// #1557: `remove_tag` drops paired tags and dedents inner lines;
+    /// `rename_tag` renames both tags; both reject invalid names or plain text.
     #[test]
-    fn remove_tag_drops_both_tags_and_dedents_the_content() {
+    fn remove_and_rename_tag_edit_both_tags_and_reject_invalid() {
         let in_ul = NAV_PAGE.find("Home").unwrap() - 6;
         let (out, caret) = remove_tag(NAV_PAGE, in_ul, "  ").unwrap();
         assert_eq!(out, "<li>Home</li>\n<li>About</li>\n<p>Some text</p>\n");
         assert_eq!(caret, 0);
+
         let p = NAV_PAGE.find("Some").unwrap();
         let (out, caret) = remove_tag(NAV_PAGE, p, "  ").unwrap();
         assert!(out.ends_with("</ul>\nSome text\n"), "{out}");
         assert_eq!(&out[caret..caret + 4], "Some");
-    }
 
-    /// #1557: Update Tag renames both tags and nothing else.
-    #[test]
-    fn rename_tag_changes_both_tags() {
         let out = rename_tag(NAV_PAGE, 1, "ol").unwrap();
         assert_eq!(
             out,
@@ -2475,12 +2310,7 @@ mod tests {
             out.contains("<dt>About</dt>") && out.contains("<li>Home</li>"),
             "{out}"
         );
-    }
 
-    /// #1557 negative: no tag around the caret, or a name that is no tag
-    /// name, changes nothing.
-    #[test]
-    fn rename_tag_refuses_a_bad_name_or_no_element() {
         assert_eq!(rename_tag(NAV_PAGE, 1, "1x"), None);
         assert_eq!(rename_tag(NAV_PAGE, 1, "a b"), None);
         assert_eq!(rename_tag("just text", 2, "div"), None);

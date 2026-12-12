@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Result of [`SearchPanel::replace_all_skipping`].
+#[derive(Debug, Default)]
+pub struct ReplaceAllReport {
+    /// Total occurrences replaced across all rewritten files.
+    pub replaced: usize,
+    /// Files actually rewritten on disk (`n > 0` replacements).
+    pub rewritten: Vec<PathBuf>,
+    /// Hit files skipped because they were in `skip` (open with unsaved edits).
+    pub skipped: Vec<PathBuf>,
+    /// Hit files that could not be rewritten (non-UTF-8 or unwritable).
+    pub failed: Vec<PathBuf>,
+}
+
 impl SearchPanel {
     /// Replace every match in every distinct file among the current hits with
     /// `self.replace`, honouring the active `SearchOpts`. Returns the total
@@ -60,35 +73,33 @@ impl SearchPanel {
 
     /// Replace All, skipping `skip` (files open with unsaved edits — a disk
     /// write under a dirty buffer forces the tab into conflict divergence).
-    /// Returns `(occurrences replaced, the skipped hit files, the files that
-    /// could not be rewritten)`. The last are named rather than dropped: a
-    /// file that is not UTF-8 still shows hits (the search reads bytes) but
-    /// is never replaced, and "replaced N" alone hid that.
-    pub fn replace_all_skipping(
-        &self,
-        skip: &HashSet<PathBuf>,
-    ) -> (usize, Vec<PathBuf>, Vec<PathBuf>) {
+    /// Reports replaced count, files actually rewritten on disk, skipped hit
+    /// files, and files that could not be rewritten (non-UTF-8 or unwritable).
+    pub fn replace_all_skipping(&self, skip: &HashSet<PathBuf>) -> ReplaceAllReport {
         let needle = as_typed(&self.query);
         if needle.is_empty() {
-            return (0, Vec::new(), Vec::new());
+            return ReplaceAllReport::default();
         }
-        let mut failed = Vec::new();
+        let mut report = ReplaceAllReport::default();
         let mut seen: HashSet<PathBuf> = HashSet::new();
-        let mut total = 0usize;
-        let mut skipped = Vec::new();
         for hit in &self.hits {
             if !seen.insert(hit.path.clone()) {
                 continue;
             }
             if skip.contains(&hit.path) {
-                skipped.push(hit.path.clone());
+                report.skipped.push(hit.path.clone());
                 continue;
             }
             match replace_in_file(&hit.path, needle, &self.replace, self.opts) {
-                Some(n) => total += n,
-                None => failed.push(hit.path.clone()),
+                Some(n) => {
+                    report.replaced += n;
+                    if n > 0 {
+                        report.rewritten.push(hit.path.clone());
+                    }
+                }
+                None => report.failed.push(hit.path.clone()),
             }
         }
-        (total, skipped, failed)
+        report
     }
 }

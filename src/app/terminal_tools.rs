@@ -7,6 +7,64 @@ use crate::widgets::confirm_frame::{
     ConfirmFrame, Inset, confirm_width, draw_confirm, yes_no_keys,
 };
 
+/// Unicode directional formatting characters that could visually reorder text
+/// in a command preview or confirmation modal (Trojan Source / bidi spoofing).
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strip control characters (except `\n`) and Unicode bidi overrides from a
+/// recorded command before showing it in the re-run confirmation popup or
+/// writing it to the PTY.
+fn sanitize_command_for_rerun(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    for c in cmd.chars() {
+        if c == '\n' {
+            out.push('\n');
+        } else if c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() && !is_bidi_control(c) {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Collapse a command to a safe single-line preview for menu headers and the
+/// status bar, stripping controls and bidi overrides and truncating with `…`.
+fn sanitize_single_line_preview(cmd: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(cmd.len().min(max_chars + 4));
+    let mut count = 0usize;
+    let mut truncated = false;
+    for c in cmd.chars() {
+        let mapped = if c == '\r' || c == '\n' || c == '\t' {
+            if out.ends_with(' ') || out.is_empty() {
+                continue;
+            }
+            ' '
+        } else if c.is_control() || is_bidi_control(c) {
+            continue;
+        } else {
+            c
+        };
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    let trimmed = out.trim_end().to_string();
+    if truncated {
+        format!("{trimmed}\u{2026}")
+    } else {
+        trimmed
+    }
+}
+
 impl App {
     /// Settings / palette "Terminal: Toggle Secret Redaction" (#360): the
     /// built-in key and token rules leave or rejoin the trigger set; the
@@ -94,6 +152,37 @@ impl App {
         });
     }
 
+    /// Whether terminal pane `idx` is visible and eligible to receive broadcast
+    /// input mirroring for `target` (#1107). Collapsed panes and panes hidden
+    /// behind a maximized pane show no `⇶` marker and never receive mirrored
+    /// keystrokes or pastes.
+    pub(super) fn pane_receives_broadcast(&self, idx: usize, target: usize) -> bool {
+        if idx == target {
+            return true;
+        }
+        if !self.broadcast_input || self.terminal_pane_maximized {
+            return false;
+        }
+        self.terminals
+            .get(idx)
+            .is_some_and(|t| !t.broadcast_excluded && !t.collapsed)
+    }
+
+    /// Number of visible terminal panes that will receive broadcast input
+    /// (#1107): the active pane plus every other visible, non-excluded pane.
+    /// Collapsed panes and panes hidden behind a maximized pane are excluded.
+    pub(super) fn broadcast_target_count(&self) -> usize {
+        if self.terminal_pane_maximized {
+            return usize::from(!self.terminals.is_empty());
+        }
+        let active = self.active_terminal;
+        self.terminals
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i == active || (!t.broadcast_excluded && !t.collapsed))
+            .count()
+    }
+
     /// Cmd+K I: toggle broadcast input. Turning it ON goes through a confirm
     /// popup (iTerm2 warns the same way); turning it OFF is immediate.
     pub(super) fn toggle_broadcast_input(&mut self) {
@@ -107,17 +196,24 @@ impl App {
                 String::from("Broadcast input needs at least two terminal panes (Cmd+T splits)");
             return;
         }
+        let visible = if self.terminal_pane_maximized {
+            usize::from(!self.terminals.is_empty())
+        } else {
+            self.terminals.iter().filter(|t| !t.collapsed).count()
+        };
+        if visible < 2 {
+            self.status = String::from(
+                "Broadcast input needs at least two visible terminal panes (unfold collapsed panes or restore the maximized pane)",
+            );
+            return;
+        }
         self.pending_broadcast_enable = true;
     }
 
     pub(super) fn confirm_pending_broadcast(&mut self) {
         self.pending_broadcast_enable = false;
         self.broadcast_input = true;
-        let receiving = self
-            .terminals
-            .iter()
-            .filter(|t| !t.broadcast_excluded)
-            .count();
+        let receiving = self.broadcast_target_count();
         self.status = format!(
             "Broadcast input ON: keystrokes go to {receiving} panes (Cmd+K I to stop, Cmd+K Shift+I excludes a pane)"
         );
@@ -262,10 +358,11 @@ impl App {
         match self.multiline_paste_warning {
             MultilinePasteWarning::Never => false,
             MultilinePasteWarning::Always => true,
-            MultilinePasteWarning::Auto => self.terminals.iter().enumerate().any(|(i, t)| {
-                let receives = i == target || (self.broadcast_input && !t.broadcast_excluded);
-                receives && !t.bracketed_paste()
-            }),
+            MultilinePasteWarning::Auto => self
+                .terminals
+                .iter()
+                .enumerate()
+                .any(|(i, t)| self.pane_receives_broadcast(i, target) && !t.bracketed_paste()),
         }
     }
 
@@ -313,9 +410,9 @@ impl App {
 
     fn paste_terminal_input_to_now(&mut self, target: usize, payload: &[u8]) {
         if self.broadcast_input {
-            for (i, t) in self.terminals.iter_mut().enumerate() {
-                if i == target || !t.broadcast_excluded {
-                    t.paste_input(payload);
+            for i in 0..self.terminals.len() {
+                if self.pane_receives_broadcast(i, target) {
+                    self.terminals[i].paste_input(payload);
                 }
             }
         } else if let Some(t) = self.terminals.get_mut(target) {
@@ -338,12 +435,7 @@ impl App {
             inset: Inset::Wide,
         };
         draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
-            let receiving = self
-                .terminals
-                .iter()
-                .filter(|t| !t.broadcast_excluded)
-                .count()
-                .max(1);
+            let receiving = self.broadcast_target_count().max(1);
             let body = ratatui::text::Text::from(vec![
                 ratatui::text::Line::from(ratatui::text::Span::styled(
                     format!(
@@ -469,6 +561,88 @@ impl App {
                     format!("in pane {} at {}", block.pane_name, block.cwd.display()),
                     Style::default().fg(self.theme.ui(Color::Rgb(0xCC, 0xCC, 0xCC))),
                 ))];
+            for l in &shown {
+                lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                    l.clone(),
+                    Style::default().fg(self.theme.ui(Color::White)),
+                )));
+            }
+            if more > 0 {
+                lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                    format!("… {more} more line(s)"),
+                    Style::default().fg(self.theme.ui(Color::Rgb(0x88, 0x88, 0x88))),
+                )));
+            }
+            lines.push(ratatui::text::Line::from(""));
+            lines.push(yes_no_keys("es, run"));
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(ratatui::text::Text::from(lines)),
+                inner,
+            );
+        });
+    }
+
+    /// The confirm popup for re-running a terminal command from a decoration
+    /// menu or `Cmd+K Shift+R`: shows the exact sanitized command text and
+    /// flags unverified (unauthenticated OSC 133) or destructive commands in
+    /// red before writing anything to the PTY.
+    pub(super) fn render_rerun_command_confirm(&self, frame: &mut ratatui::Frame) {
+        let Some(pending) = self.pending_rerun_command.as_ref() else {
+            return;
+        };
+        let area = frame.area();
+        let inner_w = confirm_width(area).saturating_sub(4) as usize;
+        // Apply the same secret redaction the pane and history use to the
+        // displayed preview while keeping `pending.cmd` intact for execution.
+        let masked_cmd = crate::triggers::mask_text(&pending.cmd, &self.triggers, false);
+        let shown: Vec<String> = masked_cmd
+            .lines()
+            .take(8)
+            .map(|l| {
+                if l.chars().count() > inner_w {
+                    let mut cut: String = l.chars().take(inner_w.saturating_sub(1)).collect();
+                    cut.push('\u{2026}');
+                    cut
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        let more = masked_cmd.lines().count().saturating_sub(shown.len());
+        let (title, accent) = if !pending.authenticated {
+            (
+                " RE-RUN UNVERIFIED COMMAND? ",
+                self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            )
+        } else if pending.destructive {
+            (
+                " RE-RUN COMMAND? IT LOOKS DESTRUCTIVE ",
+                self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            )
+        } else {
+            (" RE-RUN COMMAND? ", self.theme.accent())
+        };
+        let warn_line = !pending.authenticated;
+        let frame_spec = ConfirmFrame {
+            title,
+            accent,
+            title_fg: Color::White,
+            height: (shown.len() as u16 + 6 + u16::from(more > 0) + u16::from(warn_line))
+                .min(area.height.saturating_sub(2)),
+            inset: Inset::Wide,
+        };
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let mut lines: Vec<ratatui::text::Line> =
+                vec![ratatui::text::Line::from(ratatui::text::Span::styled(
+                    format!("in pane {}", pending.pane_name),
+                    Style::default().fg(self.theme.ui(Color::Rgb(0xCC, 0xCC, 0xCC))),
+                ))];
+            if warn_line {
+                lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                    "Unverified mark — could have been forged by terminal output",
+                    Style::default().fg(self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70))),
+                )));
+            }
             for l in &shown {
                 lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
                     l.clone(),
@@ -806,11 +980,11 @@ impl App {
     pub(super) fn write_terminal_key(&mut self, key: KeyEvent) {
         if self.broadcast_input {
             let active = self.active_terminal;
-            for (i, t) in self.terminals.iter_mut().enumerate() {
-                if i == active || !t.broadcast_excluded {
-                    let bytes = key_to_bytes(key, t.app_cursor_keys());
+            for i in 0..self.terminals.len() {
+                if self.pane_receives_broadcast(i, active) {
+                    let bytes = key_to_bytes(key, self.terminals[i].app_cursor_keys());
                     if !bytes.is_empty() {
-                        t.write_input(&bytes);
+                        self.terminals[i].write_input(&bytes);
                     }
                 }
             }
@@ -960,17 +1134,48 @@ impl App {
         let Some(t) = self.terminals.get(idx) else {
             return;
         };
-        let cmd = t.command_input_text(&d);
-        if cmd.is_empty() {
+        let cmd = sanitize_command_for_rerun(&t.command_input_text(&d));
+        if cmd.trim().is_empty() {
             self.status = String::from("No command text recorded at that prompt");
             return;
         }
-        self.terminals[idx].write_input(format!("{cmd}\r").as_bytes());
-        self.status = format!("Re-running: {cmd}");
+        let destructive = !d.authenticated || crate::markdown::looks_destructive(&cmd);
+        self.pending_rerun_command = Some(PendingRerunCommand {
+            pane_uid: t.uid(),
+            pane_name: t.label().to_string(),
+            cmd,
+            authenticated: d.authenticated,
+            destructive,
+        });
+    }
+
+    /// Execute the parked command re-run after the user confirmed it.
+    pub(super) fn confirm_pending_rerun_command(&mut self) {
+        let Some(pending) = self.pending_rerun_command.take() else {
+            return;
+        };
+        let Some(t) = self
+            .terminals
+            .iter_mut()
+            .find(|t| t.uid() == pending.pane_uid)
+        else {
+            self.status = String::from("Terminal pane is no longer open");
+            return;
+        };
+        t.write_input(format!("{}\r", pending.cmd).as_bytes());
+        let preview = sanitize_single_line_preview(&pending.cmd, 60);
+        self.status = format!("Re-running: {preview}");
+    }
+
+    /// Dismiss the command re-run confirm popup without writing to the PTY.
+    pub(super) fn cancel_pending_rerun_command(&mut self) {
+        self.pending_rerun_command = None;
+        self.status = String::from("Command not re-run");
     }
 
     /// The context menu a click on a command decoration dot opens: a header
-    /// with the outcome, then the VS Code decoration actions.
+    /// with the outcome and a sanitized preview of the recorded command, then
+    /// the VS Code decoration actions.
     pub(super) fn open_command_decoration_menu(
         &mut self,
         origin: (u16, u16),
@@ -978,12 +1183,31 @@ impl App {
     ) {
         let idx = self.active_terminal;
         let code = d.exit.map_or_else(|| String::from("?"), |c| c.to_string());
-        let header = match d.duration {
+        let outcome = match d.duration {
             Some(dur) => format!(
                 "exit {code} in {}",
                 crate::command_history::human_duration(dur)
             ),
             None => format!("exit {code}"),
+        };
+        let cmd_preview = self
+            .terminals
+            .get(idx)
+            .map(|t| {
+                let masked =
+                    crate::triggers::mask_text(&t.command_input_text(&d), &self.triggers, false);
+                sanitize_single_line_preview(&masked, 40)
+            })
+            .unwrap_or_default();
+        let prefix = if d.authenticated {
+            ""
+        } else {
+            "unverified · "
+        };
+        let header = if cmd_preview.is_empty() {
+            format!("{prefix}{outcome}")
+        } else {
+            format!("{prefix}{outcome} · {cmd_preview}")
         };
         self.context_menu = Some(ContextMenu {
             crumb: None,

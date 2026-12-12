@@ -245,8 +245,10 @@ impl App {
         if !url.starts_with("https://") {
             return Err(String::from("A database URL must be https://"));
         }
-        let resp = crate::net::get(url)
+        let resp = crate::net::builder(url)
             .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .get(url)
             .call()
             .map_err(|e| format!("Download failed: {e}"))?;
         let name = url
@@ -258,7 +260,7 @@ impl App {
         let tmp = cache.join(format!("{name}.download.zip"));
         std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
         let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        std::io::copy(&mut resp.into_reader(), &mut f).map_err(|e| e.to_string())?;
+        std::io::copy(&mut resp.into_body().into_reader(), &mut f).map_err(|e| e.to_string())?;
         let out = Self::extract_codeql_zip(cache, &tmp, &name);
         let _ = std::fs::remove_file(&tmp);
         out

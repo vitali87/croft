@@ -341,10 +341,13 @@ fn nearest_16(r: u8, g: u8, b: u8) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use super::ColorDepth;
+    use super::{
+        ColorDepth, UNDERLINE_COLORS_ENV, UnderlineColorFilter, drop_underline_colors,
+        underline_colors_supported,
+    };
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
-    use ratatui::style::Color;
+    use ratatui::style::{Color, Modifier};
 
     fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| {
@@ -354,118 +357,159 @@ mod tests {
         }
     }
 
-    #[test]
-    fn colorterm_truecolor_is_truecolor() {
-        for value in ["truecolor", "24bit", "TrueColor"] {
-            assert_eq!(
-                ColorDepth::detect(env(&[("COLORTERM", value), ("TERM", "xterm-256color")])),
-                ColorDepth::TrueColor,
-                "{value}"
-            );
+    fn filtered(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut filter = UnderlineColorFilter::default();
+        let mut out = Vec::new();
+        for chunk in chunks {
+            filter.feed(chunk, &mut out);
         }
+        out
     }
 
+    /// #1433: environment detection and `color_depth` setting resolution cover
+    /// truecolor (`COLORTERM`, known terminals, tmux, `WT_SESSION`), 256-color
+    /// terminals, and 16-color/unknown fallbacks.
     #[test]
-    fn a_256color_term_without_colorterm_is_256() {
-        assert_eq!(
-            ColorDepth::detect(env(&[("TERM", "xterm-256color")])),
-            ColorDepth::Ansi256
-        );
-        assert_eq!(
-            ColorDepth::detect(env(&[
-                ("TERM", "xterm-256color"),
-                ("TERM_PROGRAM", "Apple_Terminal")
-            ])),
-            ColorDepth::Ansi256
-        );
-        assert_eq!(
-            ColorDepth::detect(env(&[("TERM", "screen-256color")])),
-            ColorDepth::Ansi256
-        );
-    }
+    fn detect_and_setting_resolve_color_depth() {
+        let cases: &[(&[(&str, &str)], ColorDepth)] = &[
+            (
+                &[("COLORTERM", "truecolor"), ("TERM", "xterm-256color")],
+                ColorDepth::TrueColor,
+            ),
+            (
+                &[("COLORTERM", "24bit"), ("TERM", "xterm-256color")],
+                ColorDepth::TrueColor,
+            ),
+            (
+                &[("COLORTERM", "TrueColor"), ("TERM", "xterm-256color")],
+                ColorDepth::TrueColor,
+            ),
+            (&[("TERM", "xterm-ghostty")], ColorDepth::TrueColor),
+            (&[("TERM", "xterm-kitty")], ColorDepth::TrueColor),
+            (&[("TERM", "alacritty")], ColorDepth::TrueColor),
+            (
+                &[("TERM", "xterm-256color"), ("TERM_PROGRAM", "iTerm.app")],
+                ColorDepth::TrueColor,
+            ),
+            (
+                &[("TERM", "xterm-256color"), ("TERM_PROGRAM", "WezTerm")],
+                ColorDepth::TrueColor,
+            ),
+            (
+                &[("TERM", "xterm-256color"), ("TERM_PROGRAM", "vscode")],
+                ColorDepth::TrueColor,
+            ),
+            (
+                &[("TERM", "tmux-256color"), ("TERM_PROGRAM", "tmux")],
+                ColorDepth::TrueColor,
+            ),
+            (
+                &[("TERM", "xterm-256color"), ("WT_SESSION", "abc")],
+                ColorDepth::TrueColor,
+            ),
+            (&[("TERM", "xterm-256color")], ColorDepth::Ansi256),
+            (
+                &[
+                    ("TERM", "xterm-256color"),
+                    ("TERM_PROGRAM", "Apple_Terminal"),
+                ],
+                ColorDepth::Ansi256,
+            ),
+            (&[("TERM", "screen-256color")], ColorDepth::Ansi256),
+            (&[("TERM", "linux")], ColorDepth::Ansi16),
+            (&[], ColorDepth::Ansi16),
+        ];
+        for (vars, expected) in cases {
+            assert_eq!(ColorDepth::detect(env(vars)), *expected, "{vars:?}");
+        }
 
-    #[test]
-    fn the_linux_console_and_unknown_terms_are_16() {
-        assert_eq!(
-            ColorDepth::detect(env(&[("TERM", "linux")])),
-            ColorDepth::Ansi16
-        );
-        assert_eq!(ColorDepth::detect(env(&[])), ColorDepth::Ansi16);
-    }
-
-    /// Negative: terminals that draw 24-bit colour but do not set
-    /// `COLORTERM` (it is often lost over SSH) keep truecolor, and so does
-    /// tmux, which converts colours itself.
-    #[test]
-    fn known_truecolor_terminals_keep_truecolor_without_colorterm() {
-        for vars in [
-            [("TERM", "xterm-ghostty"), ("TERM_PROGRAM", "")],
-            [("TERM", "xterm-kitty"), ("TERM_PROGRAM", "")],
-            [("TERM", "alacritty"), ("TERM_PROGRAM", "")],
-            [("TERM", "xterm-256color"), ("TERM_PROGRAM", "iTerm.app")],
-            [("TERM", "xterm-256color"), ("TERM_PROGRAM", "WezTerm")],
-            [("TERM", "xterm-256color"), ("TERM_PROGRAM", "vscode")],
-            [("TERM", "tmux-256color"), ("TERM_PROGRAM", "tmux")],
-            [("TERM", "xterm-256color"), ("WT_SESSION", "abc")],
+        for (setting, expected) in [
+            ("truecolor", Some(ColorDepth::TrueColor)),
+            ("24bit", Some(ColorDepth::TrueColor)),
+            ("256", Some(ColorDepth::Ansi256)),
+            ("16", Some(ColorDepth::Ansi16)),
+            ("auto", None),
+            ("88", None),
         ] {
-            assert_eq!(
-                ColorDepth::detect(env(&vars)),
-                ColorDepth::TrueColor,
-                "{vars:?}"
-            );
+            assert_eq!(ColorDepth::from_setting(setting), expected, "{setting}");
         }
     }
 
+    /// #1433: `ColorDepth::fit` maps RGB to the nearest 256-palette index or
+    /// 16-color ANSI name while passing native/reset colors through untouched.
     #[test]
-    fn the_setting_names_a_depth() {
-        assert_eq!(
-            ColorDepth::from_setting("truecolor"),
-            Some(ColorDepth::TrueColor)
-        );
-        assert_eq!(ColorDepth::from_setting("256"), Some(ColorDepth::Ansi256));
-        assert_eq!(ColorDepth::from_setting("16"), Some(ColorDepth::Ansi16));
-        assert_eq!(ColorDepth::from_setting("auto"), None);
-        assert_eq!(ColorDepth::from_setting("88"), None);
-    }
-
-    /// The issue's cases: the editor greys land on the grey ramp and black
-    /// on the cube's black.
-    #[test]
-    fn at_256_colours_rgb_maps_to_the_nearest_palette_index() {
-        let d = ColorDepth::Ansi256;
-        assert_eq!(d.fit(Color::Rgb(0x1e, 0x1e, 0x1e)), Color::Indexed(234));
-        assert_eq!(d.fit(Color::Rgb(0, 0, 0)), Color::Indexed(16));
-        assert_eq!(d.fit(Color::Rgb(255, 255, 255)), Color::Indexed(231));
-        assert_eq!(d.fit(Color::Rgb(255, 0, 0)), Color::Indexed(196));
-        assert_eq!(d.fit(Color::Rgb(0x56, 0x9c, 0xd6)), Color::Indexed(74));
-    }
-
-    #[test]
-    fn at_16_colours_rgb_and_high_indexes_map_to_ansi_names() {
-        let d = ColorDepth::Ansi16;
-        assert_eq!(d.fit(Color::Rgb(0x1e, 0x1e, 0x1e)), Color::Black);
-        assert_eq!(d.fit(Color::Rgb(250, 10, 10)), Color::LightRed);
-        assert_eq!(d.fit(Color::Indexed(231)), Color::White);
-        assert_eq!(d.fit(Color::Indexed(1)), Color::Indexed(1));
-    }
-
-    /// Negative: named, indexed and reset colours are what the terminal
-    /// already has, so they pass through untouched.
-    #[test]
-    fn named_and_reset_colours_pass_through() {
-        for d in [ColorDepth::Ansi256, ColorDepth::Ansi16] {
+    fn fit_maps_rgb_and_preserves_native_colors() {
+        let cases = [
+            (
+                ColorDepth::Ansi256,
+                Color::Rgb(0x1e, 0x1e, 0x1e),
+                Color::Indexed(234),
+            ),
+            (ColorDepth::Ansi256, Color::Rgb(0, 0, 0), Color::Indexed(16)),
+            (
+                ColorDepth::Ansi256,
+                Color::Rgb(255, 255, 255),
+                Color::Indexed(231),
+            ),
+            (
+                ColorDepth::Ansi256,
+                Color::Rgb(255, 0, 0),
+                Color::Indexed(196),
+            ),
+            (
+                ColorDepth::Ansi256,
+                Color::Rgb(0x56, 0x9c, 0xd6),
+                Color::Indexed(74),
+            ),
+            (
+                ColorDepth::Ansi256,
+                Color::Indexed(200),
+                Color::Indexed(200),
+            ),
+            (
+                ColorDepth::Ansi16,
+                Color::Rgb(0x1e, 0x1e, 0x1e),
+                Color::Black,
+            ),
+            (ColorDepth::Ansi16, Color::Rgb(250, 10, 10), Color::LightRed),
+            (ColorDepth::Ansi16, Color::Indexed(231), Color::White),
+            (ColorDepth::Ansi16, Color::Indexed(1), Color::Indexed(1)),
+            (
+                ColorDepth::TrueColor,
+                Color::Rgb(1, 2, 3),
+                Color::Rgb(1, 2, 3),
+            ),
+        ];
+        for (depth, input, expected) in cases {
+            assert_eq!(depth.fit(input), expected, "{depth:?} {input:?}");
+        }
+        for depth in [ColorDepth::Ansi256, ColorDepth::Ansi16] {
             for c in [Color::Reset, Color::Red, Color::Indexed(7)] {
-                assert_eq!(d.fit(c), c, "{d:?} {c:?}");
+                assert_eq!(depth.fit(c), c, "{depth:?} {c:?}");
             }
         }
-        assert_eq!(
-            ColorDepth::Ansi256.fit(Color::Indexed(200)),
-            Color::Indexed(200)
-        );
     }
 
+    /// #1433 / #2661: frame buffer passes leave truecolor untouched, fit RGB
+    /// channels below truecolor, and clear underline colors without dropping
+    /// the underline modifier or foreground.
     #[test]
-    fn a_frame_below_truecolor_holds_no_rgb() {
+    fn buffer_passes_fit_colors_and_drop_underline_colors() {
+        let mut tc = Buffer::empty(Rect::new(0, 0, 2, 1));
+        tc.content[0].fg = Color::Rgb(1, 2, 3);
+        let before = tc.clone();
+        ColorDepth::TrueColor.fit_buffer(&mut tc);
+        assert_eq!(tc, before);
+
+        let mut ul = Buffer::empty(Rect::new(0, 0, 2, 1));
+        ul.content[0].underline_color = Color::Rgb(0x4f, 0xb1, 0xa6);
+        ul.content[0].modifier = Modifier::UNDERLINED;
+        ul.content[0].fg = Color::Rgb(1, 2, 3);
+        drop_underline_colors(&mut ul);
+        assert_eq!(ul.content[0].underline_color, Color::Reset);
+        assert_eq!(ul.content[0].modifier, Modifier::UNDERLINED);
+        assert_eq!(ul.content[0].fg, Color::Rgb(1, 2, 3));
+
         let mut buf = Buffer::empty(Rect::new(0, 0, 3, 1));
         for cell in &mut buf.content {
             cell.fg = Color::Rgb(0x1e, 0x1e, 0x1e);
@@ -480,84 +524,54 @@ mod tests {
         }
     }
 
+    /// #2661: underline color support checks the explicit carried env override
+    /// first, then known terminals and VTE >= 0.52 (ignoring `COLORTERM`).
     #[test]
-    fn underline_colours_go_only_to_terminals_that_read_them() {
-        use super::underline_colors_supported as reads;
-        // xterm, whatever its depth: 24-bit colour is not underline colour.
-        assert!(!reads(env(&[("TERM", "xterm")])));
-        assert!(!reads(env(&[
-            ("TERM", "xterm-256color"),
-            ("COLORTERM", "truecolor")
-        ])));
-        assert!(!reads(env(&[("TERM", "linux")])));
-        assert!(!reads(env(&[("TERM", "screen-256color")])));
-        assert!(!reads(env(&[
-            ("TERM_PROGRAM", "Apple_Terminal"),
-            ("TERM", "xterm-256color")
-        ])));
-        assert!(!reads(env(&[])));
-        for (k, v) in [
-            ("TERM_PROGRAM", "iTerm.app"),
-            ("TERM_PROGRAM", "WezTerm"),
-            ("TERM_PROGRAM", "ghostty"),
-            ("TERM_PROGRAM", "vscode"),
-            ("TERM_PROGRAM", "tmux"),
-            ("TERM_PROGRAM", "croft"),
-            ("TERM", "xterm-kitty"),
-            ("TERM", "alacritty"),
-            ("TERM", "foot"),
-            ("TERM", "tmux-256color"),
-        ] {
-            assert!(reads(env(&[(k, v)])), "{k}={v}");
+    fn underline_colors_supported_checks_override_and_terminal_env() {
+        let cases: &[(&[(&str, &str)], bool)] = &[
+            (&[("TERM", "xterm")], false),
+            (
+                &[("TERM", "xterm-256color"), ("COLORTERM", "truecolor")],
+                false,
+            ),
+            (&[("TERM", "linux")], false),
+            (&[("TERM", "screen-256color")], false),
+            (
+                &[
+                    ("TERM_PROGRAM", "Apple_Terminal"),
+                    ("TERM", "xterm-256color"),
+                ],
+                false,
+            ),
+            (&[], false),
+            (&[("TERM_PROGRAM", "iTerm.app")], true),
+            (&[("TERM_PROGRAM", "WezTerm")], true),
+            (&[("TERM_PROGRAM", "ghostty")], true),
+            (&[("TERM_PROGRAM", "vscode")], true),
+            (&[("TERM_PROGRAM", "tmux")], true),
+            (&[("TERM_PROGRAM", "croft")], true),
+            (&[("TERM", "xterm-kitty")], true),
+            (&[("TERM", "alacritty")], true),
+            (&[("TERM", "foot")], true),
+            (&[("TERM", "tmux-256color")], true),
+            (&[("TERM", "xterm-256color"), ("VTE_VERSION", "7600")], true),
+            (
+                &[("TERM", "xterm-256color"), ("VTE_VERSION", "5000")],
+                false,
+            ),
+            (&[("TERM", "xterm"), (UNDERLINE_COLORS_ENV, "1")], true),
+            (
+                &[("TERM_PROGRAM", "ghostty"), (UNDERLINE_COLORS_ENV, "0")],
+                false,
+            ),
+            (
+                &[("TERM_PROGRAM", "ghostty"), (UNDERLINE_COLORS_ENV, "maybe")],
+                true,
+            ),
+        ];
+        for (vars, expected) in cases {
+            assert_eq!(underline_colors_supported(env(vars)), *expected, "{vars:?}");
         }
-        assert!(reads(env(&[
-            ("TERM", "xterm-256color"),
-            ("VTE_VERSION", "7600")
-        ])));
-        assert!(!reads(env(&[
-            ("TERM", "xterm-256color"),
-            ("VTE_VERSION", "5000")
-        ])));
-    }
-
-    /// The answer carried from another croft wins both ways.
-    #[test]
-    fn the_carried_answer_wins() {
-        use super::{UNDERLINE_COLORS_ENV, underline_colors_supported as reads};
-        assert!(reads(env(&[
-            ("TERM", "xterm"),
-            (UNDERLINE_COLORS_ENV, "1")
-        ])));
-        assert!(!reads(env(&[
-            ("TERM_PROGRAM", "ghostty"),
-            (UNDERLINE_COLORS_ENV, "0")
-        ])));
-        assert!(reads(env(&[
-            ("TERM_PROGRAM", "ghostty"),
-            (UNDERLINE_COLORS_ENV, "maybe")
-        ])));
-    }
-
-    #[test]
-    fn dropping_underline_colours_keeps_the_underline() {
-        use ratatui::style::Modifier;
-        let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
-        buf.content[0].underline_color = Color::Rgb(0x4f, 0xb1, 0xa6);
-        buf.content[0].modifier = Modifier::UNDERLINED;
-        buf.content[0].fg = Color::Rgb(1, 2, 3);
-        super::drop_underline_colors(&mut buf);
-        assert_eq!(buf.content[0].underline_color, Color::Reset);
-        assert_eq!(buf.content[0].modifier, Modifier::UNDERLINED);
-        assert_eq!(buf.content[0].fg, Color::Rgb(1, 2, 3));
-    }
-
-    fn filtered(chunks: &[&[u8]]) -> Vec<u8> {
-        let mut filter = super::UnderlineColorFilter::default();
-        let mut out = Vec::new();
-        for chunk in chunks {
-            filter.feed(chunk, &mut out);
-        }
-        out
     }
 
     #[test]
@@ -590,8 +604,8 @@ mod tests {
         ];
         for (input, want) in cases {
             assert_eq!(
-                filtered(&[input]),
-                want.to_vec(),
+                filtered(&[input]).as_slice(),
+                *want,
                 "{}",
                 String::from_utf8_lossy(input)
             );
@@ -615,15 +629,5 @@ mod tests {
         }
         let bytes: Vec<&[u8]> = stream.chunks(1).collect();
         assert_eq!(filtered(&bytes), whole, "one byte at a time");
-    }
-
-    /// Negative: at truecolor the frame is left exactly as drawn.
-    #[test]
-    fn a_truecolor_frame_is_unchanged() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
-        buf.content[0].fg = Color::Rgb(1, 2, 3);
-        let before = buf.clone();
-        ColorDepth::TrueColor.fit_buffer(&mut buf);
-        assert_eq!(buf, before);
     }
 }

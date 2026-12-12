@@ -502,7 +502,7 @@ fn error_text(kept: &Kept) -> String {
 /// reported with its status rather than its body (which could echo the
 /// request).
 fn post(req: &Request) -> Result<(), Failure> {
-    let agent = ureq3::Agent::config_builder()
+    let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .max_redirects(0)
         .http_status_as_error(false)
@@ -695,36 +695,63 @@ mod tests {
         }
     }
 
+    fn approval() -> Event {
+        Event::ApprovalPending {
+            agent: "claude-code".into(),
+            file: "src/a b.rs".into(),
+            token: "0123456789abcdef0123456789abcdef".into(),
+        }
+    }
+
+    /// A stand-in command sink: `script` run by `/bin/sh`, its streams left
+    /// for `run_bounded` to state, as the real sink's are.
+    fn sh_sink(script: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    /// #358: `wants` filters by event kind and command duration, and `Notifier`
+    /// drops unknown sink kinds while returning only matching sinks.
     #[test]
-    fn a_sink_filters_by_event_kind_and_a_command_by_duration() {
+    fn notifier_and_sink_event_filtering() {
         let mut s = sink("ntfy");
         assert!(wants(&s, &finished(30)), "an empty filter takes everything");
         assert!(!wants(&s, &finished(3)), "under the default 10s threshold");
         s.min_duration_secs = Some(2);
         assert!(wants(&s, &finished(3)));
+
+        let failed = Event::TestsFailed {
+            failed: 1,
+            passed: 9,
+            reported: true,
+        };
         s.events = vec![String::from("tests_failed")];
         assert!(!wants(&s, &finished(30)));
-        assert!(wants(
-            &s,
-            &Event::TestsFailed {
-                failed: 1,
-                passed: 9,
-                reported: true
-            }
-        ));
+        assert!(wants(&s, &failed));
+
         s.events = vec![String::from("command_finished"), String::from("osc9")];
         assert!(wants(
             &s,
             &Event::Osc9 {
                 pane: "T1".into(),
-                message: "done".into()
+                message: "done".into(),
             }
         ));
         assert!(!wants(&s, &Event::AgentWaiting { pane: "T1".into() }));
+
+        let mut ntfy = sink("ntfy");
+        ntfy.topic = Some("t".into());
+        ntfy.events = vec![String::from("tests_failed")];
+        let notifier = Notifier::new(&[ntfy.clone(), sink("pigeon")]);
+        assert!(notifier.matching(&finished(30)).is_empty());
+        assert_eq!(notifier.matching(&failed), vec![ntfy]);
     }
 
+    /// #358, #359: notification payloads format titles, bodies, and deep links
+    /// for finished commands, test failures, and approval actions that parse back.
     #[test]
-    fn the_payload_names_the_workspace_host_and_a_deep_link() {
+    fn notification_payload_and_deep_links() {
         let n = Notification::new(&finished(75), Path::new("/home/t/my proj"), "box.local");
         assert_eq!(n.title, "croft \u{b7} my proj");
         assert!(
@@ -739,7 +766,9 @@ mod tests {
             n.link,
             "croft://attach?host=box.local&path=/home/t/my%20proj&focus=terminal"
         );
-        let n = Notification::new(
+        assert!(n.actions.is_empty(), "non-approval events carry no actions");
+
+        let reported = Notification::new(
             &Event::TestsFailed {
                 failed: 2,
                 passed: 40,
@@ -748,11 +777,11 @@ mod tests {
             Path::new("/w"),
             "h",
         );
-        assert_eq!(n.body, "Tests: 2 failed, 40 passed");
-        assert_eq!(n.event, "tests_failed");
-        // A compile error reports nothing; "0 failed, 0 passed" would be a
-        // lie, so the body says what happened instead.
-        let n = Notification::new(
+        assert_eq!(reported.body, "Tests: 2 failed, 40 passed");
+        assert_eq!(reported.event, "tests_failed");
+
+        // A compile error reports nothing; "0 failed, 0 passed" would be a lie.
+        let unreported = Notification::new(
             &Event::TestsFailed {
                 failed: 0,
                 passed: 0,
@@ -762,84 +791,22 @@ mod tests {
             "h",
         );
         assert!(
-            n.body.starts_with("Test run failed before reporting"),
+            unreported
+                .body
+                .starts_with("Test run failed before reporting"),
             "{}",
-            n.body
+            unreported.body
         );
-    }
 
-    #[test]
-    fn ntfy_posts_to_the_topic_with_title_and_click_headers() {
-        let n = Notification::new(&finished(30), Path::new("/w"), "h");
-        let mut s = sink("ntfy");
-        assert_eq!(ntfy_request(&s, &n), None, "no topic, no request");
-        s.topic = Some("croft-alerts".into());
-        let r = ntfy_request(&s, &n).unwrap();
-        assert_eq!(r.url, "https://ntfy.sh/croft-alerts");
-        assert_eq!(r.body, n.body);
-        assert!(
-            r.headers
-                .contains(&(String::from("Title"), n.title.clone()))
-        );
-        assert!(r.headers.contains(&(String::from("Click"), n.link.clone())));
-        assert!(
-            r.headers
-                .contains(&(String::from("Tags"), String::from("command-finished")))
-        );
-        s.server = Some("https://ntfy.example.org/".into());
-        assert_eq!(
-            ntfy_request(&s, &n).unwrap().url,
-            "https://ntfy.example.org/croft-alerts"
-        );
-    }
-
-    #[test]
-    fn a_webhook_posts_json_with_the_configured_headers() {
-        let n = Notification::new(&finished(30), Path::new("/w"), "h");
-        let mut s = sink("webhook");
-        assert_eq!(webhook_request(&s, &n), None);
-        s.url = Some("https://hooks.example.org/x".into());
-        s.headers =
-            BTreeMap::from([(String::from("authorization"), String::from("Bearer s3cret"))]);
-        let r = webhook_request(&s, &n).unwrap();
-        assert_eq!(r.url, "https://hooks.example.org/x");
-        assert!(
-            r.headers
-                .contains(&(String::from("authorization"), String::from("Bearer s3cret")))
-        );
-        assert_eq!(
-            r.headers[0],
-            (
-                String::from("content-type"),
-                String::from("application/json")
-            )
-        );
-        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
-        assert_eq!(v["event"], "command_finished");
-        assert_eq!(v["link"], n.link);
-        assert_eq!(v["body"], n.body);
-    }
-
-    fn approval() -> Event {
-        Event::ApprovalPending {
-            agent: "claude-code".into(),
-            file: "src/a b.rs".into(),
-            token: "0123456789abcdef0123456789abcdef".into(),
-        }
-    }
-
-    #[test]
-    fn an_approval_notification_carries_approve_and_deny_links_that_parse_back() {
-        let n = Notification::new(&approval(), Path::new("/srv/my app"), "devbox");
-        assert_eq!(n.event, "approval_pending");
-        assert_eq!(n.body, "claude-code wants to edit src/a b.rs");
-        // Tapping the notification lands on the popup.
-        let open = crate::deep_link::parse(&n.link).unwrap();
+        let app = Notification::new(&approval(), Path::new("/srv/my app"), "devbox");
+        assert_eq!(app.event, "approval_pending");
+        assert_eq!(app.body, "claude-code wants to edit src/a b.rs");
+        let open = crate::deep_link::parse(&app.link).unwrap();
         assert_eq!(open.focus, Some(crate::deep_link::Focus::Approval));
         assert_eq!(open.decide, None);
-        let labels: Vec<_> = n.actions.iter().map(|a| a.label).collect();
+        let labels: Vec<_> = app.actions.iter().map(|a| a.label).collect();
         assert_eq!(labels, ["Approve", "Deny"]);
-        for (action, allow) in n.actions.iter().zip([true, false]) {
+        for (action, allow) in app.actions.iter().zip([true, false]) {
             let l = crate::deep_link::parse(&action.link).unwrap();
             assert_eq!(l.host.as_deref(), Some("devbox"));
             assert_eq!(l.path.as_deref(), Some("/srv/my app"));
@@ -851,54 +818,90 @@ mod tests {
                 })
             );
         }
-        // Nothing else grows buttons.
-        assert!(
-            Notification::new(&finished(30), Path::new("/w"), "h")
-                .actions
-                .is_empty()
-        );
     }
 
+    /// #358, #359: ntfy, webhook, termux, and command sinks build their HTTP
+    /// requests or argv, including approval buttons and shell-safe links.
     #[test]
-    fn every_sink_kind_offers_the_approval_buttons() {
-        let n = Notification::new(&approval(), Path::new("/w"), "h");
-        let (approve, deny) = (&n.actions[0].link, &n.actions[1].link);
+    fn sink_requests_and_argv_formatting() {
+        let plain = Notification::new(&finished(30), Path::new("/w"), "h");
+        let app = Notification::new(&approval(), Path::new("/w"), "h");
+        let (approve, deny) = (&app.actions[0].link, &app.actions[1].link);
 
-        let mut s = sink("ntfy");
-        s.topic = Some("t".into());
-        let actions = ntfy_request(&s, &n)
-            .unwrap()
+        // ntfy
+        let mut ntfy = sink("ntfy");
+        assert_eq!(ntfy_request(&ntfy, &plain), None, "no topic, no request");
+        ntfy.topic = Some("croft-alerts".into());
+        let r = ntfy_request(&ntfy, &plain).unwrap();
+        assert_eq!(r.url, "https://ntfy.sh/croft-alerts");
+        assert_eq!(r.body, plain.body);
+        assert!(
+            r.headers
+                .contains(&(String::from("Title"), plain.title.clone()))
+        );
+        assert!(
+            r.headers
+                .contains(&(String::from("Click"), plain.link.clone()))
+        );
+        assert!(
+            r.headers
+                .contains(&(String::from("Tags"), String::from("command-finished")))
+        );
+        assert!(!r.headers.iter().any(|(k, _)| k == "Actions"));
+        ntfy.server = Some("https://ntfy.example.org/".into());
+        let r_app = ntfy_request(&ntfy, &app).unwrap();
+        assert_eq!(r_app.url, "https://ntfy.example.org/croft-alerts");
+        let actions = r_app
             .headers
-            .into_iter()
+            .iter()
             .find(|(k, _)| k == "Actions")
-            .map(|(_, v)| v)
+            .map(|(_, v)| v.as_str())
             .expect("an Actions header");
         assert_eq!(
             actions,
             format!("view, Approve, {approve}, clear=true; view, Deny, {deny}, clear=true")
         );
-        let plain = Notification::new(&finished(30), Path::new("/w"), "h");
-        assert!(
-            !ntfy_request(&s, &plain)
-                .unwrap()
-                .headers
-                .iter()
-                .any(|(k, _)| k == "Actions")
+
+        // webhook
+        let mut hook = sink("webhook");
+        assert_eq!(webhook_request(&hook, &plain), None);
+        hook.url = Some("https://hooks.example.org/x".into());
+        hook.headers =
+            BTreeMap::from([(String::from("authorization"), String::from("Bearer s3cret"))]);
+        let wr = webhook_request(&hook, &plain).unwrap();
+        assert_eq!(wr.url, "https://hooks.example.org/x");
+        assert_eq!(
+            wr.headers[0],
+            (
+                String::from("content-type"),
+                String::from("application/json")
+            )
         );
+        assert!(
+            wr.headers
+                .contains(&(String::from("authorization"), String::from("Bearer s3cret")))
+        );
+        let v: serde_json::Value = serde_json::from_str(&wr.body).unwrap();
+        assert_eq!(v["event"], "command_finished");
+        assert_eq!(v["link"], plain.link);
+        assert_eq!(v["body"], plain.body);
+        let v_app: serde_json::Value =
+            serde_json::from_str(&webhook_request(&hook, &app).unwrap().body).unwrap();
+        assert_eq!(v_app["actions"][0]["label"], "Approve");
+        assert_eq!(v_app["actions"][1]["link"], deny.as_str());
 
-        let mut w = sink("webhook");
-        w.url = Some("https://hooks.example.org/x".into());
-        let body: serde_json::Value =
-            serde_json::from_str(&webhook_request(&w, &n).unwrap().body).unwrap();
-        assert_eq!(body["actions"][0]["label"], "Approve");
-        assert_eq!(body["actions"][1]["link"], deny.as_str());
+        // termux and command argv
+        let t_plain = command_argv(&sink("termux"), &plain).unwrap();
+        assert_eq!(t_plain[0], "termux-notification");
+        assert_eq!(t_plain[1..3], [String::from("--title"), plain.title]);
+        assert_eq!(t_plain[3..5], [String::from("--content"), plain.body]);
 
-        let t = command_argv(&sink("termux"), &n).unwrap();
+        let t_app = command_argv(&sink("termux"), &app).unwrap();
         let after = |flag: &str| {
-            let i = t.iter().position(|a| a == flag).expect(flag);
-            t[i + 1].clone()
+            let i = t_app.iter().position(|a| a == flag).expect(flag);
+            t_app[i + 1].as_str()
         };
-        assert_eq!(after("--action"), format!("croft open-link '{}'", n.link));
+        assert_eq!(after("--action"), format!("croft open-link '{}'", app.link));
         assert_eq!(after("--button1"), "Approve");
         assert_eq!(
             after("--button1-action"),
@@ -909,35 +912,72 @@ mod tests {
             after("--button2-action"),
             format!("croft open-link '{deny}'")
         );
-        // The links are single-quoted for Termux's shell: none may hold a
-        // quote of its own.
-        assert!(n.actions.iter().all(|a| !a.link.contains('\'')));
-        assert!(!n.link.contains('\''));
-    }
+        assert!(app.actions.iter().all(|a| !a.link.contains('\'')));
+        assert!(!app.link.contains('\''));
 
-    #[test]
-    fn termux_and_command_sinks_build_their_argv() {
-        let n = Notification::new(&finished(30), Path::new("/w"), "h");
-        let t = command_argv(&sink("termux"), &n).unwrap();
-        assert_eq!(t[0], "termux-notification");
-        assert_eq!(t[1..3], [String::from("--title"), n.title.clone()]);
-        assert_eq!(t[3..5], [String::from("--content"), n.body.clone()]);
         assert_eq!(
-            command_argv(&sink("command"), &n),
+            command_argv(&sink("command"), &app),
             None,
             "an empty argv is no sink"
         );
-        let mut c = sink("command");
-        c.argv = vec!["/bin/sh".into(), "-c".into(), "true".into()];
-        assert_eq!(command_argv(&c, &n).unwrap(), c.argv);
+        let mut cmd = sink("command");
+        cmd.argv = vec!["/bin/sh".into(), "-c".into(), "true".into()];
+        assert_eq!(command_argv(&cmd, &app).unwrap(), cmd.argv);
     }
 
-    /// The command sink is the network-free path: it proves delivery runs
-    /// the program with the notification in its environment, and that a
-    /// failing program is an error (which `deliver_all` retries and logs)
-    /// rather than a panic.
+    /// #358: cleartext HTTP endpoints are refused outside loopback, and log
+    /// lines strip path, query, fragment, and userinfo down to the host.
     #[test]
-    fn a_command_sink_runs_with_the_notification_in_its_environment() {
+    fn endpoint_security_and_host_redaction() {
+        for (url, allowed) in [
+            ("https://ntfy.sh", true),
+            ("https://hooks.example.org/x", true),
+            ("http://localhost:8080/hook", true),
+            ("http://127.0.0.1/hook", true),
+            ("http://[::1]:9/x", true),
+            ("http://ntfy.example.org", false),
+            ("http://10.0.0.5:8080/x", false),
+            ("ftp://x", false),
+            ("hooks.example.org", false),
+        ] {
+            assert_eq!(endpoint_allowed(url), allowed, "{url}");
+        }
+
+        for (url, expected) in [
+            ("https://hooks.example.org/T0K3N/abc", "hooks.example.org"),
+            ("http://10.0.0.5:8080/x?token=1", "10.0.0.5:8080"),
+            ("https://user:pass@host.io/x", "host.io"),
+            ("https://h.io?token=zz", "h.io"),
+            ("https://h.io#frag", "h.io"),
+            ("https://u:p@h.io", "h.io"),
+        ] {
+            assert_eq!(host_of(url), expected, "{url}");
+        }
+
+        let n = Notification::new(&finished(30), Path::new("/w"), "h");
+        let mut s = sink("webhook");
+        s.url = Some("http://hooks.example.org/x".into());
+        assert_eq!(webhook_request(&s, &n), None);
+        let err = deliver(&s, &n).unwrap_err();
+        assert!(
+            err.message.contains("plain-http") && !err.transient,
+            "{err:?}"
+        );
+
+        let mut t = sink("ntfy");
+        t.topic = Some("x".into());
+        t.server = Some("http://ntfy.example.org".into());
+        assert_eq!(ntfy_request(&t, &n), None);
+        t.server = Some("http://localhost:2586".into());
+        assert_eq!(ntfy_request(&t, &n).unwrap().url, "http://localhost:2586/x");
+    }
+
+    /// #358, #2756: command sinks receive the notification in their environment,
+    /// classify exit vs missing-binary failures, drain fast 8 MiB stderr floods
+    /// keeping only the tail, and kill idle or continuously flooding children at
+    /// the timeout bound.
+    #[test]
+    fn command_sink_delivery_stderr_tail_and_timeout_kills() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("got.txt");
         let n = Notification::new(&finished(30), dir.path(), "box");
@@ -953,10 +993,12 @@ mod tests {
         deliver(&c, &n).expect("the program ran");
         let got = std::fs::read_to_string(&out).unwrap();
         let parts: Vec<&str> = got.split('|').collect();
-        assert_eq!(parts[0], "command_finished");
-        assert_eq!(parts[1], n.title);
-        assert_eq!(parts[2], n.link);
+        assert_eq!(
+            parts,
+            ["command_finished", n.title.as_str(), n.link.as_str()]
+        );
 
+        // Non-zero exit is transient; missing binary is permanent.
         c.argv = vec![
             "/bin/sh".into(),
             "-c".into(),
@@ -964,80 +1006,40 @@ mod tests {
         ];
         let err = deliver(&c, &n).unwrap_err();
         assert!(
-            err.message.contains("exited") && err.message.contains("nope"),
+            err.message.contains("exited") && err.message.contains("nope") && err.transient,
             "{err:?}"
         );
-        assert!(err.transient, "a failing program may pass next time");
         c.argv = vec!["/definitely/not/here".into()];
         let err = deliver(&c, &n).unwrap_err();
-        assert!(err.message.contains("not runnable"));
         assert!(
-            !err.transient,
-            "a missing program will not appear in two seconds"
+            err.message.contains("not runnable") && !err.transient,
+            "{err:?}"
         );
-    }
 
-    /// A sink's program is a notifier, not a job: one that hangs is killed
-    /// at the bound rather than pinning the delivery worker.
-    #[test]
-    fn a_hung_command_sink_is_killed_at_the_bound() {
-        let started = std::time::Instant::now();
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 30"]);
-        let err = run_bounded(cmd, "/bin/sh", Duration::from_millis(300)).unwrap_err();
-        assert!(err.message.contains("was killed"), "{err:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "waited {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// #2756: a sink that writes more than a pipe holds to its error output
-    /// and exits is reported as having exited, with what it wrote last, not
-    /// killed at the bound as if it were slow.
-    #[test]
-    fn a_command_sink_with_much_error_output_is_not_killed_as_slow() {
-        let cmd = sh_sink("head -c 200000 /dev/zero | tr '\\0' x >&2; echo last >&2; exit 3");
-        let err = run_bounded(cmd, "/bin/sh", Duration::from_secs(5)).unwrap_err();
+        // #2756: 8 MiB stderr flood drains fast within 3s and keeps only the tail.
+        let flood = sh_sink("head -c 8000000 /dev/zero | tr '\\0' x >&2; echo done >&2; exit 3");
+        let err = run_bounded(flood, "/bin/sh", Duration::from_secs(3)).unwrap_err();
         let head: String = err.message.chars().take(120).collect();
-        assert!(err.message.contains("exited"), "{head}");
-        assert!(err.message.ends_with("last"), "{head}");
-    }
-
-    /// A stand-in command sink: `script` run by `/bin/sh`, its streams left
-    /// for `run_bounded` to state, as the real sink's are.
-    fn sh_sink(script: &str) -> std::process::Command {
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.args(["-c", script]);
-        cmd
-    }
-
-    /// #2756: a sink that floods its error output and fails is reported with
-    /// the end of it, where it says why, and croft holds no more than that.
-    #[test]
-    fn a_failing_sink_keeps_only_the_end_of_a_flood_of_error_output() {
-        let cmd = sh_sink("head -c 4000000 /dev/zero | tr '\\0' x >&2; echo why >&2; exit 3");
-        let err = run_bounded(cmd, "/bin/sh", Duration::from_secs(20)).unwrap_err();
-        let head: String = err.message.chars().take(120).collect();
-        assert!(err.message.ends_with("why"), "{head}");
         assert!(err.message.contains("exited exit status: 3: …x"), "{head}");
+        assert!(err.message.ends_with("done"), "{head}");
         assert!(
             err.message.len() < ERROR_TAIL + 200,
             "kept {} bytes of error output: {head}",
             err.message.len()
         );
-    }
 
-    /// #2756: a sink that writes its errors fast is read as fast as it
-    /// writes. Read a pipeful a tick, 8 MB would take 6 s on Linux's 64 KiB
-    /// pipe and be killed at the 3 s bound.
-    #[test]
-    fn a_failing_sink_that_writes_errors_fast_is_read_as_fast_as_it_writes() {
-        let cmd = sh_sink("head -c 8000000 /dev/zero | tr '\\0' x >&2; echo done >&2; exit 3");
-        let err = run_bounded(cmd, "/bin/sh", Duration::from_secs(3)).unwrap_err();
-        let head: String = err.message.chars().take(120).collect();
-        assert!(err.message.ends_with("done"), "{head}");
+        // Hung sinks (both silent and continuously flooding stderr) are killed at the bound.
+        for (label, script) in [("idle", "sleep 30"), ("flooding", "exec yes x >&2")] {
+            let started = std::time::Instant::now();
+            let err =
+                run_bounded(sh_sink(script), "/bin/sh", Duration::from_millis(300)).unwrap_err();
+            assert!(err.message.contains("was killed"), "{label}: {err:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{label}: waited {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     /// #2756: a failing sink that left a helper running with its error pipe
@@ -1062,70 +1064,6 @@ mod tests {
         assert!(took < Duration::from_secs(10), "took {took:?}");
     }
 
-    /// #2756: a sink that never stops writing errors is still killed at the
-    /// bound: croft's read of the pipe stops each time, so its clock runs.
-    #[test]
-    fn a_sink_that_never_stops_writing_errors_is_killed_at_the_bound() {
-        let cmd = sh_sink("exec yes x >&2");
-        let started = std::time::Instant::now();
-        let err = run_bounded(cmd, "/bin/sh", Duration::from_millis(300)).unwrap_err();
-        let took = started.elapsed();
-        assert!(err.message.contains("was killed"), "{}", err.message);
-        assert!(took < Duration::from_secs(10), "took {took:?}");
-    }
-
-    /// A token in a webhook header, and the workspace and host in every
-    /// body, must not cross a network in cleartext: https, or http only to
-    /// the loopback host.
-    #[test]
-    fn a_plain_http_endpoint_is_refused_unless_it_is_loopback() {
-        for ok in [
-            "https://ntfy.sh",
-            "https://hooks.example.org/x",
-            "http://localhost:8080/hook",
-            "http://127.0.0.1/hook",
-            "http://[::1]:9/x",
-        ] {
-            assert!(endpoint_allowed(ok), "{ok}");
-        }
-        for bad in [
-            "http://ntfy.example.org",
-            "http://10.0.0.5:8080/x",
-            "ftp://x",
-            "hooks.example.org",
-        ] {
-            assert!(!endpoint_allowed(bad), "{bad}");
-        }
-        let n = Notification::new(&finished(30), Path::new("/w"), "h");
-        let mut s = sink("webhook");
-        s.url = Some("http://hooks.example.org/x".into());
-        assert_eq!(webhook_request(&s, &n), None);
-        let err = deliver(&s, &n).unwrap_err();
-        assert!(
-            err.message.contains("plain-http") && !err.transient,
-            "{err:?}"
-        );
-        let mut t = sink("ntfy");
-        t.topic = Some("x".into());
-        t.server = Some("http://ntfy.example.org".into());
-        assert_eq!(ntfy_request(&t, &n), None);
-        t.server = Some("http://localhost:2586".into());
-        assert_eq!(ntfy_request(&t, &n).unwrap().url, "http://localhost:2586/x");
-    }
-
-    #[test]
-    fn a_log_line_names_the_host_never_the_path_query_or_userinfo() {
-        assert_eq!(
-            host_of("https://hooks.example.org/T0K3N/abc"),
-            "hooks.example.org"
-        );
-        assert_eq!(host_of("http://10.0.0.5:8080/x?token=1"), "10.0.0.5:8080");
-        assert_eq!(host_of("https://user:pass@host.io/x"), "host.io");
-        assert_eq!(host_of("https://h.io?token=zz"), "h.io");
-        assert_eq!(host_of("https://h.io#frag"), "h.io");
-        assert_eq!(host_of("https://u:p@h.io"), "h.io");
-    }
-
     /// The queue delivers: an event with a command sink lands in the file
     /// the program writes, from the worker thread, without the caller
     /// waiting on anything.
@@ -1148,25 +1086,5 @@ mod tests {
             waited += 40;
         }
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "command_finished");
-    }
-
-    #[test]
-    fn an_unknown_sink_kind_is_dropped_and_only_matching_sinks_are_returned() {
-        let mut ntfy = sink("ntfy");
-        ntfy.topic = Some("t".into());
-        ntfy.events = vec![String::from("tests_failed")];
-        let notifier = Notifier::new(&[ntfy.clone(), sink("pigeon")]);
-        assert_eq!(
-            notifier.matching(&finished(30)),
-            Vec::<NotificationSink>::new()
-        );
-        assert_eq!(
-            notifier.matching(&Event::TestsFailed {
-                failed: 1,
-                passed: 0,
-                reported: true
-            }),
-            vec![ntfy]
-        );
     }
 }

@@ -1457,8 +1457,8 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "F7 / Shift+F7 in a diff",
-                description: "Jump to the next / previous change hunk",
+                keys: "F7 / Shift+F7",
+                description: "Next / previous change hunk in a diff, or merge conflict in a conflicted file",
                 handler: "",
             },
         ],
@@ -1889,6 +1889,125 @@ pub fn render_shortcuts_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Cmd/Ctrl` and `Opt/Alt` spellings folded together, modifiers sorted, so
+    /// a palette hint and an F1 row can be compared as chords.
+    fn canonical_chord(chord: &str) -> String {
+        let spelled = chord
+            .to_lowercase()
+            .replace("cmd/ctrl", "cmd")
+            .replace("ctrl/cmd", "cmd")
+            .replace("opt/alt", "alt")
+            .replace("alt/opt", "alt")
+            .replace("\u{2191}", "up")
+            .replace("\u{2193}", "down")
+            .replace("\u{2190}", "left")
+            .replace("\u{2192}", "right")
+            .replace('↑', "up")
+            .replace('↓', "down")
+            .replace('←', "left")
+            .replace('→', "right")
+            .replace(" then ", " ");
+        spelled
+            .split_whitespace()
+            .map(|step| {
+                let mut parts: Vec<String> = step
+                    .split('+')
+                    .map(|p| match p {
+                        "ctrl" | "super" | "control" => "cmd".to_string(),
+                        "opt" | "option" => "alt".to_string(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                let key = parts.pop().unwrap_or_default();
+                parts.sort();
+                parts.dedup();
+                parts.push(key);
+                parts.join("+")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Expand a compact digit range such as `1..7` in a chord spelling into
+    /// each individual chord so `Cmd/Ctrl+K Cmd/Ctrl+1..7` matches every fold
+    /// level without duplicating rows.
+    fn expand_digit_range(chord: &str) -> Vec<String> {
+        let bytes = chord.as_bytes();
+        for i in 0..bytes.len().saturating_sub(3) {
+            if bytes[i].is_ascii_digit()
+                && bytes[i + 1] == b'.'
+                && bytes[i + 2] == b'.'
+                && bytes[i + 3].is_ascii_digit()
+            {
+                let start = bytes[i] - b'0';
+                let end = bytes[i + 3] - b'0';
+                if start <= end {
+                    return (start..=end)
+                        .map(|d| format!("{}{d}{}", &chord[..i], &chord[i + 4..]))
+                        .collect();
+                }
+            }
+        }
+        vec![chord.to_string()]
+    }
+
+    /// Every chord an F1 row's `keys` spell: `A / B` lists (where `B` borrows
+    /// whatever of `A`'s modifiers and leading steps it leaves out) and digit
+    /// ranges such as `1..7`.
+    fn chords_of(keys: &str) -> Vec<String> {
+        let mut alts = keys.split(" / ");
+        let Some(base) = alts.next() else {
+            return Vec::new();
+        };
+        let base_steps: Vec<&str> = base.split(' ').collect();
+        let base_last = base_steps.last().copied().unwrap_or("");
+        let base_mods = base_last.rfind('+').map_or("", |i| &base_last[..=i]);
+        let mut out: Vec<String> = expand_digit_range(base)
+            .into_iter()
+            .map(|c| canonical_chord(&c))
+            .collect();
+        for alt in alts {
+            let mut steps: Vec<String> = alt.split(' ').map(str::to_string).collect();
+            if let Some(last) = steps.last_mut()
+                && !last.contains('+')
+            {
+                *last = format!("{base_mods}{last}");
+            }
+            let lead = base_steps.len().saturating_sub(steps.len());
+            let mut all: Vec<String> = base_steps[..lead].iter().map(|s| s.to_string()).collect();
+            all.extend(steps);
+            for expanded in expand_digit_range(&all.join(" ")) {
+                out.push(canonical_chord(&expanded));
+            }
+        }
+        out
+    }
+
+    /// Every default chord the command palette shows for a command is on the
+    /// F1 shortcuts panel, so no binding is left for the user to discover by
+    /// accident. Hints that are context rather than a chord ("S in diff") are
+    /// matched by the row's own prose.
+    #[test]
+    fn every_palette_keybinding_hint_is_listed_in_the_shortcuts_panel() {
+        let listed: std::collections::HashSet<String> = SHORTCUT_GROUPS
+            .iter()
+            .flat_map(|g| g.entries.iter())
+            .flat_map(|e| chords_of(e.keys))
+            .collect();
+        let missing: Vec<String> = crate::widgets::command_palette::ALL_COMMANDS
+            .iter()
+            .map(|c| (c, c.keybinding_hint()))
+            .filter(|(_, h)| !h.is_empty() && !h.contains(" in "))
+            .filter(|(_, h)| !chords_of(h).iter().any(|c| listed.contains(c)))
+            .map(|(c, h)| format!("{c:?}: {h}"))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "these palette key hints are not on the F1 panel (add a ShortcutEntry):\n  {}",
+            missing.join("\n  ")
+        );
+    }
 
     #[test]
     fn a_long_description_wraps_inside_its_own_column() {

@@ -1074,9 +1074,37 @@ impl App {
         }
     }
 
-    /// Extract the selected member into the session scratch dir and open
-    /// the extracted FILE through the standard dispatch, so text, images,
-    /// PDFs, sheets, and binaries all render with their real viewers.
+    /// Per-archive scratch extraction folder: keyed by the archive's canonical
+    /// path, size and mtime under the process temp dir, with the archive's
+    /// file name as the leaf directory so two archives containing the same
+    /// member path (e.g. `pkg-1.0.whl` vs `pkg-1.1.whl`) never collide on disk
+    /// and tab disambiguation naturally names the source archive (#1063).
+    pub(super) fn archive_extract_dir(archive_path: &Path) -> std::io::Result<PathBuf> {
+        use std::hash::{Hash, Hasher};
+        let canonical =
+            std::fs::canonicalize(archive_path).unwrap_or_else(|_| archive_path.to_path_buf());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        canonical.hash(&mut h);
+        if let Ok(meta) = std::fs::metadata(&canonical) {
+            meta.len().hash(&mut h);
+            if let Ok(modified) = meta.modified() {
+                modified.hash(&mut h);
+            }
+        }
+        let archive_name = archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains(['/', '\\']))
+            .unwrap_or("archive");
+        Ok(crate::paths::archive_scratch_dir()?
+            .join(format!("{:016x}", h.finish()))
+            .join(archive_name))
+    }
+
+    /// Extract the selected member into a per-archive scratch dir and open
+    /// the extracted FILE read-only through the standard dispatch, so text,
+    /// images, PDFs, sheets, and binaries all render with their real viewers
+    /// and members from different archives never overwrite each other (#1063).
     pub(super) fn open_selected_archive_member(&mut self) {
         let Some((path, kind, member, dir)) = self.editor.archive.as_ref().and_then(|v| {
             let e = v.entries.get(v.selected)?;
@@ -1088,15 +1116,38 @@ impl App {
             self.status = String::from("Directories only group members; open a file");
             return;
         }
-        // Session-unique (#198 review): a shared path let another croft
-        // instance overwrite a member between extraction and open.
-        let dest = std::env::temp_dir().join(format!("croft-archive-{}", std::process::id()));
+        let dest = match Self::archive_extract_dir(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = format!("Member open failed: {e}");
+                return;
+            }
+        };
+        let archive_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
         match crate::archive::extract_member(&path, kind, &member, &dest) {
             Ok(extracted) => {
+                // Extracted copies live in temp scratch rather than the
+                // archive itself: mark them read-only and owner-only so
+                // accidental saves cannot silently write to a temp file and
+                // other local users cannot read them.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &extracted,
+                        std::fs::Permissions::from_mode(0o400),
+                    );
+                }
                 if let Err(e) = self.open_at(&extracted, 0, 0) {
                     self.status = format!("Member open failed: {e}");
                 } else {
-                    self.status = format!("Opened {member} (extracted copy)");
+                    // Pin the extracted member so opening a member from a
+                    // second archive keeps both versions open side by side.
+                    self.editor.pin_active();
+                    self.status = format!("Opened {member} from {archive_name} (read-only copy)");
                 }
             }
             Err(e) => self.status = format!("Member open failed: {e}"),

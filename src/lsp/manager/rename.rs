@@ -1,6 +1,7 @@
 //! Renaming: rename and prepare rename, and the edits servers make when files are renamed.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 #[derive(Debug)]
 pub struct RenameResult {
@@ -121,7 +122,7 @@ impl WorkerState {
         // Every early exit answers with no edits, so the caller's "Renaming
         // symbol" always resolves (#1193).
         let unanswerable = || {
-            let _ = tx.send(RenameResult {
+            let _ = tx.send_to_ui(RenameResult {
                 request_id,
                 edits: None,
             });
@@ -156,7 +157,7 @@ impl WorkerState {
                 "rename response id={request_id} server={server_name} files={}",
                 edits.as_ref().map(Vec::len).unwrap_or(0)
             ));
-            let _ = tx.send(RenameResult { request_id, edits });
+            let _ = tx.send_to_ui(RenameResult { request_id, edits });
         });
     }
 
@@ -220,7 +221,7 @@ impl WorkerState {
                     Err(_) => log_file::log(&format!("lsp[{name}] willRenameFiles timed out")),
                 }
             }
-            let _ = tx.send(WillRenameFilesResult { request_id, edits });
+            let _ = tx.send_to_ui(WillRenameFilesResult { request_id, edits });
         });
     }
 
@@ -245,7 +246,7 @@ impl WorkerState {
         tx: &std_mpsc::Sender<PrepareRenameResult>,
     ) {
         let unsupported = |tx: &std_mpsc::Sender<PrepareRenameResult>| {
-            let _ = tx.send(PrepareRenameResult {
+            let _ = tx.send_to_ui(PrepareRenameResult {
                 request_id,
                 unsupported: true,
                 error: None,
@@ -341,7 +342,7 @@ pub(super) fn spawn_prepare_rename(
             target: None,
         };
         if stalled.load(Ordering::Relaxed) {
-            let _ = tx.send(unsupported(request_id));
+            let _ = tx.send_to_ui(unsupported(request_id));
             return;
         }
         // Only a request that actually went out can leak, so only then does
@@ -366,7 +367,7 @@ pub(super) fn spawn_prepare_rename(
                     ""
                 }
             ));
-            let _ = tx.send(unsupported(request_id));
+            let _ = tx.send_to_ui(unsupported(request_id));
             return;
         };
         let (error, target, fallback) = match resp {
@@ -399,7 +400,7 @@ pub(super) fn spawn_prepare_rename(
                 (Some(msg), None, false)
             }
         };
-        let _ = tx.send(PrepareRenameResult {
+        let _ = tx.send_to_ui(PrepareRenameResult {
             request_id,
             unsupported: fallback,
             error,

@@ -256,6 +256,65 @@ pub fn write_own(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io:
     Ok(())
 }
 
+/// Like [`write_own`], but refuses to follow a symlink or write through a
+/// non-regular file (such as a FIFO or directory) at `path`, for repository-owned
+/// paths like `.croft/config.local.json`.
+pub fn write_own_no_follow(
+    path: &std::path::Path,
+    contents: impl AsRef<[u8]>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a symlink — refusing to write through it",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is not a regular file — refusing to write",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let before = stamp(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not a regular file — refusing to write",
+                path.display()
+            ),
+        ));
+    }
+    file.set_len(0)?;
+    file.write_all(contents.as_ref())?;
+    let meta = file.metadata()?;
+    if let Ok(modified) = meta.modified() {
+        record_own_write(path, before, (modified, meta.len()));
+    }
+    Ok(())
+}
+
 /// Record croft's write of `path` from `before` to `after`. Back-to-back
 /// writes chain: the first one's before-state stands.
 fn record_own_write(path: &std::path::Path, before: Option<Stamp>, after: Stamp) {
@@ -535,46 +594,157 @@ pub fn plan(local: &str, remote: Option<&str>, state: Option<&FileState>) -> Pla
 mod tests {
     use super::*;
 
+    /// #262: security and path invariants for `SYNCABLE` — trust-carrying files
+    /// never sync, every name is a bare hot-reloading filename landing under
+    /// `.config/croft/`, `watched_local_paths` tracks `config.json` (not the
+    /// synced output), and `local_files` lists only existing files.
     #[test]
-    fn the_push_never_overwrites_a_copy_edited_on_the_remote() {
-        let pushed = |h: &str| FileState {
-            pushed: Some(h.into()),
-            kept: None,
-        };
-        // A fresh box, and one still holding what croft pushed.
-        assert_eq!(plan("L2", None, None), Plan::Push);
-        assert_eq!(plan("L2", Some("L1"), Some(&pushed("L1"))), Plan::Push);
-        assert_eq!(plan("L2", Some("L2"), None), Plan::UpToDate);
-        // Edited there since the last push, or different and never pushed.
-        assert_eq!(plan("L2", Some("R"), Some(&pushed("L1"))), Plan::Conflict);
-        assert_eq!(plan("L2", Some("R"), None), Plan::Conflict);
-        // Kept, until either side moves.
-        let kept = FileState {
-            pushed: Some("L1".into()),
-            kept: Some(("R".into(), "L2".into())),
-        };
-        assert_eq!(plan("L2", Some("R"), Some(&kept)), Plan::Kept);
-        assert_eq!(plan("L3", Some("R"), Some(&kept)), Plan::Conflict);
-        assert_eq!(plan("L2", Some("R2"), Some(&kept)), Plan::Conflict);
+    fn syncable_allowlist_and_destination_invariants() {
+        for (never, why) in NEVER_SYNC {
+            assert!(
+                !SYNCABLE.iter().any(|s| s.name == *never),
+                "{never} must never sync: {why}"
+            );
+        }
+        assert_eq!(
+            remote_dest("box", "keybindings.json"),
+            "box:.config/croft/keybindings.json"
+        );
+        for s in SYNCABLE {
+            assert!(!s.name.is_empty(), "an empty name would sync the dir");
+            assert!(
+                !s.name.contains('/') && !s.name.contains('\\') && !s.name.contains(".."),
+                "{} must be a bare file name, not a path",
+                s.name
+            );
+            assert!(s.hot_reloads, "{} must reload live", s.name);
+            let dest = remote_dest("h", s.name);
+            assert!(
+                dest.starts_with("h:.config/croft/"),
+                "{dest} escaped the remote config dir"
+            );
+        }
+
+        let watched = watched_local_paths();
+        assert!(
+            watched.iter().any(|p| p.ends_with("config.json")),
+            "{watched:?}"
+        );
+        assert!(
+            !watched
+                .iter()
+                .any(|p| p.ends_with(crate::config_layers::SYNCED_CONFIG_NAME)),
+            "the synced layer is written by other machines, not watched for pushing"
+        );
+
+        for (_, path) in local_files() {
+            assert!(
+                path.is_file(),
+                "{} was listed but is not a file",
+                path.display()
+            );
+        }
     }
 
+    /// #262: live re-push sends only existing syncable files in `dir`, and
+    /// projects `config.json` to `config.synced.json` without MCP trust keys
+    /// (pushing nothing when no shareable keys exist or JSON is unreadable).
     #[test]
-    fn remote_hashes_parse_for_syncable_names_only() {
+    fn repush_targets_filter_and_project_config_without_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keybindings.json");
+        let gone = dir.path().join("snippets.json");
+        let config = dir.path().join("config.json");
+        std::fs::write(&keys, "[]").unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let stray = elsewhere.path().join("keybindings.json");
+        std::fs::write(&stray, "[]").unwrap();
+        let got = repush_targets(&[keys.clone(), gone, config.clone(), stray], dir.path());
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].0.name, &got[0].1), ("keybindings.json", &keys));
+
+        // Projection strips trust keys and writes config.synced.json under `out`.
+        let out = tempfile::tempdir().unwrap();
+        std::fs::write(
+            &config,
+            r#"{ "theme": "light", "mcp_consented": ["srv"], "mcp_tool_fingerprints": {"srv": "f"} }"#,
+        )
+        .unwrap();
+        let projected = repush_targets_into(std::slice::from_ref(&config), dir.path(), out.path());
+        assert_eq!(projected.len(), 1);
+        let (s, path) = &projected[0];
+        assert_eq!(s.name, crate::config_layers::SYNCED_CONFIG_NAME);
+        assert_ne!(path, &config, "config.json itself never travels");
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(sent, serde_json::json!({ "theme": "light" }));
+
+        for (label, contents) in [
+            ("nothing shareable", r#"{ "mcp_consented": ["srv"] }"#),
+            ("unreadable json", "not json"),
+        ] {
+            std::fs::write(&config, contents).unwrap();
+            assert!(
+                repush_targets_into(std::slice::from_ref(&config), dir.path(), out.path())
+                    .is_empty(),
+                "{label}: should push nothing"
+            );
+        }
+    }
+
+    /// #262: host exclusions match case-insensitively and file exclusions split
+    /// out the named syncables while preserving the rest.
+    #[test]
+    fn exclusions_filter_hosts_and_files() {
+        let excluded = [String::from("Shared-Box")];
+        assert!(host_excluded("shared-box", &excluded));
+        assert!(!host_excluded("dev", &excluded));
+        assert!(!host_excluded("shared-box", &[]));
+
+        let files: Vec<(Syncable, PathBuf)> = SYNCABLE
+            .iter()
+            .map(|s| (*s, PathBuf::from(s.name)))
+            .collect();
+        let (keep, skipped) = apply_exclusions(files, &[String::from("keybindings.json")]);
+        assert_eq!(skipped, ["keybindings.json"]);
+        assert!(keep.iter().all(|(s, _)| s.name != "keybindings.json"));
+        assert_eq!(
+            keep.len(),
+            SYNCABLE.len() - 1,
+            "only the excluded one stays"
+        );
+    }
+
+    /// #1247: remote hash parsing accepts only syncable names, requires
+    /// `HASHES_HEADER` so empty reads are unknown rather than absent, and
+    /// round-trips the shell hash script against both populated and empty homes.
+    #[test]
+    fn remote_hash_listing_parses_syncables_and_requires_header() {
         let h = "a".repeat(64);
-        let out = format!("{h}  keybindings.json\n{h} *snippets.json\n{h}  config.json\nnoise\n");
-        let got = parse_remote_hashes(&out);
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert_eq!(got.get("snippets.json"), Some(&h));
-        assert!(!got.contains_key("config.json"));
-        // The script itself, run by a real shell against a config dir.
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".config/croft");
+        let raw = format!("{h}  keybindings.json\n{h} *snippets.json\n{h}  config.json\nnoise\n");
+        let parsed = parse_remote_hashes(&raw);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(parsed.get("snippets.json"), Some(&h));
+        assert!(!parsed.contains_key("config.json"));
+
+        // An empty read or missing header must read as unknown (`None`), never absent.
+        assert_eq!(parse_remote_listing(""), None);
+        assert_eq!(parse_remote_listing(&format!("{h}  snippets.json\n")), None);
+        let with_hdr =
+            parse_remote_listing(&format!("{HASHES_HEADER}\n{h}  snippets.json\n")).unwrap();
+        assert_eq!(with_hdr.get("snippets.json"), Some(&h));
+        assert_eq!(content_hash(b"").len(), 64);
+
+        // Real shell execution: populated config dir lists only syncables.
+        let populated = tempfile::tempdir().unwrap();
+        let dir = populated.path().join(".config/croft");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("keybindings.json"), "{}\n").unwrap();
         std::fs::write(dir.join("config.json"), "{}\n").unwrap();
         let out = std::process::Command::new("sh")
             .args(["-c", &remote_hash_script()])
-            .env("HOME", home.path())
+            .env("HOME", populated.path())
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -583,22 +753,12 @@ mod tests {
             got.into_iter().collect::<Vec<_>>(),
             [(String::from("keybindings.json"), content_hash(b"{}\n"))]
         );
-        assert_eq!(content_hash(b"").len(), 64);
-    }
 
-    #[test]
-    fn an_empty_listing_reads_as_unknown_not_absent() {
-        // #1247: an empty read must never mean "absent there, push over it".
-        assert_eq!(parse_remote_listing(""), None);
-        let h = "a".repeat(64);
-        assert_eq!(parse_remote_listing(&format!("{h}  snippets.json\n")), None);
-        let got = parse_remote_listing(&format!("{HASHES_HEADER}\n{h}  snippets.json\n")).unwrap();
-        assert_eq!(got.get("snippets.json"), Some(&h));
-        // A remote with no config dir answers with the header alone.
-        let home = tempfile::tempdir().unwrap();
+        // Real shell execution: empty HOME (no config dir) answers with header alone.
+        let empty = tempfile::tempdir().unwrap();
         let out = std::process::Command::new("sh")
             .args(["-c", &remote_hash_script()])
-            .env("HOME", home.path())
+            .env("HOME", empty.path())
             .output()
             .unwrap();
         assert_eq!(
@@ -607,8 +767,62 @@ mod tests {
         );
     }
 
+    /// #262: `plan` pushes to fresh/unchanged remotes, skips matching or kept
+    /// copies, flags any remote edit or drift as a conflict, and `SyncState`
+    /// round-trips per host case-insensitively (defaulting when absent).
     #[test]
-    fn sync_state_round_trips_per_host_case_insensitively() {
+    fn plan_and_sync_state_protect_remote_edits() {
+        let pushed = FileState {
+            pushed: Some("L1".into()),
+            kept: None,
+        };
+        let kept = FileState {
+            pushed: Some("L1".into()),
+            kept: Some(("R".into(), "L2".into())),
+        };
+        for (label, local, remote, state, expected) in [
+            ("fresh remote", "L2", None, None, Plan::Push),
+            (
+                "remote still at last push",
+                "L2",
+                Some("L1"),
+                Some(&pushed),
+                Plan::Push,
+            ),
+            ("already identical", "L2", Some("L2"), None, Plan::UpToDate),
+            (
+                "edited on remote",
+                "L2",
+                Some("R"),
+                Some(&pushed),
+                Plan::Conflict,
+            ),
+            (
+                "never pushed and differs",
+                "L2",
+                Some("R"),
+                None,
+                Plan::Conflict,
+            ),
+            ("kept unchanged", "L2", Some("R"), Some(&kept), Plan::Kept),
+            (
+                "kept but local moved",
+                "L3",
+                Some("R"),
+                Some(&kept),
+                Plan::Conflict,
+            ),
+            (
+                "kept but remote moved",
+                "L2",
+                Some("R2"),
+                Some(&kept),
+                Plan::Conflict,
+            ),
+        ] {
+            assert_eq!(plan(local, remote, state), expected, "{label}");
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.json");
         let mut st = SyncState::default();
@@ -626,90 +840,11 @@ mod tests {
         );
     }
 
+    /// #262, #1435: `ConfigWatch` reports modify/create/delete events once per
+    /// interval, suppresses changes acknowledged via `note`, and preserves
+    /// known state while adopting new / dropping removed paths on `set_paths`.
     #[test]
-    fn the_trust_carrying_config_never_becomes_syncable() {
-        // The whole point of the module. `config.json` holds mcp_consented
-        // and mcp_tool_fingerprints, so syncing it as a file would grant on
-        // every remote what the user granted once locally.
-        for (never, why) in NEVER_SYNC {
-            assert!(
-                !SYNCABLE.iter().any(|s| s.name == *never),
-                "{never} must never sync: {why}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_syncable_name_is_a_bare_file_name() {
-        // A name with a separator would let an entry escape the config dir
-        // on either end — `../` locally, or an absolute path remotely.
-        for s in SYNCABLE {
-            assert!(
-                !s.name.contains('/') && !s.name.contains('\\') && !s.name.contains(".."),
-                "{} must be a bare file name, not a path",
-                s.name
-            );
-            assert!(!s.name.is_empty(), "an empty name would sync the dir");
-        }
-    }
-
-    #[test]
-    fn the_destination_stays_inside_the_remote_config_dir() {
-        assert_eq!(
-            remote_dest("box", "keybindings.json"),
-            "box:.config/croft/keybindings.json"
-        );
-        // Every syncable name lands under the config dir and nowhere else.
-        for s in SYNCABLE {
-            let dest = remote_dest("h", s.name);
-            assert!(
-                dest.starts_with("h:.config/croft/"),
-                "{dest} escaped the remote config dir"
-            );
-        }
-    }
-
-    #[test]
-    fn a_missing_file_is_skipped_rather_than_pushed_empty() {
-        // `local_files` filters on `is_file`, so a user with no snippets
-        // pushes nothing for it instead of blanking the remote's copy.
-        let listed = local_files();
-        for (_, path) in &listed {
-            assert!(
-                path.is_file(),
-                "{} was listed but is not a file",
-                path.display()
-            );
-        }
-    }
-
-    /// #262: a local edit mid-session pushes that file; a deleted file, a
-    /// file outside the config dir and one not on the allow-list do not.
-    #[test]
-    fn a_live_repush_sends_only_changed_syncable_files_that_exist() {
-        let dir = tempfile::tempdir().unwrap();
-        let keys = dir.path().join("keybindings.json");
-        let gone = dir.path().join("snippets.json");
-        let other = dir.path().join("config.json");
-        std::fs::write(&keys, "[]").unwrap();
-        std::fs::write(&other, "{}").unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let stray = elsewhere.path().join("keybindings.json");
-        std::fs::write(&stray, "[]").unwrap();
-        let got = repush_targets(&[keys.clone(), gone, other, stray], dir.path());
-        assert_eq!(got.len(), 1);
-        assert_eq!((got[0].0.name, &got[0].1), ("keybindings.json", &keys));
-    }
-
-    #[test]
-    fn every_syncable_file_reloads_live() {
-        // `reload_config_for_path` has an arm for each, and `ConfigWatch`
-        // reaches it for a file that arrives by sync (#262).
-        assert!(SYNCABLE.iter().all(|s| s.hot_reloads), "{SYNCABLE:?}");
-    }
-
-    #[test]
-    fn the_watch_reports_a_changed_created_or_deleted_file_once() {
+    fn config_watch_tracks_lifecycle_note_and_set_paths() {
         let dir = tempfile::tempdir().unwrap();
         let kept = dir.path().join("keybindings.json");
         let fresh = dir.path().join("snippets.json");
@@ -718,193 +853,87 @@ mod tests {
         let t0 = std::time::Instant::now();
         let later = |n: u32| t0 + ConfigWatch::INTERVAL * n;
         assert!(watch.poll(later(1)).is_empty(), "nothing changed yet");
-        // A different length is a change even within the mtime's resolution.
+        // Different lengths register as a change even within mtime resolution.
         std::fs::write(&kept, r#"[{"key": "ctrl+k"}]"#).unwrap();
         std::fs::write(&fresh, "{}").unwrap();
-        // Between checks nothing is reported.
-        assert!(watch.poll(later(1)).is_empty());
-        assert_eq!(watch.poll(later(2)), vec![kept.clone(), fresh.clone()]);
+        assert!(watch.poll(later(1)).is_empty(), "between checks");
+        assert_eq!(watch.poll(later(2)), [kept.clone(), fresh.clone()]);
         assert!(watch.poll(later(3)).is_empty(), "reported once");
         std::fs::remove_file(&fresh).unwrap();
-        assert_eq!(watch.poll(later(4)), vec![fresh]);
-    }
+        assert_eq!(watch.poll(later(4)), [fresh]);
 
-    #[test]
-    fn a_change_croft_noted_itself_is_not_reported_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("keybindings.json");
-        std::fs::write(&file, "[]").unwrap();
-        let mut watch = ConfigWatch::new(vec![file.clone()]);
-        std::fs::write(&file, "[ ]").unwrap();
-        watch.note(&file);
-        let later = std::time::Instant::now() + ConfigWatch::INTERVAL * 2;
-        assert!(watch.poll(later).is_empty());
-    }
+        // `note` marks a change as already applied.
+        std::fs::write(&kept, "[ ]").unwrap();
+        watch.note(&kept);
+        assert!(watch.poll(later(5)).is_empty(), "noted change suppressed");
 
-    /// #2874: a file croft writes itself with `write_own` is not reported,
-    /// one more write by someone else after it is, and an outside edit the
-    /// watch had not seen when croft wrote is reported too: croft's write
-    /// carried it along, and it must still be applied.
-    #[test]
-    fn write_own_is_croft_s_own_but_an_unseen_outside_edit_it_carries_is_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("keybindings.json");
-        let mut watch = ConfigWatch::new(vec![file.clone()]);
-        let later = |n: u32| std::time::Instant::now() + ConfigWatch::INTERVAL * n;
-        write_own(&file, "[]").unwrap();
-        assert!(watch.poll(later(2)).is_empty(), "croft's own write");
-        std::fs::write(&file, r#"[{"key": "ctrl+k"}]"#).unwrap();
-        assert_eq!(watch.poll(later(4)), vec![file.clone()]);
-
-        std::fs::write(&file, r#"[{"key": "ctrl+j"}, {}]"#).unwrap();
-        write_own(&file, r#"[{"key": "ctrl+j"}, {}, {}]"#).unwrap();
-        assert_eq!(watch.poll(later(6)), vec![file], "the outside edit");
-    }
-
-    /// #1435: re-seating the list keeps a known file's last-seen state (a
-    /// change it had is still reported), takes a new file as applied, and
-    /// stops reporting a dropped one.
-    #[test]
-    fn set_paths_keeps_what_it_knew_and_drops_what_left() {
-        let dir = tempfile::tempdir().unwrap();
-        let kept = dir.path().join("config.json");
+        // `set_paths` keeps known last-seen state, adopts new, drops removed.
+        let cfg = dir.path().join("config.json");
         let old_root = dir.path().join("old.json");
         let new_root = dir.path().join("new.json");
-        for f in [&kept, &old_root, &new_root] {
+        for f in [&cfg, &old_root, &new_root] {
             std::fs::write(f, "{}").unwrap();
         }
-        let mut watch = ConfigWatch::new(vec![kept.clone(), old_root.clone()]);
-        std::fs::write(&kept, r#"{ "theme": "dark" }"#).unwrap();
-        watch.set_paths(vec![kept.clone(), new_root.clone()]);
-        assert!(watch.watches(&new_root) && !watch.watches(&old_root));
+        let mut chain = ConfigWatch::new(vec![cfg.clone(), old_root.clone()]);
+        std::fs::write(&cfg, r#"{ "theme": "dark" }"#).unwrap();
+        chain.set_paths(vec![cfg.clone(), new_root.clone()]);
+        assert!(chain.watches(&new_root) && !chain.watches(&old_root));
         std::fs::write(&old_root, r#"{ "theme": "light" }"#).unwrap();
-        let later = std::time::Instant::now() + ConfigWatch::INTERVAL * 2;
-        assert_eq!(
-            watch.poll(later),
-            vec![kept],
-            "the new file was not changed"
-        );
+        let t_chain = std::time::Instant::now() + ConfigWatch::INTERVAL * 2;
+        assert_eq!(chain.poll(t_chain), [cfg], "the new file was not changed");
     }
 
-    /// #1435: a settings file croft saved itself (a theme pick, the layout)
-    /// is not reported as changed outside croft; one more write by someone
-    /// else after it is.
+    /// #1435, #2874: croft's own writes (`write_own` and `Prefs::save`, including
+    /// chained back-to-back saves) are suppressed by `ConfigWatch`, whereas a
+    /// subsequent external edit or an unseen external edit carried along by a
+    /// croft write is still reported.
     #[test]
-    fn croft_s_own_settings_save_is_not_reported_but_a_later_edit_is() {
+    fn own_writes_suppress_self_reloads_but_surface_outside_edits() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("config.json");
-        std::fs::write(&file, "{}").unwrap();
-        let mut watch = ConfigWatch::new(vec![file.clone()]);
-        let mut prefs = crate::prefs::Prefs::load_for_update(&file).unwrap();
-        prefs.osk_split = true;
-        prefs.save(&file).unwrap();
-        let t0 = std::time::Instant::now();
-        assert!(watch.poll(t0 + ConfigWatch::INTERVAL * 2).is_empty());
-        std::fs::write(&file, r#"{ "render_whitespace": "all" }"#).unwrap();
-        assert_eq!(watch.poll(t0 + ConfigWatch::INTERVAL * 4), vec![file]);
-    }
+        let keys = dir.path().join("keybindings.json");
+        let mut key_watch = ConfigWatch::new(vec![keys.clone()]);
+        let later = |n: u32| std::time::Instant::now() + ConfigWatch::INTERVAL * n;
+        write_own(&keys, "[]").unwrap();
+        assert!(key_watch.poll(later(2)).is_empty(), "croft's own write");
+        std::fs::write(&keys, r#"[{"key": "ctrl+k"}]"#).unwrap();
+        assert_eq!(key_watch.poll(later(4)), std::slice::from_ref(&keys));
+        std::fs::write(&keys, r#"[{"key": "ctrl+j"}, {}]"#).unwrap();
+        write_own(&keys, r#"[{"key": "ctrl+j"}, {}, {}]"#).unwrap();
+        assert_eq!(key_watch.poll(later(6)), [keys], "the outside edit");
 
-    /// #1435: an outside edit the watch has not seen yet, carried along by
-    /// a croft save that read it, is still reported, so it gets applied;
-    /// two croft saves in a row over a seen state are still croft's own.
-    #[test]
-    fn a_croft_save_carrying_an_unseen_outside_edit_is_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("config.json");
-        std::fs::write(&file, "{}").unwrap();
-        let mut watch = ConfigWatch::new(vec![file.clone()]);
-        std::fs::write(&file, r#"{ "render_whitespace": "all" }"#).unwrap();
-        let mut prefs = crate::prefs::Prefs::load_for_update(&file).unwrap();
+        // `Prefs::save` (`note_own_write`) suppressed; later external edit reported.
+        let cfg1 = dir.path().join("config1.json");
+        std::fs::write(&cfg1, "{}").unwrap();
+        let mut w1 = ConfigWatch::new(vec![cfg1.clone()]);
+        let mut prefs = crate::prefs::Prefs::load_for_update(&cfg1).unwrap();
         prefs.osk_split = true;
-        prefs.save(&file).unwrap();
-        let t0 = std::time::Instant::now();
+        prefs.save(&cfg1).unwrap();
+        let t1 = std::time::Instant::now();
+        assert!(w1.poll(t1 + ConfigWatch::INTERVAL * 2).is_empty());
+        std::fs::write(&cfg1, r#"{ "render_whitespace": "all" }"#).unwrap();
+        assert_eq!(w1.poll(t1 + ConfigWatch::INTERVAL * 4), [cfg1]);
+
+        // Unseen external edit carried through `Prefs::save` is reported;
+        // back-to-back croft saves over a seen state chain cleanly.
+        let cfg2 = dir.path().join("config2.json");
+        std::fs::write(&cfg2, "{}").unwrap();
+        let mut w2 = ConfigWatch::new(vec![cfg2.clone()]);
+        std::fs::write(&cfg2, r#"{ "render_whitespace": "all" }"#).unwrap();
+        let mut prefs = crate::prefs::Prefs::load_for_update(&cfg2).unwrap();
+        prefs.osk_split = true;
+        prefs.save(&cfg2).unwrap();
+        let t2 = std::time::Instant::now();
         assert_eq!(
-            watch.poll(t0 + ConfigWatch::INTERVAL * 2),
-            vec![file.clone()]
+            w2.poll(t2 + ConfigWatch::INTERVAL * 2),
+            std::slice::from_ref(&cfg2)
         );
 
-        let mut prefs = crate::prefs::Prefs::load_for_update(&file).unwrap();
+        let mut prefs = crate::prefs::Prefs::load_for_update(&cfg2).unwrap();
         prefs.osk_split = false;
-        prefs.save(&file).unwrap();
-        let mut prefs = crate::prefs::Prefs::load_for_update(&file).unwrap();
+        prefs.save(&cfg2).unwrap();
+        let mut prefs = crate::prefs::Prefs::load_for_update(&cfg2).unwrap();
         prefs.vim_mode = true;
-        prefs.save(&file).unwrap();
-        assert!(watch.poll(t0 + ConfigWatch::INTERVAL * 4).is_empty());
-    }
-
-    /// #262: the per-host opt-out, case-insensitive like the other lists.
-    #[test]
-    fn an_excluded_host_is_matched_case_insensitively() {
-        let excluded = vec![String::from("Shared-Box")];
-        assert!(host_excluded("shared-box", &excluded));
-        assert!(!host_excluded("dev", &excluded));
-        assert!(!host_excluded("shared-box", &[]));
-    }
-
-    /// #262: the per-file escape keeps the named file home and reports it.
-    #[test]
-    fn excluded_files_stay_home_and_are_named() {
-        let files: Vec<(Syncable, PathBuf)> = SYNCABLE
-            .iter()
-            .map(|s| (*s, PathBuf::from(s.name)))
-            .collect();
-        let (keep, skipped) = apply_exclusions(files, &[String::from("keybindings.json")]);
-        assert_eq!(skipped, vec!["keybindings.json"]);
-        assert!(keep.iter().all(|(s, _)| s.name != "keybindings.json"));
-        assert_eq!(
-            keep.len(),
-            SYNCABLE.len() - 1,
-            "only the excluded one stays"
-        );
-    }
-
-    /// #262: the theme travels, the trust does not. A changed `config.json`
-    /// re-pushes as `config.synced.json` holding only its appearance and
-    /// editor keys; `config.json` itself is never the file sent.
-    #[test]
-    fn config_json_travels_as_a_projection_without_trust() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.json");
-        std::fs::write(
-            &config,
-            r#"{ "theme": "light", "mcp_consented": ["srv"], "mcp_tool_fingerprints": {"srv": "f"} }"#,
-        )
-        .unwrap();
-        let got = repush_targets_into(std::slice::from_ref(&config), dir.path(), out.path());
-        assert_eq!(got.len(), 1);
-        let (s, path) = &got[0];
-        assert_eq!(s.name, crate::config_layers::SYNCED_CONFIG_NAME);
-        assert_ne!(path, &config, "config.json itself never travels");
-        let sent: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(sent, serde_json::json!({ "theme": "light" }));
-
-        std::fs::write(&config, r#"{ "mcp_consented": ["srv"] }"#).unwrap();
-        assert!(
-            repush_targets_into(std::slice::from_ref(&config), dir.path(), out.path()).is_empty(),
-            "nothing shareable, nothing pushed"
-        );
-        std::fs::write(&config, "not json").unwrap();
-        assert!(
-            repush_targets_into(std::slice::from_ref(&config), dir.path(), out.path()).is_empty(),
-            "an unreadable config pushes nothing rather than an empty layer"
-        );
-    }
-
-    /// A live re-push watches `config.json`, the synced layer's source.
-    #[test]
-    fn the_watch_covers_the_projections_source() {
-        let watched = watched_local_paths();
-        assert!(
-            watched.iter().any(|p| p.ends_with("config.json")),
-            "{watched:?}"
-        );
-        assert!(
-            !watched
-                .iter()
-                .any(|p| p.ends_with(crate::config_layers::SYNCED_CONFIG_NAME)),
-            "the synced layer is written by other machines, not watched for pushing"
-        );
+        prefs.save(&cfg2).unwrap();
+        assert!(w2.poll(t2 + ConfigWatch::INTERVAL * 4).is_empty());
     }
 }

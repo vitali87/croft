@@ -23,14 +23,13 @@ fn cmd_k_shift_enter_debugs_instead_of_running_the_test_at_cursor() {
     );
 }
 
+/// `debug_stop` immediately clears active panel state and skips post-debug
+/// tasks on an internal relaunch stop, while a naturally ended session retains
+/// its console tail until a fresh idle state clears it.
 #[test]
-fn debug_stop_immediately_deactivates_the_run_debug_panel() {
-    // Repro: Shift+F5 tore down the session but left the panel showing the
-    // stale "Paused" tree, because poll_dap early-returns with no session and
-    // never refreshes. debug_stop must refresh the panel itself.
+fn debug_stop_clears_panel_skips_post_tasks_and_ended_session_retains_console() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    // Simulate a paused panel.
     app.run_debug.debug_active = true;
     app.run_debug.feedback = Some("Paused (breakpoint)".into());
     app.run_debug.debug_rows = vec![crate::widgets::run_debug::DebugRow {
@@ -52,48 +51,53 @@ fn debug_stop_immediately_deactivates_the_run_debug_panel() {
         app.run_debug.feedback.is_none(),
         "stale 'Paused' feedback must be cleared so the empty state is clean"
     );
+
+    // Console output stays visible after a session ends, and clears when idle.
+    app.debug.console = vec![
+        crate::ansi_text::AnsiLine::plain("hello from program"),
+        crate::ansi_text::AnsiLine::plain("all done"),
+    ];
+    app.run_debug.session_ended = true;
+    app.refresh_debug_panel();
+    assert!(
+        app.run_debug
+            .console_tail
+            .contains(&crate::ansi_text::AnsiLine::plain("all done")),
+        "the ended session's console output must stay visible"
+    );
+    app.run_debug.session_ended = false;
+    app.refresh_debug_panel();
+    assert!(
+        app.run_debug.console_tail.is_empty(),
+        "the idle Run panel must not show stale console output"
+    );
+
+    // Internal stop before relaunch runs no post-debug cleanup task.
+    let (_tmp, mut app) = app_with_cleanup_task();
+    app.debug.sessions.push("A", stub_member(false));
+    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug_stop();
+    assert_eq!(last_task_label(&app), None);
 }
 
+/// LLDB adapter discovery ranks unversioned `lldb-dap` highest then newest
+/// version (preferring `lldb-dap` over `lldb-vscode`), the missing-adapter
+/// hint matches the host OS, and relative LLDB programs resolve against cwd.
 #[test]
-fn lldb_dap_rank_prefers_unversioned_then_highest_version() {
-    // The Linux bug: lldb-dap ships under versioned names (`lldb-dap-18`) with
-    // no unversioned symlink, so resolution must rank candidates rather than
-    // only matching the bare `lldb-dap` name.
-    // Non-matches return None.
-    assert_eq!(lldb_dap_rank("lldb"), None);
-    assert_eq!(lldb_dap_rank("lldb-dap-"), None);
-    assert_eq!(lldb_dap_rank("lldb-dapper"), None);
-    assert_eq!(lldb_dap_rank("clangd"), None);
-
-    // Every real adapter name ranks.
+fn lldb_adapter_ranking_missing_hint_and_program_resolution() {
+    for non_match in ["lldb", "lldb-dap-", "lldb-dapper", "clangd"] {
+        assert_eq!(lldb_dap_rank(non_match), None, "{non_match}");
+    }
     let unversioned = lldb_dap_rank("lldb-dap").expect("bare name must rank");
     let v18 = lldb_dap_rank("lldb-dap-18").expect("versioned name must rank");
     let v17 = lldb_dap_rank("lldb-dap-17").expect("versioned name must rank");
     let legacy_v18 = lldb_dap_rank("lldb-vscode-18").expect("legacy name must rank");
+    assert!(unversioned > v18, "unversioned outranks versioned");
+    assert!(v18 > v17, "newer LLVM release wins");
+    assert!(v18 > legacy_v18, "lldb-dap beats legacy lldb-vscode");
 
-    // The unversioned binary wins outright (it tracks the system default).
-    assert!(
-        unversioned > v18,
-        "unversioned lldb-dap outranks any versioned"
-    );
-    // Among versioned binaries, the newer LLVM release wins.
-    assert!(v18 > v17, "lldb-dap-18 outranks lldb-dap-17");
-    // At equal version, the modern `lldb-dap` name beats legacy `lldb-vscode`.
-    assert!(
-        v18 > legacy_v18,
-        "lldb-dap-18 is preferred over the legacy lldb-vscode-18 name"
-    );
-}
-
-#[test]
-fn lldb_dap_missing_message_is_platform_appropriate() {
-    // Regression: Linux users saw "install Xcode Command Line Tools", which is
-    // nonsense off macOS. The hint must match the host's package manager.
     let msg = lldb_dap_missing_message();
-    assert!(
-        msg.contains("lldb-dap not found"),
-        "message must name the missing adapter: {msg}"
-    );
+    assert!(msg.contains("lldb-dap not found"), "{msg}");
     if cfg!(target_os = "macos") {
         assert!(
             msg.contains("Xcode"),
@@ -105,99 +109,101 @@ fn lldb_dap_missing_message_is_platform_appropriate() {
             "non-macOS hint must not mention Xcode: {msg}"
         );
     }
-}
 
-#[test]
-fn f5_failure_reaches_the_status_bar_when_run_debug_panel_is_hidden() {
-    // Repro (remote Linux with no lldb-dap installed): pressing F5 on a file
-    // croft can't debug wrote the reason ONLY into the Run/Debug panel's
-    // feedback line, which renders solely while that sidebar is the active
-    // view. With the Explorer focused the message landed nowhere, so F5 looked
-    // like it did nothing. Every debug-start failure must also reach the
-    // always-visible status bar. Exercised here via the platform-independent
-    // "no adapter for this file type" branch (the lldb-missing branch shares
-    // the same surfacing path but can't be reproduced on a dev Mac, where the
-    // Xcode lldb-dap is always present).
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let file = tmp.path().join("notes.txt");
-    std::fs::write(&file, b"hi\n").unwrap();
-    app.editor.path = Some(file);
-    app.set_sidebar_view(SidebarView::Explorer);
-
-    app.debug_start_or_continue();
-
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir_all(cwd.join("target/debug")).unwrap();
+    std::fs::write(cwd.join("target/debug/app"), b"bin").unwrap();
+    let resolved = resolve_lldb_program("target/debug/app", &cwd).expect("exists under cwd");
+    assert_eq!(resolved, cwd.join("target/debug/app"));
+    assert!(resolved.is_absolute());
+    let err = resolve_lldb_program("target/release/app", &cwd).unwrap_err();
     assert!(
-        app.status.contains("No debugger"),
-        "F5 failure must explain itself in the status bar, not just the hidden panel: {}",
-        app.status
+        err.contains(&cwd.join("target/release/app").display().to_string()),
+        "{err}"
+    );
+    let abs = cwd.join("target/debug/app");
+    assert_eq!(
+        resolve_lldb_program(&abs.to_string_lossy(), Path::new("/somewhere/else")).unwrap(),
+        abs
     );
 }
 
+/// The Run/Debug OSC-1337 headline icon overlay arms a one-shot terminal clear
+/// and resets `last_emitted` whenever it moves within the visible panel, the
+/// user switches away from Run/Debug, or a paused session takes over the panel.
 #[test]
-fn run_debug_icon_clears_when_a_paused_session_takes_over_the_panel() {
-    // Repro (Run/Debug panel already open when F5 starts a session, as seen on
-    // a remote): the empty-state debug icon is an OSC-1337 inline image. When
-    // the panel flips to the paused call-stack tree the widget stops re-emitting
-    // it (last_icon_cell = None), but text drawn over an inline image does NOT
-    // evict it, so the icon ghosted on top of the call stack. The flush must arm
-    // a one-shot terminal clear whenever a previously-emitted icon is no longer
-    // shown — the same eviction the welcome/hero overlays use.
+fn run_debug_icon_overlay_clears_on_hide_move_and_session_takeover() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.show_tree = true;
-    app.set_sidebar_view(SidebarView::RunDebug);
     app.overlays
         .run_debug
         .set_image("\x1b]1337;File=inline=1:AAAA\x07".to_string());
+    let empty_buf = ratatui::buffer::Buffer::empty(app.last_frame_area);
+
+    // 1. Moving within the visible panel arms one clear and resets last_emitted.
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.run_debug.last_icon_cell = Some((10, 5));
+    app.flush_run_debug_icon_overlay(&empty_buf);
+    assert_eq!(app.overlays.run_debug.last_emitted(), Some((10, 5)));
+    app.run_debug.last_icon_cell = Some((3, 2));
+    app.flush_run_debug_icon_overlay(&empty_buf);
+    assert!(app.consume_run_debug_image_clear(), "move arms clear");
+    assert!(!app.consume_run_debug_image_clear(), "clear is one-shot");
+    assert_eq!(app.overlays.run_debug.last_emitted(), None);
+
+    // 2. Switching away arms one clear and flushing while hidden clears tracking silently.
+    app.run_debug.last_icon_cell = Some((6, 4));
+    app.flush_run_debug_icon_overlay(&empty_buf);
+    assert!(app.overlays.run_debug.was_emitted());
+    app.set_sidebar_view(SidebarView::Explorer);
+    assert!(app.consume_run_debug_image_clear(), "leaving arms clear");
+    assert!(!app.consume_run_debug_image_clear(), "clear is one-shot");
+    app.overlays.run_debug.mark_emitted_at((10, 5));
+    app.flush_run_debug_icon_overlay(&empty_buf);
+    assert_eq!(
+        app.overlays.run_debug.last_emitted(),
+        None,
+        "flush on a hidden panel resets last_emitted"
+    );
+
+    // 3. Paused session taking over (`last_icon_cell = None`) evicts the icon.
+    app.set_sidebar_view(SidebarView::RunDebug);
     app.overlays.run_debug.mark_emitted_at((5, 5));
-    // A paused session now owns the panel: render draws the tree, not the icon.
     app.run_debug.last_icon_cell = None;
-
-    app.flush_run_debug_icon_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
-
-    assert!(
-        app.consume_run_debug_image_clear(),
-        "a one-shot terminal clear must be armed to evict the ghosted debug icon"
-    );
-    assert!(
-        !app.overlays.run_debug.was_emitted(),
-        "emitted-position tracking must reset so the clear fires exactly once"
-    );
+    app.flush_run_debug_icon_overlay(&empty_buf);
+    assert!(app.consume_run_debug_image_clear(), "takeover arms clear");
+    assert!(!app.overlays.run_debug.was_emitted());
 }
 
-/// #1544: a left click in the breakpoint lane sets a breakpoint on the
-/// clicked line, a second click removes it, and the caret stays put.
+/// #1544: a left click in the breakpoint lane toggles a breakpoint without
+/// moving the caret, and drags starting in the lane never select text, while a
+/// subsequent text drag selects as usual.
 #[test]
-fn a_left_click_in_the_breakpoint_lane_toggles_a_breakpoint_on_that_line() {
+fn breakpoint_lane_click_toggles_and_drag_does_not_select() {
+    use crossterm::event::{MouseButton, MouseEventKind};
     let (mut app, _tmp, f) = app_with_painted_file("l1\nl2\nl3\nl4\nl5\n");
     let lane = app.editor.last_inner.x;
-    let row = app.editor.last_inner.y + 2;
+    let y = app.editor.last_inner.y;
+    let row = y + 2;
+
+    // Click toggles set, then remove, without moving the caret.
     click_and_release(&mut app, lane, row);
     assert_eq!(app.editor.breakpoint_lines(&f), vec![3u32]);
     assert_eq!(app.status, "Breakpoint set at line 3");
     assert_eq!(app.editor.cursor_row, 0, "the caret stays on line 1");
-    // Past the double-click window, so the second click is its own.
     app.editor_click.clear();
     click_and_release(&mut app, lane, row);
     assert!(app.editor.breakpoint_lines(&f).is_empty());
     assert_eq!(app.status, "Breakpoint removed from line 3");
     assert_eq!(app.editor.cursor_row, 0);
-}
 
-/// #1544: drags after a breakpoint-lane press belong to the lane, so the
-/// caret stays put and no selection is drawn from it to the clicked line,
-/// even when the terminal sends a drag at the press cell. The next gesture
-/// in the text selects as usual.
-#[test]
-fn drags_after_a_breakpoint_lane_press_neither_move_the_caret_nor_select() {
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let (mut app, _tmp, f) = app_with_painted_file("l1\nl2\nl3\nl4\nl5\n");
-    let lane = app.editor.last_inner.x;
-    let y = app.editor.last_inner.y;
+    // Drag starting in the breakpoint lane toggles without moving caret or selecting.
     let text_x = lane + app.editor.last_gutter_width + 1;
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), lane, y + 2));
-    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), lane, y + 2));
+    app.editor_click.clear();
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), lane, row));
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), lane, row));
     app.handle_mouse(mouse(
         MouseEventKind::Drag(MouseButton::Left),
         text_x,
@@ -205,11 +211,13 @@ fn drags_after_a_breakpoint_lane_press_neither_move_the_caret_nor_select() {
     ));
     app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), text_x, y + 3));
     assert_eq!(app.editor.breakpoint_lines(&f), vec![3u32]);
-    assert_eq!(app.editor.cursor_row, 0, "the caret stays on line 1");
+    assert_eq!(app.editor.cursor_row, 0);
     assert!(
         app.editor.selection.is_none_or(|s| !s.has_area()),
         "no selection from the caret to the clicked line"
     );
+
+    // Subsequent text drag still selects normally.
     app.editor_click.clear();
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -232,238 +240,102 @@ fn drags_after_a_breakpoint_lane_press_neither_move_the_caret_nor_select() {
     );
 }
 
-/// "Add Conditional Breakpoint" must open a visible popup (the centered
-/// `Prompt` overlay), NOT capture keystrokes on the bottom status line. The
-/// status line is reserved for read-only info.
+/// #611: gutter right-click prompts set conditional breakpoints and logpoints
+/// via the popup prompt (not the status line), and the palette's Hit Count
+/// prompt sets and clears `hit_condition`.
 #[test]
-fn add_conditional_breakpoint_opens_a_popup_not_the_status_line() {
+fn breakpoint_condition_logpoint_and_hit_count_prompts() {
     use crossterm::event::{MouseButton, MouseEventKind};
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("prog.py");
     std::fs::write(&f, "l1\nl2\nl3\nl4\nl5\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open_pinned(&f).unwrap();
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
     term.draw(|frame| app.render(frame)).unwrap();
 
     let gutter_col = app.editor.last_inner.x;
-    let row = app.editor.last_inner.y + 2; // 1-based line 3
-
-    app.handle_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Right),
-        gutter_col,
-        row,
-    ));
-    let idx = app
-        .context_menu
-        .as_ref()
-        .unwrap()
-        .items
-        .iter()
-        .position(|e| menu_label(e) == "Add Conditional Breakpoint\u{2026}")
-        .expect("menu must offer Add Conditional Breakpoint");
-    app.context_menu.as_mut().unwrap().selected = idx;
-    app.handle_menu_key(key(KeyCode::Enter, KeyModifiers::NONE));
-
-    // A visible popup must open on the clicked line; nothing should be armed
-    // on the status line.
-    let prompt = app
-        .prompt
-        .as_ref()
-        .expect("conditional breakpoint must open a popup prompt, not a status-line input");
-    assert!(
-        matches!(prompt.kind, PromptKind::BreakpointCondition { line: 3, .. }),
-        "popup must target the clicked line (3)"
-    );
-
-    // Type a condition into the popup and commit it via the real key path.
-    for c in "x > 1".chars() {
-        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+    let base_y = app.editor.last_inner.y;
+    let open_gutter_prompt = |app: &mut App, row: u16, label: &str| {
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            gutter_col,
+            row,
+        ));
+        let idx = app
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|e| menu_label(e) == label)
+            .unwrap_or_else(|| panic!("menu must offer {label}"));
+        app.context_menu.as_mut().unwrap().selected = idx;
+        app.handle_menu_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    };
+    let type_and_enter = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+                .unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-    }
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
+    };
 
-    assert!(app.prompt.is_none(), "committing must close the popup");
-    assert_eq!(
-        app.editor.breakpoint_lines(&f),
-        vec![3u32],
-        "committing a condition must create the breakpoint on line 3"
-    );
-    let lines = app.editor.breakpoints.get(&f).unwrap();
-    let specs = app.editor.source_breakpoints(&f, lines);
-    assert_eq!(
-        specs[0].condition.as_deref(),
-        Some("x > 1"),
-        "the typed expression must be attached as the breakpoint condition"
-    );
-}
-
-/// The gutter menu's "Add Logpoint" opens the popup prompt; committing a
-/// message creates the breakpoint with a `logMessage` attached, so the
-/// adapter prints instead of pausing (VS Code's logpoint).
-#[test]
-fn add_logpoint_attaches_a_log_message_to_the_line() {
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("prog.py");
-    std::fs::write(&f, "l1\nl2\nl3\nl4\nl5\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&f).unwrap();
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|frame| app.render(frame)).unwrap();
-
-    let gutter_col = app.editor.last_inner.x;
-    let row = app.editor.last_inner.y + 2; // 1-based line 3
-    app.handle_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Right),
-        gutter_col,
-        row,
+    // 1. Conditional breakpoint on line 3 via popup prompt.
+    open_gutter_prompt(&mut app, base_y + 2, "Add Conditional Breakpoint\u{2026}");
+    assert!(matches!(
+        app.prompt.as_ref().expect("popup prompt").kind,
+        PromptKind::BreakpointCondition { line: 3, .. }
     ));
-    let idx = app
-        .context_menu
-        .as_ref()
-        .unwrap()
-        .items
-        .iter()
-        .position(|e| menu_label(e) == "Add Logpoint")
-        .expect("menu must offer Add Logpoint");
-    app.context_menu.as_mut().unwrap().selected = idx;
-    app.handle_menu_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    type_and_enter(&mut app, "x > 1");
+    assert!(app.prompt.is_none());
+    assert_eq!(app.editor.breakpoint_lines(&f), vec![3u32]);
 
-    let prompt = app.prompt.as_ref().expect("logpoint must open a popup");
-    assert!(
-        matches!(prompt.kind, PromptKind::Logpoint { line: 3, .. }),
-        "popup must target the clicked line (3)"
-    );
-    for c in "x is {x}".chars() {
-        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
-            .unwrap();
-    }
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
+    // 2. Logpoint on line 4 via popup prompt (with no condition).
+    open_gutter_prompt(&mut app, base_y + 3, "Add Logpoint");
+    assert!(matches!(
+        app.prompt.as_ref().expect("logpoint popup").kind,
+        PromptKind::Logpoint { line: 4, .. }
+    ));
+    type_and_enter(&mut app, "x is {x}");
+    assert!(app.prompt.is_none());
+    assert_eq!(app.editor.breakpoint_lines(&f), vec![3u32, 4u32]);
 
-    assert!(app.prompt.is_none(), "committing must close the popup");
-    assert_eq!(
-        app.editor.breakpoint_lines(&f),
-        vec![3u32],
-        "committing a logpoint must create the breakpoint on line 3"
-    );
-    let lines = app.editor.breakpoints.get(&f).unwrap();
-    let specs = app.editor.source_breakpoints(&f, lines);
-    assert_eq!(
-        specs[0].log_message.as_deref(),
-        Some("x is {x}"),
-        "the typed message must ride the breakpoint as logMessage"
-    );
-    assert_eq!(
-        specs[0].condition, None,
-        "a logpoint sets no condition of its own"
-    );
-}
+    let lines = app.editor.breakpoints.get(&f).cloned().unwrap();
+    let specs = app.editor.source_breakpoints(&f, &lines);
+    let cond = specs.iter().find(|s| s.line == 3).unwrap();
+    assert_eq!(cond.condition.as_deref(), Some("x > 1"));
+    let logp = specs.iter().find(|s| s.line == 4).unwrap();
+    assert_eq!(logp.log_message.as_deref(), Some("x is {x}"));
+    assert_eq!(logp.condition, None);
 
-#[test]
-fn leaving_run_debug_after_emitting_the_icon_arms_a_one_shot_terminal_clear() {
-    // Regression for the bug+play headline icon ghosting on top of
-    // whichever sidebar replaced Run-Debug. iTerm2's OSC-1337 image
-    // cells survive plain SGR overwrites, so the welcome / editor
-    // pipelines arm a `terminal.clear()` on the next render to evict
-    // them. Run-Debug needs the same gate.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    // Pretend init_graphics succeeded and the panel emitted the icon
-    // while the user was on Run-Debug.
-    app.overlays
-        .run_debug
-        .set_image("\x1b]1337;File=...\x07".to_string());
-    app.set_sidebar_view(SidebarView::RunDebug);
-    app.run_debug.last_icon_cell = Some((10, 5));
-    app.flush_run_debug_icon_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
-    assert!(
-        app.overlays.run_debug.was_emitted(),
-        "test setup: the flush must record the emit position"
-    );
-    // Switch away. The clear flag must be armed so the main loop's
-    // OR chain fires `terminal.clear()` once before the next draw.
-    app.set_sidebar_view(SidebarView::Explorer);
-    assert!(
-        app.consume_run_debug_image_clear(),
-        "leaving Run-Debug after emitting the icon must arm exactly one terminal.clear() so iTerm2's image cells are evicted",
-    );
-    assert!(
-        !app.consume_run_debug_image_clear(),
-        "the clear request must be one-shot — consuming twice in a row returns false",
-    );
-}
-
-#[test]
-fn flush_run_debug_icon_overlay_is_silent_when_panel_is_not_visible() {
-    // Critical invariant: when the user has switched away from
-    // Run-Debug, the post-draw flush MUST NOT write any wipe payload
-    // (no spaces, no replacement OSC). The prior space-stamp wipe
-    // fired AFTER the redraw and erased the freshly-painted next
-    // sidebar in those cells. Eviction is now handled exclusively
-    // by `terminal.clear()` via `consume_run_debug_image_clear`.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.overlays
-        .run_debug
-        .set_image("\x1b]1337;File=...\x07".to_string());
-    app.set_sidebar_view(SidebarView::RunDebug);
-    app.run_debug.last_icon_cell = Some((10, 5));
-    app.flush_run_debug_icon_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
-    assert_eq!(app.overlays.run_debug.last_emitted(), Some((10, 5)));
-    // Switch away.
-    app.set_sidebar_view(SidebarView::Explorer);
-    // The flush in this state must clear last_emitted but emit
-    // nothing (we can only assert the bookkeeping side effect here;
-    // the absence of stdout writes is asserted indirectly by the
-    // function returning early before the write_all call).
-    app.flush_run_debug_icon_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
+    // 3. Hit count breakpoint on line 2 via command palette, then blank clears it.
+    app.editor.cursor_row = 1;
+    app.run_command(crate::widgets::command_palette::Command::DebugAddHitCountBreakpoint);
+    assert!(matches!(
+        app.prompt.as_ref().map(|p| &p.kind),
+        Some(PromptKind::HitCondition { line: 2, .. })
+    ));
+    app.commit_hit_condition(f.clone(), 2, " 5 ");
+    let lines = app.editor.breakpoints.get(&f).cloned().unwrap();
+    assert!(lines.contains(&2));
+    let specs = app.editor.source_breakpoints(&f, &lines);
     assert_eq!(
-        app.overlays.run_debug.last_emitted(),
+        specs
+            .iter()
+            .find(|s| s.line == 2)
+            .unwrap()
+            .hit_condition
+            .as_deref(),
+        Some("5")
+    );
+    app.commit_hit_condition(f.clone(), 2, "");
+    let specs = app.editor.source_breakpoints(&f, &lines);
+    assert_eq!(
+        specs.iter().find(|s| s.line == 2).unwrap().hit_condition,
         None,
-        "flush on a hidden panel must reset last_emitted so a re-entry primes a fresh emit",
-    );
-}
-
-#[test]
-fn run_debug_icon_moving_within_a_visible_panel_arms_a_one_shot_terminal_clear() {
-    // Regression for the doubled/stacked headline-icon ghost: when the
-    // panel stays on Run-Debug but a layout change (terminal resize OR an
-    // internal pane-drag, which never fires Event::Resize) recenters the
-    // icon, the next flush would emit a fresh OSC-1337 image at the new
-    // cell while iTerm2 still caches the old one — two overlapping icons.
-    // The flush must instead detect the move, arm exactly one
-    // terminal.clear() to evict the stale cells, and skip re-emitting until
-    // the clear has run (last_emitted reset to None primes a fresh emit).
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.overlays
-        .run_debug
-        .set_image("\x1b]1337;File=...\x07".to_string());
-    app.set_sidebar_view(SidebarView::RunDebug);
-    app.run_debug.last_icon_cell = Some((10, 5));
-    app.flush_run_debug_icon_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
-    assert_eq!(app.overlays.run_debug.last_emitted(), Some((10, 5)));
-    // A resize / pane-drag recenters the icon to a new cell while the panel
-    // is still the active, visible Run-Debug view.
-    app.run_debug.last_icon_cell = Some((3, 2));
-    app.flush_run_debug_icon_overlay(&ratatui::buffer::Buffer::empty(app.last_frame_area));
-    assert!(
-        app.consume_run_debug_image_clear(),
-        "an icon that moved within the visible panel must arm one terminal.clear() to evict the stale image cells",
-    );
-    assert!(
-        !app.consume_run_debug_image_clear(),
-        "the clear request must be one-shot",
-    );
-    assert_eq!(
-        app.overlays.run_debug.last_emitted(),
-        None,
-        "the move branch must reset last_emitted so the post-clear frame re-emits a single clean icon",
+        "blank clears hit condition"
     );
 }
 
@@ -488,36 +360,6 @@ fn toggle_inline_values_clears_trailers_on_disable() {
     );
     app.run_command(crate::widgets::command_palette::Command::ToggleInlineValues);
     assert!(app.inline_values_enabled, "round trip");
-}
-
-#[test]
-fn cmd_shift_d_jumps_to_run_and_debug_from_any_pane() {
-    let mut app = editor_app_with_lines(&["x"]);
-    app.focus_pane(Pane::Editor);
-    app.handle_key(key(
-        KeyCode::Char('d'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-    assert_eq!(app.sidebar_view, SidebarView::RunDebug);
-}
-
-#[test]
-fn click_on_run_debug_icon_switches_sidebar_to_run_debug() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let backend = ratatui::backend::TestBackend::new(80, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let run = app.sidebar_areas.activity_icons[ActivityIcon::RunDebug];
-    assert!(run.height > 0, "run-debug icon must be laid out");
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: run.x,
-        row: run.y,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert_eq!(app.sidebar_view, SidebarView::RunDebug);
 }
 
 /// A stand-in adapter that writes every request croft sends it to `log`
@@ -587,38 +429,72 @@ fn adapter_got(log: &std::path::Path, command: &str) -> bool {
     false
 }
 
-/// #1545: while paused the Run and Debug panel has VS Code's debug
-/// toolbar, and a click on each button sends the same DAP request as its
-/// key: Step Over `next`, Step Into `stepIn`, Step Out `stepOut`, Continue
-/// `continue`.
+/// #1545: while paused the Run and Debug toolbar shows keybinding tooltips for
+/// every control, hides Pause, and clicking Step Over / Step Into / Step Out /
+/// Continue / Stop sends the matching DAP request.
 #[test]
-fn the_debug_toolbar_steps_and_continues_a_paused_session() {
+fn debug_toolbar_paused_controls_tooltips_and_stop() {
     use crate::widgets::run_debug::DebugControl;
     use crossterm::event::{MouseButton, MouseEventKind};
-    for (control, command) in [
+    for (idx, (control, command)) in [
         (DebugControl::StepOver, "next"),
         (DebugControl::StepInto, "stepIn"),
         (DebugControl::StepOut, "stepOut"),
         (DebugControl::Continue, "continue"),
-    ] {
+        (DebugControl::Stop, "disconnect"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (_tmp, mut app, _term, log) = debug_toolbar_app(true);
+        if idx == 0 {
+            for (btn, tip) in [
+                (DebugControl::Continue, "Continue (F5)"),
+                (DebugControl::StepOver, "Step Over (F10)"),
+                (DebugControl::StepInto, "Step Into (F11)"),
+                (DebugControl::StepOut, "Step Out (Shift+F11)"),
+                (DebugControl::Restart, "Restart (Ctrl+Shift+F5)"),
+                (DebugControl::Stop, "Stop (Shift+F5)"),
+            ] {
+                let (bx, by) = debug_control_cell(&app, btn).unwrap();
+                assert_eq!(app.ui_tooltip_at(bx, by), Some(tip));
+            }
+            assert!(
+                debug_control_cell(&app, DebugControl::Pause).is_none(),
+                "a paused session offers Continue, not Pause"
+            );
+        }
         let (x, y) = debug_control_cell(&app, control)
             .unwrap_or_else(|| panic!("{control:?} is on the toolbar"));
-        assert!(
-            debug_control_cell(&app, DebugControl::Pause).is_none(),
-            "a paused session offers Continue, not Pause"
-        );
         app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
         assert!(adapter_got(&log, command), "{control:?} sends {command}");
+        app.debug_stop();
     }
 }
 
-/// #1545: while running the first button is Pause, which sends `pause`,
-/// and the steps are greyed out: a click on one sends nothing.
+/// #1545: with no session there is no toolbar; while running Pause sends
+/// `pause` and steps are disabled; at `SIDEBAR_WIDTH_MIN` the toolbar wraps
+/// onto a second row keeping every button clickable.
 #[test]
-fn a_running_sessions_toolbar_pauses_and_its_steps_do_nothing() {
+fn debug_toolbar_running_narrow_wrap_and_no_session() {
     use crate::widgets::run_debug::DebugControl;
     use crossterm::event::{MouseButton, MouseEventKind};
+
+    // 1. No session: no toolbar controls painted.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.refresh_debug_panel();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    for control in DebugControl::toolbar(true)
+        .into_iter()
+        .chain([DebugControl::Pause])
+    {
+        assert_eq!(debug_control_cell(&app, control), None, "{control:?}");
+    }
+
+    // 2. Running session: Pause works, Step Over is greyed out and sends nothing.
     let (_tmp, mut app, _term, log) = debug_toolbar_app(false);
     assert!(debug_control_cell(&app, DebugControl::Continue).is_none());
     let (sx, sy) = debug_control_cell(&app, DebugControl::StepOver).expect("Step Over is shown");
@@ -629,37 +505,9 @@ fn a_running_sessions_toolbar_pauses_and_its_steps_do_nothing() {
     assert!(adapter_got(&log, "pause"));
     let sent = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(!sent.contains("\"command\":\"next\""), "{sent}");
-}
+    app.debug_stop();
 
-/// #1545: Stop ends the session as Shift+F5 does, and each button names
-/// itself and its key in the pointer's tooltip.
-#[test]
-fn the_debug_toolbar_stops_and_names_its_keys() {
-    use crate::widgets::run_debug::DebugControl;
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let (_tmp, mut app, _term, log) = debug_toolbar_app(true);
-    for (control, tip) in [
-        (DebugControl::Continue, "Continue (F5)"),
-        (DebugControl::StepOver, "Step Over (F10)"),
-        (DebugControl::StepInto, "Step Into (F11)"),
-        (DebugControl::StepOut, "Step Out (Shift+F11)"),
-        (DebugControl::Restart, "Restart (Ctrl+Shift+F5)"),
-        (DebugControl::Stop, "Stop (Shift+F5)"),
-    ] {
-        let (x, y) = debug_control_cell(&app, control).unwrap();
-        assert_eq!(app.ui_tooltip_at(x, y), Some(tip));
-    }
-    let (x, y) = debug_control_cell(&app, DebugControl::Stop).unwrap();
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
-    assert!(adapter_got(&log, "disconnect"));
-}
-
-/// #1545: at the sidebar's minimum width the toolbar wraps instead of
-/// dropping its rightmost buttons, so every control stays clickable.
-#[test]
-fn the_debug_toolbar_wraps_at_the_minimum_sidebar_width() {
-    use crate::widgets::run_debug::DebugControl;
-    use crossterm::event::{MouseButton, MouseEventKind};
+    // 3. Minimum sidebar width wraps controls onto a second row and keeps Stop clickable.
     let (_tmp, mut app, mut term, log) = debug_toolbar_app(true);
     app.sidebar_width = SIDEBAR_WIDTH_MIN;
     term.draw(|f| app.render(f)).unwrap();
@@ -677,132 +525,33 @@ fn the_debug_toolbar_wraps_at_the_minimum_sidebar_width() {
     let (x, y) = debug_control_cell(&app, DebugControl::Stop).unwrap();
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
     assert!(adapter_got(&log, "disconnect"));
+    app.debug_stop();
 }
 
-/// #1545 negative: with no session there is no toolbar; the panel shows
-/// its Run and Debug button as before.
+/// #864: Python debuggee interpreter discovery stays inside the workspace root
+/// (ignoring parent venvs), prefers the nearest sub-project venv (matching Run
+/// regardless of PATH), and for launch.json uses cwd's venv for `module` (even
+/// when `program` is also set), program's venv for `program`, or explicit `python`.
 #[test]
-fn no_session_no_debug_toolbar() {
-    use crate::widgets::run_debug::DebugControl;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.set_sidebar_view(SidebarView::RunDebug);
-    app.refresh_debug_panel();
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    for control in DebugControl::toolbar(true)
-        .into_iter()
-        .chain([DebugControl::Pause])
-    {
-        assert_eq!(debug_control_cell(&app, control), None, "{control:?}");
-    }
-}
+fn python_debuggee_venv_discovery_for_f5_and_launch_json() {
+    use crate::dap::configs::{SubstCtx, debugpy_request, parse_launch_json, resolve};
 
-/// #864: F5 on a script ran it under croft's private debug venv, where the
-/// project's packages are missing, so `import requests` stopped the run on
-/// line 1. The program runs under the interpreter Run picks: the nearest
-/// venv inside the workspace, else python3.
-#[test]
-fn a_debugged_script_runs_under_the_interpreter_run_uses() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    // 1. Venv above workspace root is never picked for debuggee or Run.
+    let outer = tempfile::tempdir().unwrap();
+    let outside = make_venv(outer.path(), ".venv");
+    let root = outer.path().join("proj");
     let pkg = root.join("src").join("pkg");
     std::fs::create_dir_all(&pkg).unwrap();
     let file = pkg.join("main.py");
     std::fs::write(&file, b"import requests\n").unwrap();
-
-    let bare = super::project_python_for(&pkg, root);
-    assert_eq!(
-        bare.file_name().and_then(|n| n.to_str()),
-        Some("python3"),
-        "no venv: python3, got {}",
-        bare.display()
-    );
+    assert_eq!(super::debuggee_python(&pkg, &root, None), None);
+    let bare = super::project_python_for(&pkg, &root);
+    assert_ne!(bare, outside);
+    assert_eq!(bare.file_name().and_then(|n| n.to_str()), Some("python3"));
     assert!(!bare.to_string_lossy().contains("debug-venv"));
 
-    let venv = make_venv(root, ".venv");
-    assert_eq!(super::project_python_for(&pkg, root), venv);
-    assert_eq!(
-        super::debuggee_python(&pkg, root, std::env::var_os("PATH").as_deref()),
-        Some(venv.clone()),
-        "F5's debuggee is Run's interpreter"
-    );
-    let req =
-        crate::dap::session::launch_request(&file, &super::project_python_for(&pkg, root), false);
-    assert_eq!(
-        req["arguments"]["python"][0],
-        &*venv.to_string_lossy(),
-        "the launch names the project's venv"
-    );
-    // The same interpreter Run spawns for this file.
-    let spec = App::run_spec_for(&file, root).unwrap();
-    assert_eq!(spec.program, venv.to_string_lossy());
-}
-
-/// #864 for launch.json: a Python config that names no interpreter runs
-/// under the venv nearest its program (or its cwd, for a `module`), and one
-/// that names its own keeps it.
-#[test]
-fn a_launch_json_python_config_runs_under_the_project_venv_unless_it_names_one() {
-    use crate::dap::configs::{SubstCtx, debugpy_request, parse_launch_json, resolve};
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
     let ctx = SubstCtx {
-        workspace_folder: root.to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
-    };
-    let python_of = |json: &str| {
-        let cfg = parse_launch_json(json, ".vscode/launch.json").remove(0);
-        let rc = resolve(&cfg, &ctx).unwrap();
-        let cwd = rc.cwd.clone().unwrap_or_else(|| root.to_path_buf());
-        let adapter = Path::new("/home/u/.croft/debug-venv/bin/python");
-        let req = debugpy_request(&rc, &super::config_project_python(&rc, &cwd, root, adapter));
-        req["arguments"]["python"].clone()
-    };
-    let program = r#"[{"name":"P","type":"python","program":"${workspaceFolder}/app/main.py"}]"#;
-
-    let fallback = python_of(program);
-    let fallback = fallback[0].as_str().unwrap();
-    assert!(
-        fallback.ends_with("python3") && !fallback.contains("debug-venv"),
-        "no venv: python3, got {fallback}"
-    );
-
-    let venv = make_venv(root, ".venv");
-    assert_eq!(python_of(program)[0], &*venv.to_string_lossy());
-
-    // A module launch has no program path: its cwd's venv is the one.
-    let svc = root.join("svc");
-    std::fs::create_dir_all(&svc).unwrap();
-    let svc_venv = make_venv(&svc, "venv");
-    assert_eq!(
-        python_of(r#"[{"name":"M","type":"python","module":"svc.main","cwd":"svc"}]"#)[0],
-        &*svc_venv.to_string_lossy()
-    );
-
-    assert_eq!(
-        python_of(
-            r#"[{"name":"E","type":"python","program":"app/main.py","python":"/opt/py/bin/python3.9"}]"#
-        ),
-        "/opt/py/bin/python3.9",
-        "an explicit python wins"
-    );
-}
-
-/// #864 review: a config naming both `module` and `program` launches the
-/// module (debugpy refuses a request naming both, so the program is dropped),
-/// so its interpreter comes from its `cwd`, never from beside the program
-/// the request no longer carries. A program launch still uses the venv
-/// beside its program.
-#[test]
-fn a_module_launch_that_also_names_a_program_runs_under_its_cwds_venv() {
-    use crate::dap::configs::{SubstCtx, debugpy_request, parse_launch_json, resolve};
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let ctx = SubstCtx {
-        workspace_folder: root.to_path_buf(),
+        workspace_folder: root.clone(),
         file: None,
         inputs: Default::default(),
         folders: Vec::new(),
@@ -810,82 +559,91 @@ fn a_module_launch_that_also_names_a_program_runs_under_its_cwds_venv() {
     let request_of = |json: &str| {
         let cfg = parse_launch_json(json, ".vscode/launch.json").remove(0);
         let rc = resolve(&cfg, &ctx).unwrap();
-        let cwd = rc.cwd.clone().unwrap_or_else(|| root.to_path_buf());
+        let cwd = rc.cwd.clone().unwrap_or_else(|| root.clone());
         let adapter = Path::new("/home/u/.croft/debug-venv/bin/python");
-        debugpy_request(&rc, &super::config_project_python(&rc, &cwd, root, adapter))
+        debugpy_request(
+            &rc,
+            &super::config_project_python(&rc, &cwd, &root, adapter),
+        )
     };
-    let root_venv = make_venv(root, ".venv");
-    let tools = root.join("tools");
-    std::fs::create_dir_all(&tools).unwrap();
-    let tools_venv = make_venv(&tools, ".venv");
-
-    let both = request_of(
-        r#"[{"name":"T","type":"python","module":"pytest","program":"tools/helper.py"}]"#,
-    );
-    assert_eq!(
-        both["arguments"]["module"], "pytest",
-        "the module is launched"
-    );
+    let program_cfg =
+        r#"[{"name":"P","type":"python","program":"${workspaceFolder}/app/main.py"}]"#;
+    let fallback = request_of(program_cfg)["arguments"]["python"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(
-        both["arguments"].get("program").is_none(),
-        "the program is dropped"
+        fallback.ends_with("python3") && !fallback.contains("debug-venv"),
+        "no venv: python3, got {fallback}"
+    );
+
+    // 2. Root `.venv` matches Run, wins even with empty PATH, and drives launch.json.
+    let root_venv = make_venv(&root, ".venv");
+    assert_eq!(super::project_python_for(&pkg, &root), root_venv);
+    assert_eq!(
+        super::debuggee_python(&pkg, &root, std::env::var_os("PATH").as_deref()),
+        Some(root_venv.clone())
+    );
+    let empty_path = std::env::join_paths([root.join("empty-bin")]).unwrap();
+    assert_eq!(
+        super::debuggee_python(&pkg, &root, Some(&empty_path)),
+        Some(root_venv.clone())
+    );
+    let req =
+        crate::dap::session::launch_request(&file, &super::project_python_for(&pkg, &root), false);
+    assert_eq!(req["arguments"]["python"][0], &*root_venv.to_string_lossy());
+    assert_eq!(
+        App::run_spec_for(&file, &root).unwrap().program,
+        root_venv.to_string_lossy()
     );
     assert_eq!(
-        both["arguments"]["python"][0],
-        &*root_venv.to_string_lossy(),
-        "the module runs under its cwd's venv, not the dropped program's"
+        request_of(program_cfg)["arguments"]["python"][0],
+        &*root_venv.to_string_lossy()
     );
 
-    let program = request_of(r#"[{"name":"P","type":"python","program":"tools/helper.py"}]"#);
-    assert_eq!(
-        program["arguments"]["python"][0],
-        &*tools_venv.to_string_lossy(),
-        "a program launch keeps the venv beside its program"
-    );
-}
-
-/// #864 guard: the debuggee's interpreter is looked up no higher than the
-/// workspace root, as Run's is. A venv in the folder above the workspace
-/// belongs to some other project and is not picked up.
-#[test]
-fn a_venv_above_the_workspace_is_not_the_debuggee_interpreter() {
-    let tmp = tempfile::tempdir().unwrap();
-    let outside = make_venv(tmp.path(), ".venv");
-    let root = tmp.path().join("proj");
-    let pkg = root.join("pkg");
-    std::fs::create_dir_all(&pkg).unwrap();
-
-    assert_eq!(
-        super::debuggee_python(&pkg, &root, None),
-        None,
-        "a venv above the workspace is not the project's"
-    );
-    let py = super::project_python_for(&pkg, &root);
-    assert_ne!(py, outside, "nor Run's");
-    assert!(!py.starts_with(tmp.path()), "got {}", py.display());
-}
-
-/// #864 guard: a nearer venv beats the workspace root's, for the debuggee
-/// exactly as for Run, so a sub-project debugs against its own packages.
-#[test]
-fn a_nearer_venv_beats_the_workspace_roots_for_the_debuggee() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let root_venv = make_venv(root, ".venv");
+    // 3. Nearer venv beats root `.venv` for sub-project files, module cwd, and program dir;
+    //    `module` + `program` drops `program` and uses cwd's venv; explicit `python` wins.
     let svc = root.join("svc");
     std::fs::create_dir_all(&svc).unwrap();
     let svc_venv = make_venv(&svc, "venv");
-
     assert_eq!(
-        super::debuggee_python(&svc, root, None),
+        super::debuggee_python(&svc, &root, None),
         Some(svc_venv.clone())
     );
-    assert_eq!(super::project_python_for(&svc, root), svc_venv);
+    assert_eq!(super::project_python_for(&svc, &root), svc_venv);
     assert_eq!(
-        super::debuggee_python(root, root, None),
+        super::debuggee_python(&root, &root, None),
         Some(root_venv.clone())
     );
-    assert_eq!(super::project_python_for(root, root), root_venv);
+    assert_eq!(
+        request_of(r#"[{"name":"M","type":"python","module":"svc.main","cwd":"svc"}]"#)["arguments"]
+            ["python"][0],
+        &*svc_venv.to_string_lossy()
+    );
+    let tools = root.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let tools_venv = make_venv(&tools, ".venv");
+    let both = request_of(
+        r#"[{"name":"T","type":"python","module":"pytest","program":"tools/helper.py"}]"#,
+    );
+    assert_eq!(both["arguments"]["module"], "pytest");
+    assert!(both["arguments"].get("program").is_none());
+    assert_eq!(
+        both["arguments"]["python"][0],
+        &*root_venv.to_string_lossy(),
+        "module launch uses cwd's venv, not the dropped program's"
+    );
+    assert_eq!(
+        request_of(r#"[{"name":"P","type":"python","program":"tools/helper.py"}]"#)["arguments"]["python"]
+            [0],
+        &*tools_venv.to_string_lossy()
+    );
+    assert_eq!(
+        request_of(
+            r#"[{"name":"E","type":"python","program":"app/main.py","python":"/opt/py/bin/python3.9"}]"#
+        )["arguments"]["python"],
+        "/opt/py/bin/python3.9"
+    );
 }
 
 /// A stand-in venv interpreter ([`make_venv`]) whose `pyvenv.cfg` says it
@@ -900,62 +658,127 @@ fn make_venv_of(dir: &Path, venv_name: &str, version: &str) -> PathBuf {
     py
 }
 
-/// #864: a debuggee interpreter older than 3.14 is named, since 3.14 is
-/// attach's floor (PEP 768) and not launch's.
+/// #864: `debuggee_python_note` refuses interpreters below debugpy's 3.10
+/// floor, notes 3.10–3.13 with the 3.14 attach floor, stays silent for 3.14+
+/// or unreadable versions, and F5 refuses an under-floor `.venv` before
+/// spawning an adapter.
 #[test]
-fn a_debuggee_older_than_3_14_is_named_with_the_attach_floor() {
+fn python_debuggee_version_notes_and_f5_floor_refusal() {
     let tmp = tempfile::tempdir().unwrap();
-    let py = make_venv_of(tmp.path(), ".venv", "3.12.4");
+    for (dir_name, version, expected) in [
+        (
+            "py39",
+            Some("3.9.18"),
+            Err(String::from(
+                "Python 3.9 (py39) is too old to debug: debugpy needs 3.10+",
+            )),
+        ),
+        (
+            "venv",
+            Some("3.10.0"),
+            Ok(Some(String::from(
+                "under Python 3.10 (venv); attach needs 3.14+",
+            ))),
+        ),
+        (
+            "py312",
+            Some("3.12.4"),
+            Ok(Some(String::from(
+                "under Python 3.12 (py312); attach needs 3.14+",
+            ))),
+        ),
+        ("py314", Some("3.14.0"), Ok(None)),
+        ("py315", Some("3.15.1"), Ok(None)),
+        ("unknown", None, Ok(None)),
+    ] {
+        let py = match version {
+            Some(v) => make_venv_of(tmp.path(), dir_name, v),
+            None => make_venv(tmp.path(), dir_name),
+        };
+        assert_eq!(super::debuggee_python_note(&py), expected, "{dir_name}");
+    }
+
+    // End-to-end F5 refusal on a project `.venv` older than 3.10.
+    let proj = tempfile::tempdir().unwrap();
+    let root = proj.path().canonicalize().unwrap();
+    make_venv_of(&root, ".venv", "3.9.18");
+    let file = root.join("main.py");
+    std::fs::write(&file, "print('hi')\n").unwrap();
+    let mut app = App::new(root).unwrap();
+    app.editor.open(&file).unwrap();
+    app.debug_start_or_continue();
+    let started = !app.debug.sessions.is_empty();
+    if started {
+        app.debug_stop();
+    }
     assert_eq!(
-        super::debuggee_python_note(&py),
-        Ok(Some(String::from(
-            "under Python 3.12 (.venv); attach needs 3.14+"
-        )))
+        app.status, "Python 3.9 (.venv) is too old to debug: debugpy needs 3.10+",
+        "a session started: {started}"
     );
+    assert!(!started);
+    assert!(app.run_debug.feedback_is_error);
 }
 
-/// #864 guard: 3.14 and newer say nothing, and neither does an interpreter
-/// whose version cannot be read (the launch then speaks for itself).
+/// #864, #1398: `launch_request_python` reads string/array `python` or legacy
+/// `pythonPath`, resolving relative paths against `cwd`, `program`'s folder, or
+/// adapter folder while keeping bare/absolute paths as written; `debug_test_python`
+/// checks a debug-test config's interpreter over the project or debug venv.
 #[test]
-fn a_3_14_debuggee_or_an_unreadable_one_gets_no_note() {
-    let tmp = tempfile::tempdir().unwrap();
-    let py314 = make_venv_of(tmp.path(), "py314", "3.14.0");
-    assert_eq!(super::debuggee_python_note(&py314), Ok(None));
-    let py315 = make_venv_of(tmp.path(), "py315", "3.15.1");
-    assert_eq!(super::debuggee_python_note(&py315), Ok(None));
-    let unknown = make_venv(tmp.path(), "unknown");
-    assert_eq!(super::debuggee_python_note(&unknown), Ok(None));
-}
-
-/// #864: an interpreter below debugpy's own floor (3.10) cannot host the
-/// debuggee at all, so the launch refuses it by name. 3.10 itself is fine.
-#[test]
-fn a_debuggee_debugpy_cannot_run_under_is_refused() {
-    let tmp = tempfile::tempdir().unwrap();
-    let old = make_venv_of(tmp.path(), ".venv", "3.9.18");
-    assert_eq!(
-        super::debuggee_python_note(&old),
-        Err(String::from(
-            "Python 3.9 (.venv) is too old to debug: debugpy needs 3.10+"
-        ))
-    );
-    let floor = make_venv_of(tmp.path(), "venv", "3.10.0");
-    assert_eq!(
-        super::debuggee_python_note(&floor),
-        Ok(Some(String::from(
-            "under Python 3.10 (venv); attach needs 3.14+"
-        )))
-    );
-}
-
-/// #1398 review: Debug Test's version check reads the interpreter a
-/// debug-test config names, not the project `.venv` it replaced, and
-/// checks nothing when the debug venv only stands in for a project that
-/// has no interpreter of its own.
-#[test]
-fn a_debug_test_configs_interpreter_is_the_one_checked() {
+fn launch_and_debug_test_python_interpreter_extraction() {
     use crate::dap::configs::{SubstCtx, parse_launch_json, resolve, with_debug_test_config};
+    use serde_json::json;
+
     let root = Path::new("/work/proj");
+    for (label, args, expected) in [
+        (
+            "string python",
+            json!({ "python": "/opt/py/bin/python3.9" }),
+            Some("/opt/py/bin/python3.9"),
+        ),
+        (
+            "array python",
+            json!({ "python": ["/p/.venv/bin/python", "-X", "dev"] }),
+            Some("/p/.venv/bin/python"),
+        ),
+        (
+            "legacy pythonPath",
+            json!({ "pythonPath": "/legacy/python" }),
+            Some("/legacy/python"),
+        ),
+        ("no python", json!({ "program": "a.py" }), None),
+        (
+            "relative to cwd",
+            json!({ "python": ".venv/bin/python", "cwd": "/work/proj/api" }),
+            Some("/work/proj/api/.venv/bin/python"),
+        ),
+        (
+            "relative to program dir",
+            json!({ "python": ["venv/bin/python", "-X", "dev"], "program": "/work/proj/tools/run.py" }),
+            Some("/work/proj/tools/venv/bin/python"),
+        ),
+        (
+            "relative to adapter dir for module",
+            json!({ "python": "./py/bin/python", "module": "pytest" }),
+            Some("/work/proj/py/bin/python"),
+        ),
+        (
+            "bare name stays PATH lookup",
+            json!({ "python": "python3", "cwd": "/work/proj/api" }),
+            Some("python3"),
+        ),
+        (
+            "absolute stays as written",
+            json!({ "python": "/opt/py/bin/python3.12", "cwd": "/work/proj/api" }),
+            Some("/opt/py/bin/python3.12"),
+        ),
+    ] {
+        assert_eq!(
+            super::launch_request_python(&json!({ "arguments": args }), root),
+            expected.map(PathBuf::from),
+            "{label}"
+        );
+    }
+
     let ctx = SubstCtx {
         workspace_folder: root.to_path_buf(),
         file: None,
@@ -972,14 +795,22 @@ fn a_debug_test_configs_interpreter_is_the_one_checked() {
     );
     let rc = resolve(&cfgs[0], &ctx).unwrap();
     let adapter = Path::new("/debug-venv/bin/python");
-    let req = with_debug_test_config(base("/work/proj/.venv/bin/python"), &rc);
     assert_eq!(
-        super::debug_test_python(&req, root, adapter, true),
+        super::debug_test_python(
+            &with_debug_test_config(base("/work/proj/.venv/bin/python"), &rc),
+            root,
+            adapter,
+            true
+        ),
         Some(PathBuf::from("/opt/py314/bin/python"))
     );
-    let req = with_debug_test_config(base("/debug-venv/bin/python"), &rc);
     assert_eq!(
-        super::debug_test_python(&req, root, adapter, false),
+        super::debug_test_python(
+            &with_debug_test_config(base("/debug-venv/bin/python"), &rc),
+            root,
+            adapter,
+            false
+        ),
         Some(PathBuf::from("/opt/py314/bin/python")),
         "a config's python is checked even when no project one was found"
     );
@@ -993,110 +824,13 @@ fn a_debug_test_configs_interpreter_is_the_one_checked() {
     );
 }
 
-/// #864: a launch.json config's version check reads the interpreter the
-/// request actually runs: its `python` (a path or a command line) or the
-/// legacy `pythonPath`, and nothing for a request that names neither.
+/// #864, #2808: with no project venv, `debuggee_python` returns `None` when
+/// PATH lacks a runnable `python3`, skips non-executable `python3` entries,
+/// and picks the first executable `python3` on PATH.
+#[cfg(unix)]
 #[test]
-fn a_launch_requests_own_interpreter_is_the_one_checked() {
-    use serde_json::json;
-    let python = |args: serde_json::Value| {
-        super::launch_request_python(&json!({ "arguments": args }), Path::new("/work/proj"))
-    };
-    assert_eq!(
-        python(json!({ "python": "/opt/py/bin/python3.9" })),
-        Some(PathBuf::from("/opt/py/bin/python3.9"))
-    );
-    assert_eq!(
-        python(json!({ "python": ["/p/.venv/bin/python", "-X", "dev"] })),
-        Some(PathBuf::from("/p/.venv/bin/python"))
-    );
-    assert_eq!(
-        python(json!({ "pythonPath": "/legacy/python" })),
-        Some(PathBuf::from("/legacy/python"))
-    );
-    assert_eq!(python(json!({ "program": "a.py" })), None);
-}
-
-/// #864 review: a relative interpreter in launch.json is found where
-/// debugpy starts it: the request's `cwd`, else a program's folder, else
-/// the folder the adapter runs in. The version check used to run it from
-/// croft's own folder, which can hold a different file of that name.
-#[test]
-fn a_relative_launch_python_is_checked_where_debugpy_runs_it() {
-    use serde_json::json;
-    let python = |args: serde_json::Value| {
-        super::launch_request_python(&json!({ "arguments": args }), Path::new("/work/proj"))
-    };
-    assert_eq!(
-        python(json!({ "python": ".venv/bin/python", "cwd": "/work/proj/api" })),
-        Some(PathBuf::from("/work/proj/api/.venv/bin/python")),
-        "from the request's cwd"
-    );
-    assert_eq!(
-        python(json!({
-            "python": ["venv/bin/python", "-X", "dev"],
-            "program": "/work/proj/tools/run.py"
-        })),
-        Some(PathBuf::from("/work/proj/tools/venv/bin/python")),
-        "from the program's folder when the request names no cwd"
-    );
-    assert_eq!(
-        python(json!({ "python": "./py/bin/python", "module": "pytest" })),
-        Some(PathBuf::from("/work/proj/py/bin/python")),
-        "from the adapter's folder for a module launch"
-    );
-}
-
-/// #864 review guard: only a relative path with a folder in it moves. A
-/// bare name is a PATH lookup for debugpy too, and an absolute path is
-/// already where it is.
-#[test]
-fn a_bare_or_absolute_launch_python_is_checked_as_written() {
-    use serde_json::json;
-    let python = |args: serde_json::Value| {
-        super::launch_request_python(&json!({ "arguments": args }), Path::new("/work/proj"))
-    };
-    assert_eq!(
-        python(json!({ "python": "python3", "cwd": "/work/proj/api" })),
-        Some(PathBuf::from("python3"))
-    );
-    assert_eq!(
-        python(json!({ "python": "/opt/py/bin/python3.12", "cwd": "/work/proj/api" })),
-        Some(PathBuf::from("/opt/py/bin/python3.12"))
-    );
-}
-
-/// #864, through F5: a project venv debugpy cannot run under is refused
-/// before any adapter starts, on the status line and the panel.
-#[test]
-fn f5_refuses_a_project_venv_too_old_for_debugpy() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    make_venv_of(&root, ".venv", "3.9.18");
-    let file = root.join("main.py");
-    std::fs::write(&file, "print('hi')\n").unwrap();
-    let mut app = App::new(root.clone()).unwrap();
-    app.editor.open(&file).unwrap();
-    app.debug_start_or_continue();
-    let started = !app.debug.sessions.is_empty();
-    if started {
-        app.debug_stop();
-    }
-    assert_eq!(
-        app.status, "Python 3.9 (.venv) is too old to debug: debugpy needs 3.10+",
-        "a session started: {started}"
-    );
-    assert!(!started);
-    assert!(app.run_debug.feedback_is_error);
-}
-
-/// #864 regression guard: with no venv and no `python3` on PATH, a bare
-/// `python3` cannot start, where the launch used to run under the debug
-/// venv. Nothing is found, so the launch keeps the debug venv's python; a
-/// `python3` on PATH is still preferred, as for Run.
-#[test]
-fn a_debuggee_with_no_venv_and_no_python3_is_left_to_the_debug_venv() {
-    use std::os::unix::fs::PermissionsExt;
+fn debuggee_python_path_fallback_skips_non_executable_python3() {
+    use std::os::unix::fs::PermissionsExt as _;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("proj");
     let pkg = root.join("pkg");
@@ -1107,49 +841,40 @@ fn a_debuggee_with_no_venv_and_no_python3_is_left_to_the_debug_venv() {
     assert_eq!(super::debuggee_python(&pkg, &root, Some(&no_python)), None);
     assert_eq!(super::debuggee_python(&pkg, &root, None), None, "no PATH");
 
-    let bin = tmp.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("python3"), b"#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(bin.join("python3"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let with_python = std::env::join_paths([&empty, &bin]).unwrap();
+    let (non_exec, exec) = (tmp.path().join("a"), tmp.path().join("b"));
+    for (dir, mode) in [(&non_exec, 0o644), (&exec, 0o755)] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("python3"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dir.join("python3"), std::fs::Permissions::from_mode(mode))
+            .unwrap();
+    }
+    let path = std::env::join_paths([&empty, &non_exec, &exec]).unwrap();
     assert_eq!(
-        super::debuggee_python(&pkg, &root, Some(&with_python)),
-        Some(bin.join("python3"))
+        super::debuggee_python(&pkg, &root, Some(&path)),
+        Some(exec.join("python3"))
     );
 }
 
-/// #864 guard: the fallback never overrides a venv the project has, even
-/// with nothing on PATH.
+/// #1400: F5 and Debug Test save all dirty tabs before launching (even when
+/// Run and Debug is hidden, surfacing errors on the status bar), while
+/// `save_before_debug = false` warns without saving, externally modified files
+/// are never overwritten blind, and clean files are left untouched.
 #[test]
-fn a_project_venv_is_the_debuggee_whatever_path_holds() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let venv = make_venv(root, ".venv");
-    let pkg = root.join("pkg");
-    std::fs::create_dir_all(&pkg).unwrap();
-    let empty = std::env::join_paths([root.join("empty-bin")]).unwrap();
-    assert_eq!(super::debuggee_python(&pkg, root, Some(&empty)), Some(venv));
-}
-
-/// #1400: F5 writes the unsaved tab before the launch, so the debuggee
-/// runs the text the breakpoints were set against.
-#[test]
-fn f5_saves_the_unsaved_buffer_before_launching() {
+fn save_before_debug_saves_dirty_tabs_and_respects_disabled_conflicts_and_clean_files() {
+    // 1. Active dirty tab is saved by F5, and launch errors reach the status bar
+    //    even with Explorer focused (Run/Debug hidden).
     let (_tmp, mut app, file) = app_with_unsaved_pinned_file("notes.txt");
+    app.set_sidebar_view(SidebarView::Explorer);
     app.debug_start_or_continue();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nold\n");
     assert!(!app.editor.dirty);
     assert!(
         app.status.starts_with("No debugger for .txt files"),
-        "the launch itself still runs and reports: {}",
+        "the launch itself still runs and reports on the status bar: {}",
         app.status
     );
-}
 
-/// #1400: every dirty tab is saved, not only the one being debugged: the
-/// debuggee imports the others.
-#[test]
-fn f5_saves_every_unsaved_tab_not_only_the_active_one() {
+    // 2. Non-active dirty tabs are saved too.
     let (tmp, mut app, helper) = app_with_unsaved_pinned_file("helper.txt");
     let main = tmp.path().canonicalize().unwrap().join("main.txt");
     std::fs::write(&main, "main\n").unwrap();
@@ -1157,21 +882,14 @@ fn f5_saves_every_unsaved_tab_not_only_the_active_one() {
     app.debug_start_or_continue();
     assert_eq!(std::fs::read_to_string(&helper).unwrap(), "new\nold\n");
     assert_eq!(app.unsaved_count(), 0);
-}
 
-/// #1400: Debug Test saves too: the test runs from the files on disk.
-#[test]
-fn debug_test_saves_the_unsaved_buffer_before_launching() {
+    // 3. Debug Test saves dirty buffers before launching too.
     let (_tmp, mut app, file) = app_with_unsaved_pinned_file("test_x.txt");
     app.debug_named_test(String::from("test_x"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nold\n");
     assert_eq!(app.status, "No test runner detected in this workspace");
-}
 
-/// #1400 negative: with `debug.saveBeforeStart: "none"` the file on disk
-/// is left alone, and the status says the debuggee runs the saved file.
-#[test]
-fn with_save_before_debug_off_f5_leaves_the_disk_and_warns() {
+    // 4. `save_before_debug = false` leaves disk alone, warns, and still launches.
     let (_tmp, mut app, file) = app_with_unsaved_pinned_file("notes.txt");
     app.save_before_debug = false;
     app.debug_start_or_continue();
@@ -1188,12 +906,8 @@ fn with_save_before_debug_off_f5_leaves_the_disk_and_warns() {
         "{}",
         app.status
     );
-}
 
-/// #1400 negative: a tab whose file changed on disk is never overwritten
-/// blind to start a launch; it stays unsaved and the status says so.
-#[test]
-fn f5_never_overwrites_a_file_changed_on_disk() {
+    // 5. Externally modified file on disk is never overwritten blind.
     let (_tmp, mut app, file) = app_with_unsaved_pinned_file("notes.txt");
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&file, "theirs, changed elsewhere\n").unwrap();
@@ -1208,12 +922,8 @@ fn f5_never_overwrites_a_file_changed_on_disk() {
         "{}",
         app.status
     );
-}
 
-/// #1400 negative: with nothing unsaved, a launch writes nothing and says
-/// nothing about saving.
-#[test]
-fn f5_with_nothing_unsaved_writes_nothing() {
+    // 6. With nothing unsaved, F5 writes nothing and omits any unsaved warning.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let file = root.join("notes.txt");
@@ -1340,48 +1050,6 @@ fn debug_a_cargo_test_builds_off_the_ui_thread() {
     );
 }
 
-/// When a debug session ends after breakpoints were set but none was ever hit,
-/// the feedback says so explicitly rather than the opaque "Debug session ended".
-#[test]
-fn debug_end_message_flags_a_program_that_exited_without_hitting_a_breakpoint() {
-    assert_eq!(
-        debug_end_message(true, false),
-        "Program exited without hitting a breakpoint"
-    );
-    // A breakpoint was hit (ever_stopped), or none were set: plain end message.
-    assert_eq!(debug_end_message(true, true), "Debug session ended");
-    assert_eq!(debug_end_message(false, false), "Debug session ended");
-}
-
-/// The debug console (program output) stays visible after the session ends, so a
-/// fast-exiting program's output/errors aren't wiped before the user can read
-/// them. A fresh idle panel (no ended session) shows no console.
-#[test]
-fn debug_console_is_retained_after_the_session_ends() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug.console = vec![
-        crate::ansi_text::AnsiLine::plain("hello from program"),
-        crate::ansi_text::AnsiLine::plain("all done"),
-    ];
-    app.run_debug.session_ended = true;
-    app.refresh_debug_panel();
-    assert!(
-        app.run_debug
-            .console_tail
-            .contains(&crate::ansi_text::AnsiLine::plain("all done")),
-        "the ended session's console output must stay visible"
-    );
-
-    // A fresh idle panel (never ran, or a new run reset the flag) shows nothing.
-    app.run_debug.session_ended = false;
-    app.refresh_debug_panel();
-    assert!(
-        app.run_debug.console_tail.is_empty(),
-        "the idle Run panel must not show stale console output"
-    );
-}
-
 #[test]
 fn add_watch_via_the_palette_prompt_then_clear_all() {
     use crate::widgets::input_prompt::InputPurpose;
@@ -1418,33 +1086,12 @@ fn add_watch_via_the_palette_prompt_then_clear_all() {
     assert!(app.status.contains("Removed 1 watch expression"));
 }
 
+/// #250: the debug config picker lists active-file, launch configs, and Add
+/// Configuration, surfaces unsupported adapter types cleanly, resets to active
+/// file when chosen, and the config row counts both configurations and
+/// compounds (including compounds-only workspaces).
 #[test]
-fn lldb_program_resolves_against_the_session_cwd_not_crofts() {
-    let tmp = tempfile::tempdir().unwrap();
-    let cwd = tmp.path().join("proj");
-    std::fs::create_dir_all(cwd.join("target/debug")).unwrap();
-    std::fs::write(cwd.join("target/debug/app"), b"bin").unwrap();
-    let resolved = resolve_lldb_program("target/debug/app", &cwd).expect("exists under cwd");
-    assert_eq!(resolved, cwd.join("target/debug/app"));
-    assert!(resolved.is_absolute());
-    // A missing relative program errors with the RESOLVED path, so the
-    // message says where croft actually looked.
-    let err = resolve_lldb_program("target/release/app", &cwd).unwrap_err();
-    assert!(
-        err.contains(&cwd.join("target/release/app").display().to_string()),
-        "{err}"
-    );
-    // Absolute programs are taken as written.
-    let abs = cwd.join("target/debug/app");
-    let abs_str = abs.to_string_lossy().into_owned();
-    assert_eq!(
-        resolve_lldb_program(&abs_str, Path::new("/somewhere/else")).unwrap(),
-        abs
-    );
-}
-
-#[test]
-fn debug_config_picker_lists_configs_and_selection_drives_f5() {
+fn debug_config_picker_and_row_count_configs_and_compounds() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
     std::fs::write(
@@ -1466,8 +1113,6 @@ fn debug_config_picker_lists_configs_and_selection_drives_f5() {
     assert!(picker.rows[0].label.contains("active file"));
     assert!(picker.rows[1].label.contains("API"));
 
-    // Confirming a config remembers it as the F5 target. The unsupported
-    // type must surface a named error, not vanish from the picker silently.
     app.list_picker.as_mut().unwrap().selected = 2;
     app.confirm_list_picker();
     assert_eq!(app.selected_debug_config.as_deref(), Some("Javan"));
@@ -1482,38 +1127,25 @@ fn debug_config_picker_lists_configs_and_selection_drives_f5() {
         app.status
     );
 
-    // The zero-config entry clears the selection.
     app.open_debug_config_picker();
     app.list_picker.as_mut().unwrap().selected = 0;
     app.confirm_list_picker();
     assert_eq!(app.selected_debug_config, None);
-}
 
-/// #250: the Run and Debug panel's config row is the documented way to reach
-/// the picker — both KEYBINDINGS.md and LAYOUT.md say so, and LAYOUT.md says
-/// compounds "are listed too". But the row is gated on a count that only
-/// covered `discover_configs`, so a workspace declaring ONLY compounds had no
-/// row at all: `config_row_label`'s `(None, 0)` arm suppresses it, the render
-/// never runs, `last_config_area` stays zero-sized, and the click guard on
-/// `width > 0` refuses. The picker lists the compounds; nothing opens it.
-#[test]
-fn the_config_row_counts_compounds_so_a_compounds_only_workspace_still_has_one() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".croft")).unwrap();
+    // Config row counts configurations + compounds, and stays visible in a
+    // compounds-only workspace.
+    let mixed = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(mixed.path().join(".croft")).unwrap();
     std::fs::write(
-        tmp.path().join(".croft/launch.json"),
+        mixed.path().join(".croft/launch.json"),
         r#"{"configurations":[{"name":"Server","type":"python","program":"s.py"}],
             "compounds":[{"name":"Full Stack","configurations":["Server"]}]}"#,
     )
     .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut app = App::new(mixed.path().to_path_buf()).unwrap();
     app.refresh_run_debug();
-    assert_eq!(
-        app.run_debug.config_count, 2,
-        "one configuration plus one compound — the row counts what the picker lists"
-    );
+    assert_eq!(app.run_debug.config_count, 2);
 
-    // The case that loses the row entirely rather than merely undercounting.
     let only = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(only.path().join(".croft")).unwrap();
     std::fs::write(
@@ -1526,28 +1158,8 @@ fn the_config_row_counts_compounds_so_a_compounds_only_workspace_still_has_one()
     app2.refresh_run_debug();
     assert_eq!(
         app2.run_debug.config_count, 1,
-        "a compounds-only workspace must still get a row, or the documented \
-         route to the picker does not exist for it"
+        "a compounds-only workspace must still get a config row"
     );
-    // `config_row_label` is private to the widget module; the count is the
-    // input its `(None, 0)` suppression arm reads, so a non-zero count here is
-    // what makes the row exist. run_debug.rs's own unit test covers the arm.
-}
-
-#[test]
-fn refresh_run_debug_syncs_the_config_row() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".croft")).unwrap();
-    std::fs::write(
-        tmp.path().join(".croft/launch.json"),
-        r#"[ { "name": "One", "type": "python", "program": "a.py" } ]"#,
-    )
-    .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.selected_debug_config = Some(String::from("One"));
-    app.refresh_run_debug();
-    assert_eq!(app.run_debug.config_count, 1);
-    assert_eq!(app.run_debug.selected_config.as_deref(), Some("One"));
 }
 
 /// Two workspaces, each with one launch.json configuration of its own and,
@@ -1572,206 +1184,140 @@ fn two_workspaces_with_launch_configs() -> (tempfile::TempDir, PathBuf, PathBuf)
     (tmp, a, b)
 }
 
-/// #2902: the configuration F5 starts was picked from one workspace's
-/// launch.json, so a workspace switch forgets it. Kept, Run and Debug
-/// showed the old workspace's name, and F5 said it "no longer exists"
-/// before debugging the active file.
+/// #2902: `refresh_run_debug` syncs the config row, and switching workspaces
+/// forgets any picked configuration or compound and immediately recounts
+/// entries when Run and Debug is already shown.
 #[test]
-fn a_workspace_switch_forgets_the_picked_launch_configuration() {
+fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     let (_tmp, a, b) = two_workspaces_with_launch_configs();
-    let mut app = App::new(a).unwrap();
+
+    // 1. Picked launch configuration is synced and forgotten on switch.
+    let mut app = App::new(a.clone()).unwrap();
     app.selected_debug_config = Some(String::from("Run API"));
     app.refresh_run_debug();
+    assert_eq!(app.run_debug.config_count, 2);
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("Run API"));
-
-    app.change_workspace_root(b);
+    app.change_workspace_root(b.clone());
     assert_eq!(app.selected_debug_config, None);
     assert_eq!(app.run_debug.selected_config, None, "before any refresh");
     app.refresh_run_debug();
     assert_eq!(app.run_debug.selected_config, None);
-    assert_eq!(
-        app.run_debug.config_count, 1,
-        "the new workspace's own entry"
-    );
-}
+    assert_eq!(app.run_debug.config_count, 1);
 
-/// #2902, the compound F5 starts: picked from the old workspace's
-/// launch.json, it goes with the switch too.
-#[test]
-fn a_workspace_switch_forgets_the_picked_compound() {
-    let (_tmp, a, b) = two_workspaces_with_launch_configs();
-    let mut app = App::new(a).unwrap();
+    // 2. Picked compound is forgotten on switch too.
+    let mut app = App::new(a.clone()).unwrap();
     app.selected_debug_compound = Some(String::from("Stack"));
     app.refresh_run_debug();
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("Stack"));
-
-    app.change_workspace_root(b);
+    app.change_workspace_root(b.clone());
     app.refresh_run_debug();
     assert_eq!(app.selected_debug_compound, None);
     assert_eq!(app.run_debug.selected_config, None);
-}
 
-/// #2902 review: a workspace switch made while Run and Debug is shown (a
-/// Zoxide jump, Open Workspace from File) shows the new workspace's entry
-/// count at once. Only opening the view counted them, so the row kept the
-/// old workspace's count, or stayed hidden over one with entries.
-#[test]
-fn a_workspace_switch_with_run_and_debug_shown_counts_the_new_entries() {
-    let (_tmp, a, b) = two_workspaces_with_launch_configs();
+    // 3. Switching while Run and Debug is shown immediately updates the count.
     let mut app = App::new(a).unwrap();
     app.set_sidebar_view(SidebarView::RunDebug);
-    assert_eq!(
-        app.run_debug.config_count, 2,
-        "a configuration and a compound"
-    );
-
+    assert_eq!(app.run_debug.config_count, 2);
     app.change_workspace_root(b);
-    assert_eq!(
-        app.run_debug.config_count, 1,
-        "the new workspace's own entry"
-    );
+    assert_eq!(app.run_debug.config_count, 1);
     assert_eq!(app.run_debug.selected_config, None);
 }
 
-/// "N of M started" must count sessions, not call sites.
-///
-/// `launch_resolved_into_set` returns `()` on every validation, spawn and
-/// attach failure, so the member launcher reported `Launched` unconditionally
-/// and the summary counted members that never started. CI caught the extreme
-/// form of it on a runner with no Python adapter: "2 session(s), showing ?"
-/// over an entirely empty set.
-///
-/// The assertion is the INVARIANT, not a number: a session exists for each
-/// one the report claims. A literal count would only restate whichever host
-/// ran it - this Mac starts the good member, CI starts nothing.
+/// Compound launch reports only sessions that actually started (never
+/// "showing ?"), and preserves the name and reason of any member skipped for
+/// declaring its own `preLaunchTask`.
 #[test]
-fn a_member_that_fails_to_start_is_not_counted_as_started() {
+fn compound_launch_reports_failed_and_task_skipped_members_accurately() {
+    // 1. Unresolvable member never joins the live set and is not counted as started (6597c04).
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-    // `Broken` names an adapter croft cannot resolve, so it can never start
-    // on any host; `Server` starts wherever debugpy exists.
     std::fs::write(
         tmp.path().join(".vscode/launch.json"),
         r#"{ "configurations": [
             { "name": "Server", "type": "python", "request": "launch", "program": "s.py" },
-            { "name": "Broken", "type": "no-such-debugger", "request": "launch", "program": "b.py" }
-        ],
-        "compounds": [
-            { "name": "Mixed", "configurations": ["Server", "Broken"] }
-        ]}"#,
-    )
-    .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    app.open_debug_config_picker();
-    let row = app
-        .list_picker
-        .as_ref()
-        .unwrap()
-        .rows
-        .iter()
-        .position(|r| r.label.starts_with("Mixed"))
-        .expect("the compound is listed");
-    app.list_picker.as_mut().unwrap().selected = row;
-    app.confirm_list_picker();
-
-    let live = app.debug.sessions.names();
-    assert!(
-        !live.contains(&"Broken".to_string()),
-        "the unresolvable member never joins the set: {live:?}"
-    );
-    let reported = app
-        .run_debug
-        .feedback
-        .clone()
-        .unwrap_or_else(|| app.status.clone());
-    if live.is_empty() {
-        assert!(
-            reported.contains("started no sessions"),
-            "an empty set is reported as empty, never as live sessions: {reported}"
-        );
-    } else {
-        assert!(
-            reported.contains(&format!("{} of 2", live.len())),
-            "the count names the sessions that exist ({}), not the members attempted: {reported}",
-            live.len()
-        );
-    }
-    assert!(
-        !reported.contains("showing ?"),
-        "no session is described that cannot be named: {reported}"
-    );
-}
-
-/// A member croft declines to start must be NAMED where the user will see it.
-///
-/// `launch_compound_members` builds that line into `run_debug.feedback`, and
-/// it is the only place the skipped member's name appears - `status` carries
-/// the compound and a count, never which member is missing. `reveal_debug_view`
-/// runs `refresh_run_debug`, which clears `feedback`, so calling it AFTER the
-/// assignment wiped the line before it could be drawn and the compound ran
-/// fewer sessions than asked for with nothing said about it.
-///
-/// The assertion is on the member's NAME in the surviving feedback. Asserting
-/// `feedback.is_some()` would pass on the all-started line too, which names no
-/// skipped member and is exactly the case this must distinguish from.
-#[test]
-fn a_compound_member_skipped_for_its_own_task_is_named_in_the_feedback() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-    // `Client` declares its own preLaunchTask, so croft refuses to debug it
-    // against whatever the last build left behind. `Server` has none and runs.
-    std::fs::write(
-        tmp.path().join(".vscode/launch.json"),
-        r#"{ "configurations": [
-            { "name": "Server", "type": "python", "request": "launch", "program": "s.py" },
+            { "name": "Broken", "type": "no-such-debugger", "request": "launch", "program": "b.py" },
             { "name": "Client", "type": "python", "request": "launch", "program": "c.py",
               "preLaunchTask": "build-client" }
         ],
         "compounds": [
+            { "name": "Mixed", "configurations": ["Server", "Broken"] },
             { "name": "Pair", "configurations": ["Server", "Client"] }
         ]}"#,
     )
     .unwrap();
+    let start_mixed = |tooling: std::sync::Arc<dyn crate::dap::install::DebugTooling>| {
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.debug.tooling = tooling;
+        pick_debug_row(&mut app, "Mixed");
+        let live = app.debug.sessions.names();
+        let reported = app
+            .run_debug
+            .feedback
+            .clone()
+            .unwrap_or_else(|| app.status.clone());
+        (live, reported)
+    };
+    let missing_adapter = crate::dap::install::Ready::Python(tmp.path().join("no-such-python"));
+    let (live, reported) = start_mixed(std::sync::Arc::new(HeldTooling {
+        release: std::sync::Mutex::new(std::sync::mpsc::channel().1),
+        ready: std::sync::Mutex::new(Some(missing_adapter.clone())),
+        will_be: missing_adapter.clone(),
+        fail: None,
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+        looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+    }));
+    assert!(live.is_empty(), "neither member can start: {live:?}");
+    assert!(
+        reported.contains("started no sessions"),
+        "an empty set is reported as empty, never as live sessions: {reported}"
+    );
+    assert!(
+        !reported.contains("showing ?"),
+        "no session is described that cannot be named: {reported}"
+    );
+
+    let (release, held) = std::sync::mpsc::channel();
+    let (live, reported) = start_mixed(std::sync::Arc::new(HeldTooling {
+        release: std::sync::Mutex::new(held),
+        ready: std::sync::Mutex::new(None),
+        will_be: missing_adapter,
+        fail: None,
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+        looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+    }));
+    drop(release);
+    assert!(
+        !live.contains(&"Broken".to_string()),
+        "the unresolvable member never joins the set: {live:?}"
+    );
+    assert!(live.is_empty(), "nothing has started yet: {live:?}");
+    assert!(
+        reported.contains("setting up the debugger for Server"),
+        "the waiting member is named: {reported}"
+    );
+    assert!(
+        !reported.contains("of 2") && !reported.contains("showing ?"),
+        "no session is counted or described before one exists: {reported}"
+    );
+
+    // 2. Member skipped for its own preLaunchTask stays named in surviving feedback.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    app.open_debug_config_picker();
-    let row = app
-        .list_picker
-        .as_ref()
-        .unwrap()
-        .rows
-        .iter()
-        .position(|r| r.label.starts_with("Pair"))
-        .expect("the compound is listed");
-    app.list_picker.as_mut().unwrap().selected = row;
-    app.confirm_list_picker();
-
-    // Whether `Server` can START depends on the host's adapters - CI has none
-    // and this Mac does - but the SKIP is decided at parse time and happens
-    // either way. So the naming is what this pins, and it reads whichever
-    // field carries the report on this path.
+    pick_debug_row(&mut app, "Pair");
     let reported = app
         .run_debug
         .feedback
         .clone()
         .unwrap_or_else(|| app.status.clone());
     assert!(
-        reported.contains("Client"),
-        "the skipped member is named: {reported}"
+        reported.contains("Client") && reported.contains("preLaunchTask"),
+        "the skipped member and reason stay named: {reported}"
     );
-    assert!(
-        reported.contains("preLaunchTask"),
-        "and why it was skipped: {reported}"
-    );
-    // The control for the assertions above: `Client` is never in the running
-    // set, so `contains("Client")` above is not passing on a line that merely
-    // lists every configuration in the file.
     assert!(
         !app.debug.sessions.names().contains(&"Client".to_string()),
         "the skipped member is not running: {:?}",
         app.debug.sessions.names()
     );
+    app.debug_stop();
 }
 
 /// #310 defers compounds that need SEVERAL debug sessions at once. A compound
@@ -1802,78 +1348,41 @@ fn a_single_member_compound_launches_rather_than_citing_the_multi_session_limit(
     )
     .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The debugger tooling is pinned rather than read from this machine:
+    // `~/.croft/debug-venv` is built in the background by whichever test
+    // first asks for it (#2803), so with the machine's tooling a member could
+    // fail, start, or wait for that build depending on the order the suite
+    // ran in, and the waiting case matched neither branch below. Pinned to a
+    // Python adapter that cannot run, every member fails to start, so the
+    // report must say no session started.
+    let missing_adapter = crate::dap::install::Ready::Python(tmp.path().join("no-such-python"));
+    app.debug.tooling = std::sync::Arc::new(HeldTooling {
+        release: std::sync::Mutex::new(std::sync::mpsc::channel().1),
+        ready: std::sync::Mutex::new(Some(missing_adapter.clone())),
+        will_be: missing_adapter,
+        fail: None,
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+        looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+    });
 
-    app.open_debug_config_picker();
-    let idx = app
-        .list_picker
-        .as_ref()
-        .expect("picker open")
-        .rows
-        .iter()
-        .position(|r| r.label.starts_with("Just Server"))
-        .expect("the one-member compound is listed");
-    app.list_picker.as_mut().unwrap().selected = idx;
-    app.confirm_list_picker();
-
+    pick_debug_row(&mut app, "Just Server");
     assert!(
         !app.status.contains("#310"),
         "a one-member compound needs ONE session, so the multi-session \
          deferral does not apply to it: {}",
         app.status
     );
-    // #567: it selects the COMPOUND, not its member. Selecting the member
-    // made F5 relaunch the bare configuration, skipping anything the compound
-    // itself declares (its preLaunchTask).
+    // #567: it selects the COMPOUND, not its member.
     assert_eq!(app.selected_debug_compound.as_deref(), Some("Just Server"));
     assert_eq!(app.selected_debug_config, None);
-    // The selection is assigned BEFORE the launch, which has several
-    // early-return error paths — so the assertion above proves only that the
-    // launch BRANCH was reached. Assert the launch was not refused.
-    // The launch reached a real adapter, so what it does next depends on the
-    // machine: the GitHub runner has no `uv`, and "Debugger setup failed:
-    // running `uv venv`" is a true report about that box, not this fix
-    // regressing. Assert what the fix actually claims - that the refusal is
-    // not the #310 deferral - rather than that nothing went wrong at all,
-    // which made the test a statement about the environment.
     if let Some(feedback) = app.run_debug.feedback.as_deref() {
         assert!(
             !feedback.contains("#310") && !feedback.contains("several debug sessions"),
-            "a one-member compound must not be refused for needing several \
-             sessions; any other environment-dependent failure is not this \
-             test's business: {feedback}"
+            "a one-member compound must not be refused for needing several sessions: {feedback}"
         );
     }
 
-    // The guard that used to hold this line: a multi-member compound was
-    // DEFERRED and named #310. It launches now, which is what #310 built, so
-    // the guard becomes the positive one - the same picker row starts every
-    // member rather than one of them.
-    app.open_debug_config_picker();
-    let multi = app
-        .list_picker
-        .as_ref()
-        .unwrap()
-        .rows
-        .iter()
-        .position(|r| r.label.starts_with("Both"))
-        .expect("the two-member compound is listed");
-    app.list_picker.as_mut().unwrap().selected = multi;
-    app.confirm_list_picker();
-    // Asserting the ABSENCE of the old message proves nothing - any refusal
-    // omits it, and so does an empty status. Pin the OUTCOME: both members
-    // are running, in file order, with the first focused.
-    //
-    // Not a disjunction over "started no sessions". That arm is satisfied by
-    // the zero-session early return, so it passed without ever constraining
-    // the count - and the premise behind it ("no adapter is installed, so
-    // every member fails to start") is simply false here: the compound really
-    // does launch two sessions on this host.
-    // The REPORT must agree with the SET, whatever the host can start. CI has
-    // no Python adapter and starts zero; this Mac has debugpy and starts two.
-    // Pinning either number makes the test a statement about the runner, so
-    // pin the invariant that was actually broken: the count came from the
-    // number of members attempted rather than from the sessions that exist,
-    // and said "2 session(s), showing ?" over an empty set.
+    pick_debug_row(&mut app, "Both");
     let live = app.debug.sessions.names();
     if live.is_empty() {
         assert!(
@@ -1909,77 +1418,46 @@ fn a_single_member_compound_launches_rather_than_citing_the_multi_session_limit(
         "and no longer defers to the session limit: {}",
         app.status
     );
+    app.debug_stop();
 
-    // #318: a compound's own `preLaunchTask` is now RUN rather than refused.
-    // This workspace declares no tasks at all, so the compound naming one is
-    // an error that says which task is missing — the same contract a config's
-    // own task gets, because the user cannot tell the two apart from outside.
-    //
-    // On a FRESH app: the launches above leave a live session, and
-    // `debug_error` does not clear one, so asserting `is_none()` on this app
-    // would be answered by the earlier launch rather than by this path.
+    // #318: missing compound preLaunchTask names the missing task and cites no #318.
     let mut fresh = App::new(tmp.path().to_path_buf()).unwrap();
-    fresh.open_debug_config_picker();
-    let tasked = fresh
-        .list_picker
-        .as_ref()
-        .expect("picker open")
-        .rows
-        .iter()
-        .position(|r| r.label.starts_with("Tasked"))
-        .expect("the task-carrying compound is listed");
-    fresh.list_picker.as_mut().unwrap().selected = tasked;
-    fresh.confirm_list_picker();
+    pick_debug_row(&mut fresh, "Tasked");
     assert!(
         fresh.status.contains("\"build\" not found"),
-        "the error names the task the file asked for, so the user can declare \
-         it rather than guessing: {}",
+        "{}",
         fresh.status
     );
-    assert!(
-        !fresh.status.contains("#318"),
-        "and it no longer cites the unbuilt-feature issue: croft honours this \
-         key now, so naming #318 would report a limitation it does not have: {}",
-        fresh.status
-    );
-    assert!(
-        fresh.pending_debug_launch.is_none(),
-        "nothing parked behind a task that does not exist"
-    );
-    assert!(
-        fresh.debug.sessions.is_empty(),
-        "and nothing launched — starting the member anyway would debug stale \
-         artifacts, which is what running the task exists to prevent"
-    );
+    assert!(!fresh.status.contains("#318"), "{}", fresh.status);
+    assert!(fresh.pending_debug_launch.is_none());
+    assert!(fresh.debug.sessions.is_empty());
 }
 
-/// #318: a compound's own `preLaunchTask` runs before its member starts, and
-/// the launch waits for it — the same contract a configuration's own task has.
-///
-/// The distinguishing assertion is the PARK. A compound that simply launched
-/// its member would leave `pending_debug_launch` empty and a session starting;
-/// one that refused would report an error and do nothing. Parked-with-no-error
-/// is the state that only "the task is running, the debugger is waiting for
-/// it" produces.
+/// #318: a compound's `preLaunchTask` parks the launch until it exits 0, then
+/// chains into the member's own `preLaunchTask` (aborting on non-zero exit),
+/// while malformed `presentation.hidden` is refused naming the sub-key (and
+/// all members for a multi-member compound).
 #[test]
-fn a_compounds_own_pre_launch_task_runs_before_its_member_starts() {
+fn compound_pre_launch_task_parks_chains_member_task_and_refuses_malformed_presentation() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
     std::fs::write(
         tmp.path().join(".vscode/tasks.json"),
         r#"{ "version": "2.0.0", "tasks": [
-            { "label": "build", "type": "shell", "command": "true" }
+            { "label": "compound-build", "type": "shell", "command": "true 1" },
+            { "label": "member-build", "type": "shell", "command": "true 2" }
         ]}"#,
     )
     .unwrap();
     std::fs::write(
         tmp.path().join(".vscode/launch.json"),
         r#"{ "configurations": [
-            { "name": "Server", "type": "python", "request": "launch", "program": "s.py" },
+            { "name": "Server", "type": "python", "request": "launch",
+              "program": "s.py", "preLaunchTask": "member-build" },
             { "name": "Client", "type": "python", "request": "launch", "program": "c.py" }
         ],
         "compounds": [
-            { "name": "Tasked", "configurations": ["Server"], "preLaunchTask": "build" },
+            { "name": "Tasked", "configurations": ["Server"], "preLaunchTask": "compound-build" },
             { "name": "Presented", "configurations": ["Server"],
               "presentation": { "hidden": "true" } },
             { "name": "PresentedPair", "configurations": ["Server", "Client"],
@@ -1987,106 +1465,78 @@ fn a_compounds_own_pre_launch_task_runs_before_its_member_starts() {
         ]}"#,
     )
     .unwrap();
+
+    // 1. Compound preLaunchTask parks, then chains into member's preLaunchTask,
+    //    and non-zero exit aborts instead of launching.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    let select = |app: &mut App, label: &str| {
-        app.open_debug_config_picker();
-        let idx = app
-            .list_picker
-            .as_ref()
-            .expect("picker open")
-            .rows
-            .iter()
-            .position(|r| r.label.starts_with(label))
-            .unwrap_or_else(|| panic!("{label} is listed"));
-        app.list_picker.as_mut().unwrap().selected = idx;
-        app.confirm_list_picker();
-    };
-
-    select(&mut app, "Tasked");
-    assert!(
-        app.pending_debug_launch.is_some(),
-        "the launch waits behind the compound's task rather than starting \
-         alongside it: status was {:?}",
-        app.status
-    );
+    pick_debug_row(&mut app, "Tasked");
     assert!(
         !app.run_debug.feedback_is_error,
-        "and this is progress, not a refusal: {:?}",
+        "progress, not a refusal: {:?}",
         app.run_debug.feedback
     );
     assert!(
-        app.status.contains("build") && app.status.contains("exits 0"),
-        "the status names the task and the condition the launch waits on: {}",
+        app.status.contains("compound-build") && app.status.contains("exits 0"),
+        "{}",
         app.status
     );
-    assert!(
-        app.debug.sessions.is_empty(),
-        "nothing has been debugged yet — that is the whole point of the wait"
-    );
+    assert!(app.debug.sessions.is_empty());
+    let parked = app
+        .pending_debug_launch
+        .take()
+        .expect("the compound's task parked the launch");
 
-    // The guard that must stay GREEN: honouring one key must not be
-    // satisfiable by launching everything. Since #318 finished, `hidden`,
-    // `group` and `order` are all honoured, so the only shapes left to carry
-    // this guard are the MALFORMED ones. `{"hidden": "true"}` is the likely
-    // typo: a quoted bool croft cannot read, which must refuse rather than
-    // launch unhidden in silence.
-    let mut fresh = App::new(tmp.path().to_path_buf()).unwrap();
-    select(&mut fresh, "Presented");
+    app.resume_pending_launch(Some(0), parked.step);
+    let second = app
+        .pending_debug_launch
+        .as_ref()
+        .expect("the member's own preLaunchTask parks in turn");
+    assert!(app.status.contains("member-build"), "{}", app.status);
+    assert!(!app.run_debug.feedback_is_error);
+    assert!(matches!(
+        second.step,
+        crate::app::PendingLaunchStep::Resolved(_)
+    ));
+
+    let second = app.pending_debug_launch.take().expect("still parked");
+    app.resume_pending_launch(Some(1), second.step);
     assert!(
-        fresh.run_debug.feedback_is_error,
-        "presentation is still not honoured, so it still refuses: {:?}",
-        fresh.run_debug.feedback
+        app.run_debug.feedback_is_error && app.status.contains("exited 1"),
+        "a non-zero task aborts the launch: {}",
+        app.status
     );
-    // The message names the SUB-KEY, not `presentation` (#318). That is the
-    // point of the split: a compound may declare a working `group` beside a
-    // malformed `hidden`, so telling the user that "presentation" is
-    // unsupported would send them deleting a line that works.
+    assert!(app.debug.sessions.is_empty());
+
+    // 2. Malformed presentation.hidden refuses with the qualified sub-key.
+    let mut fresh = App::new(tmp.path().to_path_buf()).unwrap();
+    pick_debug_row(&mut fresh, "Presented");
+    assert!(fresh.run_debug.feedback_is_error);
     assert!(
         fresh.status.contains("presentation.hidden"),
-        "and names the key it cannot read: {}",
+        "{}",
         fresh.status
     );
-    // The BARE parent would overstate it, for the same reason. The qualified
-    // path is what they can find in the file, so the check is that
-    // `presentation` never appears WITHOUT its sub-key.
     assert!(
         !fresh
             .status
             .replace("presentation.hidden", "")
             .contains("presentation"),
-        "the parent is named only as part of the qualified path: {}",
+        "parent named only in qualified path: {}",
         fresh.status
     );
-    assert!(
-        !fresh.status.contains("preLaunchTask"),
-        "without naming the one it now can — reporting a limitation croft no \
-         longer has is the false claim this whole path exists to avoid: {}",
-        fresh.status
-    );
-    assert!(
-        fresh.pending_debug_launch.is_none() && fresh.debug.sessions.is_empty(),
-        "and nothing ran"
-    );
+    assert!(!fresh.status.contains("preLaunchTask"), "{}", fresh.status);
+    assert!(fresh.pending_debug_launch.is_none() && fresh.debug.sessions.is_empty());
 
-    // The same refusal on a MULTI-member compound must not tell the user to
-    // run one member directly. The guard covers both arities now, and naming
-    // only the first is advice to launch a SUBSET - the very outcome this arm
-    // refuses to produce itself. Both names, or the remedy is worse than the
-    // refusal.
+    // 3. Same refusal on a multi-member compound names every member.
     let mut pair = App::new(tmp.path().to_path_buf()).unwrap();
-    select(&mut pair, "PresentedPair");
-    assert!(
-        pair.run_debug.feedback_is_error,
-        "a malformed key still refuses at two members: {:?}",
-        pair.run_debug.feedback
-    );
+    pick_debug_row(&mut pair, "PresentedPair");
+    assert!(pair.run_debug.feedback_is_error);
     assert!(
         pair.status.contains("Server") && pair.status.contains("Client"),
-        "and the remedy names EVERY member, not just the first: {}",
+        "{}",
         pair.status
     );
-    assert!(pair.debug.sessions.is_empty(), "and still nothing ran");
+    assert!(pair.debug.sessions.is_empty());
 }
 
 /// #1412: a preLaunchTask written the way VS Code labels auto-detected
@@ -2153,96 +1603,6 @@ fn a_pre_launch_task_with_a_vs_code_label_runs_the_detected_task() {
     );
 }
 
-/// #318, the half a parked-launch assertion cannot see: what happens when the
-/// compound's task FINISHES.
-///
-/// A compound's member is resumed through the ordinary launch path, so a
-/// member carrying its own `preLaunchTask` parks again rather than starting.
-/// That chaining is what makes croft run both tasks, as VS Code does, and
-/// nothing about the initial park proves it happens.
-#[test]
-fn a_finished_compound_task_starts_its_member_and_chains_the_members_own_task() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-    std::fs::write(
-        tmp.path().join(".vscode/tasks.json"),
-        r#"{ "version": "2.0.0", "tasks": [
-            { "label": "compound-build", "type": "shell", "command": "true 1" },
-            { "label": "member-build", "type": "shell", "command": "true 2" }
-        ]}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        tmp.path().join(".vscode/launch.json"),
-        r#"{ "configurations": [
-            { "name": "Server", "type": "python", "request": "launch",
-              "program": "s.py", "preLaunchTask": "member-build" }
-        ],
-        "compounds": [
-            { "name": "Tasked", "configurations": ["Server"], "preLaunchTask": "compound-build" }
-        ]}"#,
-    )
-    .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    app.open_debug_config_picker();
-    let idx = app
-        .list_picker
-        .as_ref()
-        .expect("picker open")
-        .rows
-        .iter()
-        .position(|r| r.label.starts_with("Tasked"))
-        .expect("the compound is listed");
-    app.list_picker.as_mut().unwrap().selected = idx;
-    app.confirm_list_picker();
-    let parked = app
-        .pending_debug_launch
-        .take()
-        .expect("the compound's task parked the launch");
-    assert!(
-        app.status.contains("compound-build"),
-        "staging: it is the COMPOUND's task that ran first: {}",
-        app.status
-    );
-
-    // The compound's task exits 0.
-    app.resume_pending_launch(Some(0), parked.step);
-
-    // The member does not go straight to the adapter: it declares a task of
-    // its own, so it parks in turn. Both tasks run, which is the behaviour
-    // being chained rather than merged buys.
-    let second = app
-        .pending_debug_launch
-        .as_ref()
-        .expect("the member's own preLaunchTask parks in turn rather than being skipped");
-    assert!(
-        app.status.contains("member-build"),
-        "and it is the MEMBER's task waiting now: {}",
-        app.status
-    );
-    assert!(
-        !app.run_debug.feedback_is_error,
-        "still progress, not a refusal: {:?}",
-        app.run_debug.feedback
-    );
-    assert!(
-        matches!(second.step, crate::app::PendingLaunchStep::Resolved(_)),
-        "the second park is the member's own launch, so the chain ends here \
-         rather than looping"
-    );
-
-    // A task that fails aborts instead of debugging what the build left.
-    let second = app.pending_debug_launch.take().expect("still parked");
-    app.resume_pending_launch(Some(1), second.step);
-    assert!(
-        app.run_debug.feedback_is_error && app.status.contains("exited 1"),
-        "a non-zero task aborts the launch and says so: {}",
-        app.status
-    );
-    assert!(app.debug.sessions.is_empty(), "and nothing was debugged");
-}
-
 /// #1541: a workspace whose launch config waits on a `watch` task, as the
 /// usual TypeScript setup does. The stand-in watcher prints tsc's watch
 /// banners around `build`'s lines and then keeps running, as `tsc --watch`
@@ -2278,25 +1638,16 @@ fn watch_task_workspace_with(
     )
     .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.open_debug_config_picker();
-    let idx = app
-        .list_picker
-        .as_ref()
-        .unwrap()
-        .rows
-        .iter()
-        .position(|r| r.label.starts_with("Built"))
-        .expect("Built is listed");
-    app.list_picker.as_mut().unwrap().selected = idx;
-    app.confirm_list_picker();
+    pick_debug_row(&mut app, "Built");
     (tmp, app)
 }
 
-/// #1541: the watch task's first build ended with no errors, so the launch
-/// goes ahead while the watcher keeps running. It waited for an exit that
-/// never comes.
+/// #1541: a background watch `preLaunchTask` launches once its first build
+/// ends cleanly (leaving the watcher pane open), and an `activeOnStart`
+/// watcher launches on its first `endsPattern` without a `beginsPattern`.
 #[test]
-fn a_watch_pre_launch_task_launches_once_its_first_build_ends() {
+fn watch_pre_launch_task_launches_on_clean_first_build_and_active_on_start() {
+    // 1. Standard `$tsc-watch` first build settles the launch while watcher stays open.
     let (_tmp, mut app) = watch_task_workspace(true, "");
     assert!(app.pending_debug_launch.is_some(), "{}", app.status);
     assert!(
@@ -2321,38 +1672,8 @@ fn a_watch_pre_launch_task_launches_once_its_first_build_ends() {
         app.terminals.iter().any(|t| t.label().contains("watch")),
         "the watcher's pane is left open"
     );
-}
 
-/// #1541: a first build with errors does not launch against them; it says
-/// so, and the watcher keeps running to rebuild once they are fixed.
-#[test]
-fn a_watch_pre_launch_task_with_build_errors_does_not_launch() {
-    let (_tmp, mut app) = watch_task_workspace(
-        true,
-        r#"echo "src/index.ts(1,5): error TS2322: Type 'string' is not assignable to type 'number'.";"#,
-    );
-    crate::test_budget::await_spawned(
-        crate::test_budget::tests::SHELL_PAINT_BASE * 4,
-        "the watcher's first build to settle the launch",
-        || {
-            app.drain_terminal_bells();
-            app.pending_debug_launch.is_none()
-        },
-    );
-    assert!(app.run_debug.feedback_is_error);
-    assert!(
-        app.status.contains("finished with 1 error"),
-        "{}",
-        app.status
-    );
-    assert!(!app.status.contains("does not exist"), "{}", app.status);
-}
-
-/// #1541: an `activeOnStart` watcher starts inside its first build, and
-/// may print only the end of it; that still settles the launch, which
-/// otherwise waited for a `beginsPattern` that never comes.
-#[test]
-fn an_active_on_start_watch_pre_launch_task_launches_on_its_first_end() {
+    // 2. `activeOnStart` background matcher settles on its first end banner.
     let (_tmp, mut app) = watch_task_workspace_with(
         true,
         "echo 'Found 0 errors. Watching for file changes.'; sleep 300",
@@ -2385,14 +1706,58 @@ fn an_active_on_start_watch_pre_launch_task_launches_on_its_first_end() {
     );
 }
 
-/// #1541 negative: a task that is not `isBackground` still waits for its
-/// exit, whatever its output says.
+/// #1541: `PreLaunchWait::of` classifies tasks by `isBackground` + matcher,
+/// a watch first build with errors blocks launching, and a non-background task
+/// still waits for process exit even after diagnostics arrive.
 #[test]
-fn an_ordinary_pre_launch_task_still_waits_for_its_exit() {
-    let (_tmp, mut app) = watch_task_workspace(
-        false,
-        r#"echo "src/index.ts(1,5): error TS2322: Type 'string' is not assignable to type 'number'.";"#,
+fn watch_pre_launch_task_blocks_on_errors_and_ordinary_task_waits_for_exit() {
+    // 1. PreLaunchWait classification matrix.
+    let task = |background: bool, matcher: Option<serde_json::Value>| crate::tasks::Task {
+        label: String::from("t"),
+        command: String::from("t"),
+        source: String::from("tasks.json"),
+        is_build: false,
+        is_default: false,
+        problem_matcher: matcher,
+        is_background: background,
+        vscode: None,
+    };
+    let watch = Some(serde_json::json!("$tsc-watch"));
+    for (bg, matcher, expected) in [
+        (false, watch.clone(), PreLaunchWait::Exit),
+        (true, watch, PreLaunchWait::FirstBuild),
+        (
+            true,
+            Some(serde_json::json!("$tsc")),
+            PreLaunchWait::Untracked,
+        ),
+        (true, None, PreLaunchWait::Untracked),
+        (false, None, PreLaunchWait::Exit),
+    ] {
+        assert_eq!(PreLaunchWait::of(&task(bg, matcher)), expected);
+    }
+
+    // 2. Watch first build with errors aborts without launching.
+    let err_line = r#"echo "src/index.ts(1,5): error TS2322: Type 'string' is not assignable to type 'number'.";"#;
+    let (_tmp, mut app) = watch_task_workspace(true, err_line);
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE * 4,
+        "the watcher's first build to settle the launch",
+        || {
+            app.drain_terminal_bells();
+            app.pending_debug_launch.is_none()
+        },
     );
+    assert!(app.run_debug.feedback_is_error);
+    assert!(
+        app.status.contains("finished with 1 error"),
+        "{}",
+        app.status
+    );
+    assert!(!app.status.contains("does not exist"), "{}", app.status);
+
+    // 3. Ordinary (non-background) task stays parked waiting for exit.
+    let (_tmp, mut app) = watch_task_workspace(false, err_line);
     assert!(app.status.contains("when it exits 0"), "{}", app.status);
     crate::test_budget::await_spawned(
         crate::test_budget::tests::SHELL_PAINT_BASE * 4,
@@ -2412,40 +1777,6 @@ fn an_ordinary_pre_launch_task_still_waits_for_its_exit() {
         "{:?}",
         app.run_debug.feedback
     );
-}
-
-/// #1541: how a launch waits, by the task's `isBackground` and whether its
-/// matcher can say when a build ends.
-#[test]
-fn a_pre_launch_wait_follows_is_background_and_the_matcher() {
-    let task = |background: bool, matcher: Option<serde_json::Value>| crate::tasks::Task {
-        label: String::from("t"),
-        command: String::from("t"),
-        source: String::from("tasks.json"),
-        is_build: false,
-        is_default: false,
-        problem_matcher: matcher,
-        is_background: background,
-        vscode: None,
-    };
-    let watch = Some(serde_json::json!("$tsc-watch"));
-    assert_eq!(
-        PreLaunchWait::of(&task(false, watch.clone())),
-        PreLaunchWait::Exit
-    );
-    assert_eq!(
-        PreLaunchWait::of(&task(true, watch)),
-        PreLaunchWait::FirstBuild
-    );
-    assert_eq!(
-        PreLaunchWait::of(&task(true, Some(serde_json::json!("$tsc")))),
-        PreLaunchWait::Untracked
-    );
-    assert_eq!(
-        PreLaunchWait::of(&task(true, None)),
-        PreLaunchWait::Untracked
-    );
-    assert_eq!(PreLaunchWait::of(&task(false, None)), PreLaunchWait::Exit);
 }
 
 /// #373: "Debug This Test" breaks where the test last failed, without the
@@ -2547,101 +1878,14 @@ fn debugging_a_test_breaks_at_its_last_failure_and_cleans_up_after() {
     );
 }
 
-/// The config row and the picker must agree about hidden compounds (#318).
-///
-/// The row is the documented route INTO the picker, so a count that
-/// includes what the picker drops advertises an entry that is not there:
-/// a workspace whose only compound is hidden would render "1 debug entry"
-/// over a picker offering nothing to debug.
+/// #318: `presentation.hidden` excludes both configurations and compounds from
+/// `config_count` and the picker (and unhiding restores them), while
+/// `presentation.order` and hiding preserve each remaining row's original
+/// unsorted index / `compound:{i}` id.
 #[test]
-fn the_config_row_does_not_count_a_hidden_compound() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".croft")).unwrap();
-    std::fs::write(
-        tmp.path().join(".croft/launch.json"),
-        r#"{
-          "configurations": [
-            { "name": "A", "type": "lldb", "request": "launch", "program": "/bin/ls" }
-          ],
-          "compounds": [
-            { "name": "OnlyHidden", "configurations": ["A"],
-              "presentation": { "hidden": true } }
-          ]
-        }"#,
-    )
-    .unwrap();
-
-    // `A` is declared, so the compound RESOLVES and the only thing keeping it
-    // out of the count is `hidden`. With an empty `configurations` the count
-    // could equally come from an unresolvable member, and the assertion would
-    // hold for a reason it does not claim.
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.refresh_run_debug();
-    // Pin the fixture's discriminating property rather than leaving it in a
-    // comment: the counts below only mean "the compound was excluded" while
-    // exactly one configuration is declared. A later edit adding a second
-    // config would make 1 and 2 wrong for a reason that has nothing to do
-    // with hiding, and the obvious repair -- bumping the numbers -- would
-    // leave a test that no longer measures what it claims.
-    assert_eq!(
-        crate::dap::configs::discover_configs(tmp.path()).len(),
-        1,
-        "fixture: exactly one configuration, so the counts isolate the compound"
-    );
-    assert_eq!(
-        app.run_debug.config_count, 1,
-        "the visible configuration counts; the hidden compound does not"
-    );
-
-    // And the picker agrees: nothing but the always-present rows (the active
-    // file, and Add Configuration).
-    app.open_debug_config_picker();
-    let picker = app.list_picker.as_ref().expect("the picker opened");
-    assert!(
-        !picker.rows.iter().any(|r| r.id.starts_with("compound:")),
-        "no compound rows: {:?}",
-        picker.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
-    );
-    app.list_picker = None;
-
-    // The POSITIVE leg. Everything above asserts an absence, and an absence
-    // is what a broken parser, an unreadable launch.json and a working
-    // filter all produce. Unhiding the same compound in the same workspace
-    // must make it appear -- without this the test passes with the filter
-    // deleted and the file never parsed.
-    std::fs::write(
-        tmp.path().join(".croft/launch.json"),
-        r#"{
-          "configurations": [
-            { "name": "A", "type": "lldb", "request": "launch", "program": "/bin/ls" }
-          ],
-          "compounds": [
-            { "name": "OnlyHidden", "configurations": ["A"],
-              "presentation": { "hidden": false } }
-          ]
-        }"#,
-    )
-    .unwrap();
-    let mut shown = App::new(tmp.path().to_path_buf()).unwrap();
-    shown.refresh_run_debug();
-    assert_eq!(
-        shown.run_debug.config_count, 2,
-        "the same compound, unhidden, IS an entry the row offers alongside A"
-    );
-    shown.open_debug_config_picker();
-    let picker = shown.list_picker.as_ref().expect("the picker opened");
-    assert!(
-        picker.rows.iter().any(|r| r.id.starts_with("compound:")),
-        "and the picker lists it: {:?}",
-        picker.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
-    );
-}
-
-/// #318: a CONFIGURATION can ask to be hidden too, and the picker and its
-/// badge must agree about that the way they already do for a compound.
-/// Deleting the configuration half of the filter left the whole suite green.
-#[test]
-fn a_hidden_configuration_leaves_both_the_picker_and_the_count() {
+fn launch_presentation_hidden_and_order_filter_and_preserve_row_ids() {
+    // 1. Hidden configuration and hidden compound leave both count and picker;
+    //    unhiding the compound restores it.
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".croft")).unwrap();
     std::fs::write(
@@ -2650,6 +1894,10 @@ fn a_hidden_configuration_leaves_both_the_picker_and_the_count() {
           "configurations": [
             { "name": "Shown", "type": "lldb", "request": "launch", "program": "/bin/ls" },
             { "name": "Hid", "type": "lldb", "request": "launch", "program": "/bin/ls",
+              "presentation": { "hidden": true } }
+          ],
+          "compounds": [
+            { "name": "OnlyHidden", "configurations": ["Shown"],
               "presentation": { "hidden": true } }
           ]
         }"#,
@@ -2660,42 +1908,55 @@ fn a_hidden_configuration_leaves_both_the_picker_and_the_count() {
     assert_eq!(
         crate::dap::configs::discover_configs(tmp.path()).len(),
         2,
-        "fixture: both configurations parse, so the count below isolates hiding"
+        "fixture: both configurations parse, so the count isolates hiding"
     );
     assert_eq!(
         app.run_debug.config_count, 1,
-        "the hidden configuration is not an entry the row offers"
+        "only the visible configuration counts; hidden config and hidden compound do not"
     );
     app.open_debug_config_picker();
-    let labels: Vec<String> = app
-        .list_picker
-        .as_ref()
-        .expect("the picker opened")
-        .rows
-        .iter()
-        .map(|r| r.label.clone())
-        .collect();
+    let picker = app.list_picker.as_ref().expect("the picker opened");
+    let labels: Vec<String> = picker.rows.iter().map(|r| r.label.clone()).collect();
+    assert!(labels.iter().any(|l| l.starts_with("Shown")), "{labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("Hid")), "{labels:?}");
     assert!(
-        labels.iter().any(|l| l.starts_with("Shown")),
-        "the visible one is listed: {labels:?}"
+        !picker.rows.iter().any(|r| r.id.starts_with("compound:")),
+        "no compound rows: {:?}",
+        picker.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
     );
-    assert!(
-        !labels.iter().any(|l| l.starts_with("Hid")),
-        "and the hidden one is not: {labels:?}"
-    );
-}
 
-/// #318: the row ids are built from the UNSORTED lists, so a row keeps naming
-/// the entry it says even after `presentation` reorders the picker. Indexing
-/// the sorted sequence instead would launch a different configuration than
-/// the row names, which is the trap the module doc calls out and which no
-/// test covered while only the hidden filter was exercised.
-#[test]
-fn a_reordering_presentation_leaves_every_row_naming_its_own_entry() {
+    // Unhiding the compound brings it into both the count and the picker.
+    std::fs::write(
+        tmp.path().join(".croft/launch.json"),
+        r#"{
+          "configurations": [
+            { "name": "Shown", "type": "lldb", "request": "launch", "program": "/bin/ls" }
+          ],
+          "compounds": [
+            { "name": "OnlyHidden", "configurations": ["Shown"],
+              "presentation": { "hidden": false } }
+          ]
+        }"#,
+    )
+    .unwrap();
+    let mut shown = App::new(tmp.path().to_path_buf()).unwrap();
+    shown.refresh_run_debug();
+    assert_eq!(shown.run_debug.config_count, 2);
+    shown.open_debug_config_picker();
+    assert!(
+        shown
+            .list_picker
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.id.starts_with("compound:"))
+    );
+
+    // 2. Reordering configs via `presentation.order` and hiding a middle
+    //    compound leave every row id pointing at its original unsorted index.
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".croft")).unwrap();
-    // "Last" is declared third and asks to be first, so a sorted-index bug
-    // cannot hide behind the entries happening to already be in order.
     std::fs::write(
         tmp.path().join(".croft/launch.json"),
         r#"{
@@ -2704,6 +1965,11 @@ fn a_reordering_presentation_leaves_every_row_naming_its_own_entry() {
             { "name": "Second", "type": "lldb", "request": "launch", "program": "/bin/ls" },
             { "name": "Last", "type": "lldb", "request": "launch", "program": "/bin/ls",
               "presentation": { "order": 1 } }
+          ],
+          "compounds": [
+            { "name": "FirstC",  "configurations": ["First"] },
+            { "name": "HiddenC", "configurations": ["First"], "presentation": { "hidden": true } },
+            { "name": "ThirdC",  "configurations": ["First"] }
           ]
         }"#,
     )
@@ -2719,18 +1985,16 @@ fn a_reordering_presentation_leaves_every_row_naming_its_own_entry() {
         .map(|r| (r.id.clone(), r.label.clone()))
         .collect();
     let configs = crate::dap::configs::discover_configs(tmp.path());
-    let ordered: Vec<&str> = rows
+    let cfg_rows: Vec<&(String, String)> = rows
         .iter()
-        .filter(|(id, _)| id != "active" && id != "add")
+        .filter(|(id, _)| id != "active" && id != "add" && !id.starts_with("compound:"))
+        .collect();
+    let ordered: Vec<&str> = cfg_rows
+        .iter()
         .map(|(_, label)| label.split(' ').next().unwrap_or_default())
         .collect();
-    assert_eq!(
-        ordered,
-        vec!["Last", "First", "Second"],
-        "precondition: the presentation actually moved a row"
-    );
-    // The claim: every id still indexes the entry whose name the row shows.
-    for (id, label) in rows.iter().filter(|(id, _)| id != "active" && id != "add") {
+    assert_eq!(ordered, ["Last", "First", "Second"]);
+    for (id, label) in cfg_rows {
         let idx: usize = id.parse().expect("a configuration row's id is its index");
         assert!(
             label.starts_with(&configs[idx].name),
@@ -2738,59 +2002,19 @@ fn a_reordering_presentation_leaves_every_row_naming_its_own_entry() {
             configs[idx].name
         );
     }
-}
-
-/// A compound asking `presentation.hidden` is not listed, and hiding one
-/// does not misdirect the rows that remain (#318).
-///
-/// The second half is the subtle one: row ids are `compound:{i}` where `i`
-/// indexes `debug.compounds`. Filtering AFTER `enumerate` keeps those ids
-/// naming the same compound; filtering before would make every row after a
-/// hidden one launch its neighbour.
-#[test]
-fn a_hidden_compound_is_not_listed_and_the_rest_keep_their_ids() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".croft")).unwrap();
-    std::fs::write(
-        tmp.path().join(".croft/launch.json"),
-        r#"{
-          "configurations": [
-            { "name": "A", "type": "lldb", "request": "launch", "program": "/bin/ls" }
-          ],
-          "compounds": [
-            { "name": "First",  "configurations": ["A"] },
-            { "name": "Hidden", "configurations": ["A"], "presentation": { "hidden": true } },
-            { "name": "Third",  "configurations": ["A"] }
-          ]
-        }"#,
-    )
-    .unwrap();
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.open_debug_config_picker();
-    let picker = app.list_picker.as_ref().expect("the picker opened");
-    let rows: Vec<(String, String)> = picker
-        .rows
+    let compound_rows: Vec<&(String, String)> = rows
         .iter()
-        .filter(|r| r.id.starts_with("compound:"))
-        .map(|r| (r.id.clone(), r.label.clone()))
+        .filter(|(id, _)| id.starts_with("compound:"))
         .collect();
-
-    assert_eq!(rows.len(), 2, "the hidden compound is not listed: {rows:?}");
-    assert!(
-        !rows.iter().any(|(_, l)| l.contains("Hidden")),
-        "and it is the hidden one that went: {rows:?}"
-    );
-
-    // Third was at index 2 before the filter and must still say so, or
-    // selecting it would launch the compound the id points at instead.
-    assert_eq!(rows[0].0, "compound:0", "First keeps its index");
-    assert!(rows[0].1.contains("First"));
+    assert_eq!(compound_rows.len(), 2, "{compound_rows:?}");
+    assert!(!compound_rows.iter().any(|(_, l)| l.contains("HiddenC")));
+    assert_eq!(compound_rows[0].0, "compound:0");
+    assert!(compound_rows[0].1.contains("FirstC"));
     assert_eq!(
-        rows[1].0, "compound:2",
-        "Third keeps index 2 across the hidden row, not 1"
+        compound_rows[1].0, "compound:2",
+        "ThirdC keeps index 2 across the hidden row, not 1"
     );
-    assert!(rows[1].1.contains("Third"));
+    assert!(compound_rows[1].1.contains("ThirdC"));
 }
 
 /// Pick the row of the open list picker whose id is `id`.
@@ -2812,14 +2036,14 @@ fn replace_and_submit_prompt(app: &mut App, value: &str) {
     app.submit_input_prompt();
 }
 
-/// #250: Debug: Add Configuration… walks the fields a launch needs, refuses
-/// a value that does not fit without losing the rest, and writes the entry
-/// to `.croft/launch.json`, selected for F5 and listed in the picker.
+/// #250: Debug: Add Configuration… walks launch and attach fields from either
+/// the picker or the command palette, retries invalid args/ports without
+/// losing progress, and writes entries to `.croft/launch.json`.
 #[test]
-fn add_debug_configuration_writes_a_launch_entry() {
+fn add_debug_configuration_wizard_writes_launch_and_attach_entries() {
+    // 1. Python launch configuration via the picker's "add" row.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    // Reachable from the picker, not only the palette.
     app.open_debug_config_picker();
     pick_row_id(&mut app, "add");
     pick_row_id(&mut app, "python");
@@ -2837,7 +2061,6 @@ fn add_debug_configuration_writes_a_launch_entry() {
         "the refused value is offered back to fix"
     );
     replace_and_submit_prompt(&mut app, "--port 8000");
-    // Optional fields take a blank Enter.
     replace_and_submit_prompt(&mut app, "");
     replace_and_submit_prompt(&mut app, "DEBUG=1");
     replace_and_submit_prompt(&mut app, "");
@@ -2866,11 +2089,8 @@ fn add_debug_configuration_writes_a_launch_entry() {
             .any(|r| r.label.starts_with("Serve")),
         "and the picker lists it"
     );
-}
 
-/// #250: an attach asks only where to attach, and the palette starts it.
-#[test]
-fn add_debug_configuration_attaches_by_port() {
+    // 2. Node attach configuration via the command palette validates port.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.run_command(crate::widgets::command_palette::Command::AddDebugConfig);
@@ -2888,12 +2108,15 @@ fn add_debug_configuration_attaches_by_port() {
     );
 }
 
-/// #1425: in a multi-root workspace a compound member from another folder
-/// resolves in that folder: its preLaunchTask is found in web's tasks.json
-/// and its program is web's. Before, the compound failed with "which no
-/// launch.json declares".
+/// #1425, #1414: in a multi-root workspace, a compound member naming another
+/// folder resolves its program and `preLaunchTask` in that folder, and a
+/// parked JS launch keeps the workspace folder it was resolved against even if
+/// the active editor moves to another root while its task runs.
 #[test]
-fn a_compound_member_from_another_folder_launches_from_that_folder() {
+fn multi_root_parked_launches_keep_their_folder_for_compounds_and_js() {
+    use crate::dap::configs;
+
+    // 1. Compound member from another folder launches from that folder (#1425).
     let tmp = tempfile::tempdir().unwrap();
     let api = tmp.path().join("api");
     let web = tmp.path().join("web");
@@ -2943,6 +2166,49 @@ fn a_compound_member_from_another_folder_launches_from_that_folder() {
     assert_eq!(
         rc.program.as_deref(),
         Some(web.join("main.py").to_string_lossy().as_ref())
+    );
+
+    // 2. Parked JS launch preserves the root it was resolved against (#1414).
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("alpha");
+    let b = tmp.path().join("beta");
+    std::fs::create_dir_all(a.join(".vscode")).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    std::fs::write(b.join("other.js"), "1;\n").unwrap();
+    std::fs::write(
+        a.join(".vscode/tasks.json"),
+        r#"{ "version": "2.0.0", "tasks": [
+            { "label": "tsc", "type": "shell", "command": "true" }
+        ]}"#,
+    )
+    .unwrap();
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    let root = app.active_workspace_root();
+    let cfg = configs::parse_launch_json(
+        r#"{ "configurations": [
+            { "name": "TS", "type": "node", "request": "launch",
+              "program": "${workspaceFolder}/dist/main.js", "preLaunchTask": "tsc" }
+        ]}"#,
+        "launch.json",
+    )
+    .remove(0);
+    app.launch_debug_config(&cfg);
+    let parked = app
+        .pending_debug_launch
+        .take()
+        .expect("the preLaunchTask parked the launch");
+    let PendingLaunchStep::Resolved(rc) = parked.step else {
+        panic!("a config's own task parks the resolved config");
+    };
+    app.editor.path = Some(b.canonicalize().unwrap().join("other.js"));
+    assert_ne!(app.active_workspace_root(), root, "active root moved");
+    let req =
+        configs::with_workspace_folder(configs::js_request(&rc), &app.active_workspace_root());
+    assert_eq!(
+        req["arguments"]["__workspaceFolder"],
+        serde_json::json!(root.to_string_lossy()),
+        "the launch carries the root the config was resolved against"
     );
 }
 
@@ -2994,17 +2260,19 @@ fn launch_named_1424(app: &mut App, name: &str) {
     app.launch_debug_config(&cfg);
 }
 
-/// #1424: each input is asked once, in order, with the existing pickers -
-/// the pick list with its default selected, then the text box prefilled -
-/// and the answers reach the config's args and its preLaunchTask.
+/// #1424: launch and task `inputs` ask each input once with defaults, pass
+/// answers to args/preLaunchTask/compound members, cancel cleanly on Esc,
+/// name unknown ids, mask passwords, shell-quote task answers, and re-prompt
+/// on Rerun Last Task.
 #[test]
-fn a_launch_asks_each_input_once_and_uses_the_answers() {
+fn launch_and_task_inputs_prompt_deduplicate_quote_and_handle_cancel_or_errors() {
     use crate::widgets::input_prompt::InputPurpose;
     use crate::widgets::list_picker::ListPurpose;
     let tmp = inputs_workspace_1424();
+
+    // 1. Each input is asked once (pickString then promptString) and feeds both args and task.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     launch_named_1424(&mut app, "Run with args");
-
     let picker = app.list_picker.as_ref().expect("the pick list is open");
     assert_eq!(picker.purpose, ListPurpose::LaunchInput);
     assert_eq!(picker.title, "Environment");
@@ -3018,7 +2286,6 @@ fn a_launch_asks_each_input_once_and_uses_the_answers() {
     assert!(app.pending_debug_launch.is_none(), "nothing starts yet");
     app.list_picker.as_mut().unwrap().selected = 2;
     app.confirm_list_picker();
-
     let prompt = app.input_prompt.as_ref().expect("then the text box");
     assert!(matches!(prompt.purpose, InputPurpose::LaunchInput));
     assert_eq!(prompt.title, "User to run as");
@@ -3026,7 +2293,6 @@ fn a_launch_asks_each_input_once_and_uses_the_answers() {
     assert!(!prompt.masked);
     app.input_prompt.as_mut().unwrap().value = String::from("bob");
     app.submit_input_prompt();
-
     assert!(
         app.input_prompt.is_none() && app.list_picker.is_none(),
         "envName, used three times, was asked for once"
@@ -3040,30 +2306,20 @@ fn a_launch_asks_each_input_once_and_uses_the_answers() {
         panic!("a resolved config waits on the task");
     };
     assert_eq!(rc.args, ["--env", "prod", "--user", "bob", "prod"]);
-}
 
-/// #1424 negatives: Esc on a question starts nothing and shows no error; an
-/// id no `inputs` entry declares is refused naming it, without asking
-/// anything; a `"password": true` input is typed into a masked field.
-#[test]
-fn esc_on_an_input_starts_nothing_and_an_unknown_input_is_named() {
-    let tmp = inputs_workspace_1424();
+    // 2. Esc cancels cleanly, unknown input is named, and password inputs mask.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     launch_named_1424(&mut app, "Run with args");
-    assert!(app.list_picker.is_some(), "precondition: asking");
+    assert!(app.list_picker.is_some());
     app.handle_list_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(app.list_picker.is_none() && app.input_prompt.is_none());
-    assert!(
-        app.pending_debug_launch.is_none() && app.debug.sessions.is_empty(),
-        "nothing started"
-    );
+    assert!(app.pending_debug_launch.is_none() && app.debug.sessions.is_empty());
     assert!(
         !app.run_debug.feedback_is_error && !app.status.contains("input"),
-        "and no error: {:?} / {}",
+        "no error on Esc: {:?} / {}",
         app.run_debug.feedback,
         app.status
     );
-
     launch_named_1424(&mut app, "Typo");
     assert!(app.list_picker.is_none() && app.input_prompt.is_none());
     assert!(app.run_debug.feedback_is_error);
@@ -3073,17 +2329,13 @@ fn esc_on_an_input_starts_nothing_and_an_unknown_input_is_named() {
         app.status
     );
     assert!(app.pending_debug_launch.is_none() && app.debug.sessions.is_empty());
-
     launch_named_1424(&mut app, "Secret");
-    let prompt = app.input_prompt.as_ref().expect("asks for the token");
-    assert!(prompt.masked, "a password is not shown");
-}
+    assert!(
+        app.input_prompt.as_ref().expect("asks for token").masked,
+        "a password is not shown"
+    );
 
-/// #1424: tasks.json `inputs` are asked for when the task runs, and the
-/// answer is one shell word whatever it holds.
-#[test]
-fn a_task_asks_its_input_and_quotes_the_answer() {
-    let tmp = inputs_workspace_1424();
+    // 3. Task inputs shell-quote their answer and re-prompt with default on rerun.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let task = crate::tasks::discover_tasks(tmp.path())
         .into_iter()
@@ -3103,37 +2355,15 @@ fn a_task_asks_its_input_and_quotes_the_answer() {
         "{}",
         app.status
     );
-}
-
-/// #1424: Rerun Last Task asks a task's inputs again instead of reusing the
-/// last run's answers.
-#[test]
-fn rerunning_a_task_asks_its_inputs_again() {
-    let tmp = inputs_workspace_1424();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let task = crate::tasks::discover_tasks(tmp.path())
-        .into_iter()
-        .find(|t| t.label == "greet")
-        .unwrap();
-    app.run_project_task(task);
-    app.input_prompt.as_mut().unwrap().value = String::from("first");
-    app.submit_input_prompt();
-    assert!(app.last_task.is_some(), "precondition: the task ran");
     app.rerun_last_task();
     assert_eq!(
         app.input_prompt.as_ref().map(|p| p.value.as_str()),
         Some("world"),
-        "asked again, prefilled with the default: {}",
+        "asked again, prefilled with default: {}",
         app.status
     );
-}
 
-/// #1424: a several-member compound passes the answers it collected to each
-/// member, rather than resolving them with none.
-#[test]
-fn compound_members_resolve_with_the_compound_answers() {
-    let tmp = inputs_workspace_1424();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // 4. Compound member resolution sees pre-collected compound answers.
     let mut cfg = crate::dap::configs::discover_configs(tmp.path())
         .into_iter()
         .find(|c| c.name == "Run with args")
@@ -3142,7 +2372,6 @@ fn compound_members_resolve_with_the_compound_answers() {
         .insert(String::from("envName"), String::from("dev"));
     cfg.answers
         .insert(String::from("userName"), String::from("bob"));
-    // It resolves, then stops at its preLaunchTask, which a set cannot run.
     assert!(
         matches!(app.launch_member_into_set(&cfg), MemberOutcome::TaskUnrun),
         "the member saw its answers: {}",
@@ -3193,10 +2422,12 @@ fn compound_workspace() -> tempfile::TempDir {
     tmp
 }
 
+/// #567: selecting a compound replaces a stale config target so Restart
+/// relaunches the compound behind its task, choosing a config afterwards
+/// clears compound selection, and newer compound or zero-config launches drop
+/// any older parked task launch.
 #[test]
-fn restart_relaunches_the_selected_compound_not_a_stale_config() {
-    // #567 item 6: a compound launch never became the F5 target, so restart
-    // (and F5 after the sessions end) ran whatever was selected before.
+fn compound_selection_restart_and_superseding_parked_launches() {
     let tmp = compound_workspace();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.selected_debug_config = Some(String::from("Client"));
@@ -3210,9 +2441,7 @@ fn restart_relaunches_the_selected_compound_not_a_stale_config() {
     app.refresh_run_debug();
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("Tasked"));
 
-    // Restart goes back through the compound, so its task parks the launch
-    // again. Launching "Client" (the stale target) or bare "Server" (its
-    // member) would clear the parking instead.
+    // Restart re-runs the compound behind its preLaunchTask, not a stale config.
     app.pending_debug_launch = None;
     app.debug_restart();
     assert!(
@@ -3221,42 +2450,26 @@ fn restart_relaunches_the_selected_compound_not_a_stale_config() {
         app.status
     );
 
-    // Choosing a configuration afterwards drops the compound selection.
-    pick_debug_row(&mut app, "Server");
-    assert_eq!(app.selected_debug_compound, None);
-    assert_eq!(app.selected_debug_config.as_deref(), Some("Server"));
-}
-
-#[test]
-fn a_direct_compound_launch_drops_an_older_parked_task() {
-    // #567 item 5: the parked launch outlived a newer compound launch, and
-    // its task's exit would later start its config and stop the compound.
-    let tmp = compound_workspace();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    pick_debug_row(&mut app, "Tasked");
-    assert!(
-        app.pending_debug_launch.is_some(),
-        "the task-gated launch is parked"
-    );
-
+    // Direct compound launch drops the older parked task.
     pick_debug_row(&mut app, "Both");
     assert!(
         app.pending_debug_launch.is_none(),
         "the newer compound launch supersedes the parked one"
     );
-}
+    app.debug_stop();
 
-#[test]
-fn a_zero_config_launch_drops_an_older_parked_task() {
-    let tmp = compound_workspace();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
+    // Zero-config launch drops an older parked task too.
     pick_debug_row(&mut app, "Tasked");
     assert!(app.pending_debug_launch.is_some());
-
     pick_debug_row(&mut app, "Debug active file");
     assert!(app.pending_debug_launch.is_none());
+
+    // Choosing a configuration afterwards drops the compound selection.
+    pick_debug_row(&mut app, "Tasked");
+    pick_debug_row(&mut app, "Server");
+    assert_eq!(app.selected_debug_compound, None);
+    assert_eq!(app.selected_debug_config.as_deref(), Some("Server"));
+    app.debug_stop();
 }
 
 /// A stand-in adapter that sends each JSON DAP message in `messages`, framed
@@ -3290,12 +2503,14 @@ fn poll_until(app: &mut App, done: impl Fn(&App) -> bool) {
     }
 }
 
-/// #1426: Alt+F9 sends js-debug's `all` filter and says it is on; with an
-/// adapter that offers no raised-exceptions filter it says so instead of
-/// claiming exceptions will break.
+/// #1426: Alt+F9 maps to each adapter's own raised-exception filters (both
+/// after and before `initialize`), and reports unchanged when an adapter has
+/// no raised-exceptions filter.
 #[test]
-fn the_raised_exceptions_toggle_follows_the_adapters_filters() {
+fn raised_exceptions_toggle_adapts_to_adapter_filters_before_and_after_init() {
     let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Node (`all` + `uncaught`) toggles on and back off.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push(
         "Node",
@@ -3317,7 +2532,9 @@ fn the_raised_exceptions_toggle_follows_the_adapters_filters() {
     );
     app.debug_toggle_raised_exceptions();
     assert_eq!(app.status, "Breaking on uncaught exceptions only");
+    app.debug_stop();
 
+    // 2. Adapter without raised filter leaves exception filters unchanged.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push(
         "Go",
@@ -3340,14 +2557,9 @@ fn the_raised_exceptions_toggle_follows_the_adapters_filters() {
         app.debug.sessions.focused().unwrap().exception_filters,
         vec![String::from("uncaught")]
     );
-}
+    app.debug_stop();
 
-/// #1426: Alt+F9 pressed before the adapter answers `initialize` is kept
-/// and translated into that adapter's own ids once it does, instead of
-/// sending debugpy's `raised`, which lldb-dap would then drop.
-#[test]
-fn the_raised_exceptions_toggle_before_initialize_uses_the_adapters_ids() {
-    let tmp = tempfile::tempdir().unwrap();
+    // 3. Toggled before `initialize`, LLDB translates once capabilities arrive.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push(
         "LLDB",
@@ -3367,20 +2579,23 @@ fn the_raised_exceptions_toggle_before_initialize_uses_the_adapters_ids() {
         app.debug.sessions.focused().unwrap().exception_filters,
         vec![String::from("cpp_throw"), String::from("objc_throw")]
     );
+    app.debug_stop();
 }
 
-/// #1421: an expensive scope (js-debug's Global) shows collapsed with a
-/// chevron and no variables; a click opens it and fetches it. A cheap
-/// scope stays open with no chevron.
+/// #1421: expensive scopes start collapsed and toggle open/closed on click,
+/// cheap scopes stay open without chevrons, and two expensive scopes sharing a
+/// name toggle independently by index.
 #[test]
-fn an_expensive_scope_shows_collapsed_and_opens_on_click() {
+fn expensive_scopes_toggle_independently_while_cheap_scopes_stay_open() {
     use crate::widgets::run_debug::DebugRowKind;
     let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Cheap vs expensive scope toggle.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push(
         "Node",
         stub_emitting(&[
-            r#"{"seq":1,"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1}}"#,
+            STOPPED_EVENT,
             r#"{"seq":2,"type":"response","request_seq":9,"success":true,"command":"scopes","body":{"scopes":[{"name":"Local: work","variablesReference":10,"expensive":false},{"name":"Global","variablesReference":20,"expensive":true}]}}"#,
         ]),
     );
@@ -3430,7 +2645,6 @@ fn an_expensive_scope_shows_collapsed_and_opens_on_click() {
             .open_expensive_scopes
             .contains(&(String::from("Global"), 0))
     );
-    // A second click closes it again; a click on the cheap scope does nothing.
     app.debug_panel_click(global);
     assert_eq!(scope_rows(&app)[1], (String::from("Global"), Some(false)));
     let local = app
@@ -3441,19 +2655,14 @@ fn an_expensive_scope_shows_collapsed_and_opens_on_click() {
         .unwrap();
     app.debug_panel_click(local);
     assert_eq!(scope_rows(&app)[0], (String::from("Local: work"), None));
-}
+    app.debug_stop();
 
-/// #1421: two expensive scopes sharing a name open separately; opening
-/// the second leaves the first collapsed.
-#[test]
-fn expensive_scopes_sharing_a_name_open_separately() {
-    use crate::widgets::run_debug::DebugRowKind;
-    let tmp = tempfile::tempdir().unwrap();
+    // 2. Two expensive scopes sharing a name open separately by index.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push(
         "Node",
         stub_emitting(&[
-            r#"{"seq":1,"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1}}"#,
+            STOPPED_EVENT,
             r#"{"seq":2,"type":"response","request_seq":9,"success":true,"command":"scopes","body":{"scopes":[{"name":"Global","variablesReference":20,"expensive":true},{"name":"Global","variablesReference":30,"expensive":true}]}}"#,
         ]),
     );
@@ -3464,17 +2673,10 @@ fn expensive_scopes_sharing_a_name_open_separately() {
             .is_some_and(|s| s.scopes.len() == 2)
     });
     app.refresh_debug_panel();
-    let scope_rows = |app: &App| -> Vec<Option<bool>> {
-        app.run_debug
-            .debug_rows
-            .iter()
-            .filter_map(|r| match &r.kind {
-                DebugRowKind::Scope { open, .. } => Some(*open),
-                _ => None,
-            })
-            .collect()
+    let opens = |app: &App| -> Vec<Option<bool>> {
+        scope_rows(app).into_iter().map(|(_, open)| open).collect()
     };
-    assert_eq!(scope_rows(&app), vec![Some(false), Some(false)]);
+    assert_eq!(opens(&app), [Some(false), Some(false)]);
     let second = app
         .run_debug
         .debug_rows
@@ -3482,7 +2684,8 @@ fn expensive_scopes_sharing_a_name_open_separately() {
         .position(|r| matches!(&r.kind, DebugRowKind::Scope { index: 1, .. }))
         .unwrap();
     app.debug_panel_click(second);
-    assert_eq!(scope_rows(&app), vec![Some(false), Some(true)]);
+    assert_eq!(opens(&app), [Some(false), Some(true)]);
+    app.debug_stop();
 }
 
 /// A stand-in debug adapter for #1546 that stops at once in `main` (called
@@ -3571,11 +2774,7 @@ while True:
 
 /// An app paused in [`copy_value_adapter`], its VARIABLES filled in.
 fn app_paused_with_a_payload(dir: &Path, clipboard: bool) -> Option<App> {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !has_python3() {
         return None;
     }
     let mut app = App::new(dir.to_path_buf()).unwrap();
@@ -3622,34 +2821,23 @@ fn run_debug_menu_entry(app: &mut App, idx: usize, label: &str) {
     app.dispatch_menu_action(action, root);
 }
 
-/// #1546: a variable row's right-click menu is VS Code's: Copy Value,
-/// Copy as Expression and Add to Watch.
+/// #1546: variable, watch, and frame context menus copy full values via the
+/// `clipboard` context (with the latest request winning), copy expressions,
+/// add/remove watch entries, and copy the full call stack.
 #[test]
-fn a_variable_row_offers_copy_value_copy_as_expression_and_add_to_watch() {
+fn debug_row_menus_copy_value_expression_watch_and_call_stack() {
     let tmp = tempfile::tempdir().unwrap();
     let Some(mut app) = app_paused_with_a_payload(tmp.path(), true) else {
         return;
     };
     let idx = debug_row_index(&app, "payload").unwrap();
-    let items = app.debug_row_menu(idx);
-    app.debug_stop();
     assert_eq!(
-        debug_menu_labels(&items),
+        debug_menu_labels(&app.debug_row_menu(idx)),
         ["Copy Value", "Copy as Expression", "Add to Watch"]
     );
-}
 
-/// #1546: Copy Value asks the adapter for the value in the `clipboard`
-/// context, so what lands on the clipboard is the whole value, not the
-/// cut one the row shows.
-#[test]
-fn copy_value_copies_the_whole_value_from_the_adapter() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(mut app) = app_paused_with_a_payload(tmp.path(), true) else {
-        return;
-    };
+    // Copy Value fetches the full value from the adapter in `clipboard` context.
     crate::clipboard::test_clip::mock_write("before");
-    let idx = debug_row_index(&app, "payload").unwrap();
     run_debug_menu_entry(&mut app, idx, "Copy Value");
     crate::test_budget::await_spawned(
         std::time::Duration::from_millis(500),
@@ -3659,27 +2847,18 @@ fn copy_value_copies_the_whole_value_from_the_adapter() {
             crate::clipboard::test_clip::mock_read().as_deref() != Some("before")
         },
     );
-    let copied = crate::clipboard::test_clip::mock_read();
-    let status = app.status.clone();
-    app.debug_stop();
     assert_eq!(
-        copied.as_deref(),
+        crate::clipboard::test_clip::mock_read().as_deref(),
         Some(r#"'{"user": "ada", "token": "FULL"}'"#)
     );
-    assert!(status.starts_with("Copied value"), "status: {status}");
-}
+    assert!(
+        app.status.starts_with("Copied value"),
+        "status: {}",
+        app.status
+    );
 
-/// #1546: a second Copy Value sent before the first one's `clipboard`
-/// evaluate answers wins; the first answer, for a request the user has
-/// replaced, does not land on the clipboard.
-#[test]
-fn the_latest_copy_value_wins_over_an_earlier_pending_one() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(mut app) = app_paused_with_a_payload(tmp.path(), true) else {
-        return;
-    };
+    // A second Copy Value supersedes an earlier pending clipboard evaluate.
     crate::clipboard::test_clip::mock_write("before");
-    let idx = debug_row_index(&app, "payload").unwrap();
     run_debug_menu_entry(&mut app, idx, "Copy Value");
     app.copy_debug_value(Some(String::from("other")), String::from("shown"));
     crate::test_budget::await_spawned(
@@ -3690,89 +2869,53 @@ fn the_latest_copy_value_wins_over_an_earlier_pending_one() {
             crate::clipboard::test_clip::mock_read().as_deref() != Some("before")
         },
     );
-    let copied = crate::clipboard::test_clip::mock_read();
-    app.debug_stop();
-    assert_eq!(copied.as_deref(), Some("FULL other"));
-}
+    assert_eq!(
+        crate::clipboard::test_clip::mock_read().as_deref(),
+        Some("FULL other")
+    );
 
-/// #1546 negative: an adapter without `supportsClipboardContext` is sent
-/// no such evaluate; the row's own value is copied at once.
-#[test]
-fn copy_value_without_clipboard_support_copies_the_shown_value() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
-        return;
-    };
+    // Copy as Expression and Add to Watch use `evaluateName`.
     crate::clipboard::test_clip::mock_write("before");
-    let idx = debug_row_index(&app, "payload").unwrap();
-    run_debug_menu_entry(&mut app, idx, "Copy Value");
-    let copied = crate::clipboard::test_clip::mock_read();
-    app.debug_stop();
-    assert_eq!(copied.as_deref(), Some(r#"'{"user": "ada"..."#));
-}
-
-/// #1546: Copy as Expression copies the `evaluateName`, and Add to Watch
-/// watches it.
-#[test]
-fn copy_as_expression_and_add_to_watch_use_the_evaluate_name() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(mut app) = app_paused_with_a_payload(tmp.path(), true) else {
-        return;
-    };
-    crate::clipboard::test_clip::mock_write("before");
-    let idx = debug_row_index(&app, "payload").unwrap();
     run_debug_menu_entry(&mut app, idx, "Copy as Expression");
-    let copied = crate::clipboard::test_clip::mock_read();
+    assert_eq!(
+        crate::clipboard::test_clip::mock_read().as_deref(),
+        Some("payload")
+    );
     run_debug_menu_entry(&mut app, idx, "Add to Watch");
-    let watching = app.watch_exprs.clone();
-    let watch_row = debug_row_index(&app, "payload");
-    app.debug_stop();
-    assert_eq!(copied.as_deref(), Some("payload"));
-    assert_eq!(watching, ["payload"]);
-    assert!(watch_row.is_some(), "the WATCH section lists it");
-}
+    assert_eq!(app.watch_exprs, ["payload"]);
+    assert!(
+        debug_row_index(&app, "payload").is_some(),
+        "the WATCH section lists it"
+    );
+    app.remove_watch_expression(0);
 
-/// #1546: a watch row offers Copy Value, Copy Expression and Remove
-/// Expression, and Remove stops watching it.
-#[test]
-fn a_watch_row_can_be_copied_or_removed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(mut app) = app_paused_with_a_payload(tmp.path(), true) else {
-        return;
-    };
+    // Watch row offers Copy Value, Copy Expression, and Remove Expression.
     app.add_watch_expression(String::from("len(payload)"));
     app.refresh_debug_panel();
-    let idx = debug_row_index(&app, "len(payload)").unwrap();
-    let labels: Vec<String> = app
-        .debug_row_menu(idx)
+    let watch_idx = debug_row_index(&app, "len(payload)").unwrap();
+    let watch_labels: Vec<String> = app
+        .debug_row_menu(watch_idx)
         .into_iter()
         .map(|(l, _)| l)
         .collect();
-    crate::clipboard::test_clip::mock_write("before");
-    run_debug_menu_entry(&mut app, idx, "Copy Expression");
-    let copied = crate::clipboard::test_clip::mock_read();
-    run_debug_menu_entry(&mut app, idx, "Remove Expression");
-    let watching = app.watch_exprs.clone();
-    app.debug_stop();
     assert_eq!(
-        labels,
+        watch_labels,
         ["Copy Value", "Copy Expression", "Remove Expression"]
     );
-    assert_eq!(copied.as_deref(), Some("len(payload)"));
-    assert!(watching.is_empty());
-}
-
-/// #1546: a frame row offers Copy Call Stack, which copies every frame,
-/// innermost first, as `name (path:line)`.
-#[test]
-fn copy_call_stack_copies_every_frame() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(mut app) = app_paused_with_a_payload(tmp.path(), true) else {
-        return;
-    };
     crate::clipboard::test_clip::mock_write("before");
-    let idx = debug_row_index(&app, "<module>").unwrap();
-    run_debug_menu_entry(&mut app, idx, "Copy Call Stack");
+    run_debug_menu_entry(&mut app, watch_idx, "Copy Expression");
+    assert_eq!(
+        crate::clipboard::test_clip::mock_read().as_deref(),
+        Some("len(payload)")
+    );
+    run_debug_menu_entry(&mut app, watch_idx, "Remove Expression");
+    assert!(app.watch_exprs.is_empty());
+
+    // Frame row's Copy Call Stack copies every frame innermost first.
+    app.refresh_debug_panel();
+    let frame_idx = debug_row_index(&app, "<module>").unwrap();
+    crate::clipboard::test_clip::mock_write("before");
+    run_debug_menu_entry(&mut app, frame_idx, "Copy Call Stack");
     let copied = crate::clipboard::test_clip::mock_read();
     app.debug_stop();
     assert_eq!(
@@ -3781,13 +2924,25 @@ fn copy_call_stack_copies_every_frame() {
     );
 }
 
-/// #1546 negative: a variable the adapter gave no `evaluateName` has no
-/// expression to copy or watch, so only Copy Value is offered; a header
-/// or scope row has no menu at all.
+/// #1546 negative: an adapter without `supportsClipboardContext` copies the
+/// shown value immediately; headers, scopes, and out-of-range rows offer no
+/// menu, and variables without `evaluateName` offer only Copy Value.
 #[test]
-fn rows_without_an_expression_offer_less_or_nothing() {
+fn debug_row_menus_without_clipboard_support_or_evaluate_name() {
     use crate::widgets::run_debug::{DebugRow, DebugRowKind};
+
+    // 1. Adapter lacking `supportsClipboardContext` copies the shown value immediately.
     let tmp = tempfile::tempdir().unwrap();
+    if let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) {
+        crate::clipboard::test_clip::mock_write("before");
+        let idx = debug_row_index(&app, "payload").unwrap();
+        run_debug_menu_entry(&mut app, idx, "Copy Value");
+        let copied = crate::clipboard::test_clip::mock_read();
+        app.debug_stop();
+        assert_eq!(copied.as_deref(), Some(r#"'{"user": "ada"..."#));
+    }
+
+    // 2. Non-expression rows and variables lacking `evaluateName`.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.run_debug.debug_rows = vec![
         DebugRow {
@@ -3830,10 +2985,17 @@ fn rows_without_an_expression_offer_less_or_nothing() {
     );
 }
 
-/// #567 item 1: a background member's program output used to be drained and
-/// dropped. It reaches the debug console, tagged with the member's name.
+const STOPPED_EVENT: &str =
+    r#"{"seq":1,"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1}}"#;
+const EXITED_EVENT: &str = r#"{"seq":1,"type":"event","event":"exited","body":{"exitCode":0}}"#;
+const TERMINATED_EVENT: &str = r#"{"seq":2,"type":"event","event":"terminated"}"#;
+
+/// #567: a background member's output reaches the console tagged with its name
+/// without stealing focus, while a background stop focuses the exact member
+/// that stopped (even when compound member names repeat) and replays the stop.
 #[test]
-fn a_background_members_output_reaches_the_console_with_its_name() {
+fn background_member_output_tags_name_and_stop_focuses_exact_member() {
+    // 1. Background output is tagged `[A]` and leaves focus on `B`.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push(
@@ -3864,21 +3026,12 @@ fn a_background_members_output_reaches_the_console_with_its_name() {
         "output alone does not steal focus"
     );
     app.debug_stop();
-}
 
-/// #567 item 1: a background member hitting a breakpoint looked hung, its
-/// `stopped` drained and dropped. With the focused member still running, the
-/// view moves to the stopped one and says so.
-#[test]
-fn a_background_stop_moves_the_view_to_the_stopped_member() {
-    let tmp = tempfile::tempdir().unwrap();
+    // 2. A background stop focuses the stopped member and replays the stop handler.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug.sessions.push(
-        "A",
-        stub_emitting(&[
-            r#"{"seq":1,"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1}}"#,
-        ]),
-    );
+    app.debug
+        .sessions
+        .push("A", stub_emitting(&[STOPPED_EVENT]));
     app.debug.sessions.push("B", stub_member(false));
     app.debug.sessions.focus(1);
     poll_until(&mut app, |a| a.debug.sessions.focused_name() == Some("A"));
@@ -3890,16 +3043,8 @@ fn a_background_stop_moves_the_view_to_the_stopped_member() {
         "the stop replays through the normal handler once A is focused"
     );
     app.debug_stop();
-}
 
-const STOPPED_EVENT: &str =
-    r#"{"seq":1,"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1}}"#;
-
-/// A compound can list one configuration twice, so two members can share a
-/// name: the member that stopped is the one shown, not the first of that name.
-#[test]
-fn a_stop_shows_the_member_that_stopped_even_when_names_repeat() {
-    let tmp = tempfile::tempdir().unwrap();
+    // 3. Duplicate member names focus the specific index that stopped.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push("A", stub_member(false));
     app.debug
@@ -3916,11 +3061,15 @@ fn a_stop_shows_the_member_that_stopped_even_when_names_repeat() {
     app.debug_stop();
 }
 
-/// A member ending in the same poll shifts the stopped member's position; the
-/// view still lands on the member that stopped.
+/// #567: same-poll member lifecycle races — a background stop still lands on
+/// the right member when an earlier one terminates alongside, `exited` +
+/// `terminated` in one poll removes the member only once, and a focused member
+/// terminating alongside another member stopping is still removed.
 #[test]
-fn a_stop_lands_on_the_right_member_when_an_earlier_one_ends_alongside() {
+fn poll_dap_handles_simultaneous_member_exits_and_stops_across_sessions() {
     let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Earlier member ends in the same poll a later member stops.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push(
         "Gone",
@@ -3937,11 +3086,52 @@ fn a_stop_lands_on_the_right_member_when_an_earlier_one_ends_alongside() {
     assert_eq!(app.debug.sessions.names(), vec!["Stops", "Watched"]);
     assert_eq!(app.debug.sessions.focused_name(), Some("Stops"));
     app.debug_stop();
+
+    // 2. Both `exited` and `terminated` in one poll remove `A` only once.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.debug
+        .sessions
+        .push("A", stub_emitting(&[EXITED_EVENT, TERMINATED_EVENT]));
+    app.debug.sessions.push("B", stub_member(false));
+    app.debug.sessions.push("C", stub_member(false));
+    app.debug.sessions.focus(2);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    poll_until(&mut app, |a| {
+        !a.debug.sessions.names().contains(&String::from("A"))
+    });
+    assert_eq!(
+        app.debug.sessions.names(),
+        vec![String::from("B"), String::from("C")]
+    );
+    app.debug_stop();
+
+    // 3. Focused member terminating as a background member stops is still removed.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.debug
+        .sessions
+        .push("S", stub_emitting(&[STOPPED_EVENT]));
+    app.debug
+        .sessions
+        .push("F", stub_emitting(&[TERMINATED_EVENT]));
+    app.debug.sessions.focus(1);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    poll_until(&mut app, |a| {
+        a.debug.sessions.names() == vec![String::from("S")]
+    });
+    assert_eq!(
+        app.debug.sessions.names(),
+        vec![String::from("S")],
+        "F ended and must go"
+    );
+    app.debug_stop();
 }
 
-/// The switch command cycles the members, and says so when there is only one.
+/// #567: `switch_debug_session` reports when only one session runs, cycles
+/// members (and matches its keybinding), and replays a queued background stop
+/// once that member takes focus.
 #[test]
-fn switch_debug_session_cycles_the_members() {
+fn switch_debug_session_cycles_members_and_replays_queued_stop() {
+    use crate::dap::session::DapEvent;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push("A", stub_member(false));
@@ -3949,35 +3139,8 @@ fn switch_debug_session_cycles_the_members() {
     assert_eq!(app.status, "Only one debug session is running");
     app.debug.sessions.push("B", stub_member(false));
     assert_eq!(app.debug.sessions.focused_name(), Some("B"));
-    app.switch_debug_session();
-    assert_eq!(app.debug.sessions.focused_name(), Some("A"));
-    assert!(
-        app.status.starts_with("Debugging A"),
-        "status: {}",
-        app.status
-    );
-    app.switch_debug_session();
-    assert_eq!(app.debug.sessions.focused_name(), Some("B"));
-    assert!(is_switch_debug_session_key(key(
-        KeyCode::Char('g'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
-    )));
-    assert!(!is_switch_debug_session_key(key(
-        KeyCode::Char('g'),
-        KeyModifiers::SUPER | KeyModifiers::ALT,
-    )));
-    app.debug_stop();
-}
 
-/// What a member reported in the background replays when it is switched to:
-/// a queued `stopped` drives the same handler it would have when focused.
-#[test]
-fn a_switched_to_member_replays_its_queued_stop() {
-    use crate::dap::session::DapEvent;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug.sessions.push("A", stub_member(false));
-    app.debug.sessions.push("B", stub_member(false));
+    // Queue a stop on background member A; it stays dormant until switched to.
     let (_, a) = app
         .debug
         .sessions
@@ -3994,110 +3157,30 @@ fn a_switched_to_member_replays_its_queued_stop() {
         Some("Paused (exception)"),
         "not replayed while A is in the background"
     );
+
     app.switch_debug_session();
+    assert_eq!(app.debug.sessions.focused_name(), Some("A"));
+    assert!(
+        app.status.starts_with("Debugging A"),
+        "status: {}",
+        app.status
+    );
     app.poll_dap();
     assert_eq!(
         app.run_debug.feedback.as_deref(),
         Some("Paused (exception)")
     );
+    app.switch_debug_session();
+    assert_eq!(app.debug.sessions.focused_name(), Some("B"));
+    assert!(is_switch_debug_session_key(key(
+        KeyCode::Char('g'),
+        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
+    )));
+    assert!(!is_switch_debug_session_key(key(
+        KeyCode::Char('g'),
+        KeyModifiers::SUPER | KeyModifiers::ALT,
+    )));
     app.debug_stop();
-}
-
-/// #867: the Debug Console lived only in the sidebar, cut at its edge.
-/// Program output and REPL results are mirrored, whole, to OUTPUT's
-/// "Debug Console" channel, where they read at full width and can be
-/// searched and copied.
-#[test]
-fn the_debug_console_is_mirrored_to_an_output_channel() {
-    use crate::dap::session::DapEvent;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let tag = format!("mirror-{}", std::process::id());
-    let printed = format!("{tag} {}", "wide ".repeat(40));
-    let event = format!(
-        r#"{{"seq":1,"type":"event","event":"output","body":{{"category":"stdout","output":"{printed}\n"}}}}"#
-    );
-    app.debug.sessions.push("P", stub_emitting(&[&event]));
-    let mirrored = |text: &str| {
-        crate::output::snapshot(crate::output::CHANNEL_DEBUG_CONSOLE)
-            .unwrap_or_default()
-            .iter()
-            .any(|l| l.text == text)
-    };
-    crate::test_budget::await_spawned(
-        std::time::Duration::from_millis(500),
-        "the program's output to reach the Debug Console channel",
-        || {
-            app.poll_dap();
-            mirrored(&printed)
-        },
-    );
-
-    let (_, p) = app
-        .debug
-        .sessions
-        .iter_named_mut_indexed()
-        .find(|(i, _)| *i == 0)
-        .unwrap();
-    p.backlog.push(DapEvent::Evaluated {
-        context: String::from("repl"),
-        expression: format!("describe('{tag}')"),
-        result: format!("'{tag} described'"),
-        success: true,
-    });
-    app.poll_dap();
-    assert!(mirrored(&format!("❯ describe('{tag}')")), "the REPL echo");
-    assert!(mirrored(&format!("'{tag} described'")), "and its result");
-    app.debug_stop();
-}
-
-/// #867 guard: the mirror carries what the console shows and nothing more.
-/// debugpy's `telemetry` banner, which the console drops, stays out of the
-/// channel too, and a printed line lands there once, not once per poll.
-#[test]
-fn the_debug_console_mirror_skips_telemetry_and_copies_each_line_once() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let tag = format!("mirror-once-{}", std::process::id());
-    let telemetry = format!(
-        r#"{{"seq":1,"type":"event","event":"output","body":{{"category":"telemetry","output":"{tag} ptvsd"}}}}"#
-    );
-    let printed = format!(
-        r#"{{"seq":2,"type":"event","event":"output","body":{{"category":"stdout","output":"{tag} printed\n"}}}}"#
-    );
-    app.debug
-        .sessions
-        .push("P", stub_emitting(&[&telemetry, &printed]));
-    let count = |text: &str| {
-        crate::output::snapshot(crate::output::CHANNEL_DEBUG_CONSOLE)
-            .unwrap_or_default()
-            .iter()
-            .filter(|l| l.text == text)
-            .count()
-    };
-    let line = format!("{tag} printed");
-    crate::test_budget::await_spawned(
-        std::time::Duration::from_millis(500),
-        "the printed line to reach the Debug Console channel",
-        || {
-            app.poll_dap();
-            count(&line) > 0
-        },
-    );
-    for _ in 0..5 {
-        app.poll_dap();
-    }
-    let channel = crate::output::snapshot(crate::output::CHANNEL_DEBUG_CONSOLE).unwrap_or_default();
-    let in_panel = app.debug.console.iter().filter(|l| l.text == line).count();
-    app.debug_stop();
-    assert_eq!(count(&line), 1, "once");
-    assert!(
-        !channel
-            .iter()
-            .any(|l| l.text.contains(&format!("{tag} ptvsd"))),
-        "telemetry is not mirrored"
-    );
-    assert_eq!(in_panel, 1, "and the panel keeps its own copy");
 }
 
 /// A stand-in debug adapter (#864) that stops on an exception as soon as it
@@ -4176,19 +3259,40 @@ while True:
     .expect("python3 spawns")
 }
 
-/// #864: an `exceptionInfo` answer that arrives after Continue describes a
-/// stop that is over. It must not put "Paused on exception" on the status
-/// line of a program that is running again.
+/// #864: an `exceptionInfo` answer arriving while stopped names the exception
+/// on the status line and panel, whereas a late answer arriving after Continue
+/// must not say "Paused" or surface the stale exception.
 #[test]
-fn an_exception_answer_after_continue_does_not_say_paused() {
+fn exception_info_names_exception_while_stopped_and_ignores_late_answer_after_continue() {
     use crate::dap::session::SessionPhase;
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !has_python3() {
         return;
     }
+
+    // 1. Answered while stopped: names the exception on status and panel.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.debug
+        .sessions
+        .push("P", exception_stop_adapter(tmp.path(), true));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "the exception to be named",
+        || {
+            app.poll_dap();
+            app.status.contains("KeyError")
+        },
+    );
+    let feedback = app.run_debug.feedback.clone();
+    let status = app.status.clone();
+    app.debug_stop();
+    assert_eq!(status, "Paused on exception: KeyError: 'x'");
+    assert_eq!(
+        feedback.as_deref(),
+        Some("Paused (exception): KeyError: 'x'")
+    );
+
+    // 2. Held until after Continue: late answer must not overwrite running state.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug
@@ -4221,11 +3325,12 @@ fn an_exception_answer_after_continue_does_not_say_paused() {
     assert!(!feedback.contains("KeyError"), "feedback: {feedback}");
 }
 
-/// #1543: Continue, Step Into, Step Out and Step Into Target are commands:
-/// the palette lists them, `keybindings.json` names them by id, and VS
-/// Code's own chords for them carry over in `croft import-vscode`.
+/// #1543, #611: Continue/Step/Step Into Target commands are listed & bindable;
+/// Continue and Run to Cursor report cleanly with no session; paused Step Out
+/// sends `stepOut`, and Step Into Target opens a picker for multiple calls and
+/// steps directly without a picker for one or zero targets.
 #[test]
-fn the_step_commands_are_in_the_palette_and_bindable() {
+fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     use crate::widgets::command_palette::{ALL_COMMANDS, Command};
     for (title, id) in [
         ("Debug: Continue", "continue"),
@@ -4245,24 +3350,28 @@ fn the_step_commands_are_in_the_palette_and_bindable() {
         Command::from_id("step_out").unwrap().keybinding_hint(),
         "Shift+F11"
     );
-}
 
-/// #1543: with a session paused on thread 1, the palette's Step Into and
-/// Step Out send `stepIn` / `stepOut`, and Step Into Target's picker sends
-/// `stepIn` with the chosen call's `targetId`.
-#[test]
-fn step_into_target_steps_into_the_picked_call() {
+    // No-session guards for Continue and Run to Cursor (+ Ctrl+F10 key predicate).
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.py", "x = 1\n");
+    assert!(run_palette_row_titled(&mut app, "Debug: Continue"));
+    assert!(app.debug.sessions.is_empty());
+    assert_eq!(app.status, "No debug session to continue");
+    assert!(is_run_to_cursor_key(key(
+        KeyCode::F(10),
+        KeyModifiers::CONTROL
+    )));
+    assert!(!is_run_to_cursor_key(key(
+        KeyCode::F(10),
+        KeyModifiers::NONE
+    )));
+    app.debug_run_to_cursor();
+    assert_eq!(app.status, "Run to Cursor: no debug session");
+
+    // Paused session: Step Out, Step Into Target picker (3 calls), and direct
+    // stepIn with 1 or 0 targets (no picker).
     let log = tmp.path().join("requests.log");
-    let mut session = crate::dap::session::DapSession::launch_with(
-        "sh",
-        &[String::from("-c"), format!("cat > '{}'", log.display())],
-        std::path::Path::new("."),
-        serde_json::json!({"seq": 2, "type": "request", "command": "launch", "arguments": {}}),
-        std::collections::BTreeMap::new(),
-    )
-    .expect("sh spawns");
+    let mut session = recording_member(&log);
     session.phase = crate::dap::session::SessionPhase::Stopped;
     session.stopped_thread = Some(1);
     app.debug.sessions.push("app.py", session);
@@ -4300,26 +3409,8 @@ fn step_into_target_steps_into_the_picked_call() {
         "{:?}",
         std::fs::read_to_string(&log)
     );
-}
 
-/// #1543 negative: a line with one call steps straight into it and a line
-/// with none steps in plainly; neither opens a picker.
-#[test]
-fn one_or_no_step_in_target_needs_no_picker() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let log = tmp.path().join("requests.log");
-    let mut session = crate::dap::session::DapSession::launch_with(
-        "sh",
-        &[String::from("-c"), format!("cat > '{}'", log.display())],
-        std::path::Path::new("."),
-        serde_json::json!({"seq": 2, "type": "request", "command": "launch", "arguments": {}}),
-        std::collections::BTreeMap::new(),
-    )
-    .expect("sh spawns");
-    session.phase = crate::dap::session::SessionPhase::Stopped;
-    session.stopped_thread = Some(1);
-    app.debug.sessions.push("app.py", session);
+    // One target or zero targets step immediately without opening a picker.
     app.offer_step_in_targets(vec![(9, String::from("only()"))]);
     assert!(app.list_picker.is_none());
     app.offer_step_in_targets(Vec::new());
@@ -4328,67 +3419,26 @@ fn one_or_no_step_in_target_needs_no_picker() {
     let mut text = String::new();
     while std::time::Instant::now() < deadline {
         text = std::fs::read_to_string(&log).unwrap_or_default();
-        if text.matches("\"command\":\"stepIn\"").count() >= 2 {
+        if text.matches("\"command\":\"stepIn\"").count() >= 3 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(text.contains("\"targetId\":9"), "{text}");
-    assert_eq!(text.matches("\"command\":\"stepIn\"").count(), 2, "{text}");
-}
-
-/// #1543 negative: Debug: Continue resumes only a paused session; with no
-/// session it says so instead of starting one (F5 still starts).
-#[test]
-fn continue_with_no_session_starts_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert!(run_palette_row_titled(&mut app, "Debug: Continue"));
-    assert!(app.debug.sessions.is_empty());
-    assert_eq!(app.status, "No debug session to continue");
-}
-
-/// #864 guard: an answer that arrives while the program is still stopped
-/// names the exception, on the status line and in the panel.
-#[test]
-fn an_exception_answer_while_stopped_names_the_exception() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug
-        .sessions
-        .push("P", exception_stop_adapter(tmp.path(), true));
-    crate::test_budget::await_spawned(
-        std::time::Duration::from_millis(500),
-        "the exception to be named",
-        || {
-            app.poll_dap();
-            app.status.contains("KeyError")
-        },
-    );
-    let feedback = app.run_debug.feedback.clone();
-    let status = app.status.clone();
     app.debug_stop();
-    assert_eq!(status, "Paused on exception: KeyError: 'x'");
-    assert_eq!(
-        feedback.as_deref(),
-        Some("Paused (exception): KeyError: 'x'")
-    );
+    assert!(text.contains("\"targetId\":9"), "{text}");
+    assert_eq!(text.matches("\"command\":\"stepIn\"").count(), 3, "{text}");
 }
 
+/// #2753: the BREAKPOINTS list orders entries by file then line, clicking opens
+/// the target file at its 0-based row, `✕` removes a breakpoint and its
+/// condition, and two `✕` clicks in one burst remove the two clicked entries.
 #[test]
-fn breakpoint_items_list_every_breakpoint_by_file_then_line() {
-    let (_tmp, app, _a, _b) = app_with_breakpoints();
-    let items = app.breakpoint_items();
-    let shown: Vec<(String, Option<String>)> = items
-        .iter()
-        .map(|i| (i.label.clone(), i.detail.clone()))
+fn breakpoints_list_orders_jumps_removes_and_handles_burst_clicks() {
+    let (_tmp, mut app, a, _b) = app_with_breakpoints();
+    let shown: Vec<(String, Option<String>)> = app
+        .breakpoint_items()
+        .into_iter()
+        .map(|i| (i.label, i.detail))
         .collect();
     assert_eq!(
         shown,
@@ -4398,21 +3448,27 @@ fn breakpoint_items_list_every_breakpoint_by_file_then_line() {
             (String::from("b.rs:4"), Some(String::from("log at {i}"))),
         ]
     );
-}
 
-/// The ✕ removes the breakpoint and the condition that went with it, so a
-/// breakpoint set again later on that line starts plain.
-#[test]
-fn removing_from_the_list_drops_the_breakpoint_and_its_condition() {
-    let (_tmp, mut app, a, _b) = app_with_breakpoints();
+    // Clicking a row jumps to line 1 (row 0) of its file.
     app.sync_breakpoint_list();
-    let idx = app
+    let first_idx = app
+        .run_debug
+        .breakpoints
+        .iter()
+        .position(|i| i.label == "a.rs:1")
+        .unwrap();
+    app.breakpoint_list_click(first_idx, false);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!(app.editor.cursor_row, 0, "line 1, 0-based");
+
+    // Removing a conditional breakpoint drops both the breakpoint and its condition.
+    let cond_idx = app
         .run_debug
         .breakpoints
         .iter()
         .position(|i| i.label == "a.rs:3")
         .unwrap();
-    app.breakpoint_list_click(idx, true);
+    app.breakpoint_list_click(cond_idx, true);
     assert!(!app.editor.breakpoints[&a].contains(&3));
     assert!(
         app.editor.breakpoints[&a].contains(&1),
@@ -4420,14 +3476,9 @@ fn removing_from_the_list_drops_the_breakpoint_and_its_condition() {
     );
     assert!(!app.editor.breakpoint_conditions[&a].contains_key(&3));
     assert_eq!(app.run_debug.breakpoints.len(), 2, "the list follows");
-}
 
-/// #2753: two clicks on the BREAKPOINTS list's `✕`, read in one burst: the
-/// second removes the breakpoint its `✕` was drawn for, not the one the
-/// first removal moved up into its place.
-#[test]
-fn two_remove_clicks_in_one_burst_remove_the_two_breakpoints_clicked() {
-    let (_tmp, mut app, a, b) = app_with_breakpoints();
+    // Two `✕` clicks in one burst remove the two drawn rows, not a shifted row.
+    let (_tmp2, mut app, a, b) = app_with_breakpoints();
     app.set_sidebar_view(SidebarView::RunDebug);
     app.sync_breakpoint_list();
     let term = draw_terminal(&mut app, 100, 40);
@@ -4453,28 +3504,28 @@ fn two_remove_clicks_in_one_burst_remove_the_two_breakpoints_clicked() {
     );
 }
 
-#[test]
-fn clicking_a_breakpoint_opens_its_file_at_the_line() {
-    // Line 1 of a three-line file: a jump one row off lands on a different
-    // line, where the file's LAST line would be clamped back and hide it.
-    let (_tmp, mut app, a, _b) = app_with_breakpoints();
-    app.sync_breakpoint_list();
-    let idx = app
-        .run_debug
-        .breakpoints
-        .iter()
-        .position(|i| i.label == "a.rs:1")
-        .unwrap();
-    app.breakpoint_list_click(idx, false);
-    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
-    assert_eq!(app.editor.cursor_row, 0, "line 1, 0-based");
+fn resolved_attach(json: &str) -> crate::dap::configs::ResolvedConfig {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
+    std::fs::write(tmp.path().join(".vscode/launch.json"), json).unwrap();
+    let cfg = crate::dap::configs::discover_configs(tmp.path())
+        .into_iter()
+        .next()
+        .expect("one config");
+    let ctx = crate::dap::configs::SubstCtx {
+        workspace_folder: tmp.path().to_path_buf(),
+        file: None,
+        inputs: Default::default(),
+        folders: Vec::new(),
+    };
+    crate::dap::configs::resolve(&cfg, &ctx).expect("resolves")
 }
 
-/// #1418: a Go "Connect to server" config connects to the headless delve at
-/// its port instead of being refused for lacking a processId; a Go attach
-/// with neither says what it needs.
+/// #1418, #1417: Go remote attach validates missing fields and connects to a
+/// headless Delve port, and Python remote attach talks directly to a listening
+/// debugpy port.
 #[test]
-fn a_go_connect_to_server_attach_reaches_the_headless_delve() {
+fn remote_attach_reaches_headless_delve_and_debugpy_port() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let rc = resolved_attach(
@@ -4510,28 +3561,22 @@ fn a_go_connect_to_server_attach_reaches_the_headless_delve() {
     assert_eq!(got[1]["command"], "attach");
     assert_eq!(got[1]["arguments"]["mode"], "remote");
     assert!(!app.debug.sessions.is_empty(), "{}", app.status);
-}
+    app.debug_stop();
 
-/// #1417: Python: Remote Attach (`attach` + `connect`) to a `debugpy
-/// --listen` process attaches to that port directly: croft's `initialize`
-/// and `attach` reach it, and the session is up.
-#[test]
-fn a_python_remote_attach_talks_to_the_listening_port() {
-    // The stand-in accepts within a deadline, so a session routed anywhere
-    // but this port fails here instead of hanging the join below.
+    // Python Remote Attach (`attach` + `connect`) reaches the listening port.
     let (port, server) = crate::dap::session::tests::listening_adapter(1);
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
+    let py_tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(py_tmp.path().join(".vscode")).unwrap();
     std::fs::write(
-        tmp.path().join(".vscode/launch.json"),
+        py_tmp.path().join(".vscode/launch.json"),
         format!(
             r#"{{ "configurations": [ {{ "name": "Python: Remote Attach", "type": "debugpy",
                  "request": "attach", "connect": {{ "host": "127.0.0.1", "port": {port} }} }} ] }}"#
         ),
     )
     .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let cfg = crate::dap::configs::discover_configs(tmp.path()).remove(0);
+    let mut app = App::new(py_tmp.path().to_path_buf()).unwrap();
+    let cfg = crate::dap::configs::discover_configs(py_tmp.path()).remove(0);
     app.launch_debug_config(&cfg);
     assert!(
         !app.debug.sessions.is_empty() && !app.run_debug.feedback_is_error,
@@ -4552,66 +3597,17 @@ fn a_python_remote_attach_talks_to_the_listening_port() {
     app.debug_stop();
 }
 
-fn resolved_attach(json: &str) -> crate::dap::configs::ResolvedConfig {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-    std::fs::write(tmp.path().join(".vscode/launch.json"), json).unwrap();
-    let cfg = crate::dap::configs::discover_configs(tmp.path())
-        .into_iter()
-        .next()
-        .expect("one config");
-    let ctx = crate::dap::configs::SubstCtx {
-        workspace_folder: tmp.path().to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
-    };
-    crate::dap::configs::resolve(&cfg, &ctx).expect("resolves")
-}
-
-/// #1419: an lldb attach with only a `program` (or `attachCommands`) is
-/// started, not refused for lacking a pid; one with none of the three
-/// names all of them.
+/// #250, #1419: `${command:pickProcess}` opens the process picker for lldb
+/// (excluding croft's own pid and taking the parked attach once) and is refused
+/// on non-lldb configs; an lldb attach requires a pid, `program`, or
+/// `attachCommands`.
 #[test]
-fn an_lldb_attach_needs_a_pid_a_program_or_attach_commands() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let rc = resolved_attach(
-        r#"{ "configurations": [ { "name": "Nothing", "type": "lldb", "request": "attach" } ] }"#,
-    );
-    app.launch_resolved_config(rc);
-    if lldb_dap_path().is_none() {
-        assert!(app.debug.sessions.is_empty());
-        return;
-    }
-    assert!(
-        app.status.contains(
-            r#"config "Nothing": an lldb attach needs a numeric "processId", a "program" or "attachCommands""#
-        ),
-        "{}",
-        app.status
-    );
-    assert!(app.debug.sessions.is_empty());
-
-    for config in [
-        r#"{ "name": "By name", "type": "lldb", "request": "attach", "program": "/no/such/app", "waitFor": true }"#,
-        r#"{ "name": "Remote", "type": "lldb", "request": "attach", "attachCommands": ["gdb-remote 127.0.0.1:9"] }"#,
-    ] {
-        let rc = resolved_attach(&format!(r#"{{ "configurations": [ {config} ] }}"#));
-        app.launch_resolved_config(rc);
-        assert!(!app.status.contains("needs a numeric"), "{}", app.status);
-        assert!(!app.debug.sessions.is_empty(), "{config} starts a session");
-        app.debug_stop();
-    }
-}
-
-/// #250: an lldb attach whose `processId` is `${command:pickProcess}` opens
-/// a process picker instead of failing, and the chosen pid resumes it.
-#[test]
-fn a_pick_process_attach_opens_the_process_picker() {
+fn lldb_attach_validation_and_pick_process_picker() {
     use crate::widgets::list_picker::ListPurpose;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // 1. lldb pickProcess opens the AttachProcess picker and parks once.
     let rc = resolved_attach(
         r#"{ "configurations": [ { "name": "Attach", "type": "lldb", "request": "attach",
              "processId": "${command:pickProcess}" } ] }"#,
@@ -4638,21 +3634,15 @@ fn a_pick_process_attach_opens_the_process_picker() {
         app.debug.sessions.is_empty(),
         "nothing launched before the pick"
     );
-
     let (rc, _) = app.take_pending_attach(4242).expect("the attach is parked");
     assert_eq!(rc.process_id, Some(4242));
     assert!(
         app.take_pending_attach(4242).is_none(),
         "taken once, not twice"
     );
-}
+    app.list_picker = None;
 
-/// `pickProcess` on an adapter that does not attach by pid is refused with
-/// a message, not launched with the key silently dropped.
-#[test]
-fn pick_process_on_a_non_lldb_config_is_refused() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // 2. pickProcess on a non-lldb adapter is refused.
     let rc = resolved_attach(
         r#"{ "configurations": [ { "name": "Py", "type": "python", "request": "attach",
              "processId": "${command:pickProcess}" } ] }"#,
@@ -4671,63 +3661,129 @@ fn pick_process_on_a_non_lldb_config_is_refused() {
         app.status,
         app.run_debug.feedback
     );
+
+    // 3. lldb attach validation (and program / attachCommands launches when lldb-dap exists).
+    let rc = resolved_attach(
+        r#"{ "configurations": [ { "name": "Nothing", "type": "lldb", "request": "attach" } ] }"#,
+    );
+    app.launch_resolved_config(rc);
+    if lldb_dap_path().is_none() {
+        assert!(app.debug.sessions.is_empty());
+        return;
+    }
+    assert!(
+        app.status.contains(
+            r#"config "Nothing": an lldb attach needs a numeric "processId", a "program" or "attachCommands""#
+        ),
+        "{}",
+        app.status
+    );
+    assert!(app.debug.sessions.is_empty());
+    for config in [
+        r#"{ "name": "By name", "type": "lldb", "request": "attach", "program": "/no/such/app", "waitFor": true }"#,
+        r#"{ "name": "Remote", "type": "lldb", "request": "attach", "attachCommands": ["gdb-remote 127.0.0.1:9"] }"#,
+    ] {
+        let rc = resolved_attach(&format!(r#"{{ "configurations": [ {config} ] }}"#));
+        app.launch_resolved_config(rc);
+        assert!(!app.status.contains("needs a numeric"), "{}", app.status);
+        assert!(!app.debug.sessions.is_empty(), "{config} starts a session");
+        app.debug_stop();
+    }
 }
 
-/// Replacing the set for a new launch is not the end of a debug run, so
-/// the internal stop leaves the task alone (VS Code runs it on stop and on
-/// termination, not on relaunch).
+/// #567, #867: `stopAll: true` stops sibling sessions when either a background
+/// or focused member ends and preserves its explanation; `stopAll: false`
+/// leaves siblings running; a refused `stopAll: true` compound never taints an
+/// already-running set.
 #[test]
-fn the_internal_stop_before_a_relaunch_runs_no_post_debug_task() {
-    let (_tmp, mut app) = app_with_cleanup_task();
-    app.debug.sessions.push("A", stub_member(false));
-    app.debug.post_tasks = vec![String::from("cleanup")];
-    app.debug_stop();
-    assert_eq!(last_task_label(&app), None);
-}
-
-#[test]
-fn stop_all_true_stops_the_set_when_a_background_member_ends() {
-    // #567 item 4: `stopAll: true` was refused; it is honoured now.
+fn compound_stop_all_controls_sibling_shutdown_and_ignores_refused_compound() {
     let tmp = tempfile::tempdir().unwrap();
+
+    // 1. stopAll: true with background member ending stops the whole set.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push("A", stub_member(true));
     app.debug.sessions.push("B", stub_member(false));
     app.debug.sessions.focus(1);
     app.debug.stop_all = true;
-
     poll_until_shrinks(&mut app, 2);
     assert!(
         app.debug.sessions.is_empty(),
         "A ending takes B with it: {:?}",
         app.debug.sessions.names()
     );
-    assert!(
-        app.status.contains("stopAll"),
-        "and says why: {}",
-        app.status
-    );
-}
+    assert!(app.status.contains("stopAll"), "{}", app.status);
 
-#[test]
-fn stop_all_false_leaves_the_siblings_running() {
-    // The control: without stopAll only the member that ended goes.
-    let tmp = tempfile::tempdir().unwrap();
+    // 2. stopAll: true with focused member ending keeps the stopAll explanation.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.debug.sessions.push("A", stub_member(true));
+    app.debug.sessions.push("B", stub_member(false));
+    app.debug.sessions.focus(0);
+    app.debug.stop_all = true;
+    poll_until_shrinks(&mut app, 2);
+    assert!(
+        app.debug.sessions.is_empty(),
+        "{:?}",
+        app.debug.sessions.names()
+    );
+    assert_eq!(
+        app.status,
+        "A ended — stopAll stopped the rest of the compound"
+    );
+
+    // 3. stopAll: false leaves siblings running.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push("A", stub_member(true));
     app.debug.sessions.push("B", stub_member(false));
     app.debug.sessions.focus(1);
-
     poll_until_shrinks(&mut app, 2);
     assert_eq!(app.debug.sessions.names(), vec!["B"]);
     app.debug_stop();
+
+    // 4. A refused stopAll: true compound leaves the running set and its stop_all untouched.
+    std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
+    std::fs::write(
+        tmp.path().join(".vscode/launch.json"),
+        r#"{"version":"0.2.0","configurations":[],
+            "compounds":[{"name":"Bad","configurations":["Missing"],"stopAll":true}]}"#,
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.debug.sessions.push("A", stub_member(true));
+    app.debug.sessions.push("B", stub_member(false));
+    app.debug.sessions.focus(1);
+    let compound = crate::dap::configs::discover_compounds(tmp.path())
+        .into_iter()
+        .find(|c| c.name == "Bad")
+        .expect("the compound parses");
+    assert!(compound.stop_all);
+    app.launch_compound(&compound);
+    assert_eq!(
+        app.debug.sessions.len(),
+        2,
+        "the refusal leaves the set running"
+    );
+    poll_until_shrinks(&mut app, 2);
+    assert_eq!(
+        app.debug.sessions.names(),
+        vec!["B"],
+        "A ending must not take B: the running set never asked for stopAll"
+    );
+    app.debug_stop();
 }
 
-/// #867: the issue's recording shows "Debug session ended" in the panel
-/// while the status bar still read "Debugging out.p… · F10 step over ·
-/// Shift+F5 stop". A session that ends on its own says so on the status
-/// line as well.
+/// #867: when a session ends on its own, both the panel and status line report
+/// "Debug session ended" (or flag a missed breakpoint when breakpoints were set
+/// and never hit), written once so subsequent user status updates survive polls.
 #[test]
-fn a_session_ending_on_its_own_says_so_on_the_status_line() {
+fn session_end_status_reports_plain_or_missed_breakpoint_once() {
+    assert_eq!(
+        debug_end_message(true, false),
+        "Program exited without hitting a breakpoint"
+    );
+    assert_eq!(debug_end_message(true, true), "Debug session ended");
+    assert_eq!(debug_end_message(false, false), "Debug session ended");
+
+    // Plain termination updates feedback and status once; later status survives polls.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push("out.py", stub_member(true));
@@ -4739,17 +3795,29 @@ fn a_session_ending_on_its_own_says_so_on_the_status_line() {
         Some("Debug session ended")
     );
     assert_eq!(app.status, "Debug session ended");
+    app.status = String::from("Saved out.py");
+    for _ in 0..5 {
+        app.poll_dap();
+    }
+    assert_eq!(app.status, "Saved out.py");
+
+    // Termination with a breakpoint set that was never hit says so on the status line.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor
+        .breakpoints
+        .entry(tmp.path().join("out.py"))
+        .or_default()
+        .insert(1);
+    app.debug.sessions.push("out.py", stub_member(true));
+    app.status = String::from("Debugging out.py — F5 continue · F10 step over · Shift+F5 stop");
+    poll_until_shrinks(&mut app, 1);
+    assert!(app.debug.sessions.is_empty(), "the stub terminated");
+    assert_eq!(app.status, "Program exited without hitting a breakpoint");
 }
 
-/// #1547: a stand-in adapter for a program paused in `app.py`: the first
-/// stop is a breakpoint on line 3, and every `next` or `continue` stops on
-/// line 3 again, as a loop body does.
-fn loop_stop_adapter(dir: &Path) -> crate::dap::session::DapSession {
-    stop_adapter(dir, false)
-}
-
-/// [`loop_stop_adapter`], where with `sourceless_step` a `next` stops in a
-/// frame with no source, as native code does.
+/// #1547: a stand-in adapter for a program paused in `app.py`: the first stop
+/// is a breakpoint on line 3, and every `next` or `continue` stops on line 3
+/// again; with `sourceless_step` a `next` stops in a frame with no source.
 fn stop_adapter(dir: &Path, sourceless_step: bool) -> crate::dap::session::DapSession {
     let app_py = dir.join("app.py");
     std::fs::write(
@@ -4856,37 +3924,28 @@ fn await_a11y_event(app: &mut App, seen: Option<u64>) -> String {
     app.announcer.line.clone()
 }
 
-/// #1547: hitting a breakpoint was silent in screen reader mode: a stop
-/// set only the panel's pill. It now reads why, where and the line.
+/// #1547: in screen reader mode, every breakpoint/step/continue stop is read
+/// with file, line and text (even on the same line), sourceless frames name
+/// the frame instead of a stale file, and pauses with screen reader off are
+/// not recorded.
 #[test]
-fn a_breakpoint_pause_is_read_out_with_its_file_line_and_text() {
+fn screen_reader_announces_every_debug_stop_sourceless_frames_and_stays_silent_when_off() {
     if !has_python3() {
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.screen_reader = true;
-    app.debug.sessions.push("P", loop_stop_adapter(tmp.path()));
-    let said = await_a11y_event(&mut app, None);
-    app.debug_stop();
-    assert!(
-        said.contains("Paused on breakpoint, app.py line 3: total += n"),
-        "said: {said}"
-    );
-}
 
-/// #1547: a step that lands on the line it left, and a continue back to
-/// the same breakpoint, are each read again, and Continue says so.
-#[test]
-fn every_stop_is_read_even_on_the_same_line() {
-    if !has_python3() {
-        return;
-    }
+    // 1. Initial breakpoint, same-line step, Continue, and re-hit breakpoint.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.screen_reader = true;
-    app.debug.sessions.push("P", loop_stop_adapter(tmp.path()));
-    await_a11y_event(&mut app, None);
+    app.debug
+        .sessions
+        .push("P", stop_adapter(tmp.path(), false));
+    let initial = await_a11y_event(&mut app, None);
+    assert!(
+        initial.contains("Paused on breakpoint, app.py line 3: total += n"),
+        "said: {initial}"
+    );
     let first = app.a11y_event.as_ref().map(|(n, _)| *n);
 
     app.debug_step("next");
@@ -4917,41 +3976,27 @@ fn every_stop_is_read_even_on_the_same_line() {
         said.contains("Paused on breakpoint, app.py line 3: total += n"),
         "said: {said}"
     );
-}
 
-/// #1547: a stop whose top frame has no source keeps the last stop's
-/// location in the session; the pause is read with the frame's name, not
-/// that stale file and line.
-#[test]
-fn a_sourceless_stop_is_not_read_with_the_last_stops_location() {
-    if !has_python3() {
-        return;
-    }
+    // 2. Sourceless step names the frame (`memcpy`) rather than the previous file.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.screen_reader = true;
     app.debug.sessions.push("P", stop_adapter(tmp.path(), true));
     await_a11y_event(&mut app, None);
     let first = app.a11y_event.as_ref().map(|(n, _)| *n);
-
     app.debug_step("next");
     let said = await_a11y_event(&mut app, first);
     app.debug_stop();
     assert!(said.contains("Paused on step, in memcpy"), "said: {said}");
     assert!(!said.contains("app.py"), "said: {said}");
-}
 
-/// #1547 negative: with screen reader mode off a pause records nothing,
-/// so turning the mode on later never reads out a stale stop.
-#[test]
-fn a_pause_with_screen_reader_mode_off_is_not_kept() {
-    if !has_python3() {
-        return;
-    }
+    // 3. With screen reader mode off, pauses record no stale a11y event.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.screen_reader = false;
-    app.debug.sessions.push("P", loop_stop_adapter(tmp.path()));
+    app.debug
+        .sessions
+        .push("P", stop_adapter(tmp.path(), false));
     crate::test_budget::await_spawned(std::time::Duration::from_millis(500), "the stop", || {
         app.poll_dap();
         app.editor.stop_line.is_some()
@@ -4960,13 +4005,15 @@ fn a_pause_with_screen_reader_mode_off_is_not_kept() {
     assert_eq!(app.a11y_event, None);
 }
 
-/// #1547 (comment): a Run All that finished was silent; it sets no
-/// "Running …" status for the outcome to replace. Its counts and first
-/// failure are now read out.
+/// #1547: finished Run All announces counts and first failure, whereas a
+/// filtered run whose outcome already hit the status line adds only the first
+/// failure.
 #[test]
-fn a_finished_run_all_is_read_out_with_its_first_failure() {
+fn screen_reader_announces_test_run_outcomes_and_first_failure() {
     use crate::testing::model::{Activity, TestCase, TestStatus};
     let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Run All announces summary counts and first failure.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.screen_reader = true;
     app.testing.on_busy_started(Activity::Running);
@@ -4990,14 +4037,8 @@ fn a_finished_run_all_is_read_out_with_its_first_failure() {
         "said: {}",
         app.announcer.line
     );
-}
 
-/// #1547 negative: a run whose outcome already went to the status line
-/// is not read twice; only its first failure is added.
-#[test]
-fn a_run_with_a_status_outcome_adds_only_its_first_failure() {
-    use crate::testing::model::{TestCase, TestStatus};
-    let tmp = tempfile::tempdir().unwrap();
+    // 2. Filtered run with a status outcome adds only its first failure.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.screen_reader = true;
     app.testing.start_filter("m::");
@@ -5016,114 +4057,20 @@ fn a_run_with_a_status_outcome_adds_only_its_first_failure() {
     );
 }
 
-/// #867: the run that never reached its breakpoint says that on the
-/// status line too, as the panel does.
+/// #567: whether a background or focused compound member ends, the status and
+/// panel report rebuild from the remaining live sessions, and a full stop
+/// clears the active compound name.
 #[test]
-fn a_run_that_never_hit_its_breakpoint_says_so_on_the_status_line() {
+fn compound_member_ending_updates_report_for_background_and_focused_member() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor
-        .breakpoints
-        .entry(tmp.path().join("out.py"))
-        .or_default()
-        .insert(1);
-    app.debug.sessions.push("out.py", stub_member(true));
-    app.status = String::from("Debugging out.py — F5 continue · F10 step over · Shift+F5 stop");
-    poll_until_shrinks(&mut app, 1);
-    assert!(app.debug.sessions.is_empty(), "the stub terminated");
-    assert_eq!(app.status, "Program exited without hitting a breakpoint");
-}
 
-/// #867 guard: the end message is written once, when the session ends. A
-/// status set after that (the user's next action) survives later polls.
-#[test]
-fn a_status_set_after_the_debug_session_ended_is_kept() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug.sessions.push("out.py", stub_member(true));
-    poll_until_shrinks(&mut app, 1);
-    assert!(app.debug.sessions.is_empty(), "the stub terminated");
-    app.status = String::from("Saved out.py");
-    for _ in 0..5 {
-        app.poll_dap();
-    }
-    assert_eq!(app.status, "Saved out.py");
-}
-
-/// #867 guard: when the focused member of a `stopAll` compound ends, the
-/// status keeps saying why the rest stopped rather than the plain end
-/// message.
-#[test]
-fn stop_all_keeps_its_explanation_when_the_focused_member_ends() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug.sessions.push("A", stub_member(true));
-    app.debug.sessions.push("B", stub_member(false));
-    app.debug.sessions.focus(0);
-    app.debug.stop_all = true;
-
-    poll_until_shrinks(&mut app, 2);
-    assert!(
-        app.debug.sessions.is_empty(),
-        "{:?}",
-        app.debug.sessions.names()
-    );
-    assert_eq!(
-        app.status,
-        "A ended — stopAll stopped the rest of the compound"
-    );
-}
-
-/// A compound that is REFUSED (here, it names a configuration no
-/// launch.json declares) leaves the running set alone, so it must not leave
-/// its `stopAll` behind either: that set never asked for it.
-#[test]
-fn a_refused_compound_does_not_hand_its_stop_all_to_the_running_set() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-    std::fs::write(
-        tmp.path().join(".vscode/launch.json"),
-        r#"{"version":"0.2.0","configurations":[],
-            "compounds":[{"name":"Bad","configurations":["Missing"],"stopAll":true}]}"#,
-    )
-    .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug.sessions.push("A", stub_member(true));
-    app.debug.sessions.push("B", stub_member(false));
-    app.debug.sessions.focus(1);
-    let compound = crate::dap::configs::discover_compounds(tmp.path())
-        .into_iter()
-        .find(|c| c.name == "Bad")
-        .expect("the compound parses");
-    assert!(compound.stop_all);
-    app.launch_compound(&compound);
-    assert_eq!(
-        app.debug.sessions.len(),
-        2,
-        "the refusal leaves the set running"
-    );
-
-    poll_until_shrinks(&mut app, 2);
-    assert_eq!(
-        app.debug.sessions.names(),
-        vec!["B"],
-        "A ending must not take B: the running set never asked for stopAll"
-    );
-    app.debug_stop();
-}
-
-#[test]
-fn a_background_member_ending_rebuilds_the_report_from_the_live_set() {
-    // #567 items 2 and 3: the status and panel line kept naming the ended
-    // session. Both now say what ended, what is shown, and what still runs.
-    let tmp = tempfile::tempdir().unwrap();
+    // 1. Background member ends while B is focused.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push("A", stub_member(true));
     app.debug.sessions.push("B", stub_member(false));
     app.debug.sessions.focus(1);
     app.debug.compound = Some(String::from("Stack"));
     app.run_debug.feedback = Some(String::from("Debugging compound Stack: A, B"));
-
     poll_until_shrinks(&mut app, 2);
     assert_eq!(app.debug.sessions.names(), vec!["B"]);
     assert_eq!(
@@ -5137,17 +4084,13 @@ fn a_background_member_ending_rebuilds_the_report_from_the_live_set() {
     );
     app.debug_stop();
     assert_eq!(app.debug.compound, None, "a full stop forgets the compound");
-}
 
-#[test]
-fn the_focused_member_ending_names_the_session_now_shown() {
-    let tmp = tempfile::tempdir().unwrap();
+    // 2. Focused member A ends and names B as the session now shown.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push("A", stub_member(true));
     app.debug.sessions.push("B", stub_member(false));
     app.debug.sessions.focus(0);
     app.debug.compound = Some(String::from("Stack"));
-
     poll_until_shrinks(&mut app, 2);
     assert_eq!(app.debug.sessions.names(), vec!["B"]);
     assert!(
@@ -5158,54 +4101,18 @@ fn the_focused_member_ending_names_the_session_now_shown() {
     app.debug_stop();
 }
 
-// ---- #611: hit counts, function breakpoints, Run to Cursor ----
-
+/// #611, #939: function breakpoints deduplicate, carry over to every newly
+/// adopted session (both Replace and compound Add), and clear cleanly.
 #[test]
-fn a_hit_count_prompt_sets_the_breakpoints_hit_condition() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "a.py", "x = 1\ny = 2\n");
-    app.editor.cursor_row = 1;
-    app.run_command(crate::widgets::command_palette::Command::DebugAddHitCountBreakpoint);
-    let path = app.editor.path.clone().unwrap();
-    assert!(matches!(
-        app.prompt.as_ref().map(|p| &p.kind),
-        Some(PromptKind::HitCondition { line: 2, .. })
-    ));
-    app.commit_hit_condition(path.clone(), 2, " 5 ");
-    let lines = app.editor.breakpoints.get(&path).cloned().unwrap();
-    assert!(lines.contains(&2), "the breakpoint exists");
-    let specs = app.editor.source_breakpoints(&path, &lines);
-    assert_eq!(specs[0].hit_condition.as_deref(), Some("5"));
-    app.commit_hit_condition(path.clone(), 2, "");
-    let specs = app.editor.source_breakpoints(&path, &lines);
-    assert_eq!(specs[0].hit_condition, None, "blank clears it");
-}
-
-#[test]
-fn function_breakpoints_are_kept_for_the_next_session() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.commit_function_breakpoint(String::from("main"));
-    app.commit_function_breakpoint(String::from("main"));
-    assert_eq!(
-        app.function_breakpoints,
-        vec![String::from("main")],
-        "no duplicates"
-    );
-    app.debug_clear_function_breakpoints();
-    assert!(app.function_breakpoints.is_empty());
-}
-
-/// #939: a function breakpoint set before F5 goes with the session however it
-/// started (the active file, a test, a launch.json config or a compound
-/// member), not only from launch.json.
-#[test]
-fn every_new_debug_session_carries_the_function_breakpoints() {
+fn function_breakpoints_deduplicate_clear_and_propagate_to_sessions() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.commit_function_breakpoint(String::from("apply_discount"));
-    app.adopt_debug_session("orders.py", stub_member(false), LaunchSlot::Replace);
+    app.commit_function_breakpoint(String::from("apply_discount"));
     let want = vec![String::from("apply_discount")];
+    assert_eq!(app.function_breakpoints, want, "no duplicates");
+
+    app.adopt_debug_session("orders.py", stub_member(false), LaunchSlot::Replace);
     assert_eq!(
         app.debug.sessions.focused().unwrap().function_breakpoints,
         want
@@ -5215,74 +4122,10 @@ fn every_new_debug_session_carries_the_function_breakpoints() {
     for session in app.debug.sessions.iter_mut() {
         assert_eq!(session.function_breakpoints, want);
     }
-}
-
-#[test]
-fn run_to_cursor_without_a_session_says_so() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "a.py", "x = 1\n");
-    let ctrl_f10 = crossterm::event::KeyEvent::new(KeyCode::F(10), KeyModifiers::CONTROL);
-    assert!(is_run_to_cursor_key(ctrl_f10));
-    assert!(!is_run_to_cursor_key(crossterm::event::KeyEvent::new(
-        KeyCode::F(10),
-        KeyModifiers::NONE
-    )));
-    app.debug_run_to_cursor();
-    assert_eq!(app.status, "Run to Cursor: no debug session");
-}
-
-const EXITED_EVENT: &str = r#"{"seq":1,"type":"event","event":"exited","body":{"exitCode":0}}"#;
-const TERMINATED_EVENT: &str = r#"{"seq":2,"type":"event","event":"terminated"}"#;
-
-/// Adapters send `exited` and then `terminated`, both of which end a member.
-/// Arriving in one poll they named the member twice, and the second removal
-/// took a live sibling with it.
-#[test]
-fn a_member_that_exits_and_terminates_in_one_poll_is_removed_once() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug
-        .sessions
-        .push("A", stub_emitting(&[EXITED_EVENT, TERMINATED_EVENT]));
-    app.debug.sessions.push("B", stub_member(false));
-    app.debug.sessions.push("C", stub_member(false));
-    app.debug.sessions.focus(2);
-    // Both messages are written before the first poll reads them.
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    poll_until(&mut app, |a| {
-        !a.debug.sessions.names().contains(&String::from("A"))
-    });
-    assert_eq!(
-        app.debug.sessions.names(),
-        vec![String::from("B"), String::from("C")]
-    );
     app.debug_stop();
-}
 
-/// The focused member ending in the same poll a background member stops: the
-/// view used to move to the stopped member first, carrying the ending with it
-/// into the old member's backlog, so the ended member was never removed.
-#[test]
-fn a_focused_member_that_ends_as_another_stops_is_still_removed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug
-        .sessions
-        .push("S", stub_emitting(&[STOPPED_EVENT]));
-    app.debug
-        .sessions
-        .push("F", stub_emitting(&[TERMINATED_EVENT]));
-    app.debug.sessions.focus(1);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    poll_until(&mut app, |a| {
-        a.debug.sessions.names() == vec![String::from("S")]
-    });
-    assert_eq!(
-        app.debug.sessions.names(),
-        vec![String::from("S")],
-        "F ended and must go"
-    );
-    app.debug_stop();
+    app.debug_clear_function_breakpoints();
+    assert!(app.function_breakpoints.is_empty());
 }
 
 #[cfg(unix)]
@@ -5767,63 +4610,6 @@ fn a_launch_json_node_attach_config_attaches_by_port() {
     assert!(label.contains("tick "), "{label}");
 }
 
-/// #1414: a js-debug config parked behind its `preLaunchTask` keeps the
-/// workspace folder it was resolved against. Focusing a file in another root
-/// while the task runs must not send js-debug that root, or its source-map
-/// defaults disagree with `program` and `outFiles`.
-#[test]
-fn a_parked_js_launch_keeps_the_workspace_folder_it_was_resolved_against() {
-    use crate::dap::configs;
-    let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("alpha");
-    let b = tmp.path().join("beta");
-    std::fs::create_dir_all(a.join(".vscode")).unwrap();
-    std::fs::create_dir(&b).unwrap();
-    std::fs::write(b.join("other.js"), "1;\n").unwrap();
-    std::fs::write(
-        a.join(".vscode/tasks.json"),
-        r#"{ "version": "2.0.0", "tasks": [
-            { "label": "tsc", "type": "shell", "command": "true" }
-        ]}"#,
-    )
-    .unwrap();
-    let mut app = App::new(a.clone()).unwrap();
-    app.add_workspace_folder(b.clone());
-    let root = app.active_workspace_root();
-    let cfg = configs::parse_launch_json(
-        r#"{ "configurations": [
-            { "name": "TS", "type": "node", "request": "launch",
-              "program": "${workspaceFolder}/dist/main.js", "preLaunchTask": "tsc" }
-        ]}"#,
-        "launch.json",
-    )
-    .remove(0);
-
-    app.launch_debug_config(&cfg);
-    let parked = app
-        .pending_debug_launch
-        .take()
-        .expect("the preLaunchTask parked the launch");
-    let crate::app::PendingLaunchStep::Resolved(rc) = parked.step else {
-        panic!("a config's own task parks the resolved config");
-    };
-
-    // The user focuses a file in the other root while the task runs.
-    app.editor.path = Some(b.canonicalize().unwrap().join("other.js"));
-    assert_ne!(
-        app.active_workspace_root(),
-        root,
-        "staging: the active root moved"
-    );
-    let req =
-        configs::with_workspace_folder(configs::js_request(&rc), &app.active_workspace_root());
-    assert_eq!(
-        req["arguments"]["__workspaceFolder"],
-        serde_json::json!(root.to_string_lossy()),
-        "the launch carries the root the config was resolved against"
-    );
-}
-
 /// Feed `events` (DAP `output` bodies' `output` strings, JSON-escaped) to a
 /// stub debug session and poll until `done` holds for the Debug Console.
 fn debug_console_after(outputs: &[&str], done: impl Fn(&App) -> bool) -> App {
@@ -5869,155 +4655,6 @@ fn console_fg(line: &crate::ansi_text::AnsiLine, at: usize) -> Option<crate::ans
         .and_then(|s| s.style.fg)
 }
 
-/// #1501: pytest `--color=yes`, chalk and coloured logging printed their SGR
-/// sequences into the Debug Console as `[31mFAILED[0m`. The console keeps the
-/// colours as spans over the plain text, and OUTPUT's channel gets the text.
-#[test]
-fn the_debug_console_shows_colour_codes_as_colours() {
-    let tag = format!("ansi-{}", std::process::id());
-    let printed = format!("FAILED tests/test_a.py::test_x - {tag}");
-    let app = debug_console_after(
-        &[&format!(
-            r"\u001b[31mFAILED\u001b[0m tests/test_a.py::\u001b[1mtest_x\u001b[0m - {tag}\n"
-        )],
-        |a| a.debug.console.iter().any(|l| l.text.contains(&tag)),
-    );
-    let line = console_line(&app, &printed);
-    use crate::ansi_text::AnsiColor;
-    assert_eq!(
-        console_fg(line, 0),
-        Some(AnsiColor::Indexed(1)),
-        "FAILED is red"
-    );
-    assert_eq!(console_fg(line, 7), None, "the reset ends it");
-    let bold = line
-        .spans
-        .iter()
-        .find(|s| &line.text[s.start..s.end] == "test_x")
-        .expect("test_x is its own run");
-    assert!(bold.style.bold, "{:?}", line.spans);
-    assert!(
-        crate::output::snapshot(crate::output::CHANNEL_DEBUG_CONSOLE)
-            .unwrap_or_default()
-            .iter()
-            .any(|l| l.text == printed),
-        "OUTPUT's Debug Console channel gets the plain text"
-    );
-}
-
-/// #1501: a colour set on one line stays on until reset, as in a terminal,
-/// and a sequence cut between two output events is joined, not printed.
-#[test]
-fn debug_console_colour_carries_across_lines_and_cut_events() {
-    let tag = format!("carry-{}", std::process::id());
-    let app = debug_console_after(
-        &[r"\u001b[3", &format!(r"2m{tag} ok\nstill\u001b[0m plain\n")],
-        |a| a.debug.console.iter().any(|l| l.text.contains("plain")),
-    );
-    use crate::ansi_text::AnsiColor;
-    let first = console_line(&app, &format!("{tag} ok"));
-    assert_eq!(console_fg(first, 0), Some(AnsiColor::Indexed(2)));
-    let second = console_line(&app, "still plain");
-    assert_eq!(
-        console_fg(second, 0),
-        Some(AnsiColor::Indexed(2)),
-        "carried"
-    );
-    assert_eq!(console_fg(second, 6), None, "until the reset");
-    assert!(
-        !app.debug
-            .console
-            .iter()
-            .any(|l| l.text.contains('\u{1b}') || l.text.contains("[3")),
-        "{:?}",
-        app.debug.console
-    );
-}
-
-/// #1501 negative: text without escapes is untouched, brackets included, and
-/// croft's own console lines never inherit a colour the program left on.
-#[test]
-fn debug_console_plain_output_and_croft_lines_stay_plain() {
-    use crate::dap::session::DapEvent;
-    let tag = format!("plain-{}", std::process::id());
-    let mut app = debug_console_after(
-        &[&format!(r"[31m is just text {tag}\n\u001b[35mleft on\n")],
-        |a| a.debug.console.iter().any(|l| l.text.ends_with("left on")),
-    );
-    let plain = console_line(&app, &format!("[31m is just text {tag}"));
-    assert_eq!(
-        plain.spans.iter().map(|s| s.style).collect::<Vec<_>>(),
-        vec![crate::ansi_text::AnsiStyle::default()]
-    );
-    app.debug.sessions.push("Q", stub_emitting(&[]));
-    let (_, q) = app
-        .debug
-        .sessions
-        .iter_named_mut_indexed()
-        .find(|(i, _)| *i == 0)
-        .unwrap();
-    q.backlog.push(DapEvent::Evaluated {
-        context: String::from("repl"),
-        expression: String::from("1 + 1"),
-        result: String::from("2"),
-        success: true,
-    });
-    app.poll_dap();
-    app.debug_stop();
-    let echo = console_line(&app, "❯ 1 + 1");
-    assert_eq!(console_fg(echo, 0), None, "{:?}", echo.spans);
-    assert_eq!(console_fg(console_line(&app, "2"), 0), None);
-}
-
-/// #1501: each debug session's output is its own ANSI stream. In a compound,
-/// session A ends an event mid-escape (`ESC[3`) with red left on; session B's
-/// next line must neither lose its first letter to A's escape nor turn red.
-#[test]
-fn debug_console_sessions_keep_their_own_colour_and_cut_escape() {
-    let tag = format!("streams-{}", std::process::id());
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let a_event = format!(
-        r#"{{"seq":1,"type":"event","event":"output","body":{{"category":"stdout","output":"\u001b[31mred from A {tag}\n\u001b[3"}}}}"#
-    );
-    app.debug.sessions.push("A", stub_emitting(&[&a_event]));
-    let a_line = format!("red from A {tag}");
-    crate::test_budget::await_spawned(
-        std::time::Duration::from_millis(500),
-        "session A's output to reach the Debug Console",
-        || {
-            app.poll_dap();
-            app.debug.console.iter().any(|l| l.text == a_line)
-        },
-    );
-    // A is now in the background with red on and `ESC[3` held back.
-    let b_event = format!(
-        r#"{{"seq":1,"type":"event","event":"output","body":{{"category":"stdout","output":"hello from B {tag}\n"}}}}"#
-    );
-    app.debug.sessions.push("B", stub_emitting(&[&b_event]));
-    let b_line = format!("hello from B {tag}");
-    crate::test_budget::await_spawned(
-        std::time::Duration::from_millis(500),
-        "session B's output to reach the Debug Console",
-        || {
-            app.poll_dap();
-            app.debug
-                .console
-                .iter()
-                .any(|l| l.text.contains(&format!("from B {tag}")))
-        },
-    );
-    app.debug_stop();
-    let b = console_line(&app, &b_line);
-    assert_eq!(console_fg(b, 0), None, "A's red stays in A: {:?}", b.spans);
-    use crate::ansi_text::AnsiColor;
-    assert_eq!(
-        console_fg(console_line(&app, &a_line), 0),
-        Some(AnsiColor::Indexed(1)),
-        "A's own line is red"
-    );
-}
-
 /// The Debug Console lines from the first one containing `tag` on.
 fn console_from<'a>(app: &'a App, tag: &str) -> Vec<&'a str> {
     let lines: Vec<&str> = app.debug.console.iter().map(|l| l.text.as_str()).collect();
@@ -6036,11 +4673,80 @@ fn mirrored(text: &str) -> usize {
         .count()
 }
 
-/// #932: an output event is a chunk, not a line. `print("print: i =", i)`
-/// came out as `print: i =` and ` 0` on two lines, and `print()` left no
-/// blank line. A line ends at its newline, and OUTPUT gets it whole.
+/// #867, #932: Debug Console mirrors whole stdout lines and REPL results once
+/// to OUTPUT's Debug Console channel while skipping telemetry, joins chunked
+/// output and blank lines, redraws `\r` progress lines in place, flushes open
+/// lines on stop, and splits multiline REPL results into separate lines.
 #[test]
-fn debug_console_joins_a_line_cut_across_events_and_keeps_blank_lines() {
+fn debug_console_mirrors_chunks_progress_repl_and_skips_telemetry() {
+    use crate::dap::session::DapEvent;
+
+    // 1. Wide stdout and REPL echo/result mirror once; telemetry is skipped.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let tag = format!("mirror-{}", std::process::id());
+    let wide = format!("{tag} {}", "wide ".repeat(40));
+    let telemetry = format!(
+        r#"{{"seq":1,"type":"event","event":"output","body":{{"category":"telemetry","output":"{tag} ptvsd"}}}}"#
+    );
+    let printed = format!(
+        r#"{{"seq":2,"type":"event","event":"output","body":{{"category":"stdout","output":"{wide}\n"}}}}"#
+    );
+    app.debug
+        .sessions
+        .push("P", stub_emitting(&[&telemetry, &printed]));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "the program's output to reach the Debug Console channel",
+        || {
+            app.poll_dap();
+            mirrored(&wide) > 0
+        },
+    );
+    for _ in 0..5 {
+        app.poll_dap();
+    }
+    let (_, p) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    p.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: format!("describe('{tag}')"),
+        result: format!("'{tag} described'"),
+        success: true,
+    });
+    p.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("inventory['missing']"),
+        result: String::from(
+            "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n\nKeyError: 'missing'\n",
+        ),
+        success: false,
+    });
+    app.poll_dap();
+    let in_panel = app.debug.console.iter().filter(|l| l.text == wide).count();
+    app.debug_stop();
+    let channel = crate::output::snapshot(crate::output::CHANNEL_DEBUG_CONSOLE).unwrap_or_default();
+    assert_eq!(mirrored(&wide), 1, "each stdout line mirrors once");
+    assert_eq!(in_panel, 1, "and the panel keeps its own copy");
+    assert!(
+        !channel
+            .iter()
+            .any(|l| l.text.contains(&format!("{tag} ptvsd"))),
+        "telemetry is not mirrored"
+    );
+    assert!(mirrored(&format!("❯ describe('{tag}')")) >= 1, "REPL echo");
+    assert!(mirrored(&format!("'{tag} described'")) >= 1, "REPL result");
+    assert_eq!(
+        console_from(&app, "inventory"),
+        [
+            "❯ inventory['missing']",
+            "Traceback (most recent call last):",
+            "  File \"<string>\", line 1, in <module>",
+            "",
+            "KeyError: 'missing'",
+        ]
+    );
+
+    // 2. Chunked events join into whole lines before mirroring and keep blanks.
     let tag = format!("chunks-{}", std::process::id());
     let app = debug_console_after(
         &[
@@ -6060,13 +4766,8 @@ fn debug_console_joins_a_line_cut_across_events_and_keeps_blank_lines() {
     );
     assert_eq!(mirrored(&loaded), 1, "OUTPUT gets the whole line");
     assert_eq!(mirrored(&format!("Loading {tag}...")), 0);
-}
 
-/// #932: the line a program is still printing shows as it reads so far, a
-/// carriage return redraws it in place, and the line a run ends without a
-/// newline still reaches OUTPUT.
-#[test]
-fn debug_console_redraws_a_progress_line_in_place() {
+    // 3. Carriage returns redraw progress in place and open lines flush on stop.
     let tag = format!("progress-{}", std::process::id());
     let app = debug_console_after(
         &[
@@ -6093,11 +4794,141 @@ fn debug_console_redraws_a_progress_line_in_place() {
     assert_eq!(mirrored(&waiting), 1, "the open line is flushed at the end");
 }
 
-/// #932: each output category is its own stream, so a `stderr` line does not
-/// land inside the `stdout` line being printed, and a background member's
-/// line is joined the same way under its name.
+/// #1501: Debug Console parses SGR colour/bold codes into spans (stripping them
+/// in OUTPUT), carries colour across newlines and split escape events, leaves
+/// plain bracket text untouched, and keeps croft's REPL lines unstyled.
 #[test]
-fn debug_console_keeps_categories_apart_in_a_background_member() {
+fn debug_console_parses_ansi_colours_across_events_and_keeps_plain_and_repl_unstyled() {
+    use crate::ansi_text::AnsiColor;
+    use crate::dap::session::DapEvent;
+
+    // 1. SGR red + bold render as spans while OUTPUT gets plain text.
+    let tag = format!("ansi-{}", std::process::id());
+    let printed = format!("FAILED tests/test_a.py::test_x - {tag}");
+    let app = debug_console_after(
+        &[&format!(
+            r"\u001b[31mFAILED\u001b[0m tests/test_a.py::\u001b[1mtest_x\u001b[0m - {tag}\n"
+        )],
+        |a| a.debug.console.iter().any(|l| l.text.contains(&tag)),
+    );
+    let line = console_line(&app, &printed);
+    assert_eq!(
+        console_fg(line, 0),
+        Some(AnsiColor::Indexed(1)),
+        "FAILED is red"
+    );
+    assert_eq!(console_fg(line, 7), None, "the reset ends it");
+    let bold = line
+        .spans
+        .iter()
+        .find(|s| &line.text[s.start..s.end] == "test_x")
+        .expect("test_x is its own run");
+    assert!(bold.style.bold, "{:?}", line.spans);
+    assert!(
+        mirrored(&printed) >= 1,
+        "OUTPUT's Debug Console channel gets the plain text"
+    );
+
+    // 2. Colour persists across lines and sequences split across events.
+    let tag = format!("carry-{}", std::process::id());
+    let app = debug_console_after(
+        &[r"\u001b[3", &format!(r"2m{tag} ok\nstill\u001b[0m plain\n")],
+        |a| a.debug.console.iter().any(|l| l.text.contains("plain")),
+    );
+    let first = console_line(&app, &format!("{tag} ok"));
+    assert_eq!(console_fg(first, 0), Some(AnsiColor::Indexed(2)));
+    let second = console_line(&app, "still plain");
+    assert_eq!(
+        console_fg(second, 0),
+        Some(AnsiColor::Indexed(2)),
+        "carried"
+    );
+    assert_eq!(console_fg(second, 6), None, "until the reset");
+    assert!(
+        !app.debug
+            .console
+            .iter()
+            .any(|l| l.text.contains('\u{1b}') || l.text.contains("[3")),
+        "{:?}",
+        app.debug.console
+    );
+
+    // 3. Literal `[31m` stays plain and unreset program colour does not leak into REPL lines.
+    let tag = format!("plain-{}", std::process::id());
+    let mut app = debug_console_after(
+        &[&format!(r"[31m is just text {tag}\n\u001b[35mleft on\n")],
+        |a| a.debug.console.iter().any(|l| l.text.ends_with("left on")),
+    );
+    let plain = console_line(&app, &format!("[31m is just text {tag}"));
+    assert_eq!(
+        plain.spans.iter().map(|s| s.style).collect::<Vec<_>>(),
+        vec![crate::ansi_text::AnsiStyle::default()]
+    );
+    app.debug.sessions.push("Q", stub_emitting(&[]));
+    let (_, q) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    q.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("1 + 1"),
+        result: String::from("2"),
+        success: true,
+    });
+    app.poll_dap();
+    app.debug_stop();
+    let echo = console_line(&app, "❯ 1 + 1");
+    assert_eq!(console_fg(echo, 0), None, "{:?}", echo.spans);
+    assert_eq!(console_fg(console_line(&app, "2"), 0), None);
+}
+
+/// #1501, #932: each session and each output category keeps its own stream —
+/// session A's unreset colour and cut escape never bleed into session B, and
+/// a background member's `stderr` never splits its open `stdout` line.
+#[test]
+fn debug_console_isolates_streams_by_session_and_category() {
+    use crate::ansi_text::AnsiColor;
+
+    // 1. Session A's red colour and cut `\x1b[3` escape stay isolated from session B.
+    let tag = format!("streams-{}", std::process::id());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let a_event = format!(
+        r#"{{"seq":1,"type":"event","event":"output","body":{{"category":"stdout","output":"\u001b[31mred from A {tag}\n\u001b[3"}}}}"#
+    );
+    app.debug.sessions.push("A", stub_emitting(&[&a_event]));
+    let a_line = format!("red from A {tag}");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "session A's output to reach the Debug Console",
+        || {
+            app.poll_dap();
+            app.debug.console.iter().any(|l| l.text == a_line)
+        },
+    );
+    let b_event = format!(
+        r#"{{"seq":1,"type":"event","event":"output","body":{{"category":"stdout","output":"hello from B {tag}\n"}}}}"#
+    );
+    app.debug.sessions.push("B", stub_emitting(&[&b_event]));
+    let b_line = format!("hello from B {tag}");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "session B's output to reach the Debug Console",
+        || {
+            app.poll_dap();
+            app.debug
+                .console
+                .iter()
+                .any(|l| l.text.contains(&format!("from B {tag}")))
+        },
+    );
+    app.debug_stop();
+    let b = console_line(&app, &b_line);
+    assert_eq!(console_fg(b, 0), None, "A's red stays in A: {:?}", b.spans);
+    assert_eq!(
+        console_fg(console_line(&app, &a_line), 0),
+        Some(AnsiColor::Indexed(1)),
+        "A's own line is red"
+    );
+
+    // 2. Background member keeps `stdout` and `stderr` streams separate under `[A]`.
     let tag = format!("categories-{}", std::process::id());
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -6131,62 +4962,6 @@ fn debug_console_keeps_categories_apart_in_a_background_member() {
     );
 }
 
-/// #932: a REPL result with several lines, a traceback, is a console line
-/// each; as one entry only `Traceback (most recent call last):` showed.
-#[test]
-fn debug_console_shows_every_line_of_a_repl_result() {
-    use crate::dap::session::DapEvent;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.debug.sessions.push("P", stub_emitting(&[]));
-    let (_, p) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
-    p.backlog.push(DapEvent::Evaluated {
-        context: String::from("repl"),
-        expression: String::from("inventory['missing']"),
-        result: String::from(
-            "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n\nKeyError: 'missing'\n",
-        ),
-        success: false,
-    });
-    app.poll_dap();
-    app.debug_stop();
-    assert_eq!(
-        console_from(&app, "inventory"),
-        [
-            "❯ inventory['missing']",
-            "Traceback (most recent call last):",
-            "  File \"<string>\", line 1, in <module>",
-            "",
-            "KeyError: 'missing'",
-        ]
-    );
-}
-
-/// #1391: a node launch with nothing to run is refused naming every field
-/// that would have given it something.
-#[test]
-fn a_node_launch_with_nothing_to_run_names_what_it_needs() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-    std::fs::write(
-        tmp.path().join(".vscode/launch.json"),
-        r#"{ "configurations": [ { "name": "Bare", "type": "node", "request": "launch" } ] }"#,
-    )
-    .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let cfg = crate::dap::configs::discover_configs(tmp.path()).remove(0);
-    app.launch_debug_config(&cfg);
-    assert!(app.run_debug.feedback_is_error);
-    assert!(
-        app.status.contains(
-            "config \"Bare\": a node launch needs a \"program\", a \"runtimeExecutable\" or a \"command\""
-        ),
-        "{}",
-        app.status
-    );
-    assert!(app.debug.sessions.is_empty());
-}
-
 /// #1410: a browser croft launches has a screen to open on only locally
 /// with a display; over SSH, or on Linux with no X or Wayland display, it
 /// runs headless.
@@ -6208,22 +4983,28 @@ fn a_browser_runs_headless_only_where_there_is_no_display() {
     );
 }
 
-/// #1392: a CodeLLDB `cargo` launch with no `program` builds with cargo
-/// first instead of being refused; an lldb launch with neither is still
-/// refused.
+/// #1391, #1392: bare node and lldb launches are refused naming the fields
+/// they need; CodeLLDB `cargo` launches queue builds for single configs and
+/// multi-member compounds, and Stop Debugging drops pending cargo builds.
 #[test]
-fn a_cargo_launch_builds_first_and_a_bare_one_is_refused() {
+fn cargo_launches_and_bare_launch_config_refusals() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
     std::fs::write(
         tmp.path().join(".vscode/launch.json"),
         r#"{ "configurations": [
+            { "name": "BareNode", "type": "node", "request": "launch" },
             { "type": "lldb", "request": "launch", "name": "Debug executable 'rc'",
               "cargo": { "args": ["build", "--bin=rc", "--package=rc"],
                          "filter": { "name": "rc", "kind": "bin" } },
               "cwd": "${workspaceFolder}" },
-            { "type": "lldb", "request": "launch", "name": "Bare" }
-        ]}"#,
+            { "type": "lldb", "request": "launch", "name": "BareLldb" },
+            { "type": "lldb", "request": "launch", "name": "A",
+              "cargo": { "args": ["build", "--bin=a"] } },
+            { "type": "lldb", "request": "launch", "name": "B",
+              "cargo": { "args": ["build", "--bin=b"] } }
+        ],
+        "compounds": [ { "name": "Both", "configurations": ["A", "B"] } ] }"#,
     )
     .unwrap();
     let launch = |name: &str| {
@@ -6235,6 +5016,20 @@ fn a_cargo_launch_builds_first_and_a_bare_one_is_refused() {
         app.launch_debug_config(&cfg);
         app
     };
+
+    // Bare node launch names every accepted target field.
+    let app = launch("BareNode");
+    assert!(app.run_debug.feedback_is_error);
+    assert!(
+        app.status.contains(
+            "config \"BareNode\": a node launch needs a \"program\", a \"runtimeExecutable\" or a \"command\""
+        ),
+        "{}",
+        app.status
+    );
+    assert!(app.debug.sessions.is_empty());
+
+    // Single CodeLLDB cargo launch queues its build; bare lldb is refused.
     let app = launch("Debug executable 'rc'");
     assert!(
         !app.pending_cargo_launches.is_empty() && !app.run_debug.feedback_is_error,
@@ -6247,7 +5042,7 @@ fn a_cargo_launch_builds_first_and_a_bare_one_is_refused() {
         "{}",
         app.status
     );
-    let app = launch("Bare");
+    let app = launch("BareLldb");
     assert!(app.pending_cargo_launches.is_empty());
     assert!(app.run_debug.feedback_is_error);
     assert!(
@@ -6255,6 +5050,19 @@ fn a_cargo_launch_builds_first_and_a_bare_one_is_refused() {
         "{}",
         app.status
     );
+
+    // Compound with two cargo members queues both and Stop drops them.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let compound = crate::dap::configs::discover_compounds(tmp.path())
+        .into_iter()
+        .find(|c| c.name == "Both")
+        .unwrap();
+    app.launch_compound(&compound);
+    assert_eq!(app.pending_cargo_launches.len(), 2, "{}", app.status);
+    assert!(!app.run_debug.feedback_is_error, "{}", app.status);
+    assert!(app.status.contains("building A, B"), "{}", app.status);
+    app.debug_stop_by_user();
+    assert!(app.pending_cargo_launches.is_empty());
 }
 
 /// A CMake project whose `main.cpp` needs its include folder and a second
@@ -6305,12 +5113,11 @@ fn finished_debug_build(
     }
 }
 
-/// #1359: F5 on `src/main.cpp` in a configured CMake project builds the
-/// project's target, off the UI thread, and debugs that program; it no
-/// longer compiles `main.cpp` alone (which cannot find `geom.hpp`) or
-/// leaves a `main.dbg` in `src/`.
+/// #1359: F5 on `src/main.cpp` in a configured CMake project builds the target
+/// off the UI thread (both in the primary root and in an added workspace
+/// folder) instead of compiling `main.cpp` alone or leaving `src/main.dbg`.
 #[test]
-fn f5_in_a_cmake_project_debugs_the_target_that_builds_the_file() {
+fn f5_cmake_debug_build_targets_primary_and_added_workspace_folders() {
     use crate::lsp::manager::is_on_path;
     if !(is_on_path("cmake") && is_on_path("c++")) {
         return;
@@ -6327,7 +5134,10 @@ fn f5_in_a_cmake_project_debugs_the_target_that_builds_the_file() {
         .output()
         .unwrap();
     assert!(configured.status.success(), "{configured:?}");
+    let primary = tmp.path().join("primary");
+    std::fs::create_dir_all(&primary).unwrap();
     with_relay_home(tmp.path(), || {
+        // 1. Primary workspace root builds its target and runs cleanly.
         let mut app = App::new(root.clone()).unwrap();
         app.begin_debug_build(&main);
         assert_eq!(app.status, "Building main.cpp for debugging…");
@@ -6343,6 +5153,17 @@ fn f5_in_a_cmake_project_debugs_the_target_that_builds_the_file() {
         let ran = std::process::Command::new(&built.binary).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "4.000000");
         assert!(!root.join("src/main.dbg").exists(), "nothing lands in src/");
+
+        // 2. Added workspace folder builds its own project, not the primary root's.
+        let mut multi = App::new(primary.clone()).unwrap();
+        multi.roots.add(root.clone());
+        multi.begin_debug_build(&main);
+        let (_, built) = finished_debug_build(&mut multi);
+        let built = built.unwrap_or_else(|f| panic!("{}\n{}", f.summary, f.output));
+        assert_eq!(
+            built.binary.canonicalize().unwrap(),
+            root.join("build/app").canonicalize().unwrap()
+        );
     });
 }
 
@@ -6405,84 +5226,16 @@ fn a_failed_debug_build_says_why_and_keeps_its_output() {
     });
 }
 
-/// #1359: F5 on a C++ file in an added workspace folder builds that
-/// folder's CMake project, not the primary root's.
-#[test]
-fn f5_builds_the_project_of_the_files_own_workspace_folder() {
-    use crate::lsp::manager::is_on_path;
-    if !(is_on_path("cmake") && is_on_path("c++")) {
-        return;
-    }
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let primary = tmp.path().join("primary");
-    std::fs::create_dir_all(&primary).unwrap();
-    let second = tmp.path().join("second");
-    let main = cmake_debug_project(&second);
-    let configured = std::process::Command::new("cmake")
-        .arg("-S")
-        .arg(&second)
-        .arg("-B")
-        .arg(second.join("build"))
-        .output()
-        .unwrap();
-    assert!(configured.status.success(), "{configured:?}");
-    with_relay_home(tmp.path(), || {
-        let mut app = App::new(primary.clone()).unwrap();
-        app.roots.add(second.clone());
-        app.begin_debug_build(&main);
-        let (_, built) = finished_debug_build(&mut app);
-        let built = built.unwrap_or_else(|f| panic!("{}\n{}", f.summary, f.output));
-        assert_eq!(
-            built.binary.canonicalize().unwrap(),
-            second.join("build/app").canonicalize().unwrap()
-        );
-    });
-}
-
-/// #1392: Stop Debugging while cargo is still building drops the pending
-/// launch, so the debuggee does not start after the user stopped; and a
-/// compound with two cargo members queues both builds instead of keeping
-/// only the last and calling the set a failure.
-#[test]
-fn cargo_launches_queue_per_compound_member_and_stop_drops_them() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-    std::fs::write(
-        tmp.path().join(".vscode/launch.json"),
-        r#"{ "configurations": [
-            { "type": "lldb", "request": "launch", "name": "A",
-              "cargo": { "args": ["build", "--bin=a"] } },
-            { "type": "lldb", "request": "launch", "name": "B",
-              "cargo": { "args": ["build", "--bin=b"] } }
-        ],
-        "compounds": [ { "name": "Both", "configurations": ["A", "B"] } ] }"#,
-    )
-    .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let compound = crate::dap::configs::discover_compounds(tmp.path())
-        .into_iter()
-        .find(|c| c.name == "Both")
-        .unwrap();
-    app.launch_compound(&compound);
-    assert_eq!(app.pending_cargo_launches.len(), 2, "{}", app.status);
-    assert!(!app.run_debug.feedback_is_error, "{}", app.status);
-    assert!(app.status.contains("building A, B"), "{}", app.status);
-    app.debug_stop_by_user();
-    assert!(app.pending_cargo_launches.is_empty());
-}
-
 /// Press `code` with no modifiers in the Run and Debug side bar.
 fn press_in_run_debug(app: &mut App, code: KeyCode) {
     app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
 }
 
-/// #2748: paused in a real session, the keyboard reaches a variable's
-/// menu: Tab hands the rows the keys, the arrows walk to `payload`, past
-/// the section headers, and Show Context Menu opens the menu a right-click
-/// on the row opens, whose Add to Watch then runs from the keys.
+/// #2748: in a paused session, clicking a debug row puts the keyboard cursor
+/// on it, and Tab + arrows walk past headers to `payload`, where Shift+F10
+/// opens the same context menu as a right-click so Add to Watch runs by key.
 #[test]
-fn the_keyboard_walks_to_a_variable_and_adds_it_to_watch() {
+fn debug_panel_keyboard_walk_context_menu_and_row_click() {
     let tmp = tempfile::tempdir().unwrap();
     let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
         return;
@@ -6492,6 +5245,18 @@ fn the_keyboard_walks_to_a_variable_and_adds_it_to_watch() {
     app.focus_pane(Pane::Tree);
     draw(&mut app, 120, 40);
     let payload = debug_row_index(&app, "payload").unwrap();
+
+    // Clicking a row puts the keyboard cursor on it, as in VS Code.
+    let y = (0..40)
+        .find(|&y| app.run_debug.debug_row_at(y) == Some(payload))
+        .expect("payload's row is drawn");
+    let x = app.run_debug.last_area.x + 3;
+    left_click(&mut app, x, y);
+    assert_eq!(app.run_debug.row_cursor, Some(payload));
+
+    // Esc hands keys back to the prompt, then Tab walks from the top to payload.
+    press_in_run_debug(&mut app, KeyCode::Esc);
+    assert_eq!(app.run_debug.row_cursor, None);
     press_in_run_debug(&mut app, KeyCode::Tab);
     let first = app
         .run_debug
@@ -6525,6 +5290,7 @@ fn the_keyboard_walks_to_a_variable_and_adds_it_to_watch() {
     press_in_run_debug(&mut app, KeyCode::Down);
     press_in_run_debug(&mut app, KeyCode::Enter);
     assert_eq!(app.watch_exprs, ["payload"]);
+    app.debug_stop();
 }
 
 /// Debug rows standing in for a paused session's (#2748): two section
@@ -6621,12 +5387,11 @@ fn app_with_debug_rows(root: &Path) -> App {
     app
 }
 
-/// #2748: the debug rows' own keys. Tab and Shift+Tab enter at the first
-/// and last row, the arrows, Home and End skip the section headers, Left
-/// steps up to the row a variable sits under, and Esc, Tab or typing give
-/// the prompt the keys back, the typing landing in it.
+/// #2748: debug rows skip section headers on navigation, hand keys back on
+/// Esc/typing/Backspace/prompt-click without deleting watches, and Delete
+/// removes the selected watch or breakpoint.
 #[test]
-fn the_debug_rows_move_past_their_headers_and_hand_the_keys_back() {
+fn debug_rows_navigation_delete_and_prompt_handoff() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_debug_rows(tmp.path());
     let cursor = |app: &App| app.run_debug.row_cursor;
@@ -6650,21 +5415,30 @@ fn the_debug_rows_move_past_their_headers_and_hand_the_keys_back() {
     assert_eq!(cursor(&app), Some(1), "the first row stays put");
     press_in_run_debug(&mut app, KeyCode::Esc);
     assert_eq!(cursor(&app), None, "Esc: back to the prompt");
-    assert!(app.sidebar_view == SidebarView::RunDebug, "the view stays");
+    assert_eq!(app.sidebar_view, SidebarView::RunDebug, "the view stays");
     app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT))
         .unwrap();
     assert_eq!(cursor(&app), Some(10), "Shift+Tab enters at the last row");
     press_in_run_debug(&mut app, KeyCode::Char('x'));
     assert_eq!(cursor(&app), None, "typing goes to the prompt");
     assert_eq!(app.run_debug.repl_input, "x");
-}
 
-/// #2748: Delete on a watch stops watching it, and on a breakpoint removes
-/// it, as the rows' `✕` do.
-#[test]
-fn delete_on_a_debug_row_removes_its_watch_or_breakpoint() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_debug_rows(tmp.path());
+    // Backspace edits the prompt without deleting a watch, and clicking the
+    // prompt returns focus to it.
+    app.run_debug.repl_input = String::from("ab");
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    app.run_debug.row_cursor = Some(7);
+    press_in_run_debug(&mut app, KeyCode::Backspace);
+    assert_eq!(app.watch_exprs, ["a + b"], "the watch stays");
+    assert_eq!(cursor(&app), None);
+    assert_eq!(app.run_debug.repl_input, "a", "Backspace edited the prompt");
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    assert!(cursor(&app).is_some());
+    let area = app.run_debug.last_prompt_area;
+    left_click(&mut app, area.x + 3, area.y);
+    assert_eq!(cursor(&app), None, "the prompt has the keys");
+
+    // Delete on a watch removes the watch; on a breakpoint removes the breakpoint.
     press_in_run_debug(&mut app, KeyCode::Tab);
     app.run_debug.row_cursor = Some(7);
     press_in_run_debug(&mut app, KeyCode::Delete);
@@ -6674,47 +5448,6 @@ fn delete_on_a_debug_row_removes_its_watch_or_breakpoint() {
     assert_eq!(app.run_debug.row_cursor, Some(10));
     press_in_run_debug(&mut app, KeyCode::Delete);
     assert!(app.editor.breakpoints.is_empty(), "the breakpoint is gone");
-}
-
-/// #2748: Backspace on a row is an edit of what is typed, never a removal:
-/// it goes to the prompt, and the watch stays. A click on the prompt gives
-/// it the keys back too, so Backspace and Enter edit and run what is typed.
-#[test]
-fn backspace_and_a_prompt_click_go_to_the_prompt_not_the_row() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_debug_rows(tmp.path());
-    app.run_debug.repl_input = String::from("ab");
-    press_in_run_debug(&mut app, KeyCode::Tab);
-    app.run_debug.row_cursor = Some(7);
-    press_in_run_debug(&mut app, KeyCode::Backspace);
-    assert_eq!(app.watch_exprs, ["a + b"], "the watch stays");
-    assert_eq!(app.run_debug.row_cursor, None);
-    assert_eq!(app.run_debug.repl_input, "a", "Backspace edited the prompt");
-    press_in_run_debug(&mut app, KeyCode::Tab);
-    assert!(app.run_debug.row_cursor.is_some());
-    let area = app.run_debug.last_prompt_area;
-    left_click(&mut app, area.x + 3, area.y);
-    assert_eq!(app.run_debug.row_cursor, None, "the prompt has the keys");
-}
-
-/// #2748: a click on a row puts the keyboard there too, as in VS Code.
-#[test]
-fn a_click_on_a_debug_row_puts_the_keyboard_on_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
-        return;
-    };
-    app.sidebar_view = SidebarView::RunDebug;
-    app.show_tree = true;
-    app.focus_pane(Pane::Tree);
-    draw(&mut app, 120, 40);
-    let payload = debug_row_index(&app, "payload").unwrap();
-    let y = (0..40)
-        .find(|&y| app.run_debug.debug_row_at(y) == Some(payload))
-        .expect("payload's row is drawn");
-    let x = app.run_debug.last_area.x + 3;
-    left_click(&mut app, x, y);
-    assert_eq!(app.run_debug.row_cursor, Some(payload));
 }
 
 /// A stand-in for the debugger tooling (#2803): nothing is ready until a
@@ -6797,11 +5530,24 @@ fn settle_debug_setup(app: &mut App) {
     }
 }
 
-/// #2803: F5 on a Python file whose debugger is not set up yet returns at
-/// once, saying it is setting the debugger up, and the session starts when
-/// the setup job answers. A second F5 meanwhile waits on the same job.
+/// Wait until the held tooling's preparing has started.
+fn preparing_started(tooling: &HeldTooling) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tooling.prepared.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "preparing never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// #2803: debugger setup runs off the UI thread; a second F5 shares the same
+/// setup job even if the venv already looks ready mid-install, and a JS setup
+/// failure reports its error once settled.
 #[test]
-fn a_python_debug_launch_waits_for_its_debugger_off_the_ui_thread() {
+fn debugger_setup_waits_off_ui_thread_shares_job_even_if_early_ready_and_reports_errors() {
+    // 1. Python setup runs off-thread and a second F5 waits on the same job.
     let (_tmp, mut app, tooling, release) = app_with_held_tooling(
         "main.py",
         |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
@@ -6819,122 +5565,14 @@ fn a_python_debug_launch_waits_for_its_debugger_off_the_ui_thread() {
         1,
         "both launches waited on one setup"
     );
-    // The launch ran once its venv was ready: the stand-in interpreter does
-    // not exist, so starting the adapter is what fails.
     assert!(
         app.status.starts_with("Failed to start debugger"),
-        "{}",
+        "launch ran once ready: {}",
         app.status
     );
-}
 
-/// A compound whose runnable member waits for its debugger to be set up
-/// still names the member it skipped for its own preLaunchTask, as the line
-/// for a set that started does: the waiting line said only that it was
-/// setting the debugger up (#2803 review, found by CI, which has no Python
-/// debugger set up).
-#[test]
-fn a_compound_waiting_for_its_debugger_still_names_the_member_it_skipped() {
-    let (_tmp, mut app, _tooling, release) = app_with_held_tooling(
-        "s.py",
-        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
-        None,
-    );
-    let root = app.workspace_root().to_path_buf();
-    std::fs::create_dir_all(root.join(".vscode")).unwrap();
-    std::fs::write(
-        root.join(".vscode/launch.json"),
-        r#"{ "configurations": [
-            { "name": "Server", "type": "python", "request": "launch", "program": "s.py" },
-            { "name": "Client", "type": "python", "request": "launch", "program": "c.py",
-              "preLaunchTask": "build-client" }
-        ],
-        "compounds": [
-            { "name": "Pair", "configurations": ["Server", "Client"] }
-        ]}"#,
-    )
-    .unwrap();
-    app.open_debug_config_picker();
-    let row = app
-        .list_picker
-        .as_ref()
-        .unwrap()
-        .rows
-        .iter()
-        .position(|r| r.label.starts_with("Pair"))
-        .expect("the compound is listed");
-    app.list_picker.as_mut().unwrap().selected = row;
-    app.confirm_list_picker();
-    let feedback = app.run_debug.feedback.clone().unwrap_or_default();
-    for (what, line) in [("feedback", &feedback), ("status", &app.status)] {
-        assert!(
-            line.contains("setting up the debugger for Server"),
-            "staging: Server waits for its debugger ({what}): {line}"
-        );
-        assert!(
-            line.contains("Client") && line.contains("preLaunchTask"),
-            "the skipped member is named ({what}): {line}"
-        );
-    }
-    release.send(()).unwrap();
-    settle_debug_setup(&mut app);
-}
-
-/// #2803: Stop while a launch waits for its debugger drops the launch; the
-/// setup still finishes, for the next F5.
-#[test]
-fn stopping_drops_a_launch_waiting_for_its_debugger() {
-    let (_tmp, mut app, _tooling, release) = app_with_held_tooling(
-        "main.py",
-        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
-        None,
-    );
-    app.start_debug_session();
-    app.debug_stop_by_user();
-    app.status.clear();
-    release.send(()).unwrap();
-    settle_debug_setup(&mut app);
-    assert_eq!(app.status, "", "nothing launched after Stop");
-}
-
-/// #2803: a JavaScript debugger that cannot be set up says why once the
-/// job answers, and F5 never waited for it.
-#[test]
-fn a_js_debug_launch_says_why_its_debugger_could_not_be_set_up() {
-    let (_tmp, mut app, _tooling, release) = app_with_held_tooling(
-        "main.js",
-        |root| crate::dap::install::Ready::Js {
-            node: String::from("node"),
-            server: root.join("dapDebugServer.js"),
-        },
-        Some("Debugger setup failed: offline"),
-    );
-    app.start_debug_session();
-    assert_eq!(app.status, "Setting up the JavaScript debugger…");
-    release.send(()).unwrap();
-    settle_debug_setup(&mut app);
-    assert_eq!(app.status, "Debugger setup failed: offline");
-    assert!(app.run_debug.feedback_is_error);
-}
-
-/// Wait until the held tooling's preparing has started.
-fn preparing_started(tooling: &HeldTooling) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while tooling.prepared.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "preparing never started"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-/// #2803 review: a debugger that looks ready while its setup still runs
-/// (the venv's `python` is there, debugpy not yet) is not taken: a second
-/// F5 then waits on the same setup, says so, and the launch starts once,
-/// when the setup is done.
-#[test]
-fn a_second_launch_waits_while_its_debugger_is_still_being_set_up() {
+    // 2. A debugger that looks ready mid-setup (venv python present before
+    //    debugpy finishes) still makes a second F5 wait on the active setup.
     let (_tmp, mut app, tooling, release) = app_with_held_tooling(
         "main.py",
         |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
@@ -6959,12 +5597,42 @@ fn a_second_launch_waits_while_its_debugger_is_still_being_set_up() {
         "the launch ran once the setup was done: {}",
         app.status
     );
+
+    // 3. A JavaScript setup failure surfaces its error once settled.
+    let (_tmp, mut app, _tooling, release) = app_with_held_tooling(
+        "main.js",
+        |root| crate::dap::install::Ready::Js {
+            node: String::from("node"),
+            server: root.join("dapDebugServer.js"),
+        },
+        Some("Debugger setup failed: offline"),
+    );
+    app.start_debug_session();
+    assert_eq!(app.status, "Setting up the JavaScript debugger…");
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert_eq!(app.status, "Debugger setup failed: offline");
+    assert!(app.run_debug.feedback_is_error);
 }
 
-/// #2803 review: Debug Test is a newer launch, so one still waiting for
-/// its debugger is dropped rather than started later in its place.
+/// #2803: a launch parked waiting for debugger setup is dropped by Stop, by a
+/// newer Debug Test launch, and by switching workspaces.
 #[test]
-fn debug_test_drops_a_launch_waiting_for_its_debugger() {
+fn debugger_setup_parked_launch_dropped_by_stop_debug_test_and_workspace_switch() {
+    // 1. Stop drops a waiting launch; setup still finishes silently.
+    let (_tmp, mut app, _tooling, release) = app_with_held_tooling(
+        "main.py",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    app.start_debug_session();
+    app.debug_stop_by_user();
+    app.status.clear();
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert_eq!(app.status, "", "nothing launched after Stop");
+
+    // 2. Debug Test supersedes an older waiting JS launch.
     let (tmp, mut app, _tooling, release) = app_with_held_tooling(
         "main.js",
         |root| crate::dap::install::Ready::Js {
@@ -6987,12 +5655,8 @@ fn debug_test_drops_a_launch_waiting_for_its_debugger() {
     release.send(()).unwrap();
     settle_debug_setup(&mut app);
     assert!(app.debug.sessions.is_empty(), "nothing older started");
-}
 
-/// #2803 review: a launch waiting for its debugger was asked for in the
-/// workspace it was made in; switching workspaces drops it.
-#[test]
-fn switching_workspace_drops_a_launch_waiting_for_its_debugger() {
+    // 3. Switching workspaces drops a waiting launch.
     let (_tmp, mut app, _tooling, _release) = app_with_held_tooling(
         "main.py",
         |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
@@ -7039,10 +5703,47 @@ fn compound_with_members_waiting_for_setup(
     (tmp, app, release)
 }
 
-/// #2803 review: with `stopAll`, a member ending stops the members still
-/// waiting for their debugger too: they never start after it.
+/// #2803: compounds with members waiting for setup keep naming members
+/// skipped for their own preLaunchTask, drop waiting members on `stopAll: true`
+/// when a sibling ends, and keep them waiting when `stopAll: false`.
 #[test]
-fn stop_all_stops_members_still_waiting_for_their_debugger() {
+fn compound_members_waiting_for_debugger_setup_handle_skips_and_stop_all() {
+    // 1. Waiting compound still names a skipped member in feedback and status.
+    let (_tmp, mut app, _tooling, release) = app_with_held_tooling(
+        "s.py",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    let root = app.workspace_root().to_path_buf();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        r#"{ "configurations": [
+            { "name": "Server", "type": "python", "request": "launch", "program": "s.py" },
+            { "name": "Client", "type": "python", "request": "launch", "program": "c.py",
+              "preLaunchTask": "build-client" }
+        ],
+        "compounds": [
+            { "name": "Pair", "configurations": ["Server", "Client"] }
+        ]}"#,
+    )
+    .unwrap();
+    pick_debug_row(&mut app, "Pair");
+    let feedback = app.run_debug.feedback.clone().unwrap_or_default();
+    for (what, line) in [("feedback", &feedback), ("status", &app.status)] {
+        assert!(
+            line.contains("setting up the debugger for Server"),
+            "staging: Server waits for its debugger ({what}): {line}"
+        );
+        assert!(
+            line.contains("Client") && line.contains("preLaunchTask"),
+            "the skipped member is named ({what}): {line}"
+        );
+    }
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+
+    // 2. stopAll: true stops members still waiting for their debugger.
     let (_tmp, mut app, release) = compound_with_members_waiting_for_setup(true);
     assert_eq!(app.parked_setup_launches(), 0);
     assert_eq!(
@@ -7052,12 +5753,8 @@ fn stop_all_stops_members_still_waiting_for_their_debugger() {
     release.send(()).unwrap();
     settle_debug_setup(&mut app);
     assert!(app.debug.sessions.is_empty(), "no member started after");
-}
 
-/// #2803 review: without `stopAll`, a member ending while the rest wait for
-/// their debugger does not end the set: they still start.
-#[test]
-fn a_member_ending_while_the_rest_wait_for_their_debugger_keeps_the_set() {
+    // 3. stopAll: false keeps waiting members parked when a sibling ends.
     let (_tmp, app, _release) = compound_with_members_waiting_for_setup(false);
     assert_eq!(app.parked_setup_launches(), 2, "the rest still wait");
     assert_eq!(
@@ -7066,31 +5763,11 @@ fn a_member_ending_while_the_rest_wait_for_their_debugger_keeps_the_set() {
     );
 }
 
-/// #2808: the interpreter F5 runs a program under passes over a `python3`
-/// on PATH that cannot run, for the next folder's.
-#[cfg(unix)]
+/// #2943: Run and Debug opens from Cmd+Shift+D or the activity-bar icon,
+/// keeps its launch-config row clickable on non-runnable files, and refreshes
+/// runnability when opening or switching files while preserving feedback.
 #[test]
-fn the_debuggee_python_passes_over_a_python3_that_cannot_run() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let tmp = tempfile::tempdir().unwrap();
-    let (first, second) = (tmp.path().join("a"), tmp.path().join("b"));
-    for (dir, mode) in [(&first, 0o644), (&second, 0o755)] {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("python3"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(dir.join("python3"), std::fs::Permissions::from_mode(mode))
-            .unwrap();
-    }
-    let path = std::env::join_paths([&first, &second]).unwrap();
-    assert_eq!(
-        super::debuggee_python(tmp.path(), tmp.path(), Some(&path)),
-        Some(second.join("python3"))
-    );
-}
-
-/// #2943: a non-runnable file still shows the workspace's launch.json config
-/// count row in Run and Debug, and clicking that row opens the config picker.
-#[test]
-fn run_debug_keeps_launch_config_row_clickable_on_non_runnable_file() {
+fn run_debug_sidebar_open_config_row_and_file_switch_refresh() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".croft")).unwrap();
     std::fs::write(
@@ -7102,16 +5779,34 @@ fn run_debug_keeps_launch_config_row_clickable_on_non_runnable_file() {
     )
     .unwrap();
     let readme = tmp.path().join("README.md");
-    std::fs::write(&readme, "# hello\n").unwrap();
+    let script = tmp.path().join("hello.py");
+    std::fs::write(&readme, "# docs\n").unwrap();
+    std::fs::write(&script, "print('hi')\n").unwrap();
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open_pinned(&readme).unwrap();
     app.show_tree = true;
-    app.set_sidebar_view(SidebarView::RunDebug);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    // Activity-bar click switches to Run & Debug; Cmd+Shift+D jumps from Editor.
+    let run_icon = app.sidebar_areas.activity_icons[ActivityIcon::RunDebug];
+    assert!(run_icon.height > 0, "run-debug icon must be laid out");
+    left_click(&mut app, run_icon.x, run_icon.y);
+    assert_eq!(app.sidebar_view, SidebarView::RunDebug);
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.focus_pane(Pane::Editor);
+    app.handle_key(key(
+        KeyCode::Char('d'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::RunDebug);
+
+    // Non-runnable file still exposes a clickable launch config row.
+    assert_eq!(app.run_debug.active_file.as_deref(), Some(readme.as_path()));
     assert!(!app.run_debug.runnable);
     assert_eq!(app.run_debug.config_count, 2);
-
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     let screen = screen_text(&term);
     assert!(
@@ -7124,34 +5819,15 @@ fn run_debug_keeps_launch_config_row_clickable_on_non_runnable_file() {
     );
     let cfg = app.run_debug.last_config_area;
     assert!(cfg.width > 0, "config row must record its clickable rect");
-
     left_click(&mut app, cfg.x + 1, cfg.y);
     assert!(
         app.list_picker.is_some(),
         "clicking the config row on a non-runnable file opens the debug config picker"
     );
-}
+    app.list_picker = None;
 
-/// #2943: opening or switching editor files while Run and Debug stays open
-/// refreshes the panel without reopening the view, while staying on the same
-/// file preserves launch feedback.
-#[test]
-fn run_debug_refreshes_when_opening_or_switching_files_while_shown() {
-    let tmp = tempfile::tempdir().unwrap();
-    let readme = tmp.path().join("README.md");
-    let script = tmp.path().join("hello.py");
-    std::fs::write(&readme, "# docs\n").unwrap();
-    std::fs::write(&script, "print('hi')\n").unwrap();
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&readme).unwrap();
-    app.show_tree = true;
-    app.set_sidebar_view(SidebarView::RunDebug);
-    assert_eq!(app.run_debug.active_file.as_deref(), Some(readme.as_path()));
-    assert!(!app.run_debug.runnable);
-
-    // Open a runnable Python file while Run & Debug stays open (through the
-    // app's normal open path, which syncs open-file poll state).
+    // Opening a runnable file refreshes runnability while staying on the same
+    // file preserves launch feedback.
     app.editor.open_pinned(&script).unwrap();
     app.sync_open_file_poll_mtime();
     assert_eq!(app.run_debug.active_file.as_deref(), Some(script.as_path()));
@@ -7159,10 +5835,7 @@ fn run_debug_refreshes_when_opening_or_switching_files_while_shown() {
         app.run_debug.runnable,
         "switching to hello.py refreshes runnability"
     );
-
-    // Staying on the same file does not clear launch feedback on redraw.
     app.run_debug.feedback = Some(String::from("launch note"));
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(
         app.run_debug.feedback.as_deref(),
@@ -7174,7 +5847,7 @@ fn run_debug_refreshes_when_opening_or_switching_files_while_shown() {
         "Run button reflects the newly active file"
     );
 
-    // Switching back via direct tab selection refreshes on the next render too.
+    // Direct tab selection refreshes on next render too.
     app.editor.select(0);
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(app.run_debug.active_file.as_deref(), Some(readme.as_path()));
@@ -7183,8 +5856,8 @@ fn run_debug_refreshes_when_opening_or_switching_files_while_shown() {
         "switching back to README.md clears runnability"
     );
 
-    // A deferred sync after a debug session ends (file changed while active)
-    // updates active_file / runnability without wiping session-end feedback.
+    // Deferred sync after a debug session ends updates active_file / runnability
+    // without wiping session-end feedback.
     app.run_debug.debug_active = true;
     app.editor.select(1);
     app.sync_open_file_poll_mtime();
@@ -7205,4 +5878,212 @@ fn run_debug_refreshes_when_opening_or_switching_files_while_shown() {
         Some("Program exited"),
         "deferred post-session sync preserves session-end feedback"
     );
+}
+
+/// #1031: stopping in another file (Step Into, breakpoint, exception) opens it
+/// (reusing any open tab across groups, otherwise the preview slot), centers
+/// the stopped line, sets the stop arrow, lets the user switch tabs without
+/// being yanked back on later ticks, and switches files when selecting a frame
+/// in CALL STACK.
+#[test]
+fn debugger_stop_and_call_stack_selection_open_and_reveal_other_files() {
+    if !has_python3() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let main_py = tmp.path().join("main2.py");
+    let helper_py = tmp.path().join("helper.py");
+    std::fs::write(
+        &main_py,
+        "from helper import util\nvalue = util(20)\nprint('value', value)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &helper_py,
+        "def util(n):\n    doubled = n * 2\n    return doubled + 1\n",
+    )
+    .unwrap();
+
+    // Stand-in adapter: initial stop on main2.py:2, stepIn stops on helper.py:2
+    // with main2.py:2 as caller frame 2.
+    let script = format!(
+        r#"
+import json, sys
+seq = [0]
+stepped = [False]
+def read():
+    hdr = {{}}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        k, _, v = line.decode().partition(":")
+        hdr[k.strip().lower()] = v.strip()
+    n = int(hdr.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n))
+def send(msg):
+    seq[0] += 1
+    msg["seq"] = seq[0]
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+def reply(req, body=None):
+    send({{"type": "response", "request_seq": req["seq"], "success": True,
+          "command": req["command"], "body": body or {{}}}})
+def stop(reason):
+    send({{"type": "event", "event": "stopped", "body": {{"reason": reason, "threadId": 1}}}})
+while True:
+    req = read()
+    if req is None: break
+    c = req["command"]
+    if c == "initialize":
+        reply(req)
+        send({{"type": "event", "event": "initialized"}})
+    elif c == "configurationDone":
+        reply(req)
+        stop("breakpoint")
+    elif c == "threads":
+        reply(req, {{"threads": [{{"id": 1, "name": "main"}}]}})
+    elif c == "stackTrace":
+        if stepped[0]:
+            reply(req, {{"stackFrames": [
+                {{"id": 10, "name": "util", "line": 2, "column": 1, "source": {{"path": {helper}}}}},
+                {{"id": 11, "name": "<module>", "line": 2, "column": 1, "source": {{"path": {main}}}}}
+            ], "totalFrames": 2}})
+        else:
+            reply(req, {{"stackFrames": [
+                {{"id": 1, "name": "<module>", "line": 2, "column": 1, "source": {{"path": {main}}}}}
+            ], "totalFrames": 1}})
+    elif c == "stepIn":
+        stepped[0] = True
+        reply(req)
+        stop("step")
+    elif c == "disconnect":
+        reply(req)
+        break
+    else:
+        reply(req)
+"#,
+        main = serde_json::to_string(&main_py.display().to_string()).unwrap(),
+        helper = serde_json::to_string(&helper_py.display().to_string()).unwrap(),
+    );
+    let dap_script = tmp.path().join("cross_file_dap.py");
+    std::fs::write(&dap_script, script).unwrap();
+    let session = crate::dap::session::DapSession::launch_with(
+        "python3",
+        &[dap_script.display().to_string()],
+        tmp.path(),
+        serde_json::json!({"type": "request", "command": "launch", "arguments": {}}),
+        std::collections::BTreeMap::new(),
+    )
+    .expect("python3 spawns");
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&main_py).unwrap();
+    app.debug.sessions.push("P", session);
+
+    // 1. Initial stop on main2.py:2 reveals line 2 with stop arrow.
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "initial stop", || {
+        app.poll_dap();
+        app.editor.stop_line.as_ref().map(|(_, l)| *l) == Some(2)
+    });
+    assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
+    assert_eq!(app.editor.cursor_row, 1);
+
+    // 2. Step Into util in helper.py opens helper.py in the preview slot,
+    //    moves caret to line 2, and moves the stop arrow there.
+    app.debug_step("stepIn");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(2),
+        "step into helper.py",
+        || {
+            app.poll_dap();
+            app.editor.path.as_deref() == Some(helper_py.as_path())
+                && app.editor.stop_line.as_ref().map(|(_, l)| *l) == Some(2)
+        },
+    );
+    assert_eq!(app.editor.cursor_row, 1);
+    assert!(app.editor.preview, "opened cross-file stop in preview slot");
+    assert_eq!(
+        app.editor.editors[0].stop_line, None,
+        "previous tab's stop arrow must be cleared"
+    );
+
+    // 3. Manually switching tabs while paused must not yank back on later ticks.
+    app.editor.select(0);
+    assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
+    app.poll_dap();
+    assert_eq!(
+        app.editor.path.as_deref(),
+        Some(main_py.as_path()),
+        "manual tab switch while paused must not be undone by poll_dap"
+    );
+
+    // 4. Clicking the caller frame (main2.py:2) and callee frame (helper.py:2)
+    //    in CALL STACK reveals each frame's file without duplicating tabs.
+    app.refresh_debug_panel();
+    let helper_row = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r.kind,
+                crate::widgets::run_debug::DebugRowKind::Frame { id: 10, .. }
+            )
+        })
+        .expect("util frame row");
+    let main_row = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r.kind,
+                crate::widgets::run_debug::DebugRowKind::Frame { id: 11, .. }
+            )
+        })
+        .expect("caller frame row");
+
+    app.debug_panel_click(helper_row);
+    assert_eq!(app.editor.path.as_deref(), Some(helper_py.as_path()));
+    assert_eq!(app.editor.tab_count(), 2, "reuses existing helper.py tab");
+    assert_eq!(app.editor.stop_line.as_ref().map(|(_, l)| *l), Some(2));
+    // Seed a stale inline value on helper.py and verify switching frames to
+    // main2.py clears it so previous-frame trailers never linger (#1031).
+    app.editor.inline_values.insert(1, String::from("x = 42"));
+    assert!(!app.editor.inline_values.is_empty());
+
+    app.debug_panel_click(main_row);
+    assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
+    assert_eq!(app.editor.tab_count(), 2, "reuses existing main2.py tab");
+    assert_eq!(app.editor.stop_line.as_ref().map(|(_, l)| *l), Some(2));
+    let helper_tab = app
+        .editor
+        .editors
+        .iter()
+        .find(|e| e.path.as_deref() == Some(helper_py.as_path()))
+        .expect("helper tab open");
+    assert!(
+        helper_tab.inline_values.is_empty(),
+        "selecting a frame in another file must clear stale inline values on the previous file"
+    );
+
+    // 5. Revealing a line midway through a brand-new preview file centers it
+    //    using the active group's viewport height rather than falling back to
+    //    5 lines from the top (#1031).
+    let long_py = tmp.path().join("long.py");
+    let body: String = (1..=80).map(|i| format!("x_{i} = {i}\n")).collect();
+    std::fs::write(&long_py, body).unwrap();
+    app.editor.last_inner = ratatui::layout::Rect::new(0, 0, 80, 30);
+    app.reveal_debug_location(&long_py, 50);
+    assert_eq!(app.editor.path.as_deref(), Some(long_py.as_path()));
+    assert_eq!(app.editor.cursor_row, 49);
+    assert!(
+        app.editor.scroll <= 36 && app.editor.scroll >= 32,
+        "new preview tab should center line 50 in 30-row viewport (scroll ~34), got {}",
+        app.editor.scroll
+    );
+
+    app.debug_stop();
 }

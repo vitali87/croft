@@ -615,125 +615,16 @@ fn kind_glyph(kind: Option<lsp_types::CompletionItemKind>) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
 
     fn item(label: &str) -> CompletionItem {
         CompletionItem {
             label: label.to_string(),
-            detail: None,
-            insert_text: None,
-            filter_text: None,
-            kind: None,
-            is_snippet: false,
             ..Default::default()
         }
     }
 
     fn popup(items: Vec<CompletionItem>, prefix: &str) -> CompletionPopup {
         CompletionPopup::new(items, prefix.to_string(), (0, 0), PathBuf::new(), 1)
-    }
-
-    #[test]
-    fn empty_prefix_shows_every_item() {
-        let p = popup(vec![item("a"), item("b"), item("c")], "");
-        assert_eq!(p.visible_indices(), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn prefix_filters_to_matching_labels() {
-        let p = popup(
-            vec![item("False"), item("calc_n_gram"), item("candidate")],
-            "calc",
-        );
-        assert_eq!(p.visible_indices(), vec![1]);
-    }
-
-    #[test]
-    fn prefix_match_is_case_insensitive() {
-        let p = popup(vec![item("Calc"), item("calc"), item("CALC")], "ca");
-        assert_eq!(p.visible_indices(), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn visible_is_empty_when_no_match() {
-        let p = popup(vec![item("foo"), item("bar")], "z");
-        assert!(p.visible_is_empty());
-    }
-
-    #[test]
-    fn move_up_wraps_over_visible_only() {
-        let mut p = popup(
-            vec![item("aardvark"), item("calc_one"), item("calc_two")],
-            "calc",
-        );
-        assert_eq!(p.selected, 0);
-        p.move_up();
-        assert_eq!(p.selected, 1);
-    }
-
-    #[test]
-    fn move_down_wraps_over_visible_only() {
-        let mut p = popup(
-            vec![item("aardvark"), item("calc_one"), item("calc_two")],
-            "calc",
-        );
-        p.move_down();
-        assert_eq!(p.selected, 1);
-        p.move_down();
-        assert_eq!(p.selected, 0);
-    }
-
-    #[test]
-    fn selected_item_indexes_visible() {
-        let p = popup(
-            vec![item("aardvark"), item("calc_one"), item("calc_two")],
-            "calc",
-        );
-        assert_eq!(
-            p.selected_item().map(|i| i.label.as_str()),
-            Some("calc_one")
-        );
-    }
-
-    #[test]
-    fn selected_label_returns_full_text() {
-        let p = popup(vec![item("calc_n_gram")], "calc_");
-        assert_eq!(p.selected_label(), Some(String::from("calc_n_gram")));
-    }
-
-    #[test]
-    fn selected_label_prefers_insert_text_over_label() {
-        let p = popup(
-            vec![CompletionItem {
-                label: "os.getcwd".into(),
-                detail: None,
-                insert_text: Some("getcwd".into()),
-                filter_text: None,
-                kind: None,
-                is_snippet: false,
-                ..Default::default()
-            }],
-            "",
-        );
-        assert_eq!(p.selected_label(), Some(String::from("getcwd")));
-    }
-
-    #[test]
-    fn filter_uses_filter_text_when_present() {
-        let p = popup(
-            vec![CompletionItem {
-                label: "displayed".into(),
-                detail: None,
-                insert_text: None,
-                filter_text: Some("matchme".into()),
-                kind: None,
-                is_snippet: false,
-                ..Default::default()
-            }],
-            "match",
-        );
-        assert_eq!(p.visible_indices(), vec![0]);
     }
 
     /// An item whose filter text starts with punctuation the typed word
@@ -754,204 +645,6 @@ mod tests {
         }
     }
 
-    /// Negative: an item without its own edit, like a user snippet `!html`,
-    /// keeps exact filtering, so `h` does not show it.
-    #[test]
-    fn punctuation_is_not_skipped_for_an_item_without_an_edit() {
-        let snippet = CompletionItem {
-            label: "!html".to_string(),
-            filter_text: Some("!html".to_string()),
-            is_snippet: true,
-            ..Default::default()
-        };
-        let p = popup(vec![snippet], "h");
-        assert!(p.visible_is_empty());
-        assert!(p.visible_indices().is_empty());
-    }
-
-    #[test]
-    fn a_filter_text_that_starts_with_punctuation_matches_the_word_after_it() {
-        let p = popup(
-            vec![
-                punctuated("email", ".?.email"),
-                punctuated("name", ".?.name"),
-            ],
-            "n",
-        );
-        assert_eq!(p.visible_indices(), vec![1], "`n` matches `.?.name` only");
-        assert!(!p.visible_is_empty());
-    }
-
-    #[test]
-    fn a_quoted_key_survives_its_first_letter() {
-        let p = popup(
-            vec![
-                punctuated("accept", ".accept"),
-                punctuated("content-type", ".content-type"),
-            ],
-            "c",
-        );
-        assert_eq!(p.visible_indices(), vec![1]);
-    }
-
-    /// Negative: past the punctuation the word still has to match.
-    #[test]
-    fn a_punctuated_filter_text_still_hides_what_does_not_match() {
-        let p = popup(
-            vec![
-                punctuated("email", ".?.email"),
-                punctuated("name", ".?.name"),
-            ],
-            "x",
-        );
-        assert!(p.visible_is_empty());
-        assert!(p.visible_indices().is_empty());
-    }
-
-    /// Negative: only the leading punctuation is skipped. `na` sits inside
-    /// `.x_name` but not at the start of its word, so it does not match.
-    #[test]
-    fn only_the_leading_punctuation_is_skipped() {
-        let p = popup(vec![punctuated("x_name", ".x_name")], "na");
-        assert!(p.visible_is_empty());
-    }
-
-    #[test]
-    fn set_prefix_resets_selected() {
-        let mut p = popup(vec![item("alpha"), item("beta"), item("calc")], "");
-        p.move_down();
-        p.move_down();
-        assert_eq!(p.selected, 2);
-        p.set_prefix(String::from("c"));
-        assert_eq!(p.selected, 0);
-    }
-
-    #[test]
-    fn area_fits_within_viewport_when_anchor_is_near_right_edge() {
-        let p = popup(vec![item("aaaaaaaaaaaaaaaaaaaaaaaaa")], "");
-        let viewport = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 24,
-        };
-        let area = p.area_for(viewport);
-        assert!(area.right() <= viewport.right());
-    }
-
-    /// #42: a popup wider than the editor pane was pushed left past the
-    /// pane's own left edge and painted over the Explorer — the right-edge
-    /// clamp had no floor, and the trailing width clamp cannot repair an x
-    /// already left of the pane. Same defect class the signature-help
-    /// popup fixed in PR #40; the hover popup always carried the floor.
-    #[test]
-    fn a_popup_wider_than_the_pane_stays_inside_it() {
-        // The issue's proven probe: a 32-column Explorer, a 40-column
-        // editor pane, one 54-char label (width clamps to MAX_WIDTH 60,
-        // wider than the pane).
-        let mut p = popup(
-            vec![item(
-                "a_very_long_completion_label_that_overflows_the_pane_x",
-            )],
-            "",
-        );
-        p.anchor = (44, 6);
-        let viewport = Rect {
-            x: 32,
-            y: 0,
-            width: 40,
-            height: 24,
-        };
-        let area = p.area_for(viewport);
-        assert!(
-            area.x >= viewport.x,
-            "the popup must never escape the pane's left edge into the \
-             Explorer; area {area:?} vs viewport {viewport:?}"
-        );
-        assert!(area.right() <= viewport.right());
-        // Clamped to the pane, the width shrinks to what fits.
-        assert_eq!(area.width, viewport.width);
-    }
-
-    /// The vertical twin: flipping above a top-of-pane anchor must not
-    /// escape past the viewport's top into the tab strip.
-    #[test]
-    fn a_popup_flipped_above_a_top_anchor_stays_inside_the_pane() {
-        // A pane SHORTER than the popup (a squeezed editor above a tall
-        // bottom panel): the flip above the anchor lands past the top.
-        let items: Vec<CompletionItem> = (0..10).map(|i| item(&format!("it{i}"))).collect();
-        let mut p = popup(items, "");
-        p.anchor = (40, 13);
-        let viewport = Rect {
-            x: 32,
-            y: 4,
-            width: 40,
-            height: 10,
-        };
-        let area = p.area_for(viewport);
-        assert!(
-            area.y >= viewport.y,
-            "the popup must never escape the pane's top edge; area {area:?}"
-        );
-        assert!(area.bottom() <= viewport.bottom());
-    }
-
-    #[test]
-    fn render_does_not_panic() {
-        let p = popup(vec![item("foo"), item("bar")], "");
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 6,
-        };
-        let mut buf = Buffer::empty(area);
-        (&p).render(area, &mut buf);
-    }
-
-    #[test]
-    fn render_paints_opaque_popup_background_over_editor_text_so_buffer_does_not_bleed_through() {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 6,
-        };
-        let mut buf = Buffer::empty(area);
-        // Sentinel: a character that cannot appear in any popup content
-        // (border glyphs, kind glyphs, item labels 'alpha' / 'beta').
-        // If it survives the popup render, the popup left an editor cell
-        // un-cleared — that's the bug the user saw in their screenshot.
-        let sentinel = '#';
-        let editor_bg = Color::Rgb(0x1a, 0x1c, 0x22);
-        let editor_fg = Color::Rgb(0xd0, 0xd0, 0xd0);
-        for y in area.top()..area.bottom() {
-            for x in area.left()..area.right() {
-                let cell = &mut buf[(x, y)];
-                cell.set_char(sentinel);
-                cell.set_style(Style::default().fg(editor_fg).bg(editor_bg));
-            }
-        }
-        let p = popup(vec![item("alpha"), item("beta")], "");
-        (&p).render(area, &mut buf);
-        let inner = Rect {
-            x: area.left() + 1,
-            y: area.top() + 1,
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-        for y in inner.top()..inner.bottom() {
-            for x in inner.left()..inner.right() {
-                let cell = &buf[(x, y)];
-                let ch = cell.symbol().chars().next().unwrap_or(' ');
-                assert_ne!(
-                    ch, sentinel,
-                    "popup inner cell ({x},{y}) still shows the editor's sentinel '{sentinel}'; Block.render only set_style's the area without clearing characters, so a Clear widget pass is needed before the List renders, otherwise editor glyphs bleed through past each suggestion label"
-                );
-            }
-        }
-    }
-
     /// A method as rust-analyzer sends it for `s.tri`: a signature and
     /// Markdown documentation with a code fence.
     fn documented(label: &str, detail: &str, doc: &str) -> CompletionItem {
@@ -964,6 +657,13 @@ mod tests {
     }
 
     const TRIM_DOC: &str = "Returns a string slice with leading and trailing whitespace removed.\n\n\n# Examples\n\n```rust\nlet s = \"\\n Hello\\tworld\\t\\n\";\n```\n";
+
+    const VIEW: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 140,
+        height: 30,
+    };
 
     fn screen(p: &CompletionPopup, vp: Rect) -> (Rect, Option<Rect>, String) {
         let list = p.area_for(vp);
@@ -983,17 +683,213 @@ mod tests {
         (list, details, text)
     }
 
-    const VIEW: Rect = Rect {
-        x: 0,
-        y: 0,
-        width: 140,
-        height: 30,
-    };
-
-    /// #1527: the list was sized from the labels alone, so every signature
-    /// was cut at the border after about ten cells.
+    /// Prefix filtering shows all items when empty, matches case-insensitively,
+    /// honours `filter_text` over `label`, and reports empty when nothing matches.
     #[test]
-    fn rows_are_sized_for_their_signatures() {
+    fn prefix_filtering_case_insensitivity_and_filter_text() {
+        let p = popup(vec![item("a"), item("b"), item("c")], "");
+        assert_eq!(p.visible_indices(), [0, 1, 2]);
+        assert!(!p.visible_is_empty());
+
+        let p = popup(
+            vec![item("False"), item("calc_n_gram"), item("candidate")],
+            "calc",
+        );
+        assert_eq!(p.visible_indices(), [1]);
+
+        let p = popup(vec![item("Calc"), item("calc"), item("CALC")], "ca");
+        assert_eq!(p.visible_indices(), [0, 1, 2]);
+
+        let p = popup(
+            vec![CompletionItem {
+                label: "displayed".into(),
+                filter_text: Some("matchme".into()),
+                ..Default::default()
+            }],
+            "match",
+        );
+        assert_eq!(p.visible_indices(), [0]);
+
+        let p = popup(vec![item("foo"), item("bar")], "z");
+        assert!(p.visible_is_empty());
+        assert!(p.visible_indices().is_empty());
+    }
+
+    /// #1472: leading punctuation in `filter_text` (optional chaining, quoted
+    /// keys) is skipped only for items carrying a `text_edit`, only at the start
+    /// of the word, and non-matching prefixes remain hidden.
+    #[test]
+    fn punctuated_filter_text_requires_text_edit_and_matches_word_start() {
+        // Optional-chaining member (`.?.name`) matches typed word after punctuation.
+        let p = popup(
+            vec![
+                punctuated("email", ".?.email"),
+                punctuated("name", ".?.name"),
+            ],
+            "n",
+        );
+        assert_eq!(p.visible_indices(), [1], "`n` matches `.?.name` only");
+        assert!(!p.visible_is_empty());
+
+        // Quoted key (`.content-type`) matches its first letter.
+        let p = popup(
+            vec![
+                punctuated("accept", ".accept"),
+                punctuated("content-type", ".content-type"),
+            ],
+            "c",
+        );
+        assert_eq!(p.visible_indices(), [1]);
+
+        // Past the punctuation, non-matching letters and mid-word substrings fail.
+        let p = popup(
+            vec![
+                punctuated("email", ".?.email"),
+                punctuated("name", ".?.name"),
+            ],
+            "x",
+        );
+        assert!(p.visible_is_empty());
+        assert!(p.visible_indices().is_empty());
+
+        let p = popup(vec![punctuated("x_name", ".x_name")], "na");
+        assert!(p.visible_is_empty());
+
+        // Without a `text_edit` (e.g. user snippet `!html`), punctuation is NOT skipped.
+        let snippet = CompletionItem {
+            label: "!html".to_string(),
+            filter_text: Some("!html".to_string()),
+            is_snippet: true,
+            ..Default::default()
+        };
+        let p = popup(vec![snippet], "h");
+        assert!(p.visible_is_empty());
+        assert!(p.visible_indices().is_empty());
+    }
+
+    /// Selection wraps over filtered visible items only, `set_prefix` resets
+    /// selection to 0, and `selected_label` prefers `insert_text` over `label`.
+    #[test]
+    fn selection_wrapping_prefix_reset_and_insertion_text() {
+        let mut p = popup(
+            vec![item("aardvark"), item("calc_one"), item("calc_two")],
+            "calc",
+        );
+        assert_eq!(p.selected, 0);
+        assert_eq!(
+            p.selected_item().map(|i| i.label.as_str()),
+            Some("calc_one")
+        );
+        p.move_up();
+        assert_eq!(p.selected, 1, "move_up wraps to last visible");
+        p.move_down();
+        assert_eq!(p.selected, 0, "move_down wraps back to first visible");
+        p.move_down();
+        assert_eq!(p.selected, 1);
+
+        // set_prefix resets selection to 0.
+        let mut p = popup(vec![item("alpha"), item("beta"), item("calc")], "");
+        p.move_down();
+        p.move_down();
+        assert_eq!(p.selected, 2);
+        p.set_prefix(String::from("c"));
+        assert_eq!(p.selected, 0);
+
+        // selected_label returns full label or insert_text when present.
+        let p = popup(vec![item("calc_n_gram")], "calc_");
+        assert_eq!(p.selected_label(), Some(String::from("calc_n_gram")));
+
+        let p = popup(
+            vec![CompletionItem {
+                label: "os.getcwd".into(),
+                insert_text: Some("getcwd".into()),
+                ..Default::default()
+            }],
+            "",
+        );
+        assert_eq!(p.selected_label(), Some(String::from("getcwd")));
+    }
+
+    /// #42: `area_for` clamps right-edge anchors, keeps popups wider than a
+    /// pane inside `viewport.x..viewport.right()` (never leaking into Explorer),
+    /// and floors popups flipped above a top anchor at `viewport.y`.
+    #[test]
+    fn area_for_clamps_within_viewport_horizontally_and_vertically() {
+        // Anchor near right edge stays inside viewport.
+        let mut p = popup(vec![item("aaaaaaaaaaaaaaaaaaaaaaaaa")], "");
+        p.anchor = (70, 5);
+        let vp = Rect::new(0, 0, 80, 24);
+        let area = p.area_for(vp);
+        assert!(area.right() <= vp.right());
+        assert!(area.x >= vp.x);
+
+        // Popup wider than the editor pane floors at viewport.x and shrinks to fit.
+        let mut p = popup(
+            vec![item(
+                "a_very_long_completion_label_that_overflows_the_pane_x",
+            )],
+            "",
+        );
+        p.anchor = (44, 6);
+        let pane = Rect::new(32, 0, 40, 24);
+        let area = p.area_for(pane);
+        assert!(
+            area.x >= pane.x && area.right() <= pane.right(),
+            "popup escaped pane horizontally: {area:?} vs {pane:?}"
+        );
+        assert_eq!(area.width, pane.width);
+
+        // Flipped above a bottom anchor in a short pane floors at viewport.y.
+        let items: Vec<CompletionItem> = (0..10).map(|i| item(&format!("it{i}"))).collect();
+        let mut p = popup(items, "");
+        p.anchor = (40, 13);
+        let short = Rect::new(32, 4, 40, 10);
+        let area = p.area_for(short);
+        assert!(
+            area.y >= short.y && area.bottom() <= short.bottom(),
+            "popup escaped pane vertically: {area:?} vs {short:?}"
+        );
+    }
+
+    /// Rendering clears the popup's interior before painting the list so editor
+    /// glyphs underneath never bleed through past short labels.
+    #[test]
+    fn render_paints_opaque_popup_background_over_editor_text_so_buffer_does_not_bleed_through() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        let sentinel = '#';
+        let editor_bg = Color::Rgb(0x1a, 0x1c, 0x22);
+        let editor_fg = Color::Rgb(0xd0, 0xd0, 0xd0);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                let cell = &mut buf[(x, y)];
+                cell.set_char(sentinel);
+                cell.set_style(Style::default().fg(editor_fg).bg(editor_bg));
+            }
+        }
+        let p = popup(vec![item("alpha"), item("beta")], "");
+        (&p).render(area, &mut buf);
+        let inner = Rect::new(
+            area.left() + 1,
+            area.top() + 1,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+        for y in inner.top()..inner.bottom() {
+            for x in inner.left()..inner.right() {
+                let ch = buf[(x, y)].symbol().chars().next().unwrap_or(' ');
+                assert_ne!(
+                    ch, sentinel,
+                    "popup inner cell ({x},{y}) leaked sentinel '{sentinel}'"
+                );
+            }
+        }
+    }
+
+    /// #1527: list width grows to fit row signatures and truncates signatures
+    /// wider than `MAX_WIDTH` with `…`.
+    #[test]
+    fn rows_size_for_signatures_and_truncate_overflow_with_ellipsis() {
         let p = popup(
             vec![
                 documented("trim", "fn(&self) -> &str", TRIM_DOC),
@@ -1008,139 +904,7 @@ mod tests {
         );
         let (_, _, text) = screen(&p, VIEW);
         assert!(text.contains("trim_start  fn(&self) -> &str"), "{text}");
-    }
 
-    /// Croft Loch: the selected row is the band with the accent bar on the
-    /// card's edge (no forced white or bold); the typed prefix is in the
-    /// accent, the kind glyph in its syntax role's ink, the detail muted
-    /// without DIM; the details card beside it is quiet too.
-    #[test]
-    fn croft_loch_rows_mark_the_prefix_and_select_with_the_bar() {
-        let theme = crate::theme::Theme::from_id("loch");
-        let t = crate::theme::tones(theme).unwrap();
-        let mut fun = documented("trim_start", "fn(&self) -> &str", TRIM_DOC);
-        fun.kind = Some(lsp_types::CompletionItemKind::FUNCTION);
-        let mut p = popup(
-            vec![documented("trim", "fn(&self) -> &str", ""), fun],
-            "tri",
-        );
-        p.theme = theme;
-        p.selected = 1;
-        let list = p.area_for(VIEW);
-        let mut buf = Buffer::empty(VIEW);
-        Widget::render(&p, list, &mut buf);
-        let (y0, y1) = (list.y + 1, list.y + 2);
-        // Row 0, unselected: no bar, prefix accent and bold, detail muted.
-        assert_ne!(buf[(list.x, y0)].symbol(), surface::ROW_BAR);
-        let label_x = list.x + 4;
-        assert_eq!(buf[(label_x, y0)].symbol(), "t");
-        assert_eq!(buf[(label_x, y0)].fg, t.accent());
-        assert!(buf[(label_x, y0)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(label_x + 3, y0)].fg, t.text(), "past the prefix");
-        let detail_x = label_x + "trim  ".len() as u16;
-        assert_eq!(buf[(detail_x, y0)].symbol(), "f");
-        assert_eq!(buf[(detail_x, y0)].fg, t.muted());
-        assert!(!buf[(detail_x, y0)].modifier.contains(Modifier::DIM));
-        // Row 1, selected: the bar and the band, the glyph in its role.
-        assert_eq!(buf[(list.x, y1)].symbol(), surface::ROW_BAR);
-        assert_eq!(buf[(list.x, y1)].fg, t.accent());
-        assert_eq!(buf[(label_x + 5, y1)].bg, t.band());
-        assert_eq!(buf[(label_x + 5, y1)].fg, t.strong());
-        assert_eq!(
-            buf[(list.x + 2, y1)].fg,
-            crate::gradient::rgb_color(theme.syntax().function)
-        );
-        // The details card is quiet: its top edge is the rim throughout.
-        let d = p.details_area_for(list, VIEW).unwrap();
-        p.details().render(d, &mut buf);
-        assert_eq!(buf[(d.x, d.y)].fg, t.raised());
-        assert_eq!(
-            buf[(d.x + 1, d.y + 1)].fg,
-            t.strong(),
-            "the signature leads"
-        );
-    }
-
-    /// Croft Loch: the chosen row is the easiest one to read, its label in
-    /// the strong ink and its detail stepped up from muted to body text on
-    /// the band, while the other rows keep the muted detail.
-    #[test]
-    fn croft_loch_selected_row_detail_steps_up_to_body_text() {
-        use crate::theme::contrast_ratio;
-        let theme = crate::theme::Theme::from_id("loch");
-        let t = crate::theme::tones(theme).unwrap();
-        let mut p = popup(
-            vec![
-                documented("trim", "fn(&self) -> &str", ""),
-                documented("trim_end", "fn(&self) -> &str", ""),
-            ],
-            "",
-        );
-        p.theme = theme;
-        p.selected = 1;
-        let list = p.area_for(VIEW);
-        let mut buf = Buffer::empty(VIEW);
-        Widget::render(&p, list, &mut buf);
-        let label_x = list.x + 4;
-        let (y0, y1) = (list.y + 1, list.y + 2);
-        let other = label_x + "trim  ".len() as u16;
-        let chosen = label_x + "trim_end  ".len() as u16;
-        assert_eq!(buf[(other, y0)].symbol(), "f");
-        assert_eq!(buf[(other, y0)].fg, t.muted(), "an unchosen row's detail");
-        assert_eq!(buf[(chosen, y1)].symbol(), "f");
-        assert_eq!(buf[(chosen, y1)].fg, t.text(), "the chosen row's detail");
-        assert_eq!(buf[(chosen, y1)].bg, t.band());
-        assert_eq!(buf[(label_x, y1)].fg, t.strong(), "the chosen label");
-        let Color::Rgb(r, g, b) = t.band() else {
-            panic!("an RGB band");
-        };
-        assert!(contrast_ratio(t.text, (r, g, b)) >= 4.5);
-    }
-
-    /// Croft Loch: the completion list never takes the caret from the
-    /// editor, so its card is the quiet one, the rim along the whole top
-    /// edge with no accent lip (the selected row's bar alone marks the
-    /// choice), and it keeps the shadow below and to the right. A boxed
-    /// theme still draws its gradient box.
-    #[test]
-    fn croft_loch_completion_list_wears_the_quiet_frame() {
-        let theme = crate::theme::Theme::from_id("loch");
-        let t = crate::theme::tones(theme).unwrap();
-        let mut p = popup(vec![item("alpha"), item("beta")], "");
-        p.theme = theme;
-        let list = p.area_for(VIEW);
-        assert!(list.y > p.anchor.1, "drawn below the caret");
-        let mut buf = Buffer::empty(VIEW);
-        buf.set_style(VIEW, Style::default().bg(t.chrome()));
-        Widget::render(&p, list, &mut buf);
-        for x in list.x..list.right() {
-            assert_eq!(buf[(x, list.y)].symbol(), "\u{2594}", "({x}) top edge");
-            assert_eq!(buf[(x, list.y)].fg, t.raised(), "({x}) no accent lip");
-        }
-        assert_eq!(buf[(list.x, list.y + 1)].symbol(), surface::ROW_BAR);
-        assert_eq!(buf[(list.x, list.y + 1)].fg, t.accent());
-        assert_ne!(
-            buf[(list.right(), list.y + 1)].bg,
-            t.chrome(),
-            "the shadow still falls to the right"
-        );
-        assert_ne!(buf[(list.x + 1, list.bottom())].bg, t.chrome(), "and below");
-
-        let mut boxed = popup(vec![item("alpha"), item("beta")], "");
-        boxed.theme = crate::theme::Theme::BLACK;
-        let mut buf = Buffer::empty(VIEW);
-        Widget::render(&boxed, list, &mut buf);
-        assert_eq!(
-            buf[(list.x, list.y)].symbol(),
-            "\u{256d}",
-            "the gradient box"
-        );
-    }
-
-    /// #1527: a signature too long even for the widest list ends in `…`
-    /// instead of at the border.
-    #[test]
-    fn a_signature_wider_than_the_list_is_cut_with_an_ellipsis() {
         let long = format!("fn({}) -> bool", "a: usize, ".repeat(10));
         let p = popup(vec![documented("check", &long, "")], "");
         let list = p.area_for(VIEW);
@@ -1151,10 +915,23 @@ mod tests {
         assert!(row.contains("…"), "{row}");
     }
 
-    /// #1527: the selected item's full signature and its documentation show
-    /// in a pane beside the list, with the Markdown fences dropped.
+    /// #1527: documentation strips Markdown fences and folds blank runs,
+    /// undocumented items omit the details pane at `MIN_WIDTH`, and documented
+    /// items show the selected entry's docs beside the list as selection moves.
     #[test]
-    fn the_selected_items_documentation_shows_beside_the_list() {
+    fn details_pane_renders_selected_docs_and_omits_empty_items() {
+        assert_eq!(
+            doc_lines("A.\n\n\n\n```py\nx = 1\n```\n\n"),
+            ["A.", "", "x = 1"]
+        );
+        assert!(doc_lines("").is_empty());
+
+        let bare = popup(vec![item("alpha"), item("beta")], "");
+        let bare_list = bare.area_for(VIEW);
+        assert_eq!(bare_list.width, MIN_WIDTH);
+        assert_eq!(bare.details_area_for(bare_list, VIEW), None);
+        assert!(bare.details_lines().is_empty());
+
         let mut p = popup(
             vec![
                 documented("trim", "fn(&self) -> &str", TRIM_DOC),
@@ -1171,10 +948,10 @@ mod tests {
         let details = details.expect("a details pane");
         assert_eq!(details.x, list.right(), "beside the list, to its right");
         assert_eq!(details.y, list.y);
-        // The pane wraps at its width, so look for words on one line.
         assert!(text.contains("leading and trailing"), "{text}");
         assert!(text.contains("# Examples"), "{text}");
         assert!(!text.contains("```"), "{text}");
+
         p.move_down();
         let (_, _, text) = screen(&p, VIEW);
         assert!(text.contains("ASCII whitespace removed"), "{text}");
@@ -1195,12 +972,7 @@ mod tests {
             "to the left of a list at the right edge"
         );
 
-        let narrow = Rect {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 30,
-        };
+        let narrow = Rect::new(0, 0, 40, 30);
         p.anchor = (2, 4);
         let (list, details, _) = screen(&p, narrow);
         let details = details.unwrap();
@@ -1212,6 +984,95 @@ mod tests {
         let (list, details, _) = screen(&p, narrow);
         let details = details.unwrap();
         assert_eq!(details.bottom(), list.y);
+    }
+
+    /// Croft Loch renders a quiet rimmed card with right/bottom shadows,
+    /// highlights the typed prefix in accent bold, tints kind glyphs by syntax
+    /// role, marks the chosen row with the accent bar/band and >=4.5 contrast
+    /// body-text detail, and keeps the details card quiet; boxed themes keep
+    /// their gradient box.
+    #[test]
+    fn croft_loch_rows_selection_contrast_and_quiet_frame() {
+        let theme = crate::theme::Theme::from_id("loch");
+        let t = crate::theme::tones(theme).unwrap();
+        let mut fun = documented("trim_start", "fn(&self) -> &str", TRIM_DOC);
+        fun.kind = Some(lsp_types::CompletionItemKind::FUNCTION);
+        let mut p = popup(
+            vec![documented("trim", "fn(&self) -> &str", ""), fun],
+            "tri",
+        );
+        p.theme = theme;
+        p.selected = 1;
+        let list = p.area_for(VIEW);
+        assert!(list.y > p.anchor.1, "drawn below the caret");
+        let mut buf = Buffer::empty(VIEW);
+        buf.set_style(VIEW, Style::default().bg(t.chrome()));
+        Widget::render(&p, list, &mut buf);
+
+        // Quiet rim across top edge (no accent lip) + right and bottom shadows.
+        for x in list.x..list.right() {
+            assert_eq!(buf[(x, list.y)].symbol(), "\u{2594}", "({x}) top edge");
+            assert_eq!(buf[(x, list.y)].fg, t.raised(), "({x}) no accent lip");
+        }
+        assert_ne!(
+            buf[(list.right(), list.y + 1)].bg,
+            t.chrome(),
+            "shadow falls to the right"
+        );
+        assert_ne!(buf[(list.x + 1, list.bottom())].bg, t.chrome(), "and below");
+
+        let (y0, y1) = (list.y + 1, list.y + 2);
+        let label_x = list.x + 4;
+        // Row 0, unselected: no bar, prefix accent+bold, detail muted without DIM.
+        assert_ne!(buf[(list.x, y0)].symbol(), surface::ROW_BAR);
+        assert_eq!(buf[(label_x, y0)].symbol(), "t");
+        assert_eq!(buf[(label_x, y0)].fg, t.accent());
+        assert!(buf[(label_x, y0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(label_x + 3, y0)].fg, t.text(), "past the prefix");
+        let detail0_x = label_x + "trim  ".len() as u16;
+        assert_eq!(buf[(detail0_x, y0)].symbol(), "f");
+        assert_eq!(buf[(detail0_x, y0)].fg, t.muted());
+        assert!(!buf[(detail0_x, y0)].modifier.contains(Modifier::DIM));
+
+        // Row 1, selected: accent bar, band, strong label, syntax-role glyph,
+        // and detail stepped up to body text with >= 4.5 contrast on the band.
+        assert_eq!(buf[(list.x, y1)].symbol(), surface::ROW_BAR);
+        assert_eq!(buf[(list.x, y1)].fg, t.accent());
+        assert_eq!(buf[(label_x + 5, y1)].bg, t.band());
+        assert_eq!(buf[(label_x + 5, y1)].fg, t.strong());
+        assert_eq!(
+            buf[(list.x + 2, y1)].fg,
+            crate::gradient::rgb_color(theme.syntax().function)
+        );
+        let detail1_x = label_x + "trim_start  ".len() as u16;
+        assert_eq!(buf[(detail1_x, y1)].symbol(), "f");
+        assert_eq!(buf[(detail1_x, y1)].fg, t.text(), "chosen row's detail");
+        assert_eq!(buf[(detail1_x, y1)].bg, t.band());
+        let Color::Rgb(r, g, b) = t.band() else {
+            panic!("an RGB band");
+        };
+        assert!(crate::theme::contrast_ratio(t.text, (r, g, b)) >= 4.5);
+
+        // Details card beside it is quiet too, with signature leading strong.
+        let d = p.details_area_for(list, VIEW).unwrap();
+        p.details().render(d, &mut buf);
+        assert_eq!(buf[(d.x, d.y)].fg, t.raised());
+        assert_eq!(
+            buf[(d.x + 1, d.y + 1)].fg,
+            t.strong(),
+            "the signature leads"
+        );
+
+        // A boxed theme still draws its gradient box.
+        let mut boxed = popup(vec![item("alpha"), item("beta")], "");
+        boxed.theme = crate::theme::Theme::BLACK;
+        let mut buf = Buffer::empty(VIEW);
+        Widget::render(&boxed, list, &mut buf);
+        assert_eq!(
+            buf[(list.x, list.y)].symbol(),
+            "\u{256d}",
+            "the gradient box"
+        );
     }
 
     /// Croft Loch: flipped above the caret, the list and the pane level
@@ -1256,26 +1117,5 @@ mod tests {
             edge,
             "the list's edge is not dimmed"
         );
-    }
-
-    /// #1527 negative: an item with no detail and no documentation gets no
-    /// pane, and a plain label list keeps its old width.
-    #[test]
-    fn an_undocumented_item_gets_no_details_pane() {
-        let p = popup(vec![item("alpha"), item("beta")], "");
-        let list = p.area_for(VIEW);
-        assert_eq!(list.width, MIN_WIDTH);
-        assert_eq!(p.details_area_for(list, VIEW), None);
-        assert!(p.details_lines().is_empty());
-    }
-
-    /// #1527: documentation lines drop fences and fold blank runs.
-    #[test]
-    fn documentation_is_read_without_its_fences() {
-        assert_eq!(
-            doc_lines("A.\n\n\n\n```py\nx = 1\n```\n\n"),
-            vec!["A.", "", "x = 1"]
-        );
-        assert!(doc_lines("").is_empty());
     }
 }
